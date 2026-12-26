@@ -218,6 +218,14 @@ class ExfilLinkValidator:
         except ValueError:  # e.g. a malformed "[...]" host
             return True, None
 
+    def refuses_target(self, url: str) -> bool:
+        """Whether ``url``, a bare URL reference (a response header's target, no markup around
+        it), names a host outside ``allowed_hosts``: "//host" and any scheme with a host too."""
+        url = re.sub(r"[\t\n\r]", "", url.strip(_URL_TRIM))
+        # A browser takes any number of slashes after ws:, wss: and ftp:, as after https:.
+        url = re.sub(r"(?i)^(?:(?:wss?|ftp):|[a-z][a-z0-9+.-]*:[\\/]{2})", "https://", url)
+        return not self._host_less(url) and bool(self._bad_hosts(url))
+
     def _link_action(self, url: str) -> Action:
         # The decoded reading too: pa%73sword=hunter2 is password=hunter2 to the server.
         if self.links_action == Action.WARN and (

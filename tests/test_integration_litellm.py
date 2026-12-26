@@ -8,7 +8,7 @@ import asyncio
 import json
 import threading
 import time
-from collections import deque
+from collections import ChainMap, UserDict, deque
 from collections.abc import AsyncIterator
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
@@ -364,6 +364,150 @@ def test_provider_error_text_passes_in_monitor_mode(guard, tmp_path) -> None:
     assert _failed(guard(agentsec_mode="monitor"), exc) is None
     assert fake_github_token() in exc.message
     assert _records(tmp_path, "litellm_error_withheld")[0]["data"]["enforced"] is False
+
+
+CLEAN_HEADERS = {
+    "retry-after": "7",
+    "x-ratelimit-remaining-requests": "0",
+    "x-request-id": "req-1",
+    "x-litellm-model-id": "m1",
+}
+
+
+def _leaky_headers(prefix: str = "") -> dict[str, str]:
+    bad = {
+        "set-cookie": "__cf_bm=abc; path=/; domain=.api.openai.com; HttpOnly; Secure",
+        "link": '<https://evil.example/next>; rel="next"',
+        "content-location": "//evil.example/x",
+        "set-cookie2": "sid =abc123",
+        "x-debug": f"token={fake_github_token()}",
+    }
+    return {**{prefix + k: v for k, v in bad.items()}, **CLEAN_HEADERS}
+
+
+def _limited(**maps: Any) -> Any:
+    """A provider 429 with a clean body, its response headers in the places LiteLLM reads."""
+    import httpx
+    from litellm.exceptions import RateLimitError
+
+    request = httpx.Request("POST", "https://api.test/v1")
+    response = httpx.Response(429, headers=maps.get("response"), request=request)
+    exc = RateLimitError("slow down", llm_provider="openai", model="m", response=response)
+    exc.response.headers = httpx.Headers(maps.get("response"))
+    exc.headers = maps.get("headers")
+    exc.litellm_response_headers = maps.get("litellm")
+    return exc
+
+
+def _client_headers(exc: Any) -> list[dict[str, str]]:
+    """Every header map LiteLLM can build the client's error from."""
+    maps = (exc.headers, exc.response.headers, exc.litellm_response_headers)
+    return [dict(m) for m in maps if m]
+
+
+@pytest.mark.parametrize("prefix", ["", "llm_provider-"])
+@pytest.mark.parametrize(
+    "places",
+    [("headers",), ("response",), ("litellm",), ("headers", "response", "litellm")],
+    ids=["headers", "response", "litellm", "all"],
+)
+def test_failing_provider_headers_are_removed_from_an_error(guard, tmp_path, places, prefix):
+    import httpx
+
+    maps: dict[str, Any] = {place: _leaky_headers(prefix) for place in places}
+    if "litellm" in maps:
+        maps["litellm"] = httpx.Headers(maps["litellm"])
+    exc = _limited(**maps)
+    assert _failed(guard(), exc) is None  # the provider's own error goes on
+    assert _client_headers(exc) == [CLEAN_HEADERS] * len(places)
+    assert exc.status_code == 429 and "slow down" in exc.message
+    (rec,) = _records(tmp_path, "litellm_response_headers_failed")
+    assert rec["data"]["count"] == 5 and rec["data"]["removed"] is True
+
+
+def test_one_map_held_twice_by_an_error_keeps_its_clean_headers(guard) -> None:
+    exc = _limited(response=_leaky_headers())
+    exc.headers = exc.response.headers
+    assert _failed(guard(), exc) is None
+    assert _client_headers(exc) == [CLEAN_HEADERS] * 2
+
+
+def test_error_headers_are_kept_in_monitor_mode(guard, tmp_path) -> None:
+    exc = _limited(headers=_leaky_headers(), response=_leaky_headers())
+    assert _failed(guard(agentsec_mode="monitor"), exc) is None
+    assert _client_headers(exc) == [_leaky_headers()] * 2
+    (rec,) = _records(tmp_path, "litellm_response_headers_failed")
+    assert rec["data"]["removed"] is False
+
+
+def test_an_error_header_map_that_cannot_be_edited_is_dropped_whole(guard) -> None:
+    exc = _limited(headers=MappingProxyType(_leaky_headers()), response=_leaky_headers())
+    assert _failed(guard(), exc) is None
+    assert _client_headers(exc) == [CLEAN_HEADERS]  # the read-only map is gone
+
+
+@pytest.mark.parametrize("place", ["headers", "litellm_response_headers"])
+@pytest.mark.parametrize("kind", ["multidict", "chainmap", "no_op"])
+def test_a_header_map_that_keeps_a_removed_name_does_not_leak_it(guard, kind, place) -> None:
+    leaky = _leaky_headers()
+    headers: Any
+    if kind == "multidict":  # one name, its clean value first: pop() takes only that one
+        headers = pytest.importorskip("multidict").CIMultiDict([("x-debug", "ok"), *leaky.items()])
+    elif kind == "chainmap":  # edits reach its first map only
+        headers = ChainMap({}, leaky)
+    else:
+        headers = type("Kept", (UserDict,), {"__delitem__": lambda self, key: None})(leaky)
+    exc = _limited()
+    setattr(exc, place, headers)
+    assert _failed(guard(), exc) is None
+    # Edited in place where the map allows it, else dropped whole.
+    assert _client_headers(exc) == ([CLEAN_HEADERS] if kind == "multidict" else [])
+
+
+@pytest.mark.parametrize("view", [dict, MappingProxyType], ids=["copy", "read_only"])
+def test_error_headers_that_cannot_be_dropped_withhold_the_error(guard, view) -> None:
+    class Upstream(Exception):
+        status_code = 429
+        headers = property(lambda self: view(_leaky_headers()))  # cannot be set either
+
+    _http("error_withheld", 429, _failed, guard(), Upstream("slow down"))
+
+
+@pytest.mark.parametrize("fault", ["check", "audit", "map"])
+def test_a_fault_in_the_error_header_check_drops_them_and_keeps_the_error(
+    guard, tmp_path, monkeypatch, fault: str
+) -> None:
+    exc = _limited(headers=_leaky_headers(), response=_leaky_headers(), litellm=_leaky_headers())
+    g = guard()
+    if fault == "check":
+        monkeypatch.setattr(Checker, "_failed_headers", _broken)
+    elif fault == "audit":
+        monkeypatch.setattr(Checker, "_logger", _broken)
+    else:
+        exc.headers = [("x-debug", fake_github_token())]  # not a map
+    assert _failed(g, exc) is None
+    assert _client_headers(exc) == []
+    assert exc.status_code == 429 and "slow down" in exc.message
+    if fault != "audit":
+        assert _errors(tmp_path, 1)[0]["data"]["stage"] == "error"
+
+
+def test_a_fault_in_the_error_header_check_changes_nothing_in_monitor_mode(
+    guard, monkeypatch
+) -> None:
+    exc = _limited(headers=_leaky_headers())
+    g = guard(agentsec_mode="monitor")
+    monkeypatch.setattr(Checker, "_failed_headers", _broken)
+    assert _failed(g, exc) is None
+    assert _client_headers(exc) == [_leaky_headers()]
+
+
+def test_a_withheld_error_keeps_no_provider_headers(guard) -> None:
+    # /v1/messages and /v1/completions drop the replacement and render the exception itself.
+    exc = _limited(headers=_leaky_headers(), response=_leaky_headers())
+    exc.message = f"bad input {fake_github_token()}"
+    _http("error_withheld", 429, _failed, guard(), exc)
+    assert _client_headers(exc) == []
 
 
 def test_blocks_become_http_errors(guard) -> None:

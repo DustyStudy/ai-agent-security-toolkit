@@ -23,6 +23,7 @@ from types import MappingProxyType
 from typing import Any, TypeVar
 
 try:
+    import httpx
     import litellm
     from fastapi import HTTPException
     from litellm.integrations.custom_guardrail import CustomGuardrail
@@ -177,6 +178,19 @@ def _view(item: Any) -> Any:
     except Exception:  # noqa: BLE001 - an item that cannot be read is blocked by the engine
         return None
     return None
+
+
+def _error_headers(exc: Any) -> list[tuple[Any, str, Any]]:
+    """(owner, attribute, map) of every header map LiteLLM may build the client's error from:
+    it takes the first one that is not empty."""
+    response = getattr(exc, "response", None)
+    slots = ((exc, "headers"), (response, "headers"), (exc, "litellm_response_headers"))
+    return [(owner, name, m) for owner, name in slots if (m := getattr(owner, name, None))]
+
+
+def _drop_error_headers(exc: Any) -> None:
+    for owner, name, _ in _error_headers(exc):
+        setattr(owner, name, httpx.Headers())
 
 
 async def _items(response: Any) -> AsyncGenerator[Any, None]:
@@ -472,6 +486,7 @@ class AgentsecGuardrail(CustomGuardrail):
         """The error LiteLLM is about to send the client: a provider's error body, an
         eventstream exception, or LiteLLM's own error quoting an answer it could not parse.
         Output DLP on its text; in enforce mode a failing one is replaced by agentsec's error.
+        Provider response headers that fail the output check are removed from the error.
         LiteLLM ignores any exception but HTTPException from this hook, so a failed check
         raises that too (500 internal_error) in enforce mode."""
         who = _who(user_api_key_dict)
@@ -487,6 +502,37 @@ class AgentsecGuardrail(CustomGuardrail):
                 if p is not None
             )
             await self._thread(self._checker.check_error, text, request_data, who, status)
+            try:
+                await clean_headers()
+            except Exception as fault:
+                if not self._checker.enforce:
+                    raise  # audited, sent as is
+                # Unchecked headers never go out; the provider's error does, without them.
+                self._record_error(request_data, "error", fault, who)
+                try:
+                    _drop_error_headers(exc)
+                except Exception:  # noqa: BLE001 - they cannot be taken off: replaced whole
+                    msg = "provider error withheld: its headers could not be checked"
+                    raise Blocked("error_withheld", msg, status=status) from None
+
+        async def clean_headers() -> None:
+            slots = _error_headers(exc)
+            maps = [headers for *_, headers in slots]
+            check = functools.partial(self._checker.check_error_headers, maps, request_data, who)
+            failed = await self._thread(check, size=sum(map(_chars, maps)))
+            for (owner, name, headers), names in zip(slots, failed, strict=True):
+                if not names:
+                    continue
+                try:
+                    for k in names:
+                        if k in headers:  # two slots may hold one map
+                            del headers[k]
+                    # Not a copy made on each read, nor a map that kept a value of the name.
+                    live = getattr(owner, name) is headers and not any(k in headers for k in names)
+                except Exception:  # noqa: BLE001 - a read-only map
+                    live = False
+                if not live:
+                    setattr(owner, name, httpx.Headers())
 
         try:
             await self._guarded(request_data, "error", work, who)
@@ -506,6 +552,8 @@ class AgentsecGuardrail(CustomGuardrail):
                         setattr(exc, k, new.get(k))
             with contextlib.suppress(Exception):
                 exc.args = (new["message"],)
+            with contextlib.suppress(Exception):
+                _drop_error_headers(exc)
             raise
 
     async def async_log_success_event(

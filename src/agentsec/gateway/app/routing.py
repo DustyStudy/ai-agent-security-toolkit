@@ -56,8 +56,9 @@ class Gateway(IdentityMixin, _Admin, _Forwarding):
             async with self._slot(owner_key(user)):  # one person, every letter case
                 if path == "/v1/models" and method == "GET":
                     self._log_request(
-                        "gateway_models_listed", user, groups, policies, gp, request_id
-                    )
+                        "gateway_models_listed", user, groups, policies, gp, request_id,
+                        {"action": "allow"},
+                    )  # fmt: skip
                     data = [
                         {"id": n, "object": "model", "owned_by": "agentsec"}
                         for n in self.config.upstreams

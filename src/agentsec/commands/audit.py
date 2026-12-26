@@ -12,6 +12,7 @@ from typing import Any
 
 from agentsec.commands import audit_keys
 from agentsec.middleware.audit import read_records
+from agentsec.middleware.cef import act
 from agentsec.sarif import clean
 
 ORDER = 30
@@ -36,11 +37,14 @@ def _iso(text: str) -> datetime:
 _PDP_VERDICTS = {"allow": "allow", "log": "allow", "ask": "needs_approval", "block": "deny"}
 
 
-def _decision(event: Any, data: dict[str, Any]) -> str | None:
-    """The decision a record carries: the guard's ``verdict``, the PDP's ``action``, or the MCP
+def _decision(record: dict[str, Any], data: dict[str, Any]) -> str | None:
+    """The decision a record carries: the PDP's ``action``, or a record's top-level ``action``
+    in the guard's words, else (a record without one) the guard's ``verdict`` or the MCP
     gateway's ``allowed``."""
-    if event == "pdp_decision":
+    if record.get("event") == "pdp_decision":
         return _PDP_VERDICTS.get(str(data.get("action")))
+    if record.get("action") is not None:
+        return act(record)
     verdict, allowed = data.get("verdict"), data.get("allowed")
     if isinstance(verdict, str):
         return verdict
@@ -94,7 +98,7 @@ def _audit_summary(args: argparse.Namespace) -> int:
             data = rec.get("data")
             if not isinstance(data, dict):
                 continue
-            decision = _decision(rec.get("event"), data)
+            decision = _decision(rec, data)
             if decision is None:
                 continue
             tool = clean(data["tool"]) if isinstance(data.get("tool"), str) else None

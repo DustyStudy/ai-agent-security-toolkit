@@ -64,6 +64,7 @@ from agentsec.integrations.litellm_policy import (
     fmt as _fmt,
 )
 from agentsec.middleware.injection import SIGNALS
+from agentsec.types import decided
 
 
 class _Checked(str):
@@ -355,7 +356,8 @@ def _count_enforced(part: str, litellm_params: Any) -> bool:
         for guard in guards:
             checker = guard._checker
             enforced |= checker.enforce
-            record = functools.partial(checker.record, "litellm_count_withheld", {}, who)
+            top = decided("output.unscannable", checker.enforce)
+            record = functools.partial(checker.record, "litellm_count_withheld", {}, who, top)
             guard._off_loop(functools.partial(record, part=part, enforced=checker.enforce))
     except Exception:  # noqa: BLE001 - any doubt withholds
         return True

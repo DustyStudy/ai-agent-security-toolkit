@@ -105,6 +105,9 @@ from agentsec.middleware.validators import (
     outside_fences as _outside_fences,
 )
 from agentsec.sandbox.guard import ToolGuard
+from agentsec.types import decided, redaction
+
+_UNSCANNED = {"action": "log", "reason_code": "input.unscanned"}  # passed on, unread
 
 
 class _RequestChecks(_CheckerBase):
@@ -153,11 +156,12 @@ class _RequestChecks(_CheckerBase):
                 model=_text(data.get("model")),
                 call_type=call_type,
                 policy=c.policy_name,
+                policy_rev=self._policy_rev(who),
                 mode=self.config.mode,
             )
         if call_type not in COVERED:
             if call_type in self.config.unguarded:
-                c.log.log("litellm_unguarded", call_type=call_type)
+                c.log.log("litellm_unguarded", {"action": "allow"}, call_type=call_type)
             else:
                 msg = "this endpoint is not covered by the agentsec guardrail"
                 self._block(c, "unsupported_route", msg, status=403, call_type=call_type)
@@ -329,7 +333,8 @@ class _RequestChecks(_CheckerBase):
             if keyed is None:
                 if dlp.strictest("upstream") != "monitor":
                     msg = "request blocked by outbound policy"
-                    self._block(c, "dlp_input", msg, reasons=["scan_limit"])
+                    why = "input.too_large"
+                    self._block(c, "dlp_input", msg, reason_code=why, reasons=["scan_limit"])
                 continue
             texts += [
                 _Str("fixed", (*path, "(keyed)"), t, None)
@@ -419,9 +424,17 @@ class _RequestChecks(_CheckerBase):
                 if self.config.block_on_injection:
                     reasons.append(f"{at}: injection signals: {', '.join(joined.signals)}")
         c.log.log(_ev.PROMPT, source=source, strings=len(texts), text=_audit_text(c, record))
+        reason_code = "injection.pattern" if reasons else "input.too_large"
         if flagged:
+            if reasons or (cut and self.config.block_on_injection):  # refused below
+                top = decided(reason_code, self.enforce)
+            else:
+                signals = any(f["signals"] for f in flagged)  # else only too long to scan whole
+                code = "injection.pattern" if signals else "input.too_large"
+                top = {"action": "log", "reason_code": code}
             c.log.log(
                 _ev.INJECTION_SIGNAL,
+                top,
                 flagged=len(flagged),
                 sources=flagged[:_MAX_LISTED],
                 truncated=len(cut),
@@ -431,7 +444,12 @@ class _RequestChecks(_CheckerBase):
         if cut and self.config.block_on_injection:
             reasons += [f"{where}: scan_limit" for where in cut]
         elif cut:
-            c.log.log("litellm_input_unscanned", paths=cut[:_MAX_LISTED], reasons=["scan_limit"])
+            c.log.log(
+                "litellm_input_unscanned",
+                _UNSCANNED,
+                paths=cut[:_MAX_LISTED],
+                reasons=["scan_limit"],
+            )
         if reasons:
             more = [f"(+{len(reasons) - _MAX_LISTED} more)"] if len(reasons) > _MAX_LISTED else []
             reasons = reasons[:_MAX_LISTED] + more
@@ -439,6 +457,7 @@ class _RequestChecks(_CheckerBase):
                 c,
                 "injection",
                 "request blocked by input policy",
+                reason_code=reason_code,
                 reasons=reasons,
                 **({} if new_hit or cut else {"history_only": True}),
             )
@@ -446,12 +465,13 @@ class _RequestChecks(_CheckerBase):
 
     def _token_input(self, c: _Ctx, call_type: str) -> None:
         reasons = ["token_ids"]
+        msg, why = "token-ID input cannot be scanned", "input.unscannable"
         if self.config.dlp.strictest("upstream") != "monitor":
-            self._block(c, "dlp_input", "token-ID input cannot be scanned", reasons=reasons)
+            self._block(c, "dlp_input", msg, reason_code=why, reasons=reasons)
         elif self.config.block_on_injection and call_type not in _EMBEDDINGS:
-            self._block(c, "injection", "token-ID input cannot be scanned", reasons=reasons)
+            self._block(c, "injection", msg, reason_code=why, reasons=reasons)
         else:
-            c.log.log("litellm_input_unscanned", reasons=reasons)
+            c.log.log("litellm_input_unscanned", _UNSCANNED, reasons=reasons)
 
     def _params(self, c: _Ctx, data: Mapping[str, Any], call_type: str) -> None:
         """Top-level keys: only those in :data:`_PARAMS`, and fallback lists that name models
@@ -536,11 +556,21 @@ class _RequestChecks(_CheckerBase):
         )
         flagged |= split
         if flagged:
-            c.log.log("litellm_tool_definition_flagged", tools=sorted(flagged), split=signals)
+            c.log.log(
+                "litellm_tool_definition_flagged",
+                decided("tool.definition_flagged", self.enforce),
+                tools=sorted(flagged),
+                split=signals,
+            )
             removed += sorted(flagged)
             kept = [t for t in kept if _tool_def(t)[0] not in flagged]
         if removed:
-            c.log.log("litellm_tools_removed", tools=removed, enforced=self.enforce)
+            c.log.log(
+                "litellm_tools_removed",
+                decided("tool.undeclared", self.enforce),
+                tools=removed,
+                enforced=self.enforce,
+            )
         # A kept provider tool may be chosen by the name the client gave it.
         offered = {_tool_def(t)[0] for t in kept}
         offered |= {str(t.get("name")) for t in kept if isinstance(t, dict) and t.get("name")}
@@ -617,16 +647,19 @@ class _RequestChecks(_CheckerBase):
                 raw, parsed, refusal = parse_call(call)
                 if refusal is None and c.guard.policy.monitor:
                     continue
-                if (
-                    refusal is not None
-                    or self.config.argument_guard.process(
-                        argument_text(raw, parsed.arguments)
-                    ).violations
-                    or not guard.evaluate(parsed, c.session).allowed
-                ):
-                    msg = "the request approves an MCP tool call the policy denies"
-                    self._block(c, "tool_call_withheld", msg, tools=[call.name])
-                    return
+                if refusal is not None:
+                    why = "tool.malformed"
+                elif self.config.argument_guard.process(
+                    argument_text(raw, parsed.arguments)
+                ).violations:
+                    why = "dlp.secret"
+                elif not (decision := guard.evaluate(parsed, c.session)).allowed:
+                    why = decision.reason_code or "tool.denied"
+                else:
+                    continue
+                msg = "the request approves an MCP tool call the policy denies"
+                self._block(c, "tool_call_withheld", msg, reason_code=why, tools=[call.name])
+                return
 
     def _attachments(self, c: _Ctx, found: Sequence[_Str]) -> None:
         def where(kind: str) -> list[str]:
@@ -645,7 +678,7 @@ class _RequestChecks(_CheckerBase):
             # Inline images, audio and files cannot be scanned: refused whenever DLP acts.
             self._block(c, "attachment", "request blocked by outbound policy", paths=inline)
         if (files or inline) and not dlp_acts:
-            c.log.log("litellm_input_unscanned", paths=files + inline)
+            c.log.log("litellm_input_unscanned", _UNSCANNED, paths=files + inline)
 
     def _outbound(
         self, c: _Ctx, texts: Sequence[_Str], edits: list[Edit], body: Mapping[str, Any]
@@ -714,6 +747,10 @@ class _RequestChecks(_CheckerBase):
             self._block(c, "dlp_input", "request blocked by outbound policy", reasons=kinds)
             return
         c.log.log(
-            "litellm_outbound_redacted", count=len(acted), reasons=kinds, enforced=self.enforce
+            "litellm_outbound_redacted",
+            redaction("dlp.redacted", self.enforce),
+            count=len(acted),
+            reasons=kinds,
+            enforced=self.enforce,
         )
         edits += changes

@@ -62,6 +62,7 @@ from agentsec.middleware.validators import argument_text
 from agentsec.sandbox.adapters import parse_openai_tool_call
 from agentsec.sandbox.guard import Session
 from agentsec.sandbox.policy import Policy
+from agentsec.types import decided, redaction
 
 _TOOL_CHOICES = ("none", "auto", "required")
 
@@ -157,6 +158,22 @@ def _tool_findings(tools: list[dict[str, Any]]) -> list[Any]:
     return out
 
 
+def _input_code(reasons: list[str]) -> str:
+    """The reason code of the first of :meth:`_Screening._screen_messages`' reasons."""
+    if ": injection signals: " in reasons[0]:
+        return "injection.pattern"
+    if reasons[0].endswith(": too large to scan"):
+        return "input.too_large"
+    return "input.remote_attachment"
+
+
+def _input_top(reasons: list[str], refused: bool, enforce: bool) -> dict[str, Any]:
+    """The top-level fields of a record of those reasons. ``refused``: one is an attachment
+    refused in every mode; in monitor mode it is then what blocked, whatever came first."""
+    code = "input.remote_attachment" if refused and not enforce else _input_code(reasons)
+    return decided(code, enforce or refused)
+
+
 class _Screening(_GatewayCore):
     def _parse(self, body: bytes, gp: GroupPolicy) -> dict[str, Any]:
         try:
@@ -250,14 +267,28 @@ class _Screening(_GatewayCore):
         kept_clean = [t for t in kept if t["function"]["name"] not in flagged]
         split, signals = split_tool_names([_scannable(t) for t in kept_clean], self._scanner)
         if split:
-            log.log("gateway_tool_definition_flagged", tools=sorted(split), signals=signals)
+            log.log(
+                "gateway_tool_definition_flagged",
+                decided("tool.definition_flagged", True),
+                tools=sorted(split),
+                signals=signals,
+            )
             flagged |= split
         if flagged:
-            log.log("gateway_tool_definition_flagged", tools=sorted(flagged))
+            log.log(
+                "gateway_tool_definition_flagged",
+                decided("tool.definition_flagged", True),
+                tools=sorted(flagged),
+            )
             removed += sorted(flagged)
             kept = [t for t in kept if t["function"]["name"] not in flagged]
         if removed:
-            log.log("gateway_tools_removed", tools=removed, enforced=True)
+            log.log(
+                "gateway_tools_removed",
+                decided("tool.undeclared", True),
+                tools=removed,
+                enforced=True,
+            )
         names = {t["function"]["name"] for t in kept}
         if isinstance(choice, dict):
             fn = choice.get("function")
@@ -304,7 +335,12 @@ class _Screening(_GatewayCore):
         would += [f.tool for f in _tool_findings(named)]
         would += sorted(split_tool_names([_scannable(t) for t in named], self._scanner)[0])
         if would:
-            log.log("gateway_tools_removed", tools=sorted(set(would)), enforced=False)
+            log.log(
+                "gateway_tools_removed",
+                decided("tool.undeclared", False),
+                tools=sorted(set(would)),
+                enforced=False,
+            )
         return []
 
     def _screen_messages(
@@ -447,8 +483,13 @@ class _Screening(_GatewayCore):
             if texts and mw.audit is not None:
                 mw.audit.log(event, source="request", strings=len(texts), text="\n".join(texts))
         if flagged and mw.audit is not None:
+            signals = any(f["signals"] for f in flagged)  # else only too long to scan whole
+            code = "injection.pattern" if signals else "input.too_large"
             mw.audit.log(
                 _ev.INJECTION_SIGNAL,
+                _input_top(reasons, refused, not mw.report_only)
+                if reasons
+                else {"action": "log", "reason_code": code},
                 flagged=len(flagged),
                 sources=flagged[:_MAX_LISTED],
                 blocked=bool(reasons),
@@ -479,10 +520,20 @@ class _Screening(_GatewayCore):
         where = ([m.location for m in acted] + stuck)[:20]
         if stuck or any(m.action == "block" for m in acted):
             log.log(
-                "gateway_outbound_blocked", upstream=upstream.name, kinds=kinds, locations=where
+                "gateway_outbound_blocked",
+                decided("dlp.outbound" if acted else "dlp.unscannable", True),
+                upstream=upstream.name,
+                kinds=kinds,
+                locations=where,
             )
             raise HttpError(400, "request blocked by outbound policy", "outbound_blocked")
-        log.log("gateway_outbound_redacted", upstream=upstream.name, kinds=kinds, locations=where)
+        log.log(
+            "gateway_outbound_redacted",
+            {"action": "log", "reason_code": "dlp.redacted"},
+            upstream=upstream.name,
+            kinds=kinds,
+            locations=where,
+        )
         req.update(clean)
 
     def _check_budget(self, chars: int = 0) -> _CheckBudget:
@@ -504,7 +555,12 @@ class _Screening(_GatewayCore):
             CANCEL.set(None)  # the check is over: its own records must not be cancelled too
             if not checks.timed_out:
                 checks.timed_out = True
-                log.log("gateway_check_timeout", stage="output", enforced=enforce)
+                log.log(
+                    "gateway_check_timeout",
+                    decided("output.check_timeout", enforce),
+                    stage="output",
+                    enforced=enforce,
+                )
             if enforce:
                 raise HttpError(
                     503, "response check timed out", "check_timeout", audited=True
@@ -523,7 +579,9 @@ class _Screening(_GatewayCore):
         log: AuditLogger,
         gp: GroupPolicy,
         checks: _CheckBudget | None = None,
+        sent: str = "",
     ) -> dict[str, Any]:
+        """The answer to send. ``sent``: the start of its text a holdback stream released."""
         choices = raw.get("choices") if isinstance(raw, dict) else None
         if not isinstance(choices, list):
             choices = None  # a dict or string here is a malformed answer (502), not a crash
@@ -568,6 +626,7 @@ class _Screening(_GatewayCore):
                 validators = sorted({v.validator for v in arg_check.violations})
                 log.log(
                     "gateway_tool_call_output_violation",
+                    decided("dlp.secret", enforce),
                     tool=call.name,
                     validators=validators,
                     enforced=enforce,
@@ -576,7 +635,12 @@ class _Screening(_GatewayCore):
             if refusal is None:
                 allowed = mw.authorize_tool(call, session, refuse).allowed
             else:
-                log.log("gateway_tool_call_malformed", tool=call.name, reason=refusal)
+                log.log(
+                    "gateway_tool_call_malformed",
+                    decided("tool.malformed", enforce),
+                    tool=call.name,
+                    reason=refusal,
+                )
                 allowed = False
             if not allowed:
                 withheld += 1
@@ -592,13 +656,29 @@ class _Screening(_GatewayCore):
 
         text = content
         if content:
-            checked = self._output_check(checks, enforce, log, mw.screen_output, content)
+            checked = self._output_check(checks, enforce, log, mw.screen_output, content, sent)
             if checked is not None and (not checked.allowed or checked.redacted):
-                log.log("gateway_output_changed", blocked=not checked.allowed, enforced=enforce)
+                if checked.allowed:
+                    top = redaction("output.redacted", enforce)
+                elif checked.delivered:
+                    top = {"action": "log", "reason_code": "output.blocked"}
+                else:
+                    top = decided("output.blocked", enforce)
+                log.log(
+                    "gateway_output_changed",
+                    top,
+                    blocked=not checked.allowed,
+                    enforced=enforce,
+                )
             if enforce and checked is not None:
                 text = checked.text
         if withheld:
-            log.log("gateway_tool_calls_withheld", count=withheld, enforced=enforce)
+            log.log(
+                "gateway_tool_calls_withheld",
+                decided("tool.denied", enforce),
+                count=withheld,
+                enforced=enforce,
+            )
 
         finish = choices[0].get("finish_reason") if choices else None
         finish = finish if isinstance(finish, str) and finish in _FINISH else "stop"

@@ -415,6 +415,8 @@ def test_native_responses_websocket_is_refused_before_it_connects(gated, tmp_pat
     assert dialed == [] and closed == [1011]
     (rec,) = _gate_records(tmp_path, "litellm_final_body_blocked")
     assert rec["data"]["reason"] == "unsupported_route"
+    assert (rec["action"], rec["reason_code"]) == ("block", "final_body.unsupported_route")
+    assert rec["data"]["policy_rev"].startswith("sha256:")
 
 
 def test_exempted_call_type_passes(guard, tmp_path: Path) -> None:
@@ -469,7 +471,9 @@ def test_check_failures_fail_closed_without_detail(
         "stage": "request",
         "error": error,
         "litellm_call_id": "call-1",
+        "policy_rev": g._checker.config.policy_revs["default"],
     }
+    assert _errors(tmp_path, 1)[-1]["action"] == "block"
 
 
 def test_timeout_refusal_does_not_wait_for_a_held_audit_lock(guard, tmp_path, monkeypatch):
@@ -1403,6 +1407,13 @@ def test_tripwire_withholds_answers_the_gate_never_saw(guard, tmp_path) -> None:
         ("cache_hit", False),
         ("cache_hit", False),
     ]
+    assert [(r["action"], r["reason_code"]) for r in recs[-4:]] == [
+        ("block", "final_body.unchecked"),
+        ("log", "final_body.no_upstream"),
+        ("log", "final_body.cache_hit"),
+        ("log", "final_body.cache_hit"),
+    ]
+    assert not any(r.get("would_block") for r in recs)
     # Streams: refused before the first item.
     data = _chat("hi", stream=True, litellm_logging_obj=SimpleNamespace(model_call_details={}))
     with pytest.raises(HTTPException) as info:
@@ -1419,6 +1430,7 @@ def test_tripwire_monitor_mode_delivers(guard, tmp_path) -> None:
     assert _post(g, data, resp) is resp
     (rec,) = _records(tmp_path, "litellm_final_body_unchecked")
     assert rec["data"]["withheld"] is False
+    assert (rec["action"], rec["would_block"]) == ("log", True)
 
 
 # A synthetic ed25519 public key (68 base64 characters: encoded_blob) and an emailing request

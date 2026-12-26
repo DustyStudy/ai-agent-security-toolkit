@@ -4,6 +4,22 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Added
+
+- **Every gateway and LiteLLM block and allow record says so in the same fields.** `action` (`allow`, `log`, `block`), `reason_code` and, in monitor mode, `would_block` are now top-level fields of the records that decide something: input, outbound, output, tool, stream, MCP, budget, identity and other refusals, and the final allow of a request (NIST SP 800-53 AU-3). The tool guard's `tool_decision` and `policy_hook` records have them too, wherever the guard runs. The reason codes are a fixed set, never request content or a tool name. All earlier `data` keys keep their names and values, and old logs still verify and export as before. The fields and codes are in [docs/AUDIT.md](docs/AUDIT.md#5b-decisions-in-gateway-and-litellm-records).
+- **LiteLLM records carry `policy_rev`**, the revision of the tool policy file that decided (`sha256:` and 32 hex characters, the same value the gateway logs for the same file).
+- **`AGENTSEC_AUDIT_ANCHOR_S3_RETAIN_DAYS`** sets how long S3 Object Lock keeps each checkpoint: 1 to 36500 days, default 400 as before. With `AGENTSEC_AUDIT_ANCHOR_S3` set, a bad value stops the start. It covers the checkpoints only: keeping the log itself is the deployer's job (NIST SP 800-53 AU-11), see [docs/AUDIT.md](docs/AUDIT.md#3a-retention-who-keeps-what).
+
+### Changed
+
+- **SIEM searches see more decisions.** OCSF `action` and CEF `act` are now set on gateway and LiteLLM records that had none, such as `gateway_input_blocked`, and `audit summary` counts them as `deny` or `allow`. CEF `act` is also set on the PDP's `pdp_decision` records. One refused request can write several `Denied` records: count requests by `data.request_id` where a record has it, else by `session_id`. A `gateway_rejected` record that only repeats an audited block (`input_blocked`, `outbound_blocked`, ...) has no action. The severities of agentsec's own records do not change, and the same ones force an immediate anchor as before. A record your own code logs with `action: block` under a `gateway_*` or `litellm_*` name, or as `validation`, `tool_decision`, `injection_signal` or `policy_hook` with `allowed`, `blocked` or `verdict` in its data, is now ranked by that data: it no longer forces an anchor or raises the severity. Use another event name to keep that.
+- `S3ObjectLockAnchor(retain_days=...)` refuses more than 36500 days.
+- The Splunk and Sentinel examples read the reason code from OCSF `policy.uid`, where every record has it.
+
+### Fixed
+
+- **Monitor mode no longer exports `Denied`.** With the gateway group or the LiteLLM guardrail in monitor mode, `tool_decision`, `validation`, `injection_signal` and `policy_hook` records of traffic that went through were exported as `Denied` (OCSF), `act=deny` (CEF) and status ERROR (OpenTelemetry). They are now `log` with `would_block: true`. The guard's own answer is still in `data.verdict`.
+
 ## [1.1.0] - 2026-12-25
 
 Security release. A review of the whole code base confirmed 83 bugs, two of them critical (short inputs that could hang redaction forever). Read the lines marked **Action** or **Behaviour change** before upgrading.

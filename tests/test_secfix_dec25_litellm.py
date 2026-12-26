@@ -263,6 +263,22 @@ def test_monitor_mode_audits_a_denied_approval_and_passes(make, tmp_path):
     make(agentsec_mode="monitor").check_request(data, "aresponses", WHO)
     (rec,) = _records(tmp_path, "litellm_input_blocked")
     assert rec["data"]["code"] == "tool_call_withheld" and rec["data"]["enforced"] is False
+    assert rec["action"] == "log" and rec["would_block"] is True
+
+
+@pytest.mark.parametrize(
+    "name, code",
+    [
+        ("undeclared", "tool.undeclared"),
+        ("repeated_key", "tool.malformed"),
+        ("secret_argument", "dlp.secret"),
+    ],
+)
+def test_a_refused_approval_says_why(make, tmp_path, name, code):
+    """No tool_decision is written for it, so its own record has to."""
+    _blocked("tool_call_withheld", make().check_request, _approve(REFUSED[name]), "aresponses", WHO)
+    (rec,) = _records(tmp_path, "litellm_input_blocked")
+    assert (rec["action"], rec["reason_code"]) == ("block", code)
 
 
 # ------------------------------------------------------------------ repeated keys in SSE frames

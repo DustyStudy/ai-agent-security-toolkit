@@ -130,6 +130,7 @@ def test_monitor_mode_sends_the_upstream_error_as_is(gated, tmp_path, mantle) ->
     assert caught.value.response is answer  # its headers too: nothing is withheld
     (record,) = _records(tmp_path, "litellm_count_withheld")
     assert record["data"]["part"] == "error" and record["data"]["enforced"] is False
+    assert (record["action"], record["would_block"]) == ("log", True)
 
 
 @pytest.mark.parametrize("mantle", [False, True])
@@ -142,3 +143,4 @@ def test_enforce_mode_drops_the_upstream_error_headers(gated, tmp_path, mantle) 
     assert caught.value.response.content == b""
     (record,) = _records(tmp_path, "litellm_count_withheld")
     assert record["data"]["enforced"] is True
+    assert (record["action"], record["reason_code"]) == ("block", "output.unscannable")

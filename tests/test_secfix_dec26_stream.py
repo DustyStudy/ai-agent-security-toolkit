@@ -85,7 +85,17 @@ def test_ordinary_marks_blanks_and_records_are_untouched(text):
 
 @pytest.mark.parametrize(
     "unit",
-    ["\x1fa", "\x00a", "\x90", "\x9da", ESC + "]a", ESC + "Pa", ESC + "[1", "\x9b1", ESC + "[" * 40],
+    [
+        "\x1fa",
+        "\x00a",
+        "\x90",
+        "\x9da",
+        ESC + "]a",
+        ESC + "Pa",
+        ESC + "[1",
+        "\x9b1",
+        ESC + "[" * 40,
+    ],
 )
 def test_control_folds_are_linear(unit):
     small, large = (unit * (n // len(unit)) for n in (10_000, 80_000))
@@ -172,6 +182,8 @@ def test_a_code_span_wider_than_the_window_does_not_split_a_key(name, size):
     out, _, refused = feed(text + MORE, size=size)
     assert refused
     assert not (A in out and B in out)
+    if name.startswith("closer-later"):  # nor the half before the open span
+        assert A not in out
 
 
 def test_a_growing_backtick_run_is_not_read_as_a_closer():

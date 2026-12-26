@@ -388,7 +388,8 @@ def find_sensitive(
     prefix = text if len(text) <= max_scan_chars else text[:max_scan_chars]
     scanned, origin = _folded(prefix, _scan_fold_char, _FOLD_RUN)
     folds = [(scanned, origin)]
-    if ANY_CONTROL.search(prefix):
+    controls = ANY_CONTROL.search(prefix) is not None
+    if controls:
         # Also with \x1c-\x1f and sequences of any length dropped: \s reads \x1c-\x1f as
         # blanks, but a client draws them as nothing.
         joined = _folded(prefix, _scan_fold_char, _JOIN_RUN)
@@ -405,7 +406,7 @@ def find_sensitive(
     passes: list[tuple[str, list[int] | None, list[int] | None, tuple[_Rule, ...]]] = [
         (*fold, None, rules) for fold in folds
     ]
-    if _CONTROL.search(prefix):
+    if controls and _CONTROL.search(prefix):
         # Also as written: an escape sequence takes the character after it ("ESC SP A" ends in
         # the A of AKIA...), which the stripped view then loses.
         passes.append((*_folded(prefix), None, rules))
@@ -429,7 +430,7 @@ def find_sensitive(
         if stripped[0] != prefix:  # nothing to strip (accents, emoji, CJK): the pass above
             passes.append((*stripped, None, _RAW_RULES))
     vendor = len(passes)
-    if builtin and _NOT_CSI.search(prefix):
+    if builtin and controls and _NOT_CSI.search(prefix):
         # Vendor tokens also with NUL dropped, and with each control character dropped alone (a
         # browser shows the text inside a sequence). NUL separates fields (find -print0,
         # git -z), so other rules would join two of them.

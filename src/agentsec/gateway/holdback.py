@@ -329,7 +329,10 @@ def _code_cut(text: str, limit: int) -> int:
     a backtick run pairs with a later one of its length in the paragraph, however far, and a
     check then reads through both. ``text`` starts outside a span. Runs that readings may
     pair differently (_one_pairing) are held until the paragraph ends. Linear: each run is
-    popped once, and the spans read do not overlap."""
+    popped once, and the spans read do not overlap.
+    shortcut: rendering._rendered's _SPAN_BREAK reading pairs runs across a blank line, which
+    no client does; following it would buffer every answer with a stray backtick, so such a
+    pair is left to the final check."""
     start = 0
     for blank in _BLANK_LINE.finditer(text):
         start = blank.end()  # no span crosses one: only the last paragraph can be open
@@ -430,8 +433,12 @@ def _shown(text: str, gap: bool) -> tuple[list[int], bool]:
     token is matched with everything else dropped (validators.readings._bare)."""
     at = []
     for i, ch in enumerate(text):
-        unseen, gap = _unseen(ch, gap)
-        if not unseen and (ch.isalnum() or any(map(str.isalnum, fold(ch)))):
+        if ch.isascii():  # folds to itself
+            gap, seen = ch.isspace(), ch.isalnum()
+        else:
+            unseen, gap = _unseen(ch, gap)
+            seen = not unseen and any(map(str.isalnum, fold(ch)))
+        if seen:
             at.append(i)
     return at, gap
 
@@ -712,11 +719,13 @@ class Holdback:
             self.buffering = True
             return ""
         at = len(self._tail) - self._base
-        shown = [p for p in self._seen if not mask[at + p]]
+        # Nor does text after a backtick that may still open a span: it may join what is before.
+        end = self._base + _code_cut(self._pending, len(self._pending) - 1)
+        shown = [p for p in self._seen if p < end and not mask[at + p]]
         behind = shown[-self._hold - 1] + 1 - self._base if len(shown) > self._hold else 0
         limit = min(behind, unclosed(self._pending, self._fence_open))
-        while limit > 0 and self._pending[limit - 1] == "`":
-            limit -= 1  # never split a fence, so fence parity stays countable
+        while limit > 0 and self._pending[limit - 1] in "`\\":
+            limit -= 1  # never split a fence, so fence parity stays countable, nor "\" and "`"
         limit = _code_cut(self._pending, limit)
         if limit <= 0:
             return ""

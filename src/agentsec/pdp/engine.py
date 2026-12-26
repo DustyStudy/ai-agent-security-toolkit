@@ -26,7 +26,7 @@ import logging
 import os
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -35,6 +35,7 @@ from agentsec.integrations.claude_code import BLOCK, handle
 from agentsec.integrations.claude_code_git import prompt_secrets
 from agentsec.middleware.audit import AuditLogger, FileSink
 from agentsec.middleware.classifier import build_scanner
+from agentsec.middleware.injection import InjectionScanner
 from agentsec.middleware.validators import OutputGuard
 from agentsec.pdp.credentials import DEFAULT_AUDIENCE, DEFAULT_TTL_S, mint_credential
 from agentsec.pdp.sessions import StoreSessions, session_key
@@ -122,9 +123,26 @@ def outcome_of(out: dict[str, Any]) -> Outcome:
     )
 
 
+@dataclass
+class _Results(Session):
+    """Collects what :meth:`ToolGuard.record_result` would record. Fingerprinting a large result
+    takes seconds, so it runs into one of these, with no session lease held."""
+
+    found: list[tuple[str, set[bytes] | None, set[bytes], bool]] = field(default_factory=list)
+
+    def record_fingerprints(
+        self, source: str, found: set[bytes] | None, windows: set[bytes], *, any_sink: bool = False
+    ) -> None:
+        self.found.append((source, found, windows, any_sink))
+
+
 @dataclass(frozen=True)
 class Tenant:
-    """One caller's own settings. ``None``: the server's."""
+    """One caller's own settings. ``None``: the server's.
+
+    ``profile`` alone sets the answers, the output check and the classifier. It cannot change the
+    limits and argument checks of a ``policy`` already built under another profile: build both
+    under the same one, as :func:`load_tenants` does."""
 
     policy: Policy | None = None
     profile: str | None = None
@@ -139,13 +157,20 @@ class Rules:
     policy: Policy
     profile: str
     block_approvals: bool
+    output_guard: OutputGuard
+    scanner: InjectionScanner
 
 
 TENANTS_VERSION = 1
 _TENANT_KEYS = {"policy", "profile", "max_concurrent", "requests_per_minute"}
 
 
-def load_tenants(path: str | Path) -> dict[str, Tenant]:
+def load_tenants(
+    path: str | Path,
+    *,
+    server_policy: Mapping[str, Any] | None = None,
+    server_profile: str | None = None,
+) -> dict[str, Tenant]:
     """Read a tenants file (schema ``agentsec/schemas/tenants-v1.json``)::
 
         version: 1
@@ -154,7 +179,12 @@ def load_tenants(path: str | Path) -> dict[str, Tenant]:
 
     Every setting is optional; a ``policy`` path is relative to the file. A caller not listed
     gets the server's policy, profile and quotas. Any mistake raises ValueError, naming it: a
-    typo must not leave a caller on the default policy without anyone noticing."""
+    typo must not leave a caller on the default policy without anyone noticing.
+
+    ``server_policy`` (the server's policy mapping, as parsed) and ``server_profile``: with
+    them every tenant's tool policy is built under the tenant's own profile, else the
+    server's. An explicit setting in a policy file still wins. A tenant's ``profile`` and
+    another one named in its policy file are a mistake."""
     from agentsec.policy import load_policy
     from agentsec.sandbox.policy import load_yaml_strict
 
@@ -195,8 +225,18 @@ def load_tenants(path: str | Path) -> dict[str, Tenant]:
         policy = raw.get("policy")
         if policy is not None and not isinstance(policy, str):
             raise ValueError(f"{where}.policy: must be a file path")
+        built: Policy | None = None
+        if policy:
+            built = load_policy(path.parent / policy, profile=profile or server_profile)
+            if profile is not None and built.profile != profile:
+                raise ValueError(
+                    f"{where}: profile is {profile!r} but {policy} says {built.profile!r}; "
+                    "make them agree, or name it in one place"
+                )
+        elif profile is not None and server_policy is not None:
+            built = load_policy({**server_policy, "profile": profile})
         out[caller] = Tenant(
-            policy=load_policy(path.parent / policy) if policy else None,
+            policy=built,
             profile=profile,
             max_concurrent=raw.get("max_concurrent"),
             requests_per_minute=raw.get("requests_per_minute"),
@@ -276,13 +316,18 @@ class Engine:
         self.signing_key = signing_key
         self.credential_ttl_s = credential_ttl_s
         self.audience = audience
-        self.output_guard = output_guard or OutputGuard.default()
-        self.scanner = build_scanner(profile=self.profile)
         # None: the profile decides (strict and monitor block, balanced asks).
         self._block_approvals = block_approvals
         self.block_approvals = self._approvals(self.profile)
-        self._default = Rules(self.policy, self.profile, self.block_approvals)
+        # One output guard and one scanner per profile in use, built now: a request must not load
+        # a model, and a classifier that cannot start must stop the server. An explicit
+        # ``output_guard`` serves every caller.
+        self._explicit_guard = output_guard
+        self._checks: dict[str, tuple[OutputGuard, InjectionScanner]] = {}
+        self._default = self._rules_for(self.policy, self.profile)
         self._rules = {caller: self._resolve(t) for caller, t in self.tenants.items()}
+        self.output_guard = self._default.output_guard
+        self.scanner = self._default.scanner
 
     def _approvals(self, profile: str) -> bool:
         if self._block_approvals is not None:
@@ -296,7 +341,14 @@ class Engine:
             profile = profiles.resolve(tenant.policy.profile)
         else:
             profile = self.profile
-        return Rules(tenant.policy or self.policy, profile, self._approvals(profile))
+        return self._rules_for(tenant.policy or self.policy, profile)
+
+    def _rules_for(self, policy: Policy, profile: str) -> Rules:
+        if profile not in self._checks:
+            # Enforcing in monitor too: check_output then reports what would have been done.
+            guard = self._explicit_guard or OutputGuard.default(profile=profile, report_only=False)
+            self._checks[profile] = (guard, build_scanner(profile=profile))
+        return Rules(policy, profile, self._approvals(profile), *self._checks[profile])
 
     def rules(self, caller: str) -> Rules:
         """The policy, profile and approval setting ``caller`` is checked under."""
@@ -344,7 +396,7 @@ class Engine:
         secret = None if untrusted else prompt_secrets(text)
         if secret is not None:
             return self._finish(caller, "input", decision("block", "input.secret", [secret]))
-        scan = self.scanner.scan(text)
+        scan = self.rules(caller).scanner.scan(text)
         if scan.flagged or scan.truncated:
             code = "injection.pattern" if scan.flagged else "injection.truncated"
             why = (
@@ -367,7 +419,7 @@ class Engine:
     def check_tool_call(
         self, caller: str, body: dict[str, Any], *, session: str | None = None
     ) -> dict[str, Any]:
-        tool = _req_str(body, "tool")
+        tool = _tool_name(body)
         session_id = _req_str(body, "session_id")
         self._bound(body, session)
         arguments = body.get("arguments", {})
@@ -422,7 +474,7 @@ class Engine:
     def check_tool_result(
         self, caller: str, body: dict[str, Any], *, session: str | None = None
     ) -> dict[str, Any]:
-        tool = _req_str(body, "tool")
+        tool = _tool_name(body)
         _req_str(body, "session_id")
         self._bound(body, session)
         if "result" not in body:
@@ -433,24 +485,30 @@ class Engine:
             "tool_name": tool,
             "tool_response": body["result"],
         }
-        policy = self.rules(caller).policy
+        rules = self.rules(caller)
         result = handle(
             event,
-            policy,
+            rules.policy,
             self.state_dir,
             audit=self.audit,
             local_checks=False,
             sessions=self.sessions,
+            profile=rules.profile,
         )
         # Write-back data flow, as ToolGuard.record_result does in process: a later call that
-        # sends this result to a public sink is refused, on any replica.
-        key = event["session_id"]
-        with self.sessions.locked(key):
-            state = self.sessions.load(key)
-            before = _flow_state(state)
-            ToolGuard(policy).record_result(tool, body["result"], state)
-            if _flow_state(state) != before:
-                self.sessions.save_flow(key, state)
+        # sends this result to a public sink is refused, on any replica. Only the merge holds
+        # the session lease: fingerprinting a large result can outlast it.
+        results = _Results()
+        ToolGuard(rules.policy).record_result(tool, body["result"], results)
+        if results.found:
+            key = event["session_id"]
+            with self.sessions.locked(key):
+                state = self.sessions.load(key)
+                before = _flow_state(state)
+                for source, found, windows, any_sink in results.found:
+                    state.record_fingerprints(source, found, windows, any_sink=any_sink)
+                if _flow_state(state) != before:
+                    self.sessions.save_flow(key, state)
         if result.stdout:
             context = json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"]
             return self._finish(
@@ -462,12 +520,18 @@ class Engine:
         self, caller: str, body: dict[str, Any], *, session: str | None = None
     ) -> dict[str, Any]:
         text = _req_str(body, "text")
-        result = self.output_guard.process(text)
+        rules = self.rules(caller)
+        result = rules.output_guard.process(text)
         reasons = [f"{v.validator}: {v.message}" for v in result.violations]
         if not result.allowed:
             return self._finish(caller, "output", decision("block", "output.blocked", reasons))
         if result.text != text:
-            out = decision("log", "output.redacted", reasons, redacted=result.text)
+            out = decision("log", "output.redacted", reasons)
+            if profiles.enforcing(rules.profile):
+                out["redacted"] = result.text
+            else:  # monitor reports and changes nothing: no rewritten text to deliver
+                out["would_block"] = True
+                out["remediation"] = "Reported only (monitor profile): deliver the text as it is."
             return self._finish(caller, "output", out)
         return self._finish(caller, "output", decision("allow", None, reasons))
 
@@ -481,6 +545,17 @@ def _req_str(body: dict[str, Any], key: str) -> str:
     if not isinstance(value, str) or not value:
         raise BadRequest(f"'{key}' must be a non-empty string")
     return value
+
+
+# Longer than any real tool name. It goes into the audit log and the session record.
+MAX_TOOL_CHARS = 1024
+
+
+def _tool_name(body: dict[str, Any]) -> str:
+    tool = _req_str(body, "tool")
+    if len(tool) > MAX_TOOL_CHARS:
+        raise BadRequest(f"'tool' is longer than {MAX_TOOL_CHARS} characters")
+    return tool
 
 
 def _opt_str(body: dict[str, Any], key: str) -> str | None:

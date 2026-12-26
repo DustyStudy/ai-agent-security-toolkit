@@ -35,6 +35,8 @@ For the library without the fuzzer, run `pip install ai-agent-security-toolkit`.
 
 The [stable API](docs/API.md), policy schema, CLI and audit format follow semantic versioning from 1.0; the gateway is still Preview. Upgrading from 0.26? Several defaults are stricter, so read the [upgrade notes](CHANGELOG.md#100---2026-12-20) first.
 
+**New in 1.1.0:** a security release. A review of the whole code base found and fixed 83 bugs, two of them critical. Some checks are stricter, so read the upgrade notes in the [Changelog](CHANGELOG.md#110---2026-12-25) before you upgrade.
+
 **New in 1.0.3:** the LiteLLM guardrail moves to LiteLLM 1.113.7, which fixes a critical LiteLLM advisory, and refuses older versions. The LiteLLM Docker image starts again on a read-only filesystem. [Changelog](CHANGELOG.md#103---2026-12-24)
 
 ## What you can do

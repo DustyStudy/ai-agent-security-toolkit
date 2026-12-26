@@ -7,8 +7,8 @@ import re
 from agentsec.middleware.redact.fragments import (
     _CMD_PATH,
     _CMD_PREFIX,
-    _CREDENTIAL_NAME,
-    _PW_NAME,
+    _CREDENTIAL_WORD,
+    _PW_WORD,
     _REDACTED,
 )
 from agentsec.middleware.redact.rule import _PATTERNS, _Rule
@@ -96,7 +96,7 @@ _PLACEHOLDER = r"%[A-Za-z_]\w*+%|(?i:your[-_][a-z_-]*+)|<[\w -]{1,64}>"
 # A name for a credential: lowercase or camelCase (db_password, apiKey), or a constant with an
 # underscore before the word (OPENAI_API_KEY). A password can look like a name (SuperSecret).
 _CREDENTIAL_VAR = (
-    r"(?:(?=[a-z_$])[\w$]*?(?:" + _PW_NAME + "|" + _CREDENTIAL_NAME + ")"
+    r"(?:(?=[a-z_$])[\w$]*?(?:" + _PW_WORD + "|" + _CREDENTIAL_WORD + ")"
     r"|[A-Z][A-Z0-9_]*?_(?:PASSWORD|PASSWD|PWD|PASS|SECRET|TOKEN|KEY))(?![\w$])"
 )
 _NO_VALUE = re.compile(
@@ -177,6 +177,47 @@ def _config_line(m: re.Match[str], start: int) -> bool:
     )
 
 
+def _own_name(m: re.Match[str], code: str) -> bool:
+    """The value names its own numbered or license key, or the same name with another number:
+    password1=password1, password1 = form.password1, password2 = password1. "value" is a
+    variable's or a DOM event's: { password1: value }, event.target.value."""
+    key = _OWN_KEY.search(m.string, max(m.start(1) - 80, 0), m.start(1))
+    if key is None:
+        return False
+    name = re.escape(key[1].rstrip("0123456789")) + r"\d*"
+    return re.fullmatch(r"(?:[A-Za-z_$][\w$]*\.)*(?:" + name + "|value)", code) is not None
+
+
+_OWN_KEY = re.compile(
+    r"(?<![\w$])([A-Za-z_$][\w$]{0,64}(?:\d|(?i:icen[sc]e_?key)))[\"']?\]?[ \t]*[:=][ \t]*\Z"
+)
+# Under "credential" (not credentials, always read as a key) words are a name or prose, not a
+# secret: credential=azure_cred, credential: managed-identity, Credential: Certified Nurse.
+_CREDENTIAL_KEY = re.compile(r"(?i:credential(?:s(?=[_-]{0,2}\d))?(?:[_-]{0,2}\d{1,4})?)\W{0,64}\Z")
+_WORDS = re.compile(r"[A-Za-z_$.-]{1,40}")
+# An SPDX id says which license, whole: a key may start with one (MIT-7Q2F-...).
+_LICENSE_ID_KEY = re.compile(r"(?i:licen[sc]e[_.-]?key(?:[_-]{0,2}\d{1,4})?)\W{0,64}\Z")
+_SPDX = re.compile(
+    r"(?i:apache-[12]\.[01]|[al]?gpl-[1-3](?:\.\d)?(?:-only|-or-later|\+)?|bsd-[0-4]-clause"
+    r"|[me]pl-\d\.\d|cc0-1\.0|cc-by(?:-(?:sa|nc|nd)){0,2}-\d\.\d|zlib|unlicense"
+    r"|(?:mit|apache|bsd|isc)-license)"
+)
+# if password1 != password2:<newline>raise ...: the ":" ends the condition, no key's value.
+_CONDITION = re.compile(r"(?m:^)[ \t]*+(?:el)?if\b[^\n]{0,200}:\s*\Z")
+_STATEMENT = re.compile(r"raise|return|pass|continue|break|yield|assert")
+
+
+def _names_nothing(m: re.Match[str], code: str) -> bool:
+    """The value is a word that the text before it says is no secret (see above)."""
+    start = m.start(1)
+    key = m.string[max(m.start(), start - 160) : start]
+    return (
+        (_WORDS.fullmatch(code) and _CREDENTIAL_KEY.search(key))
+        or (_SPDX.fullmatch(code) and _LICENSE_ID_KEY.search(key))
+        or (_STATEMENT.fullmatch(code) and _CONDITION.search(m.string, max(start - 240, 0), start))
+    ) is not None
+
+
 def _holds_value(m: re.Match[str]) -> bool:
     """Whether the value in group 1 of an assignment match holds a value (see _NO_VALUE)."""
     value = m.group(1)
@@ -211,6 +252,8 @@ def _holds_value(m: re.Match[str]) -> bool:
     start = m.start(1)
     if _LITERAL_KEY.search(m.string, max(start - 80, 0), start):
         return not _NAMED.fullmatch(code.rstrip(",;!"))
+    if _names_nothing(m, code.rstrip(")]};,:!")):
+        return False
     called = _ARG_LITERAL.sub(_not_a_value, code)
     code = called.rstrip(")]};,:!\"'")  # "!": TypeScript's non-null
     if _NO_VALUE.fullmatch(code) and _brackets_ok(code):
@@ -218,7 +261,7 @@ def _holds_value(m: re.Match[str]) -> bool:
         # the shape of a whole call or subscript: a7)Kp[2x9Qm and r8[Tq.9!zW] are passwords.
         bracketed = "(" in code or "[" in code
         return bracketed and _config_line(m, start) and not _CALL.fullmatch(called.rstrip(";,!"))
-    if not re.fullmatch(_CREDENTIAL_VAR, code):
+    if not re.fullmatch(_CREDENTIAL_VAR, code) and not _own_name(m, code):
         return True
     return bool(
         re.fullmatch(r"[a-z0-9_]+", code)

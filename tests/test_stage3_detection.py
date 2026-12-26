@@ -217,6 +217,14 @@ def test_d2_extra_detection_uses_the_top_level_packages(monkeypatch) -> None:
 
 
 class _FakeImg:
+    info: dict[str, object] = {}
+
+    def getbands(self) -> tuple[str, ...]:
+        return ("R", "G", "B")
+
+    def seek(self, frame: int) -> None:
+        raise EOFError
+
     def __init__(self, size: tuple[int, int], log: list[str]) -> None:
         self.size, self.log = size, log
 
@@ -239,7 +247,7 @@ def _fake_ocr_libs(monkeypatch, size: tuple[int, int], on_ocr=None) -> list[str]
     import types
 
     log: list[str] = []
-    image_mod = types.SimpleNamespace(open=lambda f: _FakeImg(size, log))
+    image_mod = types.SimpleNamespace(open=lambda f, formats: _FakeImg(size, log))
     pil = types.ModuleType("PIL")
     pil.Image = image_mod  # type: ignore[attr-defined]
     tess = types.ModuleType("pytesseract")

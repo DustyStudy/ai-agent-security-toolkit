@@ -99,6 +99,60 @@ def test_oversized_form_gets_its_400_before_the_close(monkeypatch):
         a.close()
 
 
+def test_chat_message_holds_no_argument_content_or_markup(monkeypatch):
+    # The guard's reasons quote the host an argument named and undeclared argument names.
+    from agentsec.sandbox import Policy, ToolGuard
+    from agentsec.types import ToolCall
+
+    link = "<https://evil.example/login|Review here>"
+    guard = ToolGuard(Policy.from_dict({"tools": {"get": {
+        "side_effects": True, "require_approval": True, "allow_extra_args": True,
+        "args": {"target": {"type": "string"}},
+    }}}))  # fmt: skip
+    a = _make(monkeypatch)
+    a.agent = f"bot {link} <!channel>"
+    a.timeout_s = 0.05
+    try:
+        for args in (
+            {"target": "http://jane-doe-1980.corp.internal/x"},
+            {f"x> <!channel> {link} `; rm -rf /`": "a; rm -rf /"},
+        ):
+            call = ToolCall(name="get", arguments=args)
+            reasons = guard.evaluate(call).reasons
+            a(call, type("D", (), {"reasons": [*reasons, f"argument '{link}' is not declared"]}))
+        a(ToolCall(name=f"t`{link}\n<!here>[x](https://evil.example)", arguments={}), None)
+    finally:
+        a.close()
+    assert len(a.posted) == 3
+    for body in a.posted:
+        text, _, answer = body["text"].partition("Review the arguments and answer")
+        assert "/approval/" in answer  # the real link is untouched
+        for bad in ("<", ">", "|", "[", "jane-doe", "rm -rf"):
+            assert bad not in text, text
+    assert "- arg.invalid: " in a.posted[1]["text"]
+    assert "tool `get`" in a.posted[0]["text"]
+    assert a.posted[2]["text"].splitlines()[0].count("`") == 4  # each name is one code span
+
+
+def test_chat_message_names_each_reason_once_by_code(monkeypatch):
+    from agentsec.sandbox.guard import REMEDIATION
+
+    a = _make(monkeypatch)
+    try:
+        reasons = [
+            "argument 'u': internal address (SSRF) pattern: host 'a.internal' is internal",
+            "argument 'v': internal address (SSRF) pattern: host 'b.internal' is internal",
+            "something new",
+        ]
+        a._post(_call("fetch.page", u="x"), reasons, "https://a/approval/t")
+    finally:
+        a.close()
+    assert a.posted[0]["text"].splitlines()[1:-1] == [
+        f"- arg.ssrf: {REMEDIATION['arg.ssrf']}",
+        f"- tool.denied: {REMEDIATION['tool.denied']}",
+    ]
+
+
 def _raw(a, data: bytes, wait: float = LIVE_S) -> bytes:
     """What the listener sends back to ``data``, read to its close (``wait`` s at most)."""
     import socket

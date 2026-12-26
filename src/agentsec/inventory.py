@@ -28,8 +28,7 @@ from typing import Any
 from urllib.parse import quote
 
 from agentsec import __version__
-from agentsec.configscan import ConfigFinding, scan_config, show
-from agentsec.configscan import linked as _linked
+from agentsec.configscan import ConfigFinding, scan_config, show, through_link, walk
 from agentsec.sarif import INFORMATION_URI, SARIF_SCHEMA, clean
 from agentsec.workflowscan import AGENT as _AGENT
 from agentsec.workflowscan import scan_workflows
@@ -337,15 +336,27 @@ def _credential(token: str) -> bool:
     return token in _CRED_EXACT or (token.startswith(_CRED_PREFIXES) and token.endswith(_CRED_ENDS))
 
 
-def _line_of(lines: list[str], needle: str) -> int | None:
-    needle = needle.casefold()
-    return next((i for i, s in enumerate(lines, 1) if needle in s.casefold()), None)
+# Each line number looked up reads the file again, so past this many in one file they are left out.
+MAX_LINE_LOOKUPS = 1000
 
 
 class _Collector:
     def __init__(self) -> None:
         self.entries: dict[tuple[str, str, str, int | None], InventoryEntry] = {}
         self.findings: list[ConfigFinding] = []
+
+    def _lines_of(self, lines: list[str], needles: list[str], rel: str) -> list[int | None]:
+        """The first line holding each needle, in any case; None where there is none."""
+        text = "\n".join(lines).casefold()
+        found: list[int | None] = []
+        for needle in needles[:MAX_LINE_LOOKUPS]:
+            at = text.find(needle.casefold())
+            found.append(None if at < 0 else text.count("\n", 0, at) + 1)
+        if len(needles) > MAX_LINE_LOOKUPS:
+            detail = f"over {MAX_LINE_LOOKUPS} AI dependencies: the rest are listed with no line"
+            self.findings.append(ConfigFinding(rel, "oversized", detail))
+            found += [None] * (len(needles) - MAX_LINE_LOOKUPS)
+        return found
 
     def add(self, kind: str, name: str, rel: str, line: int | None, detail: str) -> None:
         key = (kind, name, rel, None if kind == "credential_ref" else line)
@@ -423,19 +434,25 @@ class _Collector:
     def _pyproject(self, text: str, lines: list[str], rel: str) -> None:
         try:
             project = tomllib.loads(text).get("project", {})
-        except tomllib.TOMLDecodeError:
+        except (ValueError, RecursionError):
             self.findings.append(ConfigFinding(rel, "unparsed", "not valid TOML"))
+            return
+        if not isinstance(project, dict):
+            self.findings.append(ConfigFinding(rel, "unparsed", "project is not a table"))
             return
         groups: list[tuple[str, Any]] = [("dependencies", project.get("dependencies"))]
         optional = project.get("optional-dependencies")
         if isinstance(optional, dict):
             groups += [(f"optional-dependencies.{k}", v) for k, v in sorted(optional.items())]
+        deps = []
         for group, reqs in groups:
             for req in reqs if isinstance(reqs, list) else []:
                 m = _REQUIREMENT.match(req) if isinstance(req, str) else None
                 if m and (dep := _pypi(m.group(1))):
-                    line = _line_of(lines, req)
-                    self.add("dependency", dep, rel, line, f"pypi {show(group, 80)}")
+                    deps.append((dep, req, group))
+        at = self._lines_of(lines, [req for _, req, _ in deps], rel)
+        for (dep, _, group), line in zip(deps, at, strict=True):
+            self.add("dependency", dep, rel, line, f"pypi {show(group, 80)}")
 
     def _package_json(self, text: str, lines: list[str], rel: str) -> None:
         try:
@@ -443,12 +460,13 @@ class _Collector:
         except (ValueError, RecursionError):
             self.findings.append(ConfigFinding(rel, "unparsed", "not valid JSON"))
             return
+        found = []
         for group in _NPM_GROUPS:
             deps = data.get(group) if isinstance(data, dict) else None
-            for dep in sorted(deps) if isinstance(deps, dict) else []:
-                if _npm(dep):
-                    line = _line_of(lines, json.dumps(dep))
-                    self.add("dependency", show(dep, 120), rel, line, f"npm {group}")
+            found += [(d, group) for d in sorted(deps) if _npm(d)] if isinstance(deps, dict) else []
+        at = self._lines_of(lines, [json.dumps(dep) for dep, _ in found], rel)
+        for (dep, group), line in zip(found, at, strict=True):
+            self.add("dependency", show(dep, 120), rel, line, f"npm {group}")
 
     def _go_mod(self, lines: list[str], rel: str) -> None:
         for i, s in enumerate(lines, 1):
@@ -473,7 +491,8 @@ def scan_inventory(root: str | Path) -> Inventory:
         detail = "value not shown" if _secret_file(base.casefold()) else item.summary
         found.add(item.kind, show(key or base), rel, None, detail)
     found.findings += config.findings
-    if (root / ".github" / "workflows").is_dir():
+    # The link check comes first: stat-ing a link to a share sends the user's credentials there.
+    if through_link(root, ".github/workflows") or (root / ".github" / "workflows").is_dir():
         try:
             found.findings += scan_workflows(root)
         except ValueError:  # no workflow files, or the folder links out of root
@@ -486,11 +505,10 @@ def scan_inventory(root: str | Path) -> Inventory:
         found.findings.append(ConfigFinding(rel, "unparsed", "cannot list directory"))
 
     walked = 0
-    for directory, subdirs, names in os.walk(root, onerror=unreadable):
-        # Links and junctions to folders are not followed: one can leave the tree or loop.
-        subdirs[:] = sorted(
-            d for d in subdirs if d.casefold() not in _SKIP_DIRS and not _linked(Path(directory, d))
-        )
+    # Links and junctions are not followed: one can leave the tree or loop. configscan lists those.
+    for directory, subdirs, names, links in walk(root, unreadable):
+        subdirs[:] = sorted(d for d in subdirs if d.casefold() not in _SKIP_DIRS)
+        siblings = names + links
         for name in sorted(names):
             walked += 1
             if walked > MAX_FILES:
@@ -498,8 +516,7 @@ def scan_inventory(root: str | Path) -> Inventory:
                 found.findings.append(ConfigFinding(".", "oversized", detail))
                 break
             path = Path(directory, name)
-            if not _linked(path):  # configscan lists links that leave the root
-                found.file(path, path.relative_to(root).as_posix(), names)
+            found.file(path, path.relative_to(root).as_posix(), siblings)
         if walked > MAX_FILES:
             break
     entries = sorted(

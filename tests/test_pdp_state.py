@@ -3,6 +3,7 @@ per-caller quotas."""
 
 from __future__ import annotations
 
+import json
 import multiprocessing
 import threading
 from pathlib import Path
@@ -256,8 +257,10 @@ def test_the_hook_without_a_backend_still_uses_state_dir_files(tmp_path: Path) -
     assert handle(event, Policy.from_dict(POLICY), tmp_path).exit_code == 0
     files = sorted(p.name for p in tmp_path.iterdir())
     assert ".lock" in files and any(f.endswith(".jsonl") for f in files)
-    record = next(tmp_path.glob("*.jsonl")).read_text(encoding="utf-8")
-    assert record == '{"call": "read_web", "untrusted": true}\n'  # the 0.26.0 format
+    [line] = next(tmp_path.glob("*.jsonl")).read_text(encoding="utf-8").splitlines()
+    record = json.loads(line)
+    assert isinstance(record.pop("time"), float)  # for rate_limit; 0.26.0 ignores the field
+    assert record == {"call": "read_web", "untrusted": True}  # the 0.26.0 format
 
 
 def test_threads_queue_for_a_session_and_still_honour_other_processes_leases() -> None:

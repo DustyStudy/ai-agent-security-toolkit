@@ -119,8 +119,8 @@ def load_policy(
     if not isinstance(data, Mapping):
         raise PolicyError("policy must be a mapping")
     data = dict(data)
-    if profile is not None:
-        data.setdefault("profile", profile)
+    if profile is not None and data.get("profile") is None:  # a blank `profile:` names none
+        data["profile"] = profile
     if needs_migration(data):
         warnings.warn(
             f"{where} is a version 1 policy; it still loads, but {_MIGRATE_HINT} "

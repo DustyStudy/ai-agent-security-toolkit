@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from typing import Any
@@ -32,8 +32,15 @@ def _iso(text: str) -> datetime:
     return when if when.tzinfo else when.replace(tzinfo=UTC)  # the logger writes UTC
 
 
-def _decision(data: dict[str, Any]) -> str | None:
-    """The decision a record carries: the guard's ``verdict``, or the MCP gateway's ``allowed``."""
+# A PDP action in the guard's words, so one count covers both. "log" let the call go on.
+_PDP_VERDICTS = {"allow": "allow", "log": "allow", "ask": "needs_approval", "block": "deny"}
+
+
+def _decision(event: Any, data: dict[str, Any]) -> str | None:
+    """The decision a record carries: the guard's ``verdict``, the PDP's ``action``, or the MCP
+    gateway's ``allowed``."""
+    if event == "pdp_decision":
+        return _PDP_VERDICTS.get(str(data.get("action")))
     verdict, allowed = data.get("verdict"), data.get("allowed")
     if isinstance(verdict, str):
         return verdict
@@ -50,7 +57,16 @@ def _audit_summary(args: argparse.Namespace) -> int:
     decisions: Counter[str] = Counter()
     denied_tools: Counter[str] = Counter()
     denied_actors: Counter[str] = Counter()
+    # The guard's last decisions (verdict, actor, tool), for the PDP's record of the same call.
+    guarded: deque[tuple[str, str, str | None]] = deque(maxlen=1000)
     total = 0
+
+    def count(decision: str, actor: str, tool: str | None, n: int = 1) -> None:
+        decisions[decision] += n
+        if decision == "deny":
+            denied_actors[actor] += n
+            if tool is not None:  # an output validation names no tool
+                denied_tools[tool] += n
 
     def tally(records: Iterator[Any]) -> Iterator[Any]:
         nonlocal total
@@ -78,15 +94,20 @@ def _audit_summary(args: argparse.Namespace) -> int:
             data = rec.get("data")
             if not isinstance(data, dict):
                 continue
-            decision = _decision(data)
+            decision = _decision(rec.get("event"), data)
             if decision is None:
                 continue
-            decisions[clean(decision)] += 1
-            if decision == "deny":
-                denied_actors[actor] += 1
-                tool = data.get("tool")
-                if isinstance(tool, str):  # an output validation names no tool
-                    denied_tools[clean(tool)] += 1
+            tool = clean(data["tool"]) if isinstance(data.get("tool"), str) else None
+            if rec.get("event") == "pdp_decision" and data.get("check") == "tool-call":
+                # The PDP's answer replaces its guard's tool_decision, logged just before: the
+                # profile may block what needed approval, or let a denied call go on (monitor).
+                if guarded:
+                    old = guarded.pop()
+                    count(*old, n=-1)
+                    tool = old[2]
+            elif rec.get("event") == "tool_decision":
+                guarded.append((clean(decision), actor, tool))
+            count(clean(decision), actor, tool)
 
     if args.no_verify and (args.checkpoint or args.pubkey or args.require_keyed):
         print("error: --no-verify cannot be combined with verify options", file=sys.stderr)
@@ -117,9 +138,10 @@ def _audit_summary(args: argparse.Namespace) -> int:
 
     sections = {
         "events": dict(events.most_common()),
-        "decisions": dict(decisions.most_common()),
-        "denied_tools": dict(denied_tools.most_common(_TOP)),
-        "denied_actors": dict(denied_actors.most_common(_TOP)),
+        # +: without the names whose every count the PDP's answer replaced
+        "decisions": dict((+decisions).most_common()),
+        "denied_tools": dict((+denied_tools).most_common(_TOP)),
+        "denied_actors": dict((+denied_actors).most_common(_TOP)),
     }
     matched = sum(events.values())
     if args.json:
@@ -134,11 +156,7 @@ def _audit_summary(args: argparse.Namespace) -> int:
     status = "UNVERIFIED (--no-verify)" if args.no_verify else f"OK: chain intact ({chain})"
     print(f"{status}, {total} record(s), {matched} matched")
     if chain == "unkeyed" and total:
-        print(
-            f"warning: {audit_keys.clean(str(args.file))} is unkeyed: anyone with write access "
-            "could have rebuilt it",
-            file=sys.stderr,
-        )
+        audit_keys.warn_unkeyed(args.file)
     titles = ("By event", "By decision", f"Top {_TOP} denied tools", f"Top {_TOP} denied actors")
     for title, counts in zip(titles, sections.values(), strict=True):
         if counts:

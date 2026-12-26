@@ -26,10 +26,10 @@ docker compose down -v
 ```
 
 * `envoy.yaml` validates with
-  `docker run --rm -e AGENTSEC_PDP_TOKEN=x -v ./envoy.yaml:/etc/envoy/envoy.yaml:ro envoyproxy/envoy:v1.39-latest --mode validate -c /etc/envoy/envoy.yaml`.
+  `docker run --rm -e AGENTSEC_PDP_TOKEN=x -v ./envoy.yaml:/etc/envoy/envoy.yaml:ro envoyproxy/envoy:v1.39-latest@sha256:1fde8efee875e4e4f6a39a90fe49d9338e1caacce5762034ef9fb4bbb9ad6aed --mode validate -c /etc/envoy/envoy.yaml`.
 * `VERIFIED.md` is the transcript of an actual run: config validation, an allowed `tools/call`,
   four refusals (undeclared tool, approval needed, argument over its limit, not JSON-RPC), and the
-  PDP's 401 without the token.
+  PDP's 401 without the token. It predates the digest-pinned images.
 * The demo sets `x-agentsec-identity: demo-run-1` for every client with Envoy's
   `header_mutation` filter, so all clients share one taint and limit state. That is for the demo
   only. In production set it from the client's authenticated identity and require that
@@ -59,6 +59,9 @@ Known limits to read before using them:
   config (the `istio` ConfigMap), not in a Secret. Treat that ConfigMap as holding a credential
   (restrict who can read it), give the PDP its own token for Istio, and rotate it. Keeping the
   token out of the mesh config needs an `EnvoyFilter` or a proxy of your own in front of the PDP.
+* The `CUSTOM` policy sends every request to the PDP (`rules: [{}]`). Do not narrow it to the
+  MCP path: the server may answer the same calls on a path the rule does not list. Exempt a
+  health check by its exact path with `notPaths`.
 * `outputClaimToHeaders` is marked experimental in Istio, and only copies string, int and bool
   claims.
 * The PDP keeps state in files: one replica per state directory (`docs/PDP.md`, "Limits").

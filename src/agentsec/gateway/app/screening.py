@@ -309,8 +309,10 @@ class _Screening(_GatewayCore):
 
     def _screen_messages(
         self, req: dict[str, Any], mw: AgentMiddleware, session: Session
-    ) -> tuple[list[str], bool]:
-        """Injection screen of every string the model reads: content parts, each run of a
+    ) -> tuple[list[str], bool, bool]:
+        """``(reasons, all of them in the history, an attachment refused in every mode)``.
+
+        Injection screen of every string the model reads: content parts, each run of a
         role's text the model reads as one (a message's parts, consecutive same-role messages)
         also joined, and the other fields a chat template renders (``name``, history
         ``tool_calls``, ``response_format``). Audited as one ``prompt`` (and one
@@ -336,6 +338,7 @@ class _Screening(_GatewayCore):
             unseen = self._risk.novel(mw.audit.actor, req["messages"])
             new = [a or b for a, b in zip(new, unseen, strict=True)]
         new_hit = [False]
+        refused = False
 
         def check(where: str, text: str) -> bool:
             checkpoint()  # the check deadline (see _complete)
@@ -393,6 +396,7 @@ class _Screening(_GatewayCore):
                     data = isinstance(url, str) and url[:5].lower() == "data:"
                     what = "inline data that is not an image" if data else "remote image URL"
                     reasons.append(f"{where}: {what}")
+                    refused = True
                     new_hit[0] = new_hit[0] or new[i]
             for text in _field_strings(
                 {k: v for k, v in m.items() if k not in ("role", "content")}
@@ -452,7 +456,7 @@ class _Screening(_GatewayCore):
             )
         if len(reasons) > _MAX_LISTED:
             reasons = [*reasons[:_MAX_LISTED], f"(+{len(reasons) - _MAX_LISTED} more)"]
-        return reasons, bool(reasons) and not new_hit[0]
+        return reasons, bool(reasons) and not new_hit[0], refused
 
     def _screen_outbound(
         self, req: dict[str, Any], upstream: Upstream, log: AuditLogger, gp: GroupPolicy
@@ -597,7 +601,7 @@ class _Screening(_GatewayCore):
             log.log("gateway_tool_calls_withheld", count=withheld, enforced=enforce)
 
         finish = choices[0].get("finish_reason") if choices else None
-        finish = finish if finish in _FINISH else "stop"
+        finish = finish if isinstance(finish, str) and finish in _FINISH else "stop"
         if kept:
             finish = "tool_calls"
         elif finish == "tool_calls" or withheld:

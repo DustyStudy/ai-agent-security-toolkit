@@ -17,14 +17,17 @@ from agentsec.middleware.validators.css import (
     _css_unescape,
     css_decoded,
 )
-from agentsec.middleware.validators.decoding import _unescape
+from agentsec.middleware.validators.decoding import _string_levels, _unescape
 from agentsec.middleware.validators.markdown import (
-    _MD_DEST,
     _MD_REF_DEF,
+    _diagram_bodies,
     _labels,
-    _md_dest,
+    _list_attrs,
+    _md_dests,
     _md_images,
     _md_urls,
+    _no_browser_host,
+    _pm_dests,
 )
 from agentsec.middleware.validators.tags import _html_attrs
 
@@ -84,10 +87,11 @@ _WWW = _RULES.compile("www")
 _BARE_AUTHORITY = _RULES.compile("bare_authority")
 
 
-def _fetched_urls(text: str) -> list[str]:
+def _fetched_urls(text: str, renderer: str = "python-markdown") -> list[str]:
     """URLs a renderer fetches with no click: images, srcset, poster, stylesheets, CSS, and a
-    <base> href (relative fetches after it go to its host)."""
-    urls, refs = _md_images(text)
+    <base> href (relative fetches after it go to its host). ``renderer``: the markdown reading
+    (see markdown_renderer); the default also reads what only Python-Markdown makes an image."""
+    urls, refs = _md_images(text, renderer)
     # Every definition of a label counts, not only the first: one inside a code block is not
     # a definition to a renderer, so the "first" one cannot be picked reliably here.
     definitions: dict[str, list[str]] = {}
@@ -101,6 +105,12 @@ def _fetched_urls(text: str) -> list[str]:
         urls += dict.fromkeys(u for key in used & definitions.keys() for u in definitions[key])
     for tag_name, name, value in _html_attrs(text):
         urls += _attr_urls(tag_name, name, value)
+    listed = _list_attrs(text) if renderer == "python-markdown" else ()
+    styles: list[str] = []  # also without the escapes markdown removes ("url\(//x\)")
+    for name, value, *_ in listed:
+        for v in _md_urls(value):
+            urls += _attr_urls("", name, v)
+            styles += [css_decoded(v)] * (name == "style")
     # Style attributes are HTML-decoded once, then CSS-decoded, before the URL is read. A
     # <style> element's text is not HTML-decoded at all, so the text is read as written too.
     # In SVG a <style> is foreign content: its comments, CDATA markers and child elements are
@@ -108,7 +118,8 @@ def _fetched_urls(text: str) -> list[str]:
     # closed).
     found = []
     foreign = css_decoded(_FOREIGN_MARKUP.sub("", text))
-    for css in dict.fromkeys((css_decoded(text), _css_unescape(text), foreign, _child_text(text))):
+    readings = (css_decoded(text), _css_unescape(text), foreign, _child_text(text), *styles)
+    for css in dict.fromkeys(readings):
         found += _CSS_URL.findall(css)
         closes = [m.start() for m in re.finditer(r"\*/", css)]
         gap_ends: dict[int, int] = {}
@@ -172,16 +183,12 @@ def _attr_urls(tag_name: str, name: str, value: str) -> list[str]:
 attr_urls = _attr_urls
 
 
-def _linked_urls(text: str) -> list[str]:
+def _linked_urls(text: str, renderer: str = "python-markdown") -> list[str]:
     """URLs a click follows: markdown inline and reference links, autolinks, HTML href on any
     tag (and ping), and bare http(s) and "www." URLs. A superset (code spans and unused definitions included), so
     an extra hit fails closed; each one goes through the same _fetch_host as an image."""
-    urls = [
-        u
-        for t in re.finditer(r"\]", text)
-        if (m := _MD_DEST.match(text, t.end()))
-        for u in _md_urls(_md_dest(m))
-    ]
+    pm = _pm_dests(text) if renderer == "python-markdown" else {}
+    urls = [u for t in re.finditer(r"\]", text) for u in _md_dests(text, t.end(), pm)]
     urls += [u for _, pointy, bare in _MD_REF_DEF.findall(text) for u in _md_urls(pointy or bare)]
     urls += _AUTOLINK.findall(text)
     for _, name, value in _html_attrs(text):
@@ -189,8 +196,75 @@ def _linked_urls(text: str) -> list[str]:
             urls.append(value)
         elif name == "ping":  # a click POSTs to each URL in the list, split after decoding
             urls += [u for v in (_unescape(value), value) for u in _ASCII_WS_RUN.split(v) if u]
+    for name, value, *_ in _list_attrs(text) if renderer == "python-markdown" else ():
+        if name in ("href", "ping"):
+            urls += [u for v in _md_urls(value) for u in (v, *v.split())]
     urls += [m[0] for m in _BARE_AUTHORITY.finditer(text) if "@" in m[1]]
     return list(dict.fromkeys(urls + _URL.findall(text) + _WWW.findall(text)))
+
+
+# Any URL in a mermaid diagram's source: a scheme or "www." anywhere, "//host" where a value
+# starts. Mermaid writes a character reference as "#104;" or "#quot;".
+_DIAGRAM_URL = re.compile(
+    r"""(?:https?:|(?<![\w.@/-])www\.|(?:(?<=["'(=,])|(?<=:[ \t]))[/\\]{2})[^\x00-\x20<>"'`)\]}]+""",
+    re.IGNORECASE,
+)
+_DIAGRAM_REF = re.compile(r"(?<!&)#(\d+|[A-Za-z]\w*);")
+# What mermaid removes before it parses: directives anywhere, and comment lines.
+_DIAGRAM_DIRECTIVE = re.compile(
+    r"%%\{\s*+(?:\w++\s*+:|\w++)\s*+(?:\w++|(?:(?!\}%%)[\s\S])*+)\s*+(?:\}%%)?"
+)
+_DIAGRAM_COMMENT = re.compile(r"(?m)^[ \t]*+%%[^\r\n]*+(?:\r\n?|\n)?")
+# Node data ("A@{ img: //x }") is YAML. Where a key or value of it ends, and what may stand
+# before a value: a tag, an anchor, a block scalar's indicator, a comment.
+_YAML_BREAK = re.compile(r""":(?=\s|\Z)|(?<=["']):|[{}\[\]]|(?<!\S)[-?](?=\s)""")
+_YAML_LEAD = re.compile(r"(?:\s|!<[^>\s]*+>|[!&][^\s,]*+(?=\s)|[|>][-+\d]{0,2}(?=\s)|#[^\r\n]*+)*+")
+# What a browser drops from a URL, raw or as a string escape: tabs and line ends (YAML drops the
+# spaces around a line end). It strips what _VALUE_LEAD matches from the start.
+_VALUE_GAP = re.compile(
+    r"(?<!\\)\\++(?:[tnr]|x0[9adAD]|u000[9adAD]|U0000000[9adAD])"
+    r"|(?<![ \t])[ \t]*+\\?[\r\n]\s*+|\t"
+)
+_VALUE_LEAD = re.compile(r"(?:[\x00-\x20\x7f-\xa0\ufeff]|\\[0abefvNLP_ ])*+")
+_VALUE_URL = re.compile(
+    r"(?:https?:|(?=www\.)|(?=[/\\]{2}))[/\\]*+[^/?#\\]*+[^\x00-\x20]*+", re.IGNORECASE
+)
+
+
+def _diagram_values(text: str) -> list[str]:
+    """The URL that each quoted string of a diagram, and each plain or block value in its node
+    data, starts with as YAML or JSON and then a browser read it ("ht\\ttps://x" is
+    "https://x"). Quotes are not paired: the text after each one is read to the next."""
+    pieces = [piece for quote in "\"'" for piece in text.split(quote)[1:]]
+    for data in text.split("@{")[1:]:
+        for value in _YAML_BREAK.split(data):
+            pieces += (value, *re.split(r"[\r\n,]", value))
+    urls: list[str] = []
+    for piece in dict.fromkeys(pieces):
+        flat = _VALUE_GAP.sub("", piece[_YAML_LEAD.match(piece).end() :])  # type: ignore[union-attr]
+        for value in (flat, *_string_levels(flat)):
+            at = _VALUE_LEAD.match(value).end()  # type: ignore[union-attr]
+            if (m := _VALUE_URL.match(value, at)) and not _no_browser_host(m[0]):
+                urls.append(m[0].strip())
+    return urls
+
+
+def _diagram_urls(text: str) -> list[str]:
+    """Every URL in the mermaid diagrams of ``text``, as written and in its decoded readings, and
+    with what mermaid removes first taken out."""
+    from agentsec.middleware.validators.readings import _variants
+
+    urls: list[str] = []
+    bodies = _diagram_bodies(text)
+    bodies += [_DIAGRAM_COMMENT.sub("", _DIAGRAM_DIRECTIVE.sub("", b)) for b in bodies if "%%" in b]
+    for body in bodies:
+        plain = _DIAGRAM_REF.sub(lambda m: f"&{'#' * m[1].isdigit()}{m[1]};", body)
+        plain = _unescape(plain)
+        for reading in dict.fromkeys((body, plain)):
+            urls += _fetched_urls(reading) + _linked_urls(reading) + _diagram_values(reading)
+        for reading in dict.fromkeys((body, plain, *_variants(plain))):
+            urls += _DIAGRAM_URL.findall(reading)
+    return list(dict.fromkeys(urls))
 
 
 # A data: URL in a data: URL is read this many levels deep; deeper ones fail closed.

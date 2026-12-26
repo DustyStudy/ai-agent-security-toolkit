@@ -45,7 +45,7 @@ services:
     command: [python, /app/upstream.py]
 
   envoy:
-    image: envoyproxy/envoy:v1.39-latest
+    image: envoyproxy/envoy:v1.39-latest@sha256:1fde8efee875e4e4f6a39a90fe49d9338e1caacce5762034ef9fb4bbb9ad6aed
     depends_on: [pdp, upstream]
     environment:
       AGENTSEC_PDP_TOKEN: ${AGENTSEC_PDP_TOKEN:?export AGENTSEC_PDP_TOKEN first}

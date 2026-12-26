@@ -97,7 +97,7 @@ agentsec audit verify audit.jsonl --key file:/etc/agentsec/chain.key \
 check: it prints nothing and exits 0 on a log with no records, unless a checkpoint shows the log was
 cut; summary prints nothing for a log that
 fails them. Repeat `--key` to verify across a key rotation (section 1a). A chain key, given or from `AGENTSEC_AUDIT_KEY`,
-means the log must be keyed: to verify an old unkeyed log, run with `AGENTSEC_AUDIT_KEY=` and no `--key`. Library: `verify_file(path, checkpoint=, keys=)`
+means the log must be keyed: to verify an old unkeyed log, run with `AGENTSEC_AUDIT_KEY=`, no `--key` and `--allow-unkeyed`. A `--key` that names no key (empty, from an unset variable in a script, or `none`) is an error (exit 2). Library: `verify_file(path, checkpoint=, keys=)`
 returns `VerifyResult.status` in `keyed | unkeyed | broken | truncated | unknown_key | key_required`
 (`require_keyed=` defaults to true when `keys` are given; `checkpoint=` takes one checkpoint or a list,
 all of which must match).
@@ -107,7 +107,7 @@ all of which must match).
 Checkpoints carry a key id (`kid`). Rotating the signing key, a KMS-wrapped key and encrypted PEM files are in [KEYS.md](KEYS.md).
 
 ```bash
-agentsec audit-keygen signing /etc/agentsec/checkpoint.pem   # writes .pem (0600) and .pem.pub
+agentsec audit-keygen signing /etc/agentsec/checkpoint.pem   # writes .pem (0600) and .pem.pub; neither may exist
 ```
 
 ```python
@@ -188,6 +188,20 @@ digest only ever covers long text. Retrieval records (`litellm_retrieval`) likew
 `sha256` per chunk: it is the chunk's provenance id, the same digest the index stores, so a row can be
 matched to an indexed chunk.
 
+**One record has a redaction budget.** Redacting a record is charged 1,048,576 characters at most: its
+text, plus 32 for each list item or object entry, about 400 for each new label checked (some 2,300
+distinct keys use it up), 32 for each word that may be a label (`key`, `auth`, `token`) each time the
+text is read, and more for text with string escapes or non-ASCII characters. Past that a value is
+`[TRUNCATED:record_cap]`, and one marker stands for the rest of its list or object (for all of a list of
+strings too long to read as one command line). Field names and short values such as the verdict,
+action, reason code and call id are read first, then the tool name and the deny reasons, so a large
+argument cannot blank them.
+
+**A write that fails is undone.** When a record cannot be written or synced (a full disk, an I/O error)
+the call raises and what reached the file is cut off again, so the chain goes on once there is room. If
+it cannot be cut off (an append-only file, say), later writes are refused until it can, and the
+gateway's `/readyz` answers 503 `audit_unwritable` meanwhile.
+
 ### 5a. Value fingerprints in violation details
 
 Output-validator violation messages never quote the answer: a JSON schema violation names the schema
@@ -232,7 +246,9 @@ printf '%s' 'evil.example' | agentsec dlp hash --key env:DLP_KEY --purpose redac
   (verifies as `audit verify` does, with the same options, printing each record as OCSF JSON once it
   has passed; exit 1 if the log fails). Records map to OCSF 1.5 API Activity (6003) with the security-control
   profile: `action_id`/`disposition_id` from the decision, `policy.uid` = `reason_code`,
-  `risk_score` = risk × 100, chain fields in `metadata.uid` and `unmapped`.
+  `risk_score` = risk × 100, chain fields in `metadata.uid` and `unmapped`. The decision is read from the
+  top-level fields, or from `data` in the guard's `tool_decision` and the PDP's `pdp_decision` records. A
+  call allowed only because of monitor mode is `Observed`/`Logged` with `is_alert: true`, not `Allowed`.
 - **OpenTelemetry GenAI**: `TeeSink(FileSink(...), BackgroundSink(OtelSink()))`. Tool events become
   `execute_tool {gen_ai.tool.name}` spans with `gen_ai.operation.name`, `gen_ai.tool.name`,
   `gen_ai.tool.call.id`, `gen_ai.agent.id`, `gen_ai.conversation.id`; decisions go in `agentsec.*`

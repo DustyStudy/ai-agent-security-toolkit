@@ -19,7 +19,9 @@ from agentsec.integrations.litellm_policy.calls import (
     _token_ids,
     _tool_def,
     _tool_names,
+    parse_call,
     split_tools,
+    tool_calls,
 )
 from agentsec.integrations.litellm_policy.config import (
     _MAX_LISTED,
@@ -72,14 +74,14 @@ from agentsec.integrations.litellm_policy.joins import (
 )
 from agentsec.integrations.litellm_policy.scanning import _CheckerBase, _keyed
 from agentsec.integrations.litellm_policy.walk import (
-    _BEDROCK_HEADER,
+    _AWS_SETTING_HEADER,
     _credential,
     _decoded,
     _embedded,
     _fixed,
     _fixed_shown,
     _fmt,
-    _header_names,
+    _header_maps,
     _Labels,
     _operator_keys,
     _Str,
@@ -97,10 +99,12 @@ from agentsec.middleware.dlp import (
 from agentsec.middleware.redact import DEFAULT_MAX_SCAN_CHARS
 from agentsec.middleware.validators import (
     ENTITY_REF,
+    argument_text,
 )
 from agentsec.middleware.validators import (
     outside_fences as _outside_fences,
 )
+from agentsec.sandbox.guard import ToolGuard
 
 
 class _RequestChecks(_CheckerBase):
@@ -164,6 +168,7 @@ class _RequestChecks(_CheckerBase):
         edits: list[Edit] = []
         self._params(c, data, call_type)
         sent = self._tools(c, data, edits)
+        self._approvals(c, data)
         operator = _operator_keys(data)
         body = {
             k: v
@@ -459,8 +464,14 @@ class _RequestChecks(_CheckerBase):
             unknown.append("text")
         # Bedrock settings sent as headers (LiteLLM moves the deployment's guardrailConfig into
         # X-Amzn-Bedrock-GuardrailIdentifier on invoke routes, and a client's header wins), as
-        # the body fields guardrailConfig and performanceConfig are refused.
-        unknown += [n for n in _header_names(data) if _BEDROCK_HEADER.match(n)]
+        # the body fields guardrailConfig and performanceConfig are refused. SageMaker's pick the
+        # inference component (the refused model_id), model or variant the endpoint runs.
+        # A map of any other shape is refused: LiteLLM's dict() reads a list of pairs as one.
+        for headers in _header_maps(data):
+            if isinstance(headers, dict):
+                unknown += [n for n in map(str, headers) if _AWS_SETTING_HEADER.match(n)]
+            else:
+                unknown.append("headers")
         if unknown:  # the names are client-chosen: counted, never echoed
             msg = "request parameter not supported by the agentsec guardrail"
             self._block(c, "unsupported_param", msg, count=len(unknown))
@@ -564,6 +575,58 @@ class _RequestChecks(_CheckerBase):
                 k: v for k, v in sent.items() if k not in ("tool_choice", "parallel_tool_calls")
             }
         return sent
+
+    def _approvals(self, c: _Ctx, data: Mapping[str, Any]) -> None:
+        """Hosted MCP calls this request approves (an ``mcp_approval_request`` in ``input`` with
+        an ``mcp_approval_response`` that does not decline it): the provider runs them on this
+        request, so ToolGuard decides them first, as it does in the answer that asked. The
+        policy is only evaluated: no per-call record or limit (history repeats old approvals)
+        and no DNS lookup of a host the client names (the provider connects, not the proxy).
+        A call that has run since (its ``mcp_call`` follows, with a result) is not decided
+        again, or one policy change would refuse every later turn of the conversation.
+        Known limit: only a full request item in ``input`` is checked. With
+        ``previous_response_id``, ``conversation``, an ``item_reference`` or the item left out,
+        only the check of the answer that asked applies."""
+        items = data.get("input")
+        asked: list[dict[str, Any]] = []
+        approved: set[str] = set()
+        ran: dict[str, set[str]] = {}  # approval id: the names of its finished calls
+        for item in items if isinstance(items, list) else ():
+            if not isinstance(item, dict):
+                continue
+            kind, ident = item.get("type"), str(item.get("approval_request_id"))
+            if kind == "mcp_approval_request":
+                asked.append(item)
+                ran.pop(str(item.get("id")), None)
+            elif kind == "mcp_approval_response" and item.get("approve") is not False:
+                approved.add(ident)
+                ran.pop(ident, None)
+            elif kind == "mcp_call" and (item.get("output"), item.get("error")) != (None, None):
+                ran.setdefault(ident, set()).add(str(item.get("name")))
+        if not approved:
+            return
+        for source in _taint(data):
+            c.session.mark_untrusted(source)
+        guard = ToolGuard(c.guard.policy, dlp=c.guard.dlp, resolver=lambda _host: [])
+        for item in asked:
+            ident = str(item.get("id"))
+            if ident not in approved or str(item.get("name")) in ran.get(ident, ()):
+                continue
+            for call in tool_calls(item):
+                _live()
+                raw, parsed, refusal = parse_call(call)
+                if refusal is None and c.guard.policy.monitor:
+                    continue
+                if (
+                    refusal is not None
+                    or self.config.argument_guard.process(
+                        argument_text(raw, parsed.arguments)
+                    ).violations
+                    or not guard.evaluate(parsed, c.session).allowed
+                ):
+                    msg = "the request approves an MCP tool call the policy denies"
+                    self._block(c, "tool_call_withheld", msg, tools=[call.name])
+                    return
 
     def _attachments(self, c: _Ctx, found: Sequence[_Str]) -> None:
         def where(kind: str) -> list[str]:

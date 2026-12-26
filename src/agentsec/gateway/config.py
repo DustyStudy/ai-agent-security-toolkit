@@ -20,7 +20,9 @@ from agentsec.gateway.policyset import (
     ANY_GROUP,
     PolicySet,
     default_mode,
+    enforced_profile,
     group_policy,
+    mcp_tool_policy,
     stream_settings,
     tool_policy,
 )
@@ -743,10 +745,10 @@ def _single_policy(
     if not isinstance(policy_section, str):
         raise ConfigError("policy must be the path of a tool policy YAML file (or use bundle)")
     raw_policy = (base / policy_section).read_bytes()  # one read: the hash covers what is parsed
-    policy = tool_policy(raw_policy, profile)
     mode = data.get("mode", default_mode(profile))
-    if mode not in {"enforce", "monitor"}:
+    if mode not in ("enforce", "monitor"):
         raise ConfigError("mode must be 'enforce' or 'monitor'")
+    policy = tool_policy(raw_policy, enforced_profile(profile, mode))
     output, inp = _section(data, "output"), _section(data, "input")
     try:
         stream_mode, holdback_chars = stream_settings(output, "output")
@@ -780,6 +782,8 @@ def _single_policy(
             markdown_renderer=output.get("markdown_renderer", "commonmark"),
             mcp=None,  # one policy for everyone: every configured MCP upstream, gated by its keys
             dlp=dlp,
+            profile=profile,
+            mcp_policy=mcp_tool_policy(raw_policy, policy, profile),
             **flags,
         )
     except ValueError as e:  # settings that are fine alone but not together

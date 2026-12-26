@@ -229,9 +229,9 @@ class Session:
     # How many of the fingerprints in sensitive/dlp_sensitive are chunk windows: they have
     # their own budget (argchecks.MAX_WINDOWS) and never set sensitive_overflow.
     sensitive_windows: int = field(default=0, repr=False)
-    # The last write-back answer: (call, recorded set sizes and argument digest, reason), for
-    # the commit re-check.
-    flow_memo: tuple[Any, tuple[int, int, bytes], str | None] | None = field(
+    # The last write-back answer: (call, recorded set sizes, argument digest and rule flags,
+    # reason), for the commit re-check. Guards that share a session may differ in the flags.
+    flow_memo: tuple[Any, tuple[Any, ...], str | None] | None = field(
         default=None, repr=False, compare=False
     )
     # Per-value labels (policy flow.value_labels; ToolGuard creates them) and a fixed plan
@@ -241,7 +241,7 @@ class Session:
     # taint waiver is decided under.
     plan_attachment: str = field(default="", init=False, repr=False, compare=False)
     plan: PlanState | None = field(default=None, repr=False, compare=False)
-    # The last value-label answer: (call, labels state, argument digest, finding), so the
+    # The last value-label answer: (call, state and rule flags, argument digest, finding), so the
     # commit re-check of an unchanged call with nothing recorded since does not fingerprint
     # it again.
     label_memo: tuple[Any, Any, bytes, Any] | None = field(default=None, repr=False, compare=False)
@@ -267,6 +267,13 @@ class Session:
             found = argchecks.value_fingerprints(value, windows=windows)
         except argchecks.Unreadable:
             found = None
+        self.record_fingerprints(source, found, windows, any_sink=any_sink)
+
+    def record_fingerprints(
+        self, source: str, found: set[bytes] | None, windows: set[bytes], *, any_sink: bool = False
+    ) -> None:
+        """Store what :meth:`record_sensitive` computed (``found`` None: unreadable). The PDP
+        computes outside its session lease and calls this under it. Changes both sets."""
         with _COMMIT_LOCK:
             if source not in self.sensitive_sources:
                 self.sensitive_sources.append(source)
@@ -731,7 +738,13 @@ class ToolGuard:
         # not serialise to JSON are always checked again.
         digest = _arguments_digest(call.arguments)
         memo = session.flow_memo
-        state = (len(session.sensitive), len(session.dlp_sensitive), digest or b"")
+        state = (
+            len(session.sensitive),
+            len(session.dlp_sensitive),
+            digest or b"",
+            rule.side_effects,
+            rule.public_sink,
+        )
         if digest is not None and memo is not None and memo[0] is call and memo[1] == state:
             return memo[2]
         why = self._dataflow_hit(call, recorded, sources)
@@ -807,7 +820,8 @@ class ToolGuard:
         labels = session.flow  # created in _evaluate; _commit holds the lock _labels takes
         if labels is None or not (rule.side_effects or rule.public_sink):
             return None
-        state = labels.state  # only grows: an unchanged state means nothing new was recorded
+        # labels.state only grows: an unchanged one means nothing new was recorded
+        state = (labels.state, rule.side_effects, rule.public_sink, rule.accepts_untrusted)
         digest = _arguments_digest(call.arguments)
         memo = session.label_memo
         if (
@@ -1066,7 +1080,9 @@ class ToolGuard:
     async def _abegin(
         self, call: ToolCall, session: Session, refuse: str | None = None
     ) -> Decision:
-        decision = self._first_check(call, session, refuse)
+        # Off the event loop: reading and logging large arguments takes seconds, even for a call
+        # that is then denied. _commit checks again what another call changed meanwhile.
+        decision = await asyncio.to_thread(self._first_check, call, session, refuse)
         if self.policy_hook is None or decision.verdict == Verdict.DENY:
             return decision
         try:

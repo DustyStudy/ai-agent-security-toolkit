@@ -64,6 +64,13 @@ def test_ordinary_results_stay_clean(tmp_path: Path, text: str) -> None:
     assert not state.exists()
 
 
+def test_result_too_long_to_read_whole_taints(tmp_path: Path) -> None:
+    ws, state = tmp_path / "ws", tmp_path / "state"
+    ws.mkdir()
+    text = "x" * 1_200_000 + ORDER + "x" * 400_000  # past the first pieces, before the end one
+    assert "scan_truncated" in handle(_post(text), _policy(ws), state).stdout
+
+
 def test_signals_split_across_pieces_are_scored_together(tmp_path: Path) -> None:
     # Each half is under the threshold alone (0.3 and 0.4); together they flag, as the
     # unpadded text does. The filler puts them in different pieces of the reread.

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import itertools
 import json
 import os
 import re
@@ -20,6 +21,7 @@ import re._constants as _sre  # a pattern's parsed form, for ReDoS probes
 import re._parser as _sre_parser
 import subprocess  # noqa: S404 - a custom pattern's ReDoS check runs in a killable child
 import sys
+import time
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
@@ -42,7 +44,10 @@ from agentsec.middleware.audit import (
     credential_key as _credential_key,
 )
 from agentsec.middleware.audit import (
-    nv_label as _nv_label,
+    named_credential_key as _named_credential_key,
+)
+from agentsec.middleware.audit import (
+    nv_labels as _nv_labels,
 )
 from agentsec.middleware.audit import (
     nv_value_key as _nv_value_key,
@@ -50,6 +55,7 @@ from agentsec.middleware.audit import (
 from agentsec.middleware.audit import (
     ssn_key as _ssn_key,
 )
+from agentsec.middleware.cancel import checkpoint
 from agentsec.middleware.redact import (
     DEFAULT_MAX_SCAN_CHARS,
     Finding,
@@ -125,11 +131,17 @@ MAX_UNIT_CHARS = 1_000_000  # all strings in one tool call
 MAX_UNIT_STRINGS = 10_000
 MAX_ARG_DEPTH = 64  # nesting in one tool call; deeper fails closed
 MAX_MATCH_RECORDS = 50  # per unit; the rest are counted, not described
-MAX_PATTERN_CHARS = 512  # custom detector pattern
+MAX_PATTERN_CHARS = 512  # custom detector or allowlist pattern
+# An allowlist pattern sees one matched value at a time; a longer value is never allowed.
+MAX_ALLOW_VALUE_CHARS = 1024
 REDOS_PROBE_CHARS = 64 * 1024
 REDOS_BUDGET_MS = 50.0  # CPU time per adversarial probe (Windows ticks are ~15.6 ms)
 REDOS_WALL_S = 2.0  # wall time per probe before the child is stopped (a catastrophic pattern)
 REDOS_TIMEOUT_S = 30.0  # the whole check (wall, so loose for a loaded host), then the kill
+# CPU time one scan may spend matching allow patterns. The load check cannot try every input, so
+# past it the rest of the scan's matches are not allowed by a pattern.
+ALLOW_BUDGET_S = 1.0
+_MAX_SAMPLES = 16  # strings tried per group of a pattern (see _repeat_units)
 _KIND_NAME = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _RESERVED_KINDS = frozenset({"scan_limit", "unscanned"})
 
@@ -235,7 +247,12 @@ class AllowEntry:
         if self.hmac_sha256 is not None:
             # No key, no match: an empty key would make the digest as weak as a plain hash.
             return bool(key) and hmac.compare_digest(allow_digest(key, value), self.hmac_sha256)
-        return self.pattern is not None and self.pattern.fullmatch(value) is not None
+        # The load check timed the pattern on values up to this long: a longer one is not run.
+        return (
+            self.pattern is not None
+            and len(value) <= MAX_ALLOW_VALUE_CHARS
+            and self.pattern.fullmatch(value) is not None
+        )
 
 
 @dataclass(frozen=True)
@@ -365,6 +382,7 @@ class DlpPolicy:
     def scan_args(self, arguments: Any, tool: str | None) -> DlpResult:
         """Every string (keys included) in a tool call's arguments. Never rewrites them."""
         matches: list[DlpMatch] = []
+        spent = [0.0]
         total = count = joined = 0  # joined: argv lines, counted in total but not reported
         try:
             for path, text in _json_strings(arguments, "arguments", self.detectors):
@@ -373,7 +391,7 @@ class DlpPolicy:
                     joined += len(text)
                     if total > MAX_UNIT_CHARS:
                         return self._too_big("tool_args", "", tool, total - joined)
-                    matches += self._argv(text, path, tool)
+                    matches += self._argv(text, path, tool, spent)
                     continue
                 count += 1
                 if (
@@ -382,7 +400,7 @@ class DlpPolicy:
                     or len(text) > DEFAULT_MAX_SCAN_CHARS
                 ):
                     return self._too_big("tool_args", "", tool, total - joined)
-                matches += self._matches(text, "tool_args", tool, path)
+                matches += self._matches(text, "tool_args", tool, path, spent)
         except Exception:  # _TooDeep, or an argument that raises when read: fail closed
             return self._too_big("tool_args", "", tool, total - joined)
         return DlpResult("", _strictest(matches), *_cap(matches))
@@ -412,19 +430,29 @@ class DlpPolicy:
         return " ".join(parts)
 
     # ------------------------------------------------------------------ internals
-    def _argv(self, argv: _Argv, path: str, tool: str | None) -> list[DlpMatch]:
+    def _argv(
+        self, argv: _Argv, path: str, tool: str | None, spent: list[float] | None = None
+    ) -> list[DlpMatch]:
         """Matches only the command line of an argv list shows (a flag's value in the next
         element), at offsets in the line joined with spaces."""
 
         def find(text: str) -> list[tuple[int, int, DlpMatch]]:
-            found = self._matches(text, "tool_args", tool, path)
+            found = self._matches(text, "tool_args", tool, path, spent)
             return [(m.offset, m.offset + m.length, m) for m in found]
 
         return [replace(m, offset=a) for a, _, m in _argv_only(argv.parts, find)]
 
     def _matches(
-        self, text: str, surface: str, tool: str | None, location: str | None
+        self,
+        text: str,
+        surface: str,
+        tool: str | None,
+        location: str | None,
+        spent: list[float] | None = None,
     ) -> Iterator[DlpMatch]:
+        """``spent``: the CPU time allow patterns took so far (see ALLOW_BUDGET_S), shared by the
+        strings of one tool call."""
+        spent = [0.0] if spent is None else spent
         today = self.clock().date()
         found = find_sensitive(
             text,
@@ -433,7 +461,7 @@ class DlpPolicy:
             extra=self.detectors,
             # Overlaps keep the kind with the strictest mode here, so a monitor-only or
             # allowlisted match (an email) cannot swallow a redact or block one inside it.
-            rank=lambda f: self._rank(text, f, surface, tool, today),
+            rank=lambda f: self._rank(text, f, surface, tool, today, spent),
             # Per finding, before the merge: "token=$ghp_..." is a reference-shaped assignment
             # around a real token, and the token must survive it.
             skip=lambda f: _is_reference(text, f),
@@ -444,7 +472,7 @@ class DlpPolicy:
         for f in found:
             # Folded: an allowlisted value or fingerprint must not change with a zero-width space.
             value = fold(text[f.start : f.end])
-            allowed_by = self._allowed_by(value, f.kind, surface, tool, today)
+            allowed_by = self._allowed_by(value, f.kind, surface, tool, today, spent)
             yield DlpMatch(
                 kind=f.kind,
                 category=self.category(f.kind),
@@ -458,19 +486,39 @@ class DlpPolicy:
                 tool=tool,
             )
 
-    def _rank(self, text: str, f: Finding, surface: str, tool: str | None, today: date) -> int:
+    def _rank(
+        self,
+        text: str,
+        f: Finding,
+        surface: str,
+        tool: str | None,
+        today: date,
+        spent: list[float],
+    ) -> int:
         value = fold(text[f.start : f.end])
-        if self._allowed_by(value, f.kind, surface, tool, today):
+        if self._allowed_by(value, f.kind, surface, tool, today, spent):
             return -1  # passes anyway: it must not decide the kind of an overlap
         return _RANK[self.mode(f.kind, surface)]
 
     def _allowed_by(
-        self, value: str, kind: str, surface: str, tool: str | None, today: date
+        self,
+        value: str,
+        kind: str,
+        surface: str,
+        tool: str | None,
+        today: date,
+        spent: list[float],
     ) -> str | None:
         if _builtin(value, kind):
             return "builtin"
         for entry in self.allow:
-            if entry.matches(value, kind, surface, tool, today, self.fingerprint_key or b""):
+            if entry.pattern is not None and spent[0] > ALLOW_BUDGET_S:
+                continue
+            checkpoint()
+            start = time.thread_time()
+            allowed = entry.matches(value, kind, surface, tool, today, self.fingerprint_key or b"")
+            spent[0] += time.thread_time() - start
+            if allowed:
                 return entry.id
         return None
 
@@ -598,10 +646,15 @@ def _allow_entry(entry: Any, i: int, today: date, category_of: dict[str, str]) -
         # A pattern broad enough to be useful for a credential is an off switch.
         if any(category_of[k] != "pii" for k in kinds):
             raise DlpConfigError(f"{where}: pattern is for pii kinds only; use hmac_sha256")
+        if len(value) > MAX_PATTERN_CHARS:
+            raise DlpConfigError(
+                f"{where}.match.pattern is longer than {MAX_PATTERN_CHARS} characters"
+            )
         try:
             fields["pattern"] = re.compile(value)
         except re.error as e:
             raise DlpConfigError(f"{where}.match.pattern: {e}") from None
+        _redos_check(value, f"{where}.match", whole=True)
     else:
         raise DlpConfigError(
             f"{where}.match takes exactly one of email_domain, hmac_sha256, pattern"
@@ -789,10 +842,10 @@ def _strings(
         # {"name": "Authorization", "value": ...}: HAR and Postman headers, k8s and ECS env
         # entries, SSM parameters. The value is read under its name too, as a pair's is, and
         # as the audit logger reads it (one helper, so the two cannot drift).
-        label = _nv_label(value.items())
-        if label is not None:
-            for k, v in value.items():
-                if _nv_value_key(k, label):
+        labels = _nv_labels(value.items())
+        for k, v in value.items() if labels else ():
+            if _nv_value_key(k):
+                for label in labels:
                     yield from _keyed(label, v, f"{path}.{k}", extra, depth + 1)
     elif isinstance(value, list | tuple):
         # A list of (name, value) pairs, as in httpx/aiohttp header lists. Only a list of
@@ -944,6 +997,15 @@ def _keyed(
             # leaves are read both ways: a credential key under it keeps its own name too.
             yield from _ssn_leaves(value, path, extra, depth)
         return
+    if _pin_key(key):  # it takes only 4-12 digits, so a number under it is one: {"pin": 4821}
+        value = _plain(value)
+        if isinstance(value, int) and not isinstance(value, bool):
+            yield path, f"pin: {json.dumps(value)}"
+            return
+        if isinstance(value, list | tuple):
+            for i, v in enumerate(value):
+                yield from _keyed(key, v, f"{path}[{i}]", extra, depth + 1)
+            return
     # A header keeps its name (Authorization, Cookie). Any other key gets the word its kind
     # is named for: the text rules miss names (auth, sessionToken) the audit logger decides.
     name = (
@@ -954,6 +1016,12 @@ def _keyed(
         else "secret"
     )
     yield from _named(name, value, path, extra, depth)
+
+
+def _pin_key(key: str) -> bool:
+    """The key names a credential only for its digits (pin, user_pin), as the audit log reads it."""
+    key = key[-200:]
+    return _credential_key(key) is not None and _named_credential_key(key) is None
 
 
 # A bare scheme name ({"Authorization": {"enum": ["Bearer"]}} in a tool schema) carries no
@@ -1012,6 +1080,8 @@ def _named(
             inner = "password" if _credential_key(key[-200:]) == "password_assignment" else name
             if _auth_type(key, v):
                 yield sub, v  # {"auth": {"type": "oauth2"}}: a type name, scanned bare
+            elif name == "secret" and _pin_key(key):  # {"auth": {"pin": 4821}}
+                yield from _keyed(key, v, sub, extra, depth + 1)
             else:
                 yield from _named(inner, v, sub, extra, depth + 1)
             if name != "ssn" and _ssn_key(key[-200:]):  # {"auth": {"ssn": 123456789}}
@@ -1236,23 +1306,33 @@ job = json.load(sys.stdin)
 pattern, n, chars = re.compile(job["pattern"]), job["n"], job["chars"]
 bases = [c * n for c in chars] + [("".join(chars) * (n // len(chars) + 1))[:n]]
 bases += [(u * (n // len(u) + 1))[:n] for u in job["units"]]
+bases += [(h + u * (n // len(u) + 1))[:n] for h, u in job["heads"]]
 for probe in (p for b in bases for p in (b, b[:-1] + "\\x00")):
     faulthandler.dump_traceback_later(job["wall_s"], exit=True)
     start = time.thread_time()
-    for _ in pattern.finditer(probe):
-        pass
+    if job["whole"]:
+        pattern.fullmatch(probe)
+    else:
+        for _ in pattern.finditer(probe):
+            pass
     faulthandler.cancel_dump_traceback_later()
     if (time.thread_time() - start) * 1000 > job["budget_ms"]:
         sys.exit(3)
 """
 
 
-def _repeat_units(source: str, examples: Sequence[str] = ()) -> list[str]:
+def _repeat_units(
+    source: str, examples: Sequence[str] = (), heads: list[tuple[str, str]] | None = None
+) -> list[str]:
     """Short strings each repeated group matches once (the "000-" of (?:[0-9]{3}-)+), and the
     examples: a run of one, with or without a tail that fails, is the slow input for a
-    pattern whose blowup needs a multi-character unit, which single-character runs miss."""
+    pattern whose blowup needs a multi-character unit, which single-character runs miss. After
+    them, the group's other alternatives and pairs of them: (?:g1|g1g|g)+ is slow only on g1g,
+    which is g1 then g. ``heads`` collects (text before it, unit) per repeated group: fullmatch
+    reaches the group in "staff-(\\w+\\.?)+@" only after its prefix."""
     parsed = _sre_parser.parse(source)
     units: list[str] = []
+    more: list[str] = []
     candidates = [*_probe_chars(source), *"aA0 -_.:/x\u00e9\u4e2d"]
     flags = parsed.state.flags
 
@@ -1260,38 +1340,60 @@ def _repeat_units(source: str, examples: Sequence[str] = ()) -> list[str]:
         test = _sre_compiler.compile(_sre_parser.SubPattern(parsed.state, [node]), flags)
         return next((c for c in candidates if test.fullmatch(c)), "")
 
-    def sample(nodes: Any) -> str:
-        out = ""
+    def samples(nodes: Any, before: str = "") -> list[str]:
+        """Up to _MAX_SAMPLES strings ``nodes`` matches; the first takes each first branch."""
+        out = [""]
         for op, av in nodes:
+            parts = [""]
             if op is _sre.LITERAL:
-                out += chr(av)
+                parts = [chr(av)]
             elif op in (_sre.IN, _sre.NOT_LITERAL, _sre.ANY):
-                out += one_char((op, av))
+                parts = [one_char((op, av))]
             elif op in (_sre.MAX_REPEAT, _sre.MIN_REPEAT, _sre.POSSESSIVE_REPEAT):
-                unit = sample(av[2])
-                if unit and av[1] > 1:
-                    units.append(unit)
-                out += unit * min(av[0], 64)
+                inner = [u for u in samples(av[2], before + out[0]) if u] or [""]
+                if inner[0] and av[1] > 1:
+                    index = sorted(itertools.permutations(range(len(inner)), 2), key=sum)
+                    pairs = [inner[i] + inner[j] for i, j in index[: 4 * _MAX_SAMPLES]]
+                    units.append(inner[0])
+                    more.extend([*inner[1:], *pairs[:_MAX_SAMPLES]])
+                    if heads is not None:
+                        heads.extend((before + out[0], u) for u in [*inner, *pairs])
+                least = min(av[0], 64)
+                parts = [inner[0] * least, *(u * max(least, 1) for u in inner)]
             elif op is _sre.SUBPATTERN:
-                out += sample(av[-1])
+                parts = samples(av[-1], before + out[0])
             elif op is _sre.ATOMIC_GROUP:
-                out += sample(av)
+                parts = samples(av, before + out[0])
             elif op is _sre.BRANCH:
-                out += [sample(branch) for branch in av[1]][0]  # every branch's units
-        return out[:256]  # nested counts ((?:a{999}){999}) stay small
+                each = [samples(branch, before + out[0]) for branch in av[1]]
+                # Every branch's first sample before any branch's second.
+                parts = [u for row in itertools.zip_longest(*each) for u in row if u is not None]
+            # [:256]: nested counts ((?:a{999}){999}) stay small.
+            joined = dict.fromkeys((o + p)[:256] for p in parts for o in out)
+            out = list(joined)[:_MAX_SAMPLES]
+        return out
 
-    sample(parsed)
-    return list(dict.fromkeys(u for u in [*units, *examples] if len(u) > 1))[:16]
+    samples(parsed)
+    first = list(dict.fromkeys(u for u in [*units, *examples] if len(u) > 1))[:16]
+    return list(dict.fromkeys([*first, *[u for u in more if len(u) > 1][:32]]))
 
 
-def _redos_check(source: str, where: str, examples: Sequence[str] = ()) -> None:
+def _redos_check(
+    source: str, where: str, examples: Sequence[str] = (), *, whole: bool = False
+) -> None:
+    """``whole``: an allowlist pattern, run with fullmatch on one value, so probed that way."""
     # A catastrophic pattern cannot be interrupted in-process, so it runs in a child we can kill.
+    heads: list[tuple[str, str]] = []
+    units = _repeat_units(source, examples, heads)
+    size = MAX_ALLOW_VALUE_CHARS if whole else REDOS_PROBE_CHARS
     job = json.dumps(
         {
             "pattern": source,
             "chars": _probe_chars(source),
-            "units": _repeat_units(source, examples),
-            "n": REDOS_PROBE_CHARS,
+            "units": units,
+            "heads": list(dict.fromkeys(heads)) if whole else [],
+            "whole": whole,
+            "n": size,
             "budget_ms": REDOS_BUDGET_MS,
             "wall_s": REDOS_WALL_S,
         }
@@ -1310,7 +1412,7 @@ def _redos_check(source: str, where: str, examples: Sequence[str] = ()) -> None:
     if done.returncode != 0:
         raise DlpConfigError(
             f"{where}.pattern takes over {REDOS_BUDGET_MS:.0f} ms on a "
-            f"{REDOS_PROBE_CHARS // 1024} KB adversarial input"
+            f"{size // 1024} KB adversarial input"
         )
 
 

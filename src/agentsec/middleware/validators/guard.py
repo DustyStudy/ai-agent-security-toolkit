@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import re
 from collections.abc import Sequence
 from typing import Any
 
@@ -21,6 +22,10 @@ from agentsec.middleware.validators.exfil import (
 from agentsec.middleware.validators.leaks import DlpValidator, ProtectedStringValidator
 from agentsec.middleware.validators.readings import _VARIANT_MEMO
 
+# Python-Markdown deletes these two from its source, so "<scr\x02ipt>" is a tag there. No client
+# shows them.
+_DELETED = re.compile("[\x02\x03]")
+
 
 class OutputGuard:
     """Runs validators in order and applies the strictest resulting action.
@@ -28,6 +33,9 @@ class OutputGuard:
     ``BLOCK`` withholds the output and returns ``blocked_message``. ``REDACT``
     lets each validator rewrite the text; the rewritten text is then rechecked by every
     validator and withheld if any still objects. ``WARN`` only reports.
+
+    With a validator that reads markdown, U+0002 and U+0003 are removed first (finding
+    ``control_characters``): Python-Markdown deletes them, which joins what they split.
 
     ``report_only`` (profile ``monitor``): every validator runs on the text as given, every
     finding is reported as ``WARN`` with ``would_block`` in its detail when it would have
@@ -130,8 +138,17 @@ class OutputGuard:
             _VARIANT_MEMO.memo = None
 
     def _process(self, text: str) -> GuardResult:
+        violations: list[Violation] = []
+        current = text
+        if any(hasattr(v, "markdown_renderer") for v in self.validators):
+            current, n = _DELETED.subn("", text)
+            if n:
+                what = "control characters removed"
+                violations.append(
+                    Violation("control_characters", what, Action.REDACT, {"count": n})
+                )
         if self.report_only:
-            found = [x for v in self.validators for x in v.check(text)]
+            found = violations + [x for v in self.validators for x in v.check(current)]
             return GuardResult(
                 text,
                 True,
@@ -144,8 +161,6 @@ class OutputGuard:
                     for x in found
                 ],
             )
-        violations: list[Violation] = []
-        current = text
         blocked = False
         # Truncation last, whatever the order given: a cut inside a secret leaves a value no
         # detector matches (35 of a key's 36 characters), so every detector reads it uncut.
@@ -157,6 +172,8 @@ class OutputGuard:
             violations.extend(found)
             if any(x.action == Action.BLOCK for x in found):
                 blocked = True
+                if any((x.detail or {}).get("kind") == "scan_limit" for x in found):
+                    break  # too long to scan, so withheld unread: skip the slower validators
             elif any(x.action == Action.REDACT for x in found):
                 current = v.sanitize(current)
                 # Fail closed: if the validator still objects to its own sanitised output it

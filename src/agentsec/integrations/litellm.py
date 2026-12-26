@@ -14,6 +14,7 @@ import contextvars
 import functools
 import json
 import os
+import re
 import threading
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Mapping, Sequence
@@ -85,7 +86,18 @@ _WORKERS = min(32, (os.cpu_count() or 1) + 4)
 _ERROR_WRITERS = 4  # error records written at once, each in its own short-lived thread
 _INTERNAL = {"error": "agentsec: policy check failed [agentsec:internal_error]"}
 # Error fields LiteLLM may build the client's error from, besides str(exception).
-_ERROR_FIELDS = ("message", "detail", "body", "provider_specific_fields")
+_ERROR_CODES = ("code", "openai_code")
+_ERROR_FIELDS = (
+    "message",
+    "detail",
+    "body",
+    "provider_error_body",  # relayed when `body` is unset (401, 403, 404, 502, 503)
+    "provider_specific_fields",
+    "param",
+    "type",
+    *_ERROR_CODES,
+)
+_HTTP_STATUS = re.compile(r"[1-5][0-9]{2}")
 
 
 class ChecksBusy(RuntimeError):
@@ -476,10 +488,16 @@ class AgentsecGuardrail(CustomGuardrail):
             # error from this exception's own fields: overwritten in place too.
             detail: Any = replaced.detail  # always agentsec's {"error": ...}
             new = {"message": detail["error"], "detail": detail}
-            with contextlib.suppress(Exception):
-                for k in _ERROR_FIELDS:
-                    if getattr(exc, k, None) is not None:
+            for k in _ERROR_FIELDS:
+                with contextlib.suppress(Exception):  # a read-only field: the others still go
+                    value = getattr(exc, k, None)
+                    if k in _ERROR_CODES and value is not None:
+                        # LiteLLM's ProxyException keeps the client's HTTP status in `code`.
+                        if not _HTTP_STATUS.fullmatch(str(value)):
+                            setattr(exc, k, str(status))
+                    elif value is not None:
                         setattr(exc, k, new.get(k))
+            with contextlib.suppress(Exception):
                 exc.args = (new["message"],)
             raise
 

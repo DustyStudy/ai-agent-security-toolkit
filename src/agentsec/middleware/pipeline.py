@@ -9,6 +9,7 @@ from typing import Any
 from agentsec import plugins as _plugins
 from agentsec.middleware import audit as ev
 from agentsec.middleware.audit import AuditLogger
+from agentsec.middleware.cancel import CANCEL
 from agentsec.middleware.classifier import scan_outcome
 from agentsec.middleware.injection import InjectionScanner, ScanResult, spotlight
 from agentsec.middleware.risk import refused
@@ -201,6 +202,15 @@ class AgentMiddleware:
         if self.output_guard is None:
             return GuardResult(text=text, allowed=True)
         result = self.output_guard.process(text)
+        # The check is over: a deadline that passes from here on must not cut its records short.
+        token = CANCEL.set(None)
+        try:
+            self._log_output(text, result)
+        finally:
+            CANCEL.reset(token)
+        return result
+
+    def _log_output(self, text: str, result: GuardResult) -> None:
         # result.text, never the original: what a validator blocked or redacted (a protected
         # string, say, which the audit log's own secret masking does not know) stays out.
         self._log(
@@ -221,7 +231,6 @@ class AgentMiddleware:
                 ],
                 allowed=result.allowed,
             )
-        return result
 
     def _plugin_scan(self, text: str, scan: ScanResult) -> tuple[ScanResult, list[str]]:
         """``scan`` with every plugin scanner's findings added (a plugin that flags, flags), and

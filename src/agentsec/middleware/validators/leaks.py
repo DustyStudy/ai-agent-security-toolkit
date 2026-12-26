@@ -103,6 +103,10 @@ class DlpValidator:
         self.surface = surface
 
     def check(self, text: str) -> list[Violation]:
+        if len(text) > DEFAULT_MAX_SCAN_CHARS:
+            found = self._check(text)  # not read: a scan_limit match
+            if any(v.action == Action.BLOCK for v in found):
+                return found  # already withheld: decoding a megabyte costs seconds of CPU
         return _also_decoded(text, self._check)
 
     def _check(self, text: str) -> list[Violation]:

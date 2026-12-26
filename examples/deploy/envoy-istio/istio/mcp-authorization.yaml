@@ -65,7 +65,10 @@ spec:
             - remove: x-agentsec-credential
             - remove: x-agentsec-decision
 ---
-# The PDP check itself.
+# The PDP check itself, for every request: a rule that lists paths or methods lets the rest
+# reach the app unchecked (another mount, /MCP, a method the app also reads as POST). The PDP
+# allows GET, HEAD, DELETE and OPTIONS with no body and refuses a body that is not JSON-RPC, so
+# exempt what carries none (a health check POST, say) by exact path with `notPaths`.
 apiVersion: security.istio.io/v1
 kind: AuthorizationPolicy
 metadata:
@@ -78,10 +81,7 @@ spec:
   provider:
     name: agentsec-pdp          # extensionProviders[].name in extension-provider.yaml
   rules:
-  - to:
-    - operation:
-        paths: ["/mcp", "/mcp/*"]
-        methods: ["POST"]       # GET/HEAD/DELETE/OPTIONS carry no tools/call; leave them out
+  - {}                          # every request
 ---
 # The PDP, behind a Service the provider's `service` names. Plain HTTP is only for a mesh
 # with STRICT mTLS (the sidecar terminates TLS); otherwise give the PDP a certificate and

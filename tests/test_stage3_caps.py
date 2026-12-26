@@ -102,10 +102,11 @@ def test_record_cap_replaces_fields_past_it_and_never_logs_them_raw():
     record = _log(**fields)
     data = record["data"]
     assert data["f0000"] == _filler(MAX - 50)
-    # Keys are redacted too, so past the cap they go the same way (kept apart by "#n").
-    assert "zz_last" not in data and len(data) == len(fields)
+    assert list(data) == list(fields)  # the field names are read first, so they stay
     assert sum(v == "[TRUNCATED:record_cap]" for v in data.values()) >= 5
-    assert list(data.values())[-1] == "[TRUNCATED:record_cap]"
+    assert data[f"f{n - 1:04d}"] == "[TRUNCATED:record_cap]"
+    # Short fields (a tool name, a verdict) are read before the long ones.
+    assert data["zz_last"] == "key [REDACTED:aws_access_key_id]"
     assert fake_aws_key() not in json.dumps(record)
 
 

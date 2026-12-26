@@ -68,7 +68,7 @@ class RecordRejected(OSError):
 # Under the 1 MB request cap common to HTTP collectors (Azure Monitor Logs Ingestion, others).
 MAX_BODY_BYTES = 512 * 1024
 # Stub data keeps scalars that rank or explain the event, never caller text such as tool names.
-_STUB_TEXT_KEYS = frozenset({"verdict", "kind", "action", "code"})
+_STUB_TEXT_KEYS = frozenset({"verdict", "kind", "action", "code", "stage"})
 # action and would_block rank the event (OCSF, CEF); reason_code is cut to [A-Za-z0-9_.:+-].
 _STUB_BARE_KEYS = (
     "seq",
@@ -112,8 +112,12 @@ def _stub(record: dict[str, Any], size: int, *, text: bool = True) -> dict[str, 
     }
     if not text and not REASON_CODE.match(str(stub.get("reason_code", "x.y"))):
         del stub["reason_code"]  # a plugin's free text, not a dotted code
-    stub["data"] = {**dict(list(kept.items())[:32]), "siem_stub": True, "record_bytes": size}
-    return stub
+    kept = {**dict(list(kept.items())[:32]), "siem_stub": True, "record_bytes": size}
+    # The guard and the PDP put their reason_code in data: kept as the top-level one is.
+    code = data.get("reason_code") if isinstance(data, dict) else None
+    if isinstance(code, str) and (text or (len(code) <= 128 and REASON_CODE.match(code))):
+        kept["reason_code"] = code[:128]
+    return {**stub, "data": kept}
 
 
 def _render(record: dict[str, Any], fmt: str) -> str:
@@ -318,40 +322,48 @@ class HttpSink:
         self._opener = _opener(parts.hostname or "", *handlers)
 
     def write(self, record: dict[str, Any]) -> None:
-        body = _render(record, self._format).encode("utf-8", "backslashreplace")
-        if len(body) <= self._max_body:
+        size = len(self._encode(record))
+        # A record's size and content are the caller's to choose (a request's tool names, say),
+        # so one the collector cannot take goes as a stub of fixed shape: it still reaches the
+        # SIEM, ranked by its severity, and the audit file has it whole. The first stub keeps
+        # short text such as the actor; the last has none a caller chose.
+        forms = [("its stub", _stub(record, size))]
+        if size <= self._max_body:
+            forms.insert(0, ("the record", record))
+        else:
+            _LOG.warning("SIEM record %s is %d bytes; sending its stub", _seq(record), size)
+        refused: urllib.error.HTTPError | None = None
+        for what, form in forms:
             try:
-                return self._post(body)
+                return self._post(self._encode(form))
             except RecordRejected as e:
                 _LOG.warning(
-                    "SIEM endpoint refused record %s (%s); sending its stub", _seq(record), e
+                    "SIEM endpoint refused %s of %s (%s); sending a stub", what, _seq(record), e
                 )
             except urllib.error.HTTPError as e:
                 # A 403 can be a WAF in front of the collector answering the record's text:
-                # retried in order, one such record held up every record behind it. Its stub,
-                # with no text of the caller's, tells: taken, it was the content; refused, the
+                # retried in order, one such record held up every record behind it. The stub
+                # with no text of the caller's tells: taken, it was the content; refused, the
                 # endpoint. A 5xx, 408 or 429 is mostly an outage: the record is retried whole.
                 if e.code >= 500 or e.code in _TRANSIENT:
                     raise
-                try:
-                    self._post(
-                        _render(_stub(record, len(body), text=False), self._format).encode(
-                            "utf-8", "backslashreplace"
-                        )
-                    )
-                except OSError:
-                    raise e from None
-                _LOG.warning(
-                    "SIEM endpoint answered %s to record %s but took its stub", e.code, _seq(record)
-                )
-                return
-        else:
-            _LOG.warning("SIEM record %s is %d bytes; sending its stub", _seq(record), len(body))
-        # A record's size and content are the caller's to choose (a request's tool names, say),
-        # so one the collector cannot take goes as a stub of fixed shape: it still reaches the
-        # SIEM, ranked by its severity, and the audit file has it whole.
-        stub = _render(_stub(record, len(body)), self._format).encode("utf-8", "backslashreplace")
-        self._post(stub)
+                refused = e
+                break
+        try:
+            self._post(self._encode(_stub(record, size, text=False)))
+        except OSError:
+            if refused is None:
+                raise
+            raise refused from None  # the endpoint's own answer: keep the record and retry
+        if refused is not None:
+            _LOG.warning(
+                "SIEM endpoint answered %s to record %s but took its stub",
+                refused.code,
+                _seq(record),
+            )
+
+    def _encode(self, record: dict[str, Any]) -> bytes:
+        return _render(record, self._format).encode("utf-8", "backslashreplace")
 
     def _post(self, body: bytes) -> None:
         request = urllib.request.Request(  # noqa: S310 - scheme checked in __init__

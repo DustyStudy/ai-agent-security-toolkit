@@ -6,7 +6,7 @@ comments). :class:`TokenFile` re-reads it when it changes (checked every ``poll_
 and at once on SIGHUP where there is one), so rotating a token is an edit of the file: add the
 new token, move callers over, delete the old line. An empty or missing file means no static
 tokens (per-session credentials still work). A file that no longer parses is logged as an
-error, and of the tokens already loaded only those whose text is still in the file stay.
+error, and of the tokens already loaded only those whose own line still parses stay.
 
 Per-session credentials (recommended for agents): an EdDSA JWT minted outside the agent with
 :func:`mint_session` (``agentsec pdp mint-session``) that names the caller and the session and
@@ -53,31 +53,62 @@ class Identity:
     session: str | None = None
 
 
-def _parse(text: str) -> dict[str, tuple[str, float | None]]:
-    """``{token: (caller, expires_at or None)}`` from token file text."""
-    entries: dict[str, tuple[str, float | None]] = {}
+_Entries = dict[str, tuple[str, float | None]]  # {token: (caller, expires_at or None)}
+
+
+def _entry(parts: list[str]) -> tuple[str, tuple[str, float | None]]:
+    """One token file line, split; ValueError (never quoting the line) if it is malformed."""
+    if any("\ud800" <= c <= "\udfff" for part in parts for c in part):
+        raise ValueError("not UTF-8")
+    expires: float | None = None
+    if len(parts) == 3 and parts[2].startswith("expires="):
+        try:
+            when = datetime.fromisoformat(parts[2][8:])
+        except ValueError:
+            raise ValueError("expires= is not an ISO 8601 time") from None
+        if when.tzinfo is None:
+            raise ValueError("expires= needs a zone (Z or +00:00)")
+        expires = when.timestamp()
+    elif len(parts) != 2:
+        raise ValueError("expected '<caller> <token> [expires=<time>]'")
+    caller, token = parts[0], parts[1]
+    if not caller.isprintable():
+        # An invisible character makes another name: no tenant entry or session would match it.
+        raise ValueError("the caller name holds an invisible or control character")
+    if len(token) < MIN_TOKEN_CHARS:
+        raise ValueError(f"token shorter than {MIN_TOKEN_CHARS} chars")
+    return token, (caller, expires)
+
+
+def _parse_lines(raw: bytes) -> tuple[_Entries, list[str]]:
+    """The entries of the lines that parse, and what is wrong with the others. A token that is
+    also on a malformed or second line is left out: that line may be the one revoking it."""
+    # Undecodable bytes become surrogates, which _entry refuses: they spoil their line only.
+    text = raw.decode("utf-8", "surrogateescape").removeprefix("\ufeff")  # a BOM is no name
+    entries: _Entries = {}
+    refused: set[str] = set()
+    errors: list[str] = []
     for n, line in enumerate(text.splitlines(), 1):
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
         parts = line.split()
-        expires: float | None = None
-        if len(parts) == 3 and parts[2].startswith("expires="):
-            try:
-                when = datetime.fromisoformat(parts[2][8:])
-            except ValueError:
-                raise ValueError(f"token file line {n}: expires= is not an ISO 8601 time") from None
-            if when.tzinfo is None:
-                raise ValueError(f"token file line {n}: expires= needs a zone (Z or +00:00)")
-            expires = when.timestamp()
-        elif len(parts) != 2:
-            raise ValueError(f"token file line {n}: expected '<caller> <token> [expires=<time>]'")
-        caller, token = parts[0], parts[1]
-        if len(token) < MIN_TOKEN_CHARS:
-            raise ValueError(f"token file line {n}: token shorter than {MIN_TOKEN_CHARS} chars")
-        if token in entries:
-            raise ValueError(f"token file line {n}: token reused")
-        entries[token] = (caller, expires)
+        if not parts or parts[0].startswith("#"):
+            continue
+        try:
+            token, entry = _entry(parts)
+            if token in entries:
+                raise ValueError("token reused")
+        except ValueError as exc:
+            errors.append(f"token file line {n}: {exc}")
+            refused.update(parts)
+        else:
+            entries[token] = entry
+    return {t: e for t, e in entries.items() if t not in refused}, errors
+
+
+def _parse(raw: bytes) -> _Entries:
+    """:func:`_parse_lines`, all or nothing."""
+    entries, errors = _parse_lines(raw)
+    if errors:
+        raise ValueError(errors[0])
     return entries
 
 
@@ -85,7 +116,7 @@ def load_tokens(path: str | Path, *, now: float | None = None) -> dict[str, str]
     """``{token: caller}`` of the tokens in ``path`` that have not expired (a snapshot: use
     :class:`TokenFile` for expiry and reloads while running)."""
     t = time.time() if now is None else now
-    entries = _parse(Path(path).read_text(encoding="utf-8"))
+    entries = _parse(Path(path).read_bytes())
     if not entries:
         raise ValueError("token file holds no tokens")
     return {tok: c for tok, (c, exp) in entries.items() if exp is None or t < exp}
@@ -220,7 +251,7 @@ class TokenFile(Mapping[str, str]):
         if self.path is None:
             raise ValueError("no token file")
         raw = self.path.read_bytes()
-        return _parse(raw.decode("utf-8")), hashlib.sha256(raw).digest()
+        return _parse(raw), hashlib.sha256(raw).digest()
 
     def request_reload(self) -> None:
         """Re-read the file at the next lookup. Safe to call from a signal handler."""
@@ -228,8 +259,9 @@ class TokenFile(Mapping[str, str]):
 
     def reload(self) -> bool:
         """Re-read the file now. Fails closed: an empty or missing file leaves no static
-        tokens; a file that does not parse keeps only the loaded tokens whose text is still in
-        it (a deleted line stays revoked). Returns False on an error."""
+        tokens; a file that does not parse keeps only the loaded tokens whose own line in it
+        does, with that line's caller and expiry (a line deleted, commented out, expired or
+        malformed is revoked). Returns False on an error."""
         if self.path is None:
             return True
         try:
@@ -245,18 +277,17 @@ class TokenFile(Mapping[str, str]):
                 self._entries, self._stamp = {}, None  # the next poll reads it again
             return False
         stamp = hashlib.sha256(raw).digest()
-        try:
-            entries = _parse(raw.decode("utf-8"))
-        except (ValueError, UnicodeDecodeError) as exc:
-            words = set(raw.decode("utf-8", "replace").split())
+        entries, errors = _parse_lines(raw)
+        if errors:
             with self._lock:
-                self._entries = {t: e for t, e in self._entries.items() if t in words}
+                self._entries = {t: e for t, e in entries.items() if t in self._entries}
                 self._stamp, kept = stamp, len(self._entries)
             _LOG.error(
-                "pdp token file %s not parsed, keeping only the %d old tokens still in it: %s",
+                "pdp token file %s not parsed, keeping only the %d old tokens whose own line "
+                "is valid: %s",
                 self.path,
                 kept,
-                exc,
+                errors[0],
             )
             return False
         with self._lock:

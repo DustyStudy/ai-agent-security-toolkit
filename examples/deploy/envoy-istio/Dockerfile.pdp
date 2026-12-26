@@ -2,7 +2,7 @@
 # (docker-compose.yml sets it); the root .dockerignore lets only pyproject, README, LICENSE, src
 # and the two locks below into it. Built as the root Dockerfile is; the gateway lock holds the
 # PDP's dependencies too.
-FROM python:3.13-alpine@sha256:9ef1a599f863231c3d91e941389bfdc4a2d6070557243d54df1a4e57015b960e AS build
+FROM python:3.13-alpine@sha256:2dafa4c95926379dcc636436837cce19e084c7c42cf65f141e011529febca06e AS build
 
 ENV PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
 WORKDIR /src
@@ -16,7 +16,7 @@ RUN python -m build --no-isolation --wheel \
     && pip --python /opt/agentsec/bin/python install --no-deps dist/*.whl
 
 
-FROM python:3.13-alpine@sha256:9ef1a599f863231c3d91e941389bfdc4a2d6070557243d54df1a4e57015b960e
+FROM python:3.13-alpine@sha256:2dafa4c95926379dcc636436837cce19e084c7c42cf65f141e011529febca06e
 
 RUN python -m pip uninstall --yes --quiet pip \
     && addgroup -S -g 10001 agentsec \

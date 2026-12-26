@@ -186,13 +186,14 @@ WINDOWED = {"injection._MASK": 2_000}
 
 
 def patterns() -> dict[str, re.Pattern[str]]:
-    """Every pattern the injection scanner, the intent signals and the classifier compile, and
-    every rule in rules/detection."""
+    """Every pattern the injection scanner, the intent signals, the classifier and the leak
+    validators compile, and every rule in rules/detection."""
     from agentsec import rules
     from agentsec.middleware import classifier, injection, intent
+    from agentsec.middleware.validators import leaks
 
     found: dict[str, re.Pattern[str]] = {}
-    for module in (injection, intent, classifier):
+    for module in (injection, intent, classifier, leaks):
         for name, value in vars(module).items():
             if isinstance(value, re.Pattern):
                 found.setdefault(f"{module.__name__.rpartition('.')[2]}.{name}", value)

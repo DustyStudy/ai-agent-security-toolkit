@@ -97,6 +97,22 @@ def test_a_repeated_unit_does_not_stall_the_scanner(head: str, unit: str) -> Non
     assert float(out) < 3 * BUDGET_SCALE
 
 
+# 8-bit control string starts, escapes and erasures, with nothing that ends them.
+@pytest.mark.parametrize(
+    "unit",
+    ["\x90", "\x9d", "\x9b", "\x9b1", "\x90\n", "\x98a", "\x1b]", "\x1b[1", "\x1b[1;", "a\b", "\b"],
+)
+def test_control_runs_do_not_stall_the_honeytoken_check(unit: str) -> None:
+    code = (
+        "import sys, time; from agentsec.middleware import honeytoken as h\n"
+        "t = h.Honeytokens([h.generate('api_key')]); t.find('warm up'); s = time.process_time()\n"
+        "t.find(sys.argv[1] * (100_000 // len(sys.argv[1]))); print(time.process_time() - s)"
+    )
+    out, killed = _child(["-c", code, unit], 30 * BUDGET_SCALE)
+    assert not killed, "no answer"
+    assert float(out) < 2 * BUDGET_SCALE
+
+
 # The patterns before the fix, to check that the new ones match the same texts.
 _SLASHES = r"(?:https?(?::|\\:|&(?:colon|#0*58|#x0*3a);)(?:\\?[/\\])*|(?:\\?[/\\]){2})"
 _OLD_ADDRESSEE = {

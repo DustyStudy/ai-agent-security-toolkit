@@ -51,6 +51,11 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - `scan-config --vector-db` no longer crashes on a YAML tag that does not fit its value (`!!bool maybe`): the file is `unparsed`.
 - `scan-workflows` sees an agent named through a static `env:` or `matrix:` value anywhere in a `${{ }}` (`env.AGENT`, `matrix['tool']`, `matrix.cfg.agent`, `format('{0}', env.AGENT)`), or through another `env:` value.
 
+### Security
+
+- The write-back check fails closed when a `returns_sensitive` tool returns an async generator, any other async iterable or an awaitable, also inside another object. Before, a later `public_sink` call could repeat its data.
+- The Claude Code hook's commit check sees `git commit` spelled with bash braces, globs `$'\x63'` escapes or a command substitution, with cmd's `^`, and with PowerShell `( )` groups, `` `u{63} ``, `<# #>` comments, typographic quotes or non-ASCII blanks, also in a string that another shell runs. A git command it cannot read plainly is denied while a changed or untracked file holds a live credential.
+
 ## [1.1.0] - 2026-12-25
 
 Security release. A review of the whole code base confirmed 83 bugs, two of them critical (short inputs that could hang redaction forever). Read the lines marked **Action** or **Behaviour change** before upgrading.

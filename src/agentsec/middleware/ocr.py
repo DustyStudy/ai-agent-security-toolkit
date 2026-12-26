@@ -119,26 +119,33 @@ def _gif_frames(data: bytes) -> int | None:
     return None
 
 
-def _tile_too_big(data: bytes, offset: int) -> bool:
-    """Whether the TIFF directory at ``offset`` declares a tile over the pixel cap: libtiff
-    decodes a whole tile whatever the image's size. Read from the bytes, as Pillow and libtiff
-    can take different values (a repeated tag, an odd type): anything but one plain width and
-    one plain length counts as too big."""
+_WIDTH, _ROWS, _TILE_WIDTH, _TILE_LENGTH = 256, 278, 322, 323  # TIFF tags
+_ONE_STRIP = 0xFFFFFFFF  # RowsPerStrip's default: the whole image is one strip
+
+
+def _block_too_big(data: bytes, offset: int) -> bool:
+    """Whether the TIFF directory at ``offset`` declares a tile or strip over the pixel cap: the
+    decoder's buffer holds a whole one whatever the image's height, and for some files it is as
+    wide as the image, not the tile. Read from the bytes, as Pillow and libtiff can take
+    different values (a repeated tag, an odd type): anything but one plain number for each size
+    counts as too big."""
     order = "<" if data.startswith(b"II") else ">"
     big = struct.unpack_from(f"{order}H", data, 2)[0] == 43
     head, entry = (f"{order}Q", f"{order}HHQ8s") if big else (f"{order}H", f"{order}HHL4s")
     start = offset + struct.calcsize(head)
     end = start + struct.unpack_from(head, data, offset)[0] * struct.calcsize(entry)
-    sides: dict[int, list[int]] = {322: [], 323: []}  # TileWidth, TileLength
+    sizes: dict[int, int] = {}
     for tag, kind, count, value in struct.iter_unpack(entry, data[start:end]):
-        if tag in sides:
-            if kind not in (3, 4) or count != 1:  # SHORT, LONG
+        if tag in (_WIDTH, _ROWS, _TILE_WIDTH, _TILE_LENGTH):
+            if kind not in (3, 4) or count != 1 or tag in sizes:  # SHORT, LONG
                 return True
-            sides[tag] += struct.unpack_from(order + ("H" if kind == 3 else "L"), value)
-    widths, lengths = sides.values()
-    if not widths and not lengths:  # strips
-        return False
-    return len(widths) != 1 or len(lengths) != 1 or _too_big(widths[0], lengths[0])
+            sizes[tag] = struct.unpack_from(order + ("H" if kind == 3 else "L"), value)[0]
+    if _WIDTH not in sizes or (_TILE_WIDTH in sizes) != (_TILE_LENGTH in sizes):
+        return True
+    if _TILE_WIDTH in sizes:
+        return _too_big(max(sizes[_WIDTH], sizes[_TILE_WIDTH]), sizes[_TILE_LENGTH])
+    rows = sizes.get(_ROWS, _ONE_STRIP)
+    return rows != _ONE_STRIP and _too_big(sizes[_WIDTH], rows)
 
 
 def _views(img: Any, skipped: list[str]) -> Iterator[Any]:
@@ -196,9 +203,9 @@ def _image_text(data: bytes, skipped: list[str], deadline: float | None = None) 
                     skipped.append(f"image: more than {MAX_PIXELS} pixels")
                     break
                 tags = getattr(img, "tag_v2", None)  # TIFF only
-                if tags is not None and _tile_too_big(data, tags.offset):
+                if tags is not None and _block_too_big(data, tags.offset):
                     skipped.append(
-                        f"image: a TIFF tile size unreadable or over {MAX_PIXELS} pixels"
+                        f"image: a TIFF tile or strip unreadable or over {MAX_PIXELS} pixels"
                     )
                     break
                 img.load()

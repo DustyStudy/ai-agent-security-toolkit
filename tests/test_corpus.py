@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import binascii
 import json
 from pathlib import Path
 
@@ -73,6 +74,43 @@ def test_an_ascii_pdf_or_rtf_is_unparsed(tmp_path, capsys, name: str, data: byte
     (tmp_path / name).write_bytes(data)
     code, report = _run(capsys, "scan", str(tmp_path))
     assert code == 1 and _kinds(report) == [(name, "unparsed")]
+
+
+_MAIL = b"From: a@example.com\nSubject: hours\nMIME-Version: 1.0\n"
+_UU = b"begin 644 a.txt\n" + binascii.b2a_uu(b"Open 9 to 5.") + b"`\nend\n"
+
+
+@pytest.mark.parametrize(
+    ("name", "data"),
+    [
+        ("a.eml", _MAIL + b"Content-Transfer-Encoding: base64\n\nT3Blbi4=\n"),
+        ("a.txt", _MAIL + b"content-transfer-encoding:\r\n quoted-printable\r\n\r\nOpen.\r\n"),
+        ("a.mbox", b"From a@example.com Sat Dec 26\nContent-Transfer-Encoding: x-uuencode\n\nx\n"),
+        ("a.eml", _MAIL + b"\n--b\nContent-Transfer-Encoding: 7bit\n\nHi\n"
+         b"--b\nContent-Transfer-Encoding : BASE64\n\nT3Blbi4=\n--b--\n"),
+        ("a.MHT", b"\nno header first\rContent-Transfer-Encoding: base64\r\rT3Blbi4=\r"),
+        ("a.eml", b"Subject: =?utf-16?Q?=00O=00p?=\n\nOpen 9 to 5.\n"),
+        ("a.txt", _UU),
+        ("a.md", b"The hours file:\r\n" + _UU.replace(b"\n", b"\r\n")),
+        ("a.b64", b"begin-base64 644 a.txt\nT3Blbi4=\n====\n"),
+    ],
+)  # fmt: skip
+def test_encoded_mail_and_uuencoded_files_are_unparsed(tmp_path, capsys, name, data) -> None:
+    (tmp_path / name).write_bytes(data)
+    code, report = _run(capsys, "scan", str(tmp_path))
+    assert code == 1 and _kinds(report) == [(name, "unparsed")]
+
+
+def test_plain_mail_and_text_about_encodings_is_still_text(tmp_path, capsys) -> None:
+    plain = _MAIL + b"Content-Transfer-Encoding: 7bit\n\nOpen 9 to 5.\n"
+    (tmp_path / "a.eml").write_bytes(plain)
+    (tmp_path / "b.eml").write_bytes(plain.replace(b"\n", b"\r\n").replace(b"7bit", b"8BIT "))
+    (tmp_path / "c.md").write_text(
+        "# Mail\nContent-Transfer-Encoding: base64\n\nWe\nbegin 100 days after the order.\n"
+        "Then\nbegin 644 name\nstarts a uuencoded file.\n",
+        encoding="utf-8",
+    )
+    assert _run(capsys, "scan", str(tmp_path)) == (0, {"files": 3, "findings": []})
 
 
 def test_an_ascii_pdf_keeps_the_findings_of_its_readable_text(tmp_path, capsys) -> None:

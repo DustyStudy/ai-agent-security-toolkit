@@ -103,9 +103,11 @@ def test_a_later_frame_that_fails_keeps_the_text_before_it(monkeypatch) -> None:
 # --- TIFF: a tile's declared size sets the decoder's buffer, not the image's --------------------
 
 
-def _tiff(*tile_tags: tuple[int, int, int], order: str = "<", big: bool = False) -> bytes:
-    """A 16 x 16 grey deflate TIFF with these (tag, type, value) entries for its tile size."""
-    entry, base = (order + ("HHQ8s" if big else "HHL4s")), {256: 16, 257: 16, 258: 8, 259: 8}
+def _tiff(
+    *tile_tags: tuple[int, int, int], order: str = "<", big: bool = False, width: int = 16
+) -> bytes:
+    """A grey deflate TIFF, 16 high, with these (tag, type, value) entries for its block size."""
+    entry, base = (order + ("HHQ8s" if big else "HHL4s")), {256: width, 257: 16, 258: 8, 259: 8}
     packed = zlib.compress(bytes(256 * 256))
     tags = [(t, 4, v) for t, v in base.items()] + [(262, 3, 1), (277, 3, 1), *tile_tags]
     count = len(tags) + 2
@@ -124,7 +126,7 @@ def _tiff(*tile_tags: tuple[int, int, int], order: str = "<", big: bool = False)
     return head + struct.pack(order + "HLH", 42, start, count) + ifd + bytes(4) + packed
 
 
-_TILE_SKIPPED = [f"image: a TIFF tile size unreadable or over {ocr.MAX_PIXELS} pixels"]
+_TILE_SKIPPED = [f"image: a TIFF tile or strip unreadable or over {ocr.MAX_PIXELS} pixels"]
 _TILES = [
     (((322, 4, 256), (323, 4, 256)), []),
     (((322, 3, 256), (323, 3, 256)), []),
@@ -149,8 +151,26 @@ def test_a_tiff_tile_over_the_pixel_cap_is_not_decoded(
     assert img.loaded == ([] if expected else [0])
 
 
-def test_a_striped_tiff_has_no_tile_to_check() -> None:
-    assert not ocr._tile_too_big(_tiff(), 8)
+@pytest.mark.parametrize(
+    ("tags", "width", "too_big"),
+    [
+        ((), 16, False),
+        (((278, 3, 16),), 16, False),
+        (((278, 4, 0xFFFFFFFF),), 16, False),  # the default: all rows in one strip
+        (((278, 4, 16_000_000),), 16, True),
+        (((278, 4, 0xFFFFFFFE),), 16, True),
+        (((278, 4, 16), (278, 4, 16_000_000)), 16, True),
+        (((278, 11, 16_000_000),), 16, True),
+        (((256, 4, 16),), 16, True),  # a second width
+        # As wide as the image, not the tile, in the buffer of a YCbCr file.
+        (((322, 4, 16), (323, 4, 44_000)), 6000, True),
+        (((322, 4, 256), (323, 4, 256)), 6000, False),
+    ],
+)
+def test_a_tiff_strip_or_wide_row_over_the_pixel_cap_is_too_big(
+    tags: Any, width: int, too_big: bool
+) -> None:
+    assert ocr._block_too_big(_tiff(*tags, width=width), 8) is too_big
 
 
 # --- GIF: Pillow stops at an empty extension block as if the file ended ---------------------------

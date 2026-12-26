@@ -65,6 +65,20 @@ from agentsec.sandbox.policy import Policy
 from agentsec.types import decided, redaction
 
 _TOOL_CHOICES = ("none", "auto", "required")
+_CUT_EDGE = 4096  # of a text too long to scan, the characters at each end read with its neighbours
+
+
+def _join_groups(run: list[str], cut: set[str]) -> list[list[str]]:
+    """The texts of ``run`` to scan as joined: all of them, or, around each text in ``cut``
+    (too long to scan), those on each side of it with its near end."""
+    groups: list[list[str]] = [[]]
+    for text in run:
+        if text in cut:
+            groups[-1].append(text[:_CUT_EDGE])
+            groups.append([text[-_CUT_EDGE:]])
+        else:
+            groups[-1].append(text)
+    return groups
 
 
 def _content_part(part: Any) -> dict[str, Any]:
@@ -395,7 +409,7 @@ class _Screening(_GatewayCore):
                 reasons.append(f"{where}: too large to scan")
             return scan.truncated
 
-        cut: set[int] = set()  # runs with a part only a prefix of was screened
+        cut: set[str] = set()  # texts only a prefix of was screened
         role = None
         called: dict[str, Any] = {}  # tool_call_id -> tool name, for the data-flow record
         for i, m in enumerate(req["messages"]):
@@ -451,8 +465,7 @@ class _Screening(_GatewayCore):
             if not texts:
                 continue
             join_budget(texts)  # before any join of them is scanned (DLP, audit)
-            if any([check(where, text) for text in texts]):
-                cut.add(len(runs) - 1)
+            cut.update([text for text in texts if check(where, text)])
             # Model servers join the parts with no separator: logged with what the join shows cut.
             logged = audit_parts(texts, getattr(mw.audit, "detectors", ()), budget=True)
             records[_ev.UNTRUSTED_INPUT if untrusted else _ev.PROMPT] += [t for t in logged if t]
@@ -462,12 +475,18 @@ class _Screening(_GatewayCore):
         if "response_format" in req:
             for text in _field_strings(req["response_format"]):
                 check("response_format", text)
-        for k, (where, group) in enumerate(runs):
+        for _, run in runs:
+            join_budget(run)
+        groups = [
+            (where, group, is_new)
+            for (where, run), is_new in zip(runs, run_new, strict=True)
+            for group in _join_groups(run, cut)
+        ]
+        for where, group, is_new in groups:
             # An instruction split across parts or messages the model reads as one text.
-            join_budget(group)
-            joined_scan = None if k in cut else _join_signals(scanner, group, _live, budget=False)
+            joined_scan = _join_signals(scanner, group, _live, budget=False)
             if joined_scan is not None:
-                new_hit[0] = new_hit[0] or run_new[k]
+                new_hit[0] = new_hit[0] or is_new
                 at = f"{where}(joined)"
                 flagged.append(
                     {

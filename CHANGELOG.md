@@ -25,6 +25,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - `audit verify` on a log whose first record is not `seq` 0 says that an earlier segment is missing, instead of `prev_hash does not match previous record`.
 - `agentsec pdp serve` exits 2 with one line for a bad audit setting, instead of a traceback.
 - **`agentsec pdp clear-session --audit` records the reset before it clears anything**, as `pdp_session_clear_started`, and the result as `pdp_session_cleared` as before. If the log cannot be opened, its key cannot be loaded or the first record cannot be written, nothing is cleared and it exits 2. Before, the session was cleared first and a failure left no record of it.
+- The README is shorter, and its measured results are now the 1.0.0 live runs ([docs/evidence/v1.0.0](docs/evidence/v1.0.0/README.md)). The 0.26.0 sample is in [docs/evidence/v0.26.0](docs/evidence/v0.26.0/README.md).
 
 ### Fixed
 

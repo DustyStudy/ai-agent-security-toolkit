@@ -19,4 +19,4 @@ agentsec is free, MIT-licensed and has no telemetry. Support is free too: commun
 
 Run `agentsec --version`, say which extras you installed, and attach the smallest policy or config that shows the problem. Remove secrets first.
 
-agentsec is a set of defense-in-depth controls and measurement tools, not a complete defense. Read "Honest limitations" in the [README](README.md#honest-limitations) before you rely on it.
+agentsec is a set of defense-in-depth controls and measurement tools, not a complete defense. Read ["Honest limitations"](docs/REFERENCE.md#honest-limitations) before you rely on it.

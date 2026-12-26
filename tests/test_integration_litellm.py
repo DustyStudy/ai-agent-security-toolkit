@@ -8,9 +8,10 @@ import asyncio
 import json
 import threading
 import time
+from collections import deque
 from collections.abc import AsyncIterator
 from pathlib import Path
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from typing import Any
 
 import pytest
@@ -35,6 +36,7 @@ from litellm.types.utils import (  # noqa: E402
     ModelResponse,
     ModelResponseStream,
     TextCompletionResponse,
+    Usage,
 )
 
 from agentsec.integrations.litellm import (  # noqa: E402
@@ -559,6 +561,27 @@ def test_answer_object_of_an_unknown_type_is_refused(guard) -> None:
     _pre(g, data)
     for resp in (SimpleNamespace(choices=[]), "text", None):
         _http("output_blocked", 400, _post, g, data, resp)
+
+
+def test_answer_holding_an_object_of_an_unknown_type_is_refused(guard) -> None:
+    calls = [{"id": "c", "type": "function", "function": {"name": "run_shell", "arguments": "{}"}}]
+    message = {"role": "assistant", "content": None, "tool_calls": calls}
+    odd = [
+        {"choices": [{"index": 0, "message": SimpleNamespace(**message)}]},
+        {"choices": [{"index": 0, "message": MappingProxyType(message)}]},
+        {"choices": [{"index": 0, "message": {**message, "tool_calls": deque(calls)}}]},
+        {"choices": [{"index": 0, "message": {**message, "tool_calls": (c for c in calls)}}]},
+        [SimpleNamespace(choices=[{"index": 0, "message": message}])],
+    ]
+    g = guard()
+    data = _chat("hi")
+    _pre(g, data)
+    for resp in odd:
+        _http("output_blocked", 400, _post, g, data, resp)
+    # A dict holding pydantic objects, and a tuple, are still read.
+    usage = Usage(prompt_tokens=1, completion_tokens=1, total_tokens=2)
+    clean = {"choices": ({"index": 0, "message": {"content": "hello"}},), "usage": usage}
+    assert _post(g, data, clean) is clean
 
 
 def test_tainted_request_withholds_side_effect_calls(guard) -> None:

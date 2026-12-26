@@ -207,7 +207,7 @@ class Checker(_RequestChecks):
             # extra message keys): the whole body is also scanned with a credential key's name,
             # as tool_args is.
             seen = {t for _, t, _ in w.texts} | set(w.fixed)  # scanned above
-            keyed = _keyed(dlp, body)
+            keyed = _keyed(dlp, body, docs=call_type in _EMBEDDINGS)
             if keyed is None:
                 return "dlp", "(nesting)"
             for text in keyed:

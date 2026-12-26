@@ -24,11 +24,12 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - AWS errors at start-up (no region, no boto3, access denied, KMS unreachable) stop the gateway, the PDP, the LiteLLM plugin and the key commands with a one-line message, not a traceback. `agentsec pdp serve` also does so for a signing key, audit key, anchor or audit log it cannot use.
 - `agentsec pdp clear-session --audit` opens the audit log and loads its key before it clears the session. If it cannot, it clears nothing and exits 2; before, the session was cleared without a record.
 - **Monitor mode no longer exports `Denied`.** With the gateway group or the LiteLLM guardrail in monitor mode, `tool_decision`, `validation`, `injection_signal` and `policy_hook` records of traffic that went through were exported as `Denied` (OCSF), `act=deny` (CEF) and status ERROR (OpenTelemetry). They are now `log` with `would_block: true`. The guard's own answer is still in `data.verdict`.
+- LiteLLM: an embeddings request is no longer refused because one document ends in a credential label (`password:`) and another follows it.
 
 ### Security
 
-- LiteLLM: a secret split between `instructions` and a string `input` on `/v1/responses` is now refused by request DLP and the final-body gate, as it was with an `input` list.
-- LiteLLM: an answer that is not an object or a list is refused (400 `[agentsec:output_blocked]`, reason `shape`). Before, it was delivered unread. No LiteLLM 1.113.7 path that returns one is known.
+- LiteLLM: a secret split between `instructions` and a string `input` on `/v1/responses` is now refused by request DLP and the final-body gate, as it was with an `input` list. **Behaviour change:** `instructions` that end in a credential label (`password:`, `api_key=`), or in a whole secret that the input's first characters could continue, now refuse a string `input` (400 `[agentsec:dlp_input]`), as they already refused an `input` list. End such instructions with other text.
+- LiteLLM: an answer that is not an object or a list, or that holds an object agentsec cannot read, is refused (400 `[agentsec:output_blocked]`, reason `shape`). Before, it was delivered unread. No LiteLLM 1.113.7 path that returns one is known.
 
 ## [1.1.0] - 2026-12-25
 

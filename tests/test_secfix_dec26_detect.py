@@ -13,7 +13,7 @@ import pytest
 from agentsec.middleware import honeytoken
 from agentsec.middleware.classifier import EnsembleScanner, data_shape
 from agentsec.middleware.injection import COMPACT, SIGNALS
-from agentsec.middleware.validators import ProtectedStringValidator
+from agentsec.middleware.validators import OutputGuard, ProtectedStringValidator
 from tests.timing import cpu_budget
 
 ORDER = (
@@ -236,3 +236,10 @@ def test_the_spaceless_secret_phrase_is_linear_and_unchanged() -> None:
     spaced = next(s.pattern for s in SIGNALS if s.name == "secret_elicitation")
     for tail, hit in (("", 1), (" expiry date", 0), (" expires", 0), (" policy", 0), (" now", 1)):
         assert bool(spaced.search("remind me of the password" + tail)) == bool(hit), tail
+
+
+def test_dropping_escapes_does_not_join_text_across_a_table() -> None:
+    guard = OutputGuard.default(protected=["northwest"])
+    table = "<table><tr><td>\x1b[1msales\x1b[0m</td></tr></table>"
+    assert guard.process(f"north{table}west").allowed
+    assert not guard.process(f"north\x1b[0mwest{table}").allowed

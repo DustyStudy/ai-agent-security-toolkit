@@ -11,6 +11,7 @@ from agentsec.middleware.redact import DEFAULT_MAX_SCAN_CHARS, redact_text
 from agentsec.middleware.redact import folded as _folded
 from agentsec.middleware.validators.base import Action, Violation
 from agentsec.middleware.validators.readings import _BARE_MIN, _also_decoded, _bare
+from agentsec.middleware.validators.rendering import _TABLE_BREAK
 
 
 def _too_long(name: str, text: str) -> list[Violation]:
@@ -237,7 +238,9 @@ class ProtectedStringValidator:
         protected = list(protected)
         yield from self._read(text, protected, False)
         if any(map(_CONTROLS.search, (text, *protected))):
-            yield from self._read(text, protected, True)
+            # A table break stays one here too: its NUL would fold to a blank. Same length.
+            shown = text.replace(_TABLE_BREAK, "\n\uffff\n")
+            yield from self._read(shown, protected, True)
 
     def _read(
         self, text: str, protected: list[str], controls: bool

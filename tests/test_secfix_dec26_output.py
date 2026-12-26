@@ -144,6 +144,61 @@ def test_terminal_colour_around_an_allowed_url_is_kept(guard: OutputGuard) -> No
     assert out.text == text and not out.violations
 
 
+# --- parentheses nested past the 32 levels cmark reads --------------------------------------------
+
+
+@GUARDS
+@pytest.mark.parametrize("depth", [32, 33, 200])
+@pytest.mark.parametrize(
+    "form",
+    [
+        "![x](%s@evil.example/p)",
+        "[x](%s@evil.example/p)",
+        "![x](\n%s@evil.example/p 'title')",
+        "![x](%s@evil.example)@ok.com)",  # the first balanced ")" ends it, not the last one
+        '![x](%s"@evil.example/p "t")',
+        "[a](/b) ![`\\`](%s@evil.example/p)",
+    ],
+)
+def test_a_deeply_nested_destination_is_read_whole(
+    form: str, depth: int, guard: OutputGuard
+) -> None:
+    nest = "//ok.com:" + "(" * depth + "x" + ")" * depth
+    out = guard.process(form.replace("%s", nest))
+    assert any(v.validator in ("exfil_link", "egress_allowlist") for v in out.violations)
+    assert "evil.example" not in out.text
+
+
+@BOTH
+def test_a_deeply_nested_image_is_an_image(renderer: str) -> None:
+    assert images("![x](//ok.com:" + "(" * 33 + "x" + ")" * 33 + "@evil.example/p)", renderer)
+
+
+@GUARDS
+def test_nested_parentheses_in_code_or_an_allowed_url_pass(guard: OutputGuard) -> None:
+    deep = "(" * 40 + "x" + ")" * 40
+    for text in (
+        "handlers[i](left, right) and f[i](g(x)",
+        "f[i](g" + deep + ")",
+        "f[i](g" + "(" * 40 + "x",
+        f"[docs](https://ok.com/a{deep})",
+    ):
+        out = guard.process(text)
+        assert out.text == text and not out.violations, text
+
+
+def test_the_nested_destination_scan_is_linear() -> None:
+    v = ExfilLinkValidator(["ok.com"], markdown_renderer="commonmark")
+    deep = "(" * 40 + "x" + ")" * 40
+    for text in (
+        "](//a" * 20_000 + deep + ")" * 20_000,
+        "](" * 50_000 + ")" * 50_000,
+        "](((" * 40_000,
+    ):
+        with cpu_budget(15, repr(text[:10])):
+            v.check(text)
+
+
 def test_the_control_character_scan_is_linear() -> None:
     v = ExfilLinkValidator(["ok.com"], markdown_renderer="commonmark")
     for text in ("https://ok.com" + "\x01" * 150_000 + "@", "\x01@" * 75_000, "[r]:\x01 " * 30_000):

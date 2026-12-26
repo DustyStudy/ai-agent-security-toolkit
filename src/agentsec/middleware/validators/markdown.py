@@ -27,7 +27,7 @@ _RULES = rules.load("detection", "validators")
 # A bare destination also holds balanced parentheses, nested up to 32 deep as in cmark and
 # markdown-it, so "https://ok.com:(a)@evil.com" is read whole. When a "(" is left open
 # (unbalanced, or a bracket inside the pair), _md_dest reads again with _MD_DEST_LOOSE, which
-# runs to the first ")" as before.
+# runs to the first ")" as before. Pairs nested deeper are read by _deep_dests.
 def _parens(atom: str, depth: int = 32) -> str:
     """Any run of ``atom`` (which matches no parenthesis) and balanced pairs around such runs."""
     inner = atom
@@ -586,18 +586,61 @@ def _code_spans(text: str, renderer: str = "python-markdown") -> list[tuple[int,
 code_spans = _code_spans
 
 
-def _md_dests(text: str, pos: int, pm: dict[int, list[str]]) -> list[str]:
-    """The inline destination whose "(" is at ``pos``, as CommonMark reads it and as Python-
-    Markdown does (``pm``, from _pm_dests; empty for a CommonMark client)."""
+# A "(" (after a "]", with the space before the destination), ")", space or escape.
+_DEEP_TOKEN = re.compile(r"(?<=\])\([\t-\r ]*+|\\\S|[()\t-\r ]")
+
+
+def _deep_dests(text: str) -> dict[int, list[str]]:
+    """Each bare destination with parentheses nested deeper than _MD_DEST reads, whole, by the
+    index of its "(": cmark refuses it, but commonmark.js and older marked pair any depth.
+    Linear: one pass, and past the budget of _pm_dests the rest read as one external URL."""
+    found: dict[int, list[str]] = {}
+    if text.count("(") <= 32:
+        return found
+    budget = 8 * len(text) + 20_000
+    # Each open "(": its index, where the destination after it starts (0: none), its depth inside.
+    stack: list[list[int]] = []
+    for m in _DEEP_TOKEN.finditer(text):
+        piece, pos = m[0], m.start()
+        if piece[0] == "\\":
+            continue
+        if piece[0] == "(":
+            if len(piece) > 1:
+                stack.clear()
+            stack.append([pos, m.end() if text[pos - 1 : pos] == "]" else 0, 0])
+            continue
+        if stack:
+            at, start, depth = stack.pop()
+            if stack:
+                stack[-1][2] = max(stack[-1][2], depth + 1)
+            if start and depth > 32:
+                budget -= pos - start
+                found[at] = _md_urls(text[start:pos]) if budget >= 0 else [_UNREAD_DEST]
+        if piece != ")":  # a space ends a destination
+            stack.clear()
+    return found
+
+
+def _inline_dests(text: str, renderer: str) -> dict[int, list[str]]:
+    """What _MD_DEST does not read: _deep_dests and, for that renderer, _pm_dests."""
+    found = _deep_dests(text)
+    for at, dests in (_pm_dests(text) if renderer == "python-markdown" else {}).items():
+        found[at] = found.get(at, []) + dests
+    return found
+
+
+def _md_dests(text: str, pos: int, more: dict[int, list[str]]) -> list[str]:
+    """The inline destination whose "(" is at ``pos``, as CommonMark reads it and as other
+    clients do (``more``, from _inline_dests)."""
     m = _MD_DEST.match(text, pos)
-    return list(dict.fromkeys((_md_urls(_md_dest(m)) if m else []) + pm.get(pos, [])))
+    return list(dict.fromkeys((_md_urls(_md_dest(m)) if m else []) + more.get(pos, [])))
 
 
 def _md_target(
-    text: str, pos: int, dests: list[str], refs: list[str], pm: dict[int, list[str]]
+    text: str, pos: int, dests: list[str], refs: list[str], more: dict[int, list[str]]
 ) -> bool:
     """Record the inline destination or reference label that starts at ``pos``, if any."""
-    if found := _md_dests(text, pos, pm):
+    if found := _md_dests(text, pos, more):
         dests += found
     elif (m := _MD_LABEL.match(text, pos)) and m[1]:
         refs.append(m[1])
@@ -628,7 +671,7 @@ def _md_images(text: str, renderer: str = "python-markdown") -> tuple[list[str],
     seen_image = suspect = False  # suspect: an image closed early, see the docstring
     if "![" not in text:
         return dests, refs
-    pm = _pm_dests(text) if renderer == "python-markdown" else {}
+    more = _inline_dests(text, renderer)
     spans = _code_spans(text, renderer)
     breaks = [m.start() for m in _BLANK_LINE.finditer(text)]
     s = paragraph = 0
@@ -652,12 +695,12 @@ def _md_images(text: str, renderer: str = "python-markdown") -> tuple[list[str],
             seen_image |= image
         elif not stack:
             if seen_image:  # an unmatched "]" after an image: alt with hidden brackets
-                _md_target(text, t.end(), dests, refs, pm)
+                _md_target(text, t.end(), dests, refs, more)
         else:
             start, image = stack.pop()
             images_open -= image
             if not image and (images_open or suspect):  # a "[...](" inside an open alt
-                _md_target(text, t.end(), dests, refs, pm)
+                _md_target(text, t.end(), dests, refs, more)
                 # Its title or destination can hide the alt's "]": ``![[a](x "](//ok)")y](//evil)``.
                 suspect |= images_open > 0
             if image:
@@ -668,7 +711,7 @@ def _md_images(text: str, renderer: str = "python-markdown") -> tuple[list[str],
                 # which also keeps nested alts from costing N^2.
                 # So does ![alt](...) when cmark finds no valid destination in the "(...)"
                 # ("![r](not a link)"): the label is added after any "(", which fails closed.
-                if not (target := _md_target(text, end, dests, refs, pm)):
+                if not (target := _md_target(text, end, dests, refs, more)):
                     suspect = True
                     # Python-Markdown takes the label after one space or line end: "![a] [r]".
                     gap = 2 if text.startswith("\r\n", end) else 1  # read as one "\n"

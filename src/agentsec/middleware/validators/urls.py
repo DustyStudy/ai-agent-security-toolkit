@@ -21,13 +21,13 @@ from agentsec.middleware.validators.decoding import _string_levels, _unescape
 from agentsec.middleware.validators.markdown import (
     _MD_REF_DEF,
     _diagram_bodies,
+    _inline_dests,
     _labels,
     _list_attrs,
     _md_dests,
     _md_images,
     _md_urls,
     _no_browser_host,
-    _pm_dests,
 )
 from agentsec.middleware.validators.tags import _html_attrs
 
@@ -187,8 +187,8 @@ def _linked_urls(text: str, renderer: str = "python-markdown") -> list[str]:
     """URLs a click follows: markdown inline and reference links, autolinks, HTML href on any
     tag (and ping), and bare http(s) and "www." URLs. A superset (code spans and unused definitions included), so
     an extra hit fails closed; each one goes through the same _fetch_host as an image."""
-    pm = _pm_dests(text) if renderer == "python-markdown" else {}
-    urls = [u for t in re.finditer(r"\]", text) for u in _md_dests(text, t.end(), pm)]
+    more = _inline_dests(text, renderer)
+    urls = [u for t in re.finditer(r"\]", text) for u in _md_dests(text, t.end(), more)]
     urls += [u for _, pointy, bare in _MD_REF_DEF.findall(text) for u in _md_urls(pointy or bare)]
     urls += _AUTOLINK.findall(text)
     for _, name, value in _html_attrs(text):

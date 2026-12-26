@@ -215,6 +215,10 @@ SPANS = {
     "end-tag-in-a-span": A + "<b hidden>`</b>`" + FAR + "</b>" + B,
     "after-a-pair-over-a-list-item": "`x\n- y` " + FAR + A + "`" + B,
     "after-a-pair-over-an-escaped-blank-line": "`x\\u000a\\u000ay` " + FAR + A + "`" + B,
+    "after-a-pair-over-an-escaped-list-item": "`x\\u000a- y` " + FAR + A + "`" + B,
+    "after-a-tick-an-escape-escapes": "\\x5c`x` " + FAR + A + "`" + B,
+    "after-a-pair-over-a-cell": "| `a | b` " + FAR + A + "`" + B + " |\n|---|---|\n",
+    "after-a-pair-over-a-cell-below": "a | b\n--- | ---\n`a | b` " + FAR + A + "`" + B + " |",
     # The context kept of released text must pair backticks as the whole text does.
     "after-a-long-span": "`" + FAR + "` " + GAP + A + "` " + B + " `. ",
     "after-a-long-span-tag": "`" + FAR + "` " + GAP + A + "<wbr>" + B + "` x `. ",
@@ -311,6 +315,12 @@ def test_a_growing_backtick_run_is_not_read_as_a_closer():
         ("\u05e9\u05dc\u05d5\u05dd \u05e2\u05d5\u05dc\u05dd 2024. " * 8 + "\n") * 12,
         "| name | size |\n|---|---|\n" + "| a.txt | 12 |\n" * 80,
         "tab\tseparated\tcells\r\n" * 60,
+        "- Copy `C:\\Users\\me\\file.txt` to `D:\\new\\backup`.\n" * 60,
+        "Use `\\d+\\.\\w*` to match. " + "Then read the words that follow it. " * 60,
+        "- Run `ps aux | grep worker` to find `a | b`.\n" * 60,
+        "Run `ps aux | grep worker` first. " + "Then read the words that follow it. " * 60,
+        "| flag | use |\n|---|---|\n" + "| `--flag` | sets `x` |\n" * 80,
+        "Run this:\n```py\nx = 1\n```\n" + "Then read the words that follow it. " * 60,
     ],
     ids=[
         "inline",
@@ -324,6 +334,12 @@ def test_a_growing_backtick_run_is_not_read_as_a_closer():
         "hebrew",
         "table",
         "tabs",
+        "paths",
+        "regex",
+        "pipes",
+        "pipe",
+        "code-table",
+        "fence-after-a-line",
     ],
 )
 def test_ordinary_text_still_streams(text):
@@ -332,7 +348,11 @@ def test_ordinary_text_still_streams(text):
     assert text.startswith(out) and len(out) > len(text) // 3
 
 
-@pytest.mark.parametrize("unit", ["`", "`a", "`a``b```c ", "\\`", "\n`a", "\u0301", "\x01"])
+LINEAR = ["`", "`a", "`a``b```c ", "\\`", "\n`a", "\u0301", "\x01"]
+LINEAR += ["`a|\\b` ", "|\n`a` ", "\n```\n", "\u05d0 a\n", "\n`\u05d0", "`a\n\u05d0` ", "a\\n"]
+
+
+@pytest.mark.parametrize("unit", LINEAR)
 def test_holdback_stays_linear_on_padding(unit):
     gp = group_policy("g", Policy(), stream_mode="holdback", holdback_chars=4096)
     text = "word " * 1000 + unit * (40_000 // len(unit))

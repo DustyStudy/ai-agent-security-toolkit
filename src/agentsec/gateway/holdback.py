@@ -6,7 +6,7 @@ not yet released). The window is checked once per step of ``max(64, hold // 4)``
 characters (``hold`` if smaller), not per chunk, so a release can lag that much. Everything after an unclosed ``[``, ``![``, ``<`` or code fence is held,
 so a link or a fenced block is checked whole. A link closes at its own ``)``, as in cmark.
 A code span is released whole, and a backtick with no closer is held to the end of its
-paragraph (see _code_cut).
+paragraph (see _code_cut). A line with right-to-left letters is released whole (_bidi_cut).
 
 Markup a reading of the checks may drop is no context (see _markup). Once the window is not
 clean, is read in a way _markup does not model, holds a CSS fetch (``url(``, ``@import``, ``image-set(``) or
@@ -21,6 +21,7 @@ from __future__ import annotations
 import re
 import string
 from bisect import bisect_left
+from collections.abc import Iterable
 from urllib.parse import unquote
 
 from agentsec.middleware.redact import (
@@ -327,14 +328,35 @@ _BRACKET = re.compile(r"!?\[|\]")
 _TICKS = re.compile("`+")
 
 
-def _one_pairing(text: str, start: int, end: int) -> bool:
-    """Whether every reading pairs the backtick runs of text[start:end] alike: no paragraph
-    or cell may end in it, and no backslash may escape a backtick or decode to a line end."""
-    return (
-        text.find("\\", start, end) == -1
-        and _BLANK_LINE.search(text, start, end) is None
-        and _SPAN_BREAK.search(text, start, end) is None
+# A table's delimiter row ("|---|:-:|"), its line end included in the search.
+_DELIM_LINE = re.compile(r"(?:^|(?<=\r))(?=[^\r\n|]*\|)[ \t>|:-]++(?=[\r\n])", re.MULTILINE)
+
+
+def _one_pairing(text: str, start: int, end: int, cells: bool = True) -> bool:
+    """Whether every reading pairs the backtick runs of text[start:end] alike: no backslash may
+    escape a backtick, and no paragraph may end in it, nor a table cell (``cells``: whether it
+    may be in a table), as written or with its string escapes decoded."""
+    span = text[start:end]
+    return "\\`" not in span and not any(
+        _BLANK_LINE.search(r) or any(cells or m[0] != "|" for m in _SPAN_BREAK.finditer(r))
+        for r in (span, *_string_levels(span))
     )
+
+
+_LINE_REST = re.compile(r"[ \t]*+[\r\n]")
+
+
+def _fenced(text: str, start: int, end: int, size: int) -> bool:
+    """Whether text[start:end], from one run of ``size`` backticks to the next, is a code fence:
+    both runs start a line and nothing follows the closer on its own. ``text`` starts one."""
+    if size < 3 or not _LINE_REST.match(text, end):
+        return False
+    for at in (start, end - size):
+        while at and text[at - 1] in " \t":
+            at -= 1
+        if at and text[at - 1] not in "\r\n":
+            return False
+    return True
 
 
 def _code_cut(text: str, limit: int) -> int:
@@ -344,8 +366,9 @@ def _code_cut(text: str, limit: int) -> int:
     pair differently (_one_pairing) are held until the paragraph ends. Linear: each run is
     popped once, and the spans read do not overlap.
     shortcut: rendering._rendered's _SPAN_BREAK reading pairs runs across a blank line, which
-    no client does; following it would buffer every answer with a stray backtick, so such a
-    pair is left to the final check."""
+    no client does, and ends a cell at any "|". Following it would buffer every answer with a
+    stray backtick or a shell pipe in a code span, so such a pair is left to the final check,
+    unless the "|" is in a table: after another on its line, or below a delimiter row."""
     start = 0
     for blank in _BLANK_LINE.finditer(text):
         start = blank.end()  # no span crosses one: only the last paragraph can be open
@@ -354,17 +377,22 @@ def _code_cut(text: str, limit: int) -> int:
     for a, b in reversed(runs):
         later.setdefault(b - a, []).append(a)
     pos = start
+    row = table = False  # whether a "|" is before the run on its line, a delimiter row above
     for a, b in runs:
         if a >= limit:
             break
         if a < pos:  # inside the last span
             continue
+        line = max(text.rfind("\n", pos, a), text.rfind("\r", pos, a))
+        row = text.find("|", max(line, pos), a) != -1 or (row and line == -1)
+        table = table or _DELIM_LINE.search(text, pos, a) is not None
         same = later[b - a]
         while same and same[-1] <= a:
             same.pop()
         pos = same[-1] + b - a if same else len(text) + 1
+        fenced = _fenced(text, a, pos, b - a)
         a -= text[a - 1 : a] == "\\"  # a backslash before it stays with it
-        if pos > limit or not _one_pairing(text, a, pos):
+        if pos > limit or not (fenced or _one_pairing(text, a, pos, row or table)):
             return a
     return limit
 
@@ -382,15 +410,9 @@ def _bidi_cut(text: str, mask: bytearray) -> int:
     line end once both lines are reordered is left to the final check."""
     if text.isascii() and "&" not in text and "\\" not in text:
         return len(text)
-    line = 0
     ends = [m.end() for m in _LINE_END.finditer(text) if not mask[m.start()]]
-    while ends:
-        line = ends.pop()
-        if (cut := _code_cut(text, line)) == line:
-            break
-        while ends and ends[-1] > cut:
-            ends.pop()
-        line = 0
+    # The last 8 are tried (each reads the text once), then all of it counts as one line.
+    line = next((e for e in ends[:-9:-1] if _code_cut(text, e) == e), 0)
     last = text[line:]
     levels = [last, *_string_levels(last)]
     return line if any(_bidi_rtl(r) for x in levels for r in (x, _unescape(x))) else len(text)
@@ -554,11 +576,11 @@ _END_TAG = re.compile(r"</[A-Za-z][A-Za-z0-9-]*[ \t]*>")
 # What a decoding can make that a rendered reading then reads as markup: a string escape any
 # of these ("\u003c!--" is a comment once decoded), a character reference (decoded after
 # rendering, before links are read) a bracket, parenthesis or "!" ("&#91;" opens alt text).
-_LEVEL_MARKUP = "<>[]()!&`*~_\\%+"
+_LEVEL_MARKUP = (*"<>[]()!&`*~_\\%+", "\\`")
 _REF_MARKUP = "[]()!"
 
 
-def _more(decoded: str, text: str, chars: str) -> bool:
+def _more(decoded: str, text: str, chars: Iterable[str]) -> bool:
     return any(decoded.count(c) > text.count(c) for c in chars)
 
 

@@ -89,7 +89,7 @@ def create_key_pair(out: str | os.PathLike[str], private: bytes, public: bytes) 
     link planted at the .pub would let someone else swap the key verifiers trust. Both are
     opened before either is written, so a refusal leaves no private key behind."""
     out = Path(out)
-    pub = out.with_name(out.name + ".pub")
+    pub = Path(f"{out}.pub")  # not with_name: it raises ValueError for "" and "."
     fd = open_fd(out, PRIVATE, exclusive=True)
     try:
         pub_fd = open_fd(pub, PUBLIC, exclusive=True)

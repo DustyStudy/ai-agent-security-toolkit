@@ -16,11 +16,11 @@ from agentsec import cli
 from agentsec.middleware import audit
 from agentsec.middleware.audit import (
     GENESIS_HASH,
-    MAX_RECORD_CHARS,
     RECORD_CAP_MARKER,
     AuditLogger,
     FileSink,
     MemorySink,
+    TeeSink,
     compute_hash,
     verify_file,
 )
@@ -132,6 +132,59 @@ def test_nothing_is_appended_after_a_failed_append_that_cannot_be_undone(
     assert result.ok and result.records_checked == 2
 
 
+def test_readiness_fails_while_a_failed_append_cannot_be_undone(tmp_path, break_writes):
+    path = tmp_path / "a.jsonl"
+    sink = FileSink(path, fsync=True)
+    log = AuditLogger(sink, chain_key=KEY, anchoring=None)
+    log.log("tool_request", tool="first")
+    break_writes("fsync", undo=False)
+    with pytest.raises(OSError):
+        log.log("tool_request", tool="lost")
+    break_writes(None, undo=False)
+    with pytest.raises(PermissionError):
+        sink.check_writable()
+    break_writes(None)
+    left = path.read_bytes()
+    other = _logger(path)  # chains onto the record left there, so the probe must not cut it
+    sink.check_writable()
+    assert path.read_bytes() == left
+    other.log("tool_request", tool="later")
+    assert verify_file(path, keys=KEY).ok
+    path.unlink()  # rotated away: the next write makes a new file
+    sink.check_writable()
+
+
+class _Pipe(io.FileIO):
+    """No position, as a container's stdout has none."""
+
+    def seekable(self):
+        return False
+
+    def seek(self, *args):
+        raise OSError(errno.ESPIPE, "Illegal seek")
+
+
+def test_a_secondary_file_sink_writes_to_a_pipe(tmp_path, monkeypatch):
+    sink = FileSink(tmp_path / "pipe")
+    monkeypatch.setattr(Path, "open", lambda self, mode, **kwargs: _Pipe(str(self), mode))
+    tee = TeeSink(MemorySink(), sink)
+    for seq in range(2):
+        tee.write({"seq": seq, "hash": "x"})
+    assert [json.loads(line)["seq"] for line in (tmp_path / "pipe").read_bytes().split()] == [0, 1]
+
+
+@pytest.mark.skipif(not os.path.isdir("/dev/fd"), reason="needs /dev/fd")
+def test_a_secondary_file_sink_writes_to_a_real_pipe():
+    read, write = os.pipe()
+    try:
+        TeeSink(MemorySink(), FileSink(f"/dev/fd/{write}")).write({"seq": 0, "hash": "x"})
+        os.set_blocking(read, False)
+        assert json.loads(os.read(read, 1000))["seq"] == 0
+    finally:
+        os.close(read)
+        os.close(write)
+
+
 def test_undo_leaves_what_another_writer_put_there(tmp_path, break_writes):
     path = tmp_path / "a.jsonl"
     log = _logger(path, fsync=True)
@@ -159,23 +212,36 @@ def test_undo_leaves_what_another_writer_put_there(tmp_path, break_writes):
 # --- the cost of one record is bounded for many small values --------------
 
 N = 40_000
+ESCAPED = '{\\"auth\\": \\"x\\"}'
+# Each shape and how many rule runs it may take: a tenth above what the budget allows it, below what
+# it takes with no budget (and, for the label shapes, with one that charges length alone).
 SHAPES = {
-    "keys": lambda: {f"key{i:05d}": i for i in range(N)},
-    "pairs": lambda: [[f"key{i:05d}", i] for i in range(N)],
-    "ints": lambda: list(range(N)),
-    "empty strings": lambda: [""] * N,
-    "nested": lambda: [{"a": [1]}] * N,
-    "nv rows": lambda: [{"name": f"key{i:05d}", "value": i} for i in range(N)],
-    "pins": lambda: [{"pin": f"g{i}"} for i in range(N)],
-    "tuple keys": lambda: {(f"key{i}", f"token{i}"): 1 for i in range(N)},
-    "argv": lambda: ["-p", "x"] * N,
-    "json text": lambda: [
-        json.dumps({f"key{j}_{i}": 1 for i in range(400)}) for j in range(N // 400)
-    ],
-    "commands": lambda: [
-        "aws " + " ".join(f"key.{j}_{i}" for i in range(400)) for j in range(N // 400)
-    ],
-    "ssn levels": lambda: _nest("ssn", ["1234567890123"] * 2000, 60),
+    "keys": (lambda: {f"key{i:05d}": i for i in range(N)}, 21_000),
+    "pairs": (lambda: [[f"key{i:05d}", i] for i in range(N)], 18_500),
+    "ints": (lambda: list(range(N)), 72_000),
+    "empty strings": (lambda: [""] * N, 140_000),
+    "nested": (lambda: [{"a": [1]}] * N, 72_000),
+    "nv rows": (lambda: [{"name": f"key{i:05d}", "value": i} for i in range(N)], 34_000),
+    "pins": (lambda: [{"pin": f"g{i}"} for i in range(N)], 39_000),
+    "tuple keys": (lambda: {(f"key{i}", f"token{i}"): 1 for i in range(N)}, 12_500),
+    "argv": (lambda: ["-p", "x"] * N, 140_000),
+    "json text": (
+        lambda: [json.dumps({f"key{j}_{i}": 1 for i in range(400)}) for j in range(N // 400)],
+        5_000,
+    ),
+    "commands": (
+        lambda: ["aws " + " ".join(f"key.{j}_{i}" for i in range(400)) for j in range(N // 400)],
+        5_000,
+    ),
+    "ssn levels": (lambda: _nest("ssn", ["1234567890123"] * 2000, 60), 15_000),
+    # A cached label costs no check, but its text is still decoded and read.
+    "json labels": (lambda: [{"a": '{"auth":"x"}'}] * N, 51_000),
+    "json label list": (lambda: ['{"auth":"x"}'] * 8000, 25_000),
+    "fullwidth json labels": (lambda: [{"a": '{"\uff41\uff55\uff54\uff48":"x"}'}] * N, 20_000),
+    "repr labels": (lambda: [{"a": "{'auth': 'x',}"}] * N, 51_000),
+    "escaped labels": (lambda: [{"a": ESCAPED}] * N, 46_000),
+    "escapes": (lambda: [{"a": "\\\\n\\\\\\\\"}] * N, 59_000),
+    "long escaped labels": (lambda: [{"a": (ESCAPED * 900)[:12000]}] * 100, 220),
 }
 
 
@@ -187,7 +253,7 @@ def _nest(key, value, depth):
 
 @pytest.fixture
 def scans(monkeypatch):
-    """How often the text rules ran."""
+    """How often the text rules and the decoders before them ran."""
     count = [0]
 
     def counted(real):
@@ -197,8 +263,9 @@ def scans(monkeypatch):
 
         return call
 
-    monkeypatch.setattr(audit, "find_sensitive", counted(audit.find_sensitive))
-    monkeypatch.setattr(audit, "redact_text", counted(audit.redact_text))
+    for name in ("find_sensitive", "redact_text", "_relabel_json", "_text_relabelled"):
+        monkeypatch.setattr(audit, name, counted(getattr(audit, name)))
+    monkeypatch.setattr(AuditLogger, "_redact_escaped", counted(AuditLogger._redact_escaped))
     for cached in (audit._credential_key, audit._named_credential_key, audit._command_flag):
         cached.cache_clear()
     return count
@@ -207,16 +274,50 @@ def scans(monkeypatch):
 @pytest.mark.parametrize("shape", SHAPES)
 def test_many_small_values_spend_the_record_budget(scans, shape):
     secret = fake_aws_key()
-    value = SHAPES[shape]()
+    make, most = SHAPES[shape]
     record = AuditLogger(MemorySink()).log(
-        "tool_request", arguments={"v": value, "last": secret}, tool="fetch"
+        "tool_request", arguments={"v": make(), "last": secret}, tool="fetch"
     )
-    # Unbounded, each shape here ran the rules at least 80,000 times.
-    assert scans[0] < 4 * MAX_RECORD_CHARS // audit.ITEM_CHARS
+    assert scans[0] < most
     text = json.dumps(record)
     assert RECORD_CAP_MARKER in text and secret not in text
     assert text.count(RECORD_CAP_MARKER) < 20  # one for the rest, not one per item
     assert record["data"]["tool"] == "fetch"  # the decision fields stay readable
+
+
+def _heavy(args, names):
+    """Arguments whose names the guard quotes in its reasons, each full of labels to check."""
+    return {f"x{i} " + " ".join(f"set key.{i}_{j} v" for j in range(names)): 1 for i in range(args)}
+
+
+@pytest.mark.filterwarnings("ignore::RuntimeWarning")
+@pytest.mark.parametrize("profile", ["monitor", "balanced"])
+def test_reasons_cannot_use_up_the_budget_of_the_decision(profile):
+    sink = MemorySink()
+    guard = ToolGuard(Policy.from_dict({**POLICY, "profile": profile}), audit=AuditLogger(sink))
+    guard.authorize(ToolCall("search", _heavy(8, 600)))
+    record = sink.records[-1]
+    data = record["data"]
+    assert RECORD_CAP_MARKER in json.dumps(data["reasons"])
+    monitor = profile == "monitor"
+    assert data["verdict"] == ("allow" if monitor else "deny")
+    assert data["action"] == ("log" if monitor else "block")
+    assert data["reason_code"] == "tool.unexpected_arg"
+    assert data.get("would_block") is (True if monitor else None)
+    assert data["call_id"] == sink.records[0]["data"]["call_id"] != RECORD_CAP_MARKER
+    ocsf = to_ocsf(record)
+    assert ocsf["action_id"] == (3 if monitor else 2)
+    assert ("is_alert" in ocsf) is monitor
+    assert format_cef(record).split("|")[6] == "6"
+
+
+def test_reasons_cannot_blank_a_long_tool_name(monkeypatch):
+    monkeypatch.setattr(audit, "MAX_RECORD_CHARS", 4000)
+    name = "tool " * 200
+    data = AuditLogger(MemorySink()).log(
+        "tool_decision", reasons=["set key.1 v " * 300], tool=name, verdict="deny"
+    )["data"]
+    assert data == {"tool": name, "verdict": "deny", "reasons": [RECORD_CAP_MARKER]}
 
 
 def test_a_label_check_past_the_budget_withholds_the_value(monkeypatch):
@@ -229,7 +330,10 @@ def test_a_label_check_past_the_budget_withholds_the_value(monkeypatch):
             {"password": WEAK},
             [["password", WEAK]],
             {"id": "password", "value": WEAK},
+            {"id": "ssn", "name": "pin", "label": "password", "value": WEAK},
             json.dumps({"auth": WEAK}),
+            json.dumps(json.dumps({"auth": WEAK})),
+            repr({"auth": WEAK}),
             f"aws configure set aws_secret_access_key {WEAK}",
             ["mysql", "--password", WEAK],
             {json.dumps({"auth": WEAK}): 1},
@@ -243,7 +347,12 @@ def test_ordinary_records_stay_whole():
     rows = [{"id": i, "name": f"user {i}", "city": "Lyon", "ok": True} for i in range(2000)]
     files = [f"src/pkg/module_{i}/file_{i}.py" for i in range(2000)]
     vector = [i / 7 for i in range(3000)]
-    for value in (wide, rows, files, vector):
+    issues = [
+        {"key": f"PROJ-{i}", "author": "Zo\u00eb", "token_count": i, "note": "sign the key form"}
+        for i in range(1000)
+    ]
+    paths = [f"C:\\repos\\new\\file_{i}.py" for i in range(1000)]
+    for value in (wide, rows, files, vector, issues, paths):
         record = AuditLogger(MemorySink()).log("tool_result", tool="t", result=value)
         assert record["data"]["result"] == value
 
@@ -386,6 +495,28 @@ def test_summary_counts_pdp_blocks_once(tmp_path, capsys):
     assert cli.main(["audit", "summary", str(tmp_path / "balanced.jsonl"), "--json"]) == 0
     # The input block, and the tool call its guard and the PDP both recorded.
     assert json.loads(capsys.readouterr().out)["decisions"] == {"deny": 2}
+
+
+@pytest.mark.filterwarnings("ignore::RuntimeWarning")
+@pytest.mark.parametrize(
+    "profile, decision, tools", [("strict", "deny", {"pay": 1}), ("monitor", "allow", {})]
+)
+def test_summary_counts_what_the_pdp_answered(tmp_path, capsys, profile, decision, tools):
+    # strict blocks a call that needs approval; monitor lets a denied one go on.
+    pay = {"require_approval": True, "allow_extra_args": True, "args": {}}
+    policy = Policy.from_dict({**POLICY, "profile": profile, "tools": {"pay": pay}})
+    path = tmp_path / "a.jsonl"
+    engine = Engine(policy, tmp_path / "state", profile=profile, audit=path)
+    call = {"tool": "pay" if profile == "strict" else "rm", "session_id": "s", "arguments": {}}
+    engine.check_tool_call("agent-1", call)
+    assert cli.main(["audit", "summary", str(path), "--json"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["decisions"] == {decision: 1}
+    assert out["denied_tools"] == tools
+    assert out["denied_actors"] == ({"agent-1": 1} if tools else {})
+    # The guard's record is under its own actor: the caller's calls are still counted.
+    assert cli.main(["audit", "summary", str(path), "--json", "--actor", "agent-1"]) == 0
+    assert json.loads(capsys.readouterr().out)["decisions"] == {decision: 1}
 
 
 # --- --key with no key ----------------------------------------------------
@@ -540,12 +671,96 @@ def test_a_form_field_named_password_is_redacted(label, value_key):
         {"type": "secret", "value": "x"},
         {"type": "string", "value": "password"},
         {"id": "password", "label": "Your sign-in"},  # no value field
+        # Filters: a column, not a secret.
+        {"field": "issue_key", "operator": "eq", "value": "PROJ-12"},
+        {"field": "foreign_key", "operator": "eq", "value": "user_id"},
+        {"field": "partition_key", "value": "2024"},
+        {"id": "dark_mode_key", "value": True},
+        {"id": "token", "value": "identifier"},
+        {"id": "auth", "value": "oauth2"},
     ],
 )
 def test_other_entries_stay_readable(entry):
     record = AuditLogger(MemorySink()).log("tool_request", arguments=[entry])
     assert record["data"]["arguments"] == [entry]
+    text = AuditLogger(MemorySink()).log("tool_request", arguments=json.dumps([entry]))
+    assert text["data"]["arguments"] == json.dumps([entry])
     assert not DLP.scan_args({"fields": [entry]}, "fill").blocked
+
+
+@pytest.mark.parametrize("label", ["id", "field", "field_id"])
+@pytest.mark.parametrize(
+    "name",
+    ["api_key", "x-api-key", "AccessKey", "private_key", "session_token", "github_token"]
+    + [
+        "client_secret",
+        "DB_PASSWORD",
+        "basic_auth",
+        "Authorization",
+        "\uff30\uff41\uff53\uff53word",
+    ],
+)
+def test_a_strong_name_in_an_id_is_still_a_label(label, name):
+    entry = {label: name, "operator": "eq", "value": WEAK}
+    for arguments in ([entry], json.dumps([entry])):
+        record = AuditLogger(MemorySink()).log("tool_request", arguments=arguments)
+        assert WEAK not in json.dumps(record), arguments
+    if name != "Authorization":  # a header is read as one: "Authorization: hunter2" has no scheme
+        assert DLP.scan_args({"fields": [entry]}, "fill").blocked
+
+
+# Names that redact only some values, are no secret to DLP (a paging cursor), or are read by
+# another rule: beside a password name they must not hide it.
+DECOYS = ["ssn", "pin", "tax_id", "nextToken", "Cookie", "token"]
+
+
+@pytest.mark.parametrize("decoy", DECOYS)
+@pytest.mark.parametrize("decoy_key", ["id", "field_id", "name", "label"])
+@pytest.mark.parametrize(
+    "real",
+    [("name", "password"), ("label", "DB_PASSWORD"), ("id", "password"), ("type", "password")],
+)
+@pytest.mark.parametrize("decoy_first", [True, False])
+def test_a_second_label_does_not_hide_a_password(decoy, decoy_key, real, decoy_first):
+    if real[0] == decoy_key:
+        decoy_key = decoy_key.upper()  # the same field in another case: both are read
+    pairs = [(decoy_key, decoy), real] if decoy_first else [real, (decoy_key, decoy)]
+    entry = dict([*pairs, ("value", WEAK)])
+    value_first = dict([("value", WEAK), *pairs])
+    for e in (entry, value_first):
+        for arguments in ([e], json.dumps([e]), {"a": json.dumps({"fields": [e]})}):
+            record = AuditLogger(MemorySink()).log("tool_request", arguments=arguments)
+            assert WEAK not in json.dumps(record), arguments
+        assert DLP.scan_args({"fields": [e]}, "fill").blocked
+        assert DLP.scan_args({"fields": json.dumps([e])}, "fill").blocked
+
+
+def test_the_default_guard_reads_every_label():
+    policy = {**POLICY, "tools": {"query": {"allow_extra_args": True, "args": {}}}}
+    guard = ToolGuard(Policy.from_dict(policy))
+    decoyed = {"id": "ssn", "name": "password", "value": WEAK}
+    assert not guard.evaluate(ToolCall("query", {"filters": [decoyed]})).allowed
+    ordinary = {"field": "issue_key", "operator": "eq", "value": "PROJ-12"}
+    assert guard.evaluate(ToolCall("query", {"filters": [ordinary]})).allowed
+
+
+def test_an_ssn_label_beside_a_pin_label_still_counts():
+    ssn = "219 09 9999"
+    for pairs in ({"name": "pin", "id": "ssn"}, {"id": "ssn", "name": "pin"}):
+        for arguments in ([{**pairs, "value": ssn}], json.dumps([{**pairs, "value": ssn}])):
+            record = AuditLogger(MemorySink()).log("tool_request", arguments=arguments)
+            assert ssn not in json.dumps(record)
+
+
+@pytest.mark.parametrize("real_at", [0, 30])
+def test_many_crafted_labels_hide_nothing(real_at):
+    keys = [f"n{'_' * i}ame" for i in range(31)]
+    entry = {k: f"x{i}_ssn" for i, k in enumerate(keys)} | {keys[real_at]: "password"}
+    entry["value"] = WEAK
+    for arguments in ([entry], json.dumps([entry])):
+        record = AuditLogger(MemorySink()).log("tool_request", arguments=arguments)
+        assert WEAK not in json.dumps(record)
+    assert DLP.scan_args({"fields": [entry]}, "fill").blocked
 
 
 # --- audit-keygen signing -------------------------------------------------
@@ -581,3 +796,11 @@ def test_keygen_never_writes_over_a_planted_public_key(tmp_path, capsys):
     before = out.read_bytes()
     assert cli.main(["audit-keygen", "signing", str(out)]) == 2  # nor the private key
     assert out.read_bytes() == before
+
+
+@pytest.mark.parametrize("out", ["", "."])
+def test_keygen_with_no_file_name_is_an_error(tmp_path, monkeypatch, capsys, out):
+    monkeypatch.chdir(tmp_path)  # as from an unset shell variable
+    assert cli.main(["audit-keygen", "signing", out]) == 2
+    assert capsys.readouterr().err.startswith("error: ")
+    assert not list(tmp_path.iterdir())

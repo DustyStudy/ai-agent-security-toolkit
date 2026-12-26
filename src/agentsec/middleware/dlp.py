@@ -42,7 +42,7 @@ from agentsec.middleware.audit import (
     credential_key as _credential_key,
 )
 from agentsec.middleware.audit import (
-    nv_label as _nv_label,
+    nv_labels as _nv_labels,
 )
 from agentsec.middleware.audit import (
     nv_value_key as _nv_value_key,
@@ -789,10 +789,10 @@ def _strings(
         # {"name": "Authorization", "value": ...}: HAR and Postman headers, k8s and ECS env
         # entries, SSM parameters. The value is read under its name too, as a pair's is, and
         # as the audit logger reads it (one helper, so the two cannot drift).
-        label = _nv_label(value.items())
-        if label is not None:
-            for k, v in value.items():
-                if _nv_value_key(k, label):
+        labels = _nv_labels(value.items())
+        for k, v in value.items() if labels else ():
+            if _nv_value_key(k):
+                for label in labels:
                     yield from _keyed(label, v, f"{path}.{k}", extra, depth + 1)
     elif isinstance(value, list | tuple):
         # A list of (name, value) pairs, as in httpx/aiohttp header lists. Only a list of

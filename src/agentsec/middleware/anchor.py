@@ -35,7 +35,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol
 
-from agentsec import _files, metrics
+from agentsec import _aws, _files, metrics
 from agentsec.middleware.audit import MIN_CHAIN_KEY_BYTES
 from agentsec.middleware.audit import canonical as _canonical
 
@@ -284,14 +284,12 @@ class S3ObjectLockAnchor:
         if not 1 <= retain_days <= MAX_RETAIN_DAYS:
             raise ValueError(f"retain_days must be 1 to {MAX_RETAIN_DAYS}")
         if client is None:
-            import boto3  # optional: pip install boto3
-            from botocore.config import Config
-
             # boto3's defaults (60 s to connect, 60 s to read, several tries) would hold the
             # request that anchors for minutes while S3 cannot be reached. Not a hard limit (the
             # name can have several addresses): that is STALLED_S.
-            limits = Config(connect_timeout=3, read_timeout=5, retries={"total_max_attempts": 2})
-            client = boto3.client("s3", config=limits)
+            client = _aws.client(
+                "s3", connect_timeout=3, read_timeout=5, retries={"total_max_attempts": 2}
+            )
         self.bucket, self.prefix, self.retain_days, self.mode = bucket, prefix, retain_days, mode
         self._client = client
         self._clock = clock or (lambda: datetime.now(UTC))

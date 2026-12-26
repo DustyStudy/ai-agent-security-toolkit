@@ -90,7 +90,8 @@ Give the PDP's `--state-dir` or a `--state-url` (`sqlite:///...`, `redis://...`)
 wins over `--state-dir`, as it does for `pdp serve`. `--session` clears one bound session and
 leaves the caller's other sessions alone. The command exits 0 if a session was cleared and 1 if
 none matched. With `--audit` it appends a `pdp_session_cleared` record (actor `operator`) to a
-hash-chained audit log, so a reset is on the record. From Python the same reset is:
+hash-chained audit log, so a reset is on the record; if that log cannot be opened or its key cannot
+be loaded, it clears nothing and exits 2. From Python the same reset is:
 
 ```bash
 python -c "

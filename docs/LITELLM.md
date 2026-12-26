@@ -744,7 +744,7 @@ Reason, source and location paths (where in the request or answer a finding was)
 
 A non-streamed withheld answer has no `x-litellm-call-id` header; find its records by the request's `user` field (recorded as `end_user`).
 
-The files are HMAC-keyed. With `AGENTSEC_AUDIT_KEY` unset, the Docker image makes the key on first run at `/var/log/agentsec/keys/audit-chain.key`, on the audit volume. Whoever can write that volume can then also read the key; to keep them apart, mount a key and set `AGENTSEC_AUDIT_KEY=file:/path` (or `kms:/path`). Outside the image, on a read-only filesystem, set `AGENTSEC_AUDIT_KEY` or `AGENTSEC_STATE_DIR`, or the proxy does not start.
+The files are HMAC-keyed. With `AGENTSEC_AUDIT_KEY` unset, the Docker image makes the key on first run at `/var/log/agentsec/keys/audit-chain.key`, on the audit volume. Whoever can write that volume can then also read the key; to keep them apart, mount a key and set `AGENTSEC_AUDIT_KEY=file:/path` (or `kms:/path`; for AWS FIPS endpoints see [KEYS.md](KEYS.md#fips-endpoints)). Outside the image, on a read-only filesystem, set `AGENTSEC_AUDIT_KEY` or `AGENTSEC_STATE_DIR`, or the proxy does not start.
 
 Verify each file in the container, where the key is:
 

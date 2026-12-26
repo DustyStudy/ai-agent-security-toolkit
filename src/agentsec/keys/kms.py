@@ -15,26 +15,22 @@ import binascii
 import warnings
 from typing import Any
 
+from agentsec import _aws
+
 CONTEXT_KEY = "agentsec:purpose"
 
 
 def client(kms_client: Any = None) -> Any:
-    if kms_client is not None:
-        return kms_client
-    try:
-        import boto3
-    except ImportError as exc:
-        raise RuntimeError(
-            'KMS keys need boto3: pip install "ai-agent-security-toolkit[aws-kms]"'
-        ) from exc
-    return boto3.client("kms")
+    return kms_client if kms_client is not None else _aws.client("kms")
 
 
 def wrap(key_id: str, secret: bytes, purpose: str, *, kms_client: Any = None) -> str:
     """Base64 KMS ciphertext of ``secret`` under ``key_id``, bound to ``purpose``."""
-    out = client(kms_client).encrypt(
-        KeyId=key_id, Plaintext=secret, EncryptionContext={CONTEXT_KEY: purpose}
-    )
+    kms = client(kms_client)
+    try:
+        out = kms.encrypt(KeyId=key_id, Plaintext=secret, EncryptionContext={CONTEXT_KEY: purpose})
+    except Exception as exc:
+        raise _aws.AwsError(f"KMS Encrypt failed: {exc}") from exc
     return base64.b64encode(out["CiphertextBlob"]).decode("ascii")
 
 
@@ -65,8 +61,11 @@ def unwrap(
     except Exception as exc:
         code = getattr(exc, "response", {}).get("Error", {}).get("Code")
         if not (legacy_no_context and code == "InvalidCiphertextException"):
-            raise
-        out = kms.decrypt(CiphertextBlob=blob, **pin)
+            raise _aws.AwsError(f"KMS Decrypt failed: {exc}") from exc
+        try:
+            out = kms.decrypt(CiphertextBlob=blob, **pin)
+        except Exception as again:
+            raise _aws.AwsError(f"KMS Decrypt failed: {again}") from again
         warnings.warn(
             f"KMS ciphertext was made without EncryptionContext {CONTEXT_KEY}={purpose}; "
             "re-wrap it (docs/KEYS.md): agentsec 2.0 will refuse it",

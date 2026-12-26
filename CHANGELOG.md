@@ -19,6 +19,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - `S3ObjectLockAnchor(retain_days=...)` refuses more than 36500 days.
 - The Splunk and Sentinel examples read the reason code from OCSF `policy.uid`, where every record has it.
 
+### Security
+
+- Redaction: a `Cookie` or `Set-Cookie` value in quotes (`sid="..."`, as Python's `http.cookies` and Tornado write it), or one after a cookie that holds an apostrophe or is already redacted, is cut whole. Before, the marker was written and the value stayed next to it. **Action:** treat session cookies in logs and answers redacted by an earlier version as exposed.
+
 ### Fixed
 
 - AWS errors at start-up (no region, no boto3, access denied, KMS unreachable) stop the gateway, the PDP, the LiteLLM plugin and the key commands with a one-line message, not a traceback. `agentsec pdp serve` also does so for a signing key, audit key, anchor or audit log it cannot use.

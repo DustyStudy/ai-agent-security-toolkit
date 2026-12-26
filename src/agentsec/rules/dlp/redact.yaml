@@ -2,7 +2,7 @@
 # Single-quoted: no escapes, so each pattern is byte-for-byte the source string ('' is one ').
 # Bump ruleset_version whenever a pattern changes.
 schema_version: 1
-ruleset_version: "1.0.0"
+ruleset_version: "1.0.1"
 rules:
   - id: named.jwk_kty
     pattern: '(?<![A-Za-z0-9_-])kty\\{0,7}[\"'']?[ \t]*:[ \t]*\\{0,7}[\"'']?(?:RSA|EC|OKP|oct)(?![A-Za-z0-9])'
@@ -81,8 +81,10 @@ rules:
   # the match by one segment and left its signature.
   - id: rule.jwt
     pattern: '(?<![A-Za-z0-9_-])(?:(?!eyJ)[A-Za-z0-9_-])*+(eyJ[A-Za-z0-9_-]{8,}+\.[A-Za-z0-9_-]{8,}+\.[A-Za-z0-9_-]{8,}+(?:\.[A-Za-z0-9_-]{8,}+)*+)'
+  # A quote belongs to the value between two word characters (note=it's), or as a pair right
+  # after the "=" (sid="..."): any other quote closes the string the header is in.
   - id: rest.cookie_header
-    pattern: '(?:[^\r\n\"''\\]|\\(?!\\{0,6}[\"'']))*+'
+    pattern: '(?:[^\r\n\"''\\]|\\(?!\\{0,6}[\"''])|(?<=\w)\\{0,7}[\"''](?=\w)|(?<==)(?:\"(?![\s,;:)}\]>])(?:[^\"\\\r\n]|\\.)*+\"|''(?![\s,;:)}\]>])(?:[^''\\\r\n]|\\.)*+''|\\{1,7}\"(?![\s,;:)}\]>])(?:[^\"\\\r\n]|\\(?!\\{0,6}\"))*+\\{1,7}\")(?=[\s,;<)}\]]|\\{0,7}[\"'']|\Z))*+'
   - id: email
     pattern: '(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.){1,8}[A-Za-z]{2,63}(?![A-Za-z0-9-])'
   - id: named.delim_row

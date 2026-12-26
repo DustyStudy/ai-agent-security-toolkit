@@ -431,9 +431,12 @@ _VENDOR_RULES: tuple[_Rule, ...] = (
             + _EDGE_START
             + r"(?:set-)?cookie"
             + _ESC_QUOTE
-            + r"[ \t]*:[ \t]*(?:[rb]{0,2}\\{0,7}[\"'])?"
+            # A cookie already redacted does not clear the ones after it.
+            + r"[ \t]*:[ \t]*(?:[rb]{0,2}\\{0,7}[\"'])?(?:\[REDACTED:[a-z0-9_]+\][;,][ \t]*)*+"
             + _REDACTED
-            + r"([^\s=;,\"'\\]{1,256}=(?:[^\r\n\"'\\]|\\(?!\\{0,6}[\"'])){0,4096})"
+            + r"([^\s=;,\"'\\]{1,256}="
+            + _PATTERNS.pattern("rest.cookie_header").removesuffix("*+")
+            + "{0,4096})"
         ),
         group=1,
         rest=_PATTERNS.compile("rest.cookie_header"),

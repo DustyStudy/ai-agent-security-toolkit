@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 
 import pytest
 
@@ -614,6 +615,48 @@ def test_stream_transport_handles_sse_line_endings_and_multiline_data(sse_server
     replies, url = sse_server
     replies["next"] = (200, body)
     assert list(http_stream_transport(_upstream(url), b"{}", 5, 10_000)) == [{"a": 1}]
+
+
+class _Reads:
+    """An upstream response that hands out ``chunks`` one read at a time, on a CPU budget."""
+
+    status = 200
+
+    def __init__(self, chunks, cpu_s=5.0):
+        self.chunks, self.end = iter(chunks), time.thread_time() + cpu_s
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        pass
+
+    def read1(self, _size):
+        assert time.thread_time() < self.end, "the parser re-reads the unfinished line"
+        return next(self.chunks, b"")
+
+
+def _parse(monkeypatch, body, size):
+    from agentsec.gateway.app import http_stream_transport, upstream
+
+    reads = _Reads(body[i : i + size] for i in range(0, len(body), size))
+    monkeypatch.setattr(upstream, "_open", lambda *a: reads)
+    return list(http_stream_transport(_upstream("http://127.0.0.1:1/v1"), b"{}", 60, 5_000_000))
+
+
+def test_a_long_sse_line_in_small_chunks_is_not_rescanned(monkeypatch):
+    body = b'data: {"a": "' + b"x" * 2_000_000 + b'"}\r\n\r\ndata: [DONE]\n\n'
+    events = _parse(monkeypatch, body, 64)  # took about 40 s of CPU; now a fraction of one
+    assert [len(e["a"]) for e in events] == [2_000_000]
+
+
+@pytest.mark.parametrize("size", [1, 2, 3, 7, 1000])
+def test_sse_line_ends_split_across_reads_give_the_same_events(monkeypatch, size):
+    body = (
+        b'data: {"a":\r\ndata: 1}\r\n\r\n: note\rdata: {"a": 2}\r\rdata: {"a": 3}\n\r\n'
+        b"data: [DONE]\r\r"  # the last CR ends its line only when the stream ends
+    )
+    assert _parse(monkeypatch, body, size) == [{"a": 1}, {"a": 2}, {"a": 3}]
 
 
 def test_a_stream_exactly_at_the_size_cap_is_accepted(sse_server):

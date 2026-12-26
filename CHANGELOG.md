@@ -16,6 +16,12 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - `S3ObjectLockAnchor(retain_days=...)` refuses more than 36500 days.
 - The Splunk and Sentinel examples read the reason code from OCSF `policy.uid`, where every record has it.
 
+### Security
+
+- `PdpClient` (Python) blocks on any answer but a 200 in strict UTF-8, as documented. Before, it took an `allow` from any 2xx.
+- The PDP answers its own faults (a damaged audit log or session record) with the generic 500 block. Before, a 400 quoted the error, with the server's file path, to the caller.
+- `scan-config` reports a config file with more than 1000 entries as `oversized`. Before, a crafted file of a few MB kept it busy for tens of minutes.
+
 ### Fixed
 
 - **Monitor mode no longer exports `Denied`.** With the gateway group or the LiteLLM guardrail in monitor mode, `tool_decision`, `validation`, `injection_signal` and `policy_hook` records of traffic that went through were exported as `Denied` (OCSF), `act=deny` (CEF) and status ERROR (OpenTelemetry). They are now `log` with `would_block: true`. The guard's own answer is still in `data.verdict`.

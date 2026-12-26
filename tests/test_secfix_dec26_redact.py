@@ -3,8 +3,11 @@ cookies, bearer tokens with a separator, CSV cells over two lines, connection st
 
 from __future__ import annotations
 
+import csv
+import io
 import json
 from http.cookies import SimpleCookie
+from typing import Any
 
 import pytest
 
@@ -194,6 +197,38 @@ def test_a_stray_quote_does_not_swallow_the_rows_below(rows: str) -> None:
 
 
 @pytest.mark.parametrize(
+    "rows",
+    [
+        f'bob,{S},"\nal,{T},"\ncy,{S},x\n',  # ditto marks
+        f'bob,{S},"old laptop\nal,{T},screen 15"\n',
+    ],
+)
+@pytest.mark.parametrize("sep", [",", ";", "\t"])
+def test_rows_between_two_stray_quotes_are_still_read(rows: str, sep: str) -> None:
+    text = f"user,{PW},note\n{rows}".replace(",", sep)
+    assert _hidden(text) == text.replace(S, MARK).replace(T, MARK)
+
+
+def _written(rows: list[list[str]], **dialect: Any) -> str:
+    out = io.StringIO()
+    csv.writer(out, lineterminator="\n", **dialect).writerows(rows)
+    return out.getvalue()
+
+
+@pytest.mark.parametrize("note", ['he said "hi"\nbye', "k" * 8200 + "\nend", "a\n\nb, c\nd"])
+@pytest.mark.parametrize("sep", [",", ";", "\t", "|"])
+@pytest.mark.parametrize("doubled", [True, False])
+def test_a_multi_line_cell_in_any_dialect_keeps_the_table(
+    note: str, sep: str, doubled: bool
+) -> None:
+    rows = [["user", "note", PW, "more"], ["bob", note, S, note], ["al", "x", T, "y"]]
+    text = _written(
+        rows, delimiter=sep, doublequote=doubled, escapechar=None if doubled else "\\"
+    )
+    assert _hidden(text) == text.replace(S, MARK).replace(T, MARK)
+
+
+@pytest.mark.parametrize(
     "row",
     [
         f'bob,x,"see\nuser,{PW}\nal,{S}\nend"\n',  # a table inside the quoted cell
@@ -222,6 +257,7 @@ def test_the_gateway_holds_a_multi_line_row() -> None:
 @pytest.mark.parametrize("unit", ['"\n', '"a\n', '",', 'x,"y\nz"\n', ',"\n"', 'x,"' + "y" * 60])
 def test_csv_rows_stay_linear(unit: str) -> None:
     _slow(unit, f"x,{PW},y\n")
+    _slow(f"x,{PW},y\n{unit}")  # a table that ends at once, again and again
 
 
 # --- A key and its value in one CSV or sqlite3 row ------------------------------------------------
@@ -241,9 +277,35 @@ def test_a_quoted_key_value_row() -> None:
 
 def test_a_value_that_reads_as_a_column_name_is_cut_and_the_rows_below_too() -> None:
     assert _hidden(f"{PW},hunter22\n{S},x\n") == f"{PW},{MARK}\n{MARK},x\n"
+    _hidden(f"db_{PW},Summer24\ndb_host,h1\nsmtp_{PW},{S}\n")
 
 
-@pytest.mark.parametrize("second", ["sha256", "SHA-256", "base64", "address1", "username"])
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"1|db_host|h1\n2|db_{PW}|{S}\n3|api_url|u\n",
+        f"id,name,value\n1,db_host,h1\n2,db_{PW},{S}\n3,api_url,u\n",
+        f"name,value,updated\ndb_{PW},{S},2026-01-01\napi_url,u,2026-01-02\n",
+        f"'db_{PW}','{S}'\n'db_host','h1'\n",
+        f"db_{PW}, {S}\n",
+        f"Admin Password,{S}\n",
+    ],
+)
+def test_a_pair_among_other_cells_loses_its_value_only(text: str) -> None:
+    assert _hidden(text) == text.replace(S, MARK)
+
+
+@pytest.mark.parametrize("sep", [",", "|"])
+def test_a_header_that_reads_as_a_pair_still_opens_a_table(sep: str) -> None:
+    out = _hidden(f"{PW},is2FAEnabled\n{S},yes\n{T},no\n".replace(",", sep))
+    assert out.splitlines()[1:] == [f"{MARK}{sep}yes", f"{MARK}{sep}no"]
+
+
+@pytest.mark.parametrize(
+    "second",
+    ["sha256", "SHA-256", "base64", "address1", "username"]
+    + ["md5_hash", "s3_bucket", "sha1_hex", "is_2fa_enabled"],
+)
 def test_a_two_column_header_still_opens_a_table(second: str) -> None:
     assert _hidden(f"{PW},{second}\n{S},x\n") == f"{PW},{second}\n{MARK},x\n"
 
@@ -258,13 +320,39 @@ def test_a_two_column_header_still_opens_a_table(second: str) -> None:
         f"grep {PW}|base64\n",
         f"the {PW}, user1234\n",
         "db_host,dbhost01\n",
+        *(
+            f"{pair}\n"
+            for pair in (
+                "private_key,rsa4096",
+                "api_key,v1beta1",
+                "api_key,us-east-1",
+                "token,gpt-4o-mini",
+                "auth_token,Xoauth2",
+                f"{PW},utf8mb4",
+                f"{PW}|md5sum",
+                "secret|sha256sum",
+                "secret|passw0rd",
+                "token;expires=3600",
+                f"{PW},retries=3)",
+                f"{PW};iterations=600000",
+                f"{PW};required=true1",
+                f"{PW},varchar255",
+                f"id|integer\n{PW}|varchar(255)\ntoken|char(64)",
+                f"{PW},min:8|max:72\ntoken,size:64",
+                f"requests,2.32.0\n{PW},1.0.0-rc1",
+                f"{PW},2026-12-01",
+                "token|truncate(12)",
+                "Reset the token, Python3.12",
+                "login(token,User1Name)",
+            )
+        ),
     ],
 )
 def test_rows_that_hold_no_secret_stay(text: str) -> None:
     assert redact_text(text)[0] == text
 
 
-@pytest.mark.parametrize("unit", [f"{PW},a1b2c3D\n", f"{PW}|abc1\n", PW * 8 + ",", "a.b-c_,x\n"])
+@pytest.mark.parametrize("unit", [f"{PW},a1b2c3D\n", f"{PW}|abc1\n", PW * 8 + ",", "a.b-c_,x\n", f"{PW},"])
 def test_key_value_rows_stay_linear(unit: str) -> None:
     _slow(unit)
 

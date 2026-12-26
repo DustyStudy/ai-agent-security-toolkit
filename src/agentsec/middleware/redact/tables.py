@@ -75,9 +75,27 @@ PSV_HEADER_CELL = _PSV_HEADER_CELL
 # "label | value" line per column.
 _RECORD_ROW = re.compile(r"\+?-\[ RECORD \d{1,20} \][-+]*+")
 RECORD_ROW = _RECORD_ROW
+# By table kind: the separator, and the blanks around a cell.
+_CSV_SEP = {",": (",", r"[ \t]"), ";": (";", r"[ \t]"), "tsv": (r"\t", " ")}
+# A whole quoted cell, line breaks included (RFC 4180): a note of a password manager's export.
+# Bounded, and the closing quote must end the cell, so a stray quote does not join rows.
+_CSV_QUOTED = {
+    kind: r"\"(?:[^\"]|\"\"){0,8192}+\"(?=" + blank + r"*+\r?(?:" + sep + r"|\n|\Z))"
+    for kind, (sep, blank) in _CSV_SEP.items()
+}
 _CSV_CELL = {
-    sep: re.compile(r"(?:^|" + sep + r")[ \t]*(\"(?:[^\"\n]|\"\"){0,4096}\"|[^" + sep + r"\n]*)")
-    for sep in ",;"
+    kind: re.compile(
+        f"(?:^|{sep}){blank}*({_CSV_QUOTED[kind]}"
+        + r"|\"(?:[^\"\n]|\"\"){0,4096}\"|[^"
+        + sep
+        + r"\n]*)"
+    )
+    for kind, (sep, blank) in _CSV_SEP.items()
+}
+_CSV_ROW = {
+    kind: re.compile(f"{cell}(?:{sep}{cell})*+")
+    for kind, (sep, blank) in _CSV_SEP.items()
+    for cell in (rf"{blank}*+(?:{_CSV_QUOTED[kind]}{blank}*+\r?|[^{sep}\n]*+)",)
 }
 _HTML_TABLE_TAG = _PATTERNS.compile("named.html_table_tag")
 _HTML_CELL_TEXT = re.compile(r"(?:\s|<[^<>]{0,256}>)*+")
@@ -103,7 +121,7 @@ def _table_cells(line: str, kind: str) -> list[tuple[int, int]]:
             spans = spans[1:]  # the outer pipe opens the row
         if spans and bars and line[bars[-1] + 1 :].strip() == "":
             spans = spans[:-1]
-    elif kind == "tsv":
+    elif kind == "tsv" and "\n" not in line:
         edges = [-1, *(i for i, c in enumerate(line) if c == "\t"), len(line)]
         spans = [(a + 1, b) for a, b in itertools.pairwise(edges)]
     else:
@@ -261,9 +279,15 @@ def _table_findings(text: str) -> _Findings:
         j = i + (2 if kind == "md" else 1)
         while j < len(lines) and lines[j].strip():
             checkpoint()
+            base = starts[j]
             row = lines[j]
             if kind == "md" and "|" not in row:
                 break
+            if kind in _CSV_ROW and '"' in row:
+                end = _CSV_ROW[kind].match(text, base).end()  # type: ignore[union-attr]
+                if end > base + len(row):
+                    row = text[base:end]
+                    j += row.count("\n")
             cells = _table_cells(row, kind)
             # Unquoted separators inside a value add cells: a credential column then reads
             # every cell it may have moved to (fail closed). Fewer cells end the table.
@@ -271,7 +295,6 @@ def _table_findings(text: str) -> _Findings:
             if kind != "md" and (extra < -1 or (extra == -1 and header[-1][0] < header[-1][1])):
                 break
             extra = max(extra, 0) if kind != "md" else 0
-            base = starts[j]
             for a, b, name in _windows(row, cells, columns, extra):
                 if a < b and _value_cell(row, a, b) and (held := _held_kind(row[a:b], name)):
                     yield base + a, base + b, held

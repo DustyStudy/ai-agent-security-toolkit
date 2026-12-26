@@ -8,8 +8,10 @@ from http.cookies import SimpleCookie
 
 import pytest
 
+from agentsec.gateway.holdback import Holdback
 from agentsec.middleware.dlp import DEFAULT_DLP
 from agentsec.middleware.redact import redact_text
+from agentsec.middleware.validators import OutputGuard
 from tests.timing import cpu_budget
 
 # Fake secrets, joined at runtime.
@@ -136,3 +138,62 @@ def test_a_token_reference_stays(value: str) -> None:
 @pytest.mark.parametrize("unit", ["a|", "|", ",aaaaaaaa=", "authorization:bearer a|", "bearer 7|"])
 def test_tokens_stay_linear(unit: str) -> None:
     _slow(unit, "Authorization: Bearer ")
+
+
+# --- CSV and TSV rows with a line break in a quoted cell ------------------------------------------
+
+EXPORTS = {
+    "LastPass": f"url,username,{PW},totp,extra,name\nh1,bob,{S},,<note>,A\nh2,al,{T},,,B\n",
+    "Bitwarden": f"name,notes,login_username,login_{PW},login_totp\nA,<note>,bob,{S},\nB,,al,{T},\n",
+    "KeePass": f'"Title","Username","{PW}","Notes"\n"A","bob","{S}",<note>\n"B","al","{T}",""\n',
+}
+
+
+@pytest.mark.parametrize("name", EXPORTS)
+@pytest.mark.parametrize("sep", [",", ";", "\t"])
+@pytest.mark.parametrize("eol", ["\n", "\r\n"])
+def test_a_line_break_in_a_cell_keeps_the_table(name: str, sep: str, eol: str) -> None:
+    note = '"line one, ""x""\n\nline; two"'
+    text = EXPORTS[name].replace(",", sep).replace("<note>", note).replace("\n", eol)
+    if sep == "\t":  # as a spreadsheet writes it: only the note in quotes
+        text = text.replace(f'"{S}"', S).replace(f'"{T}"', T).replace(f'"{PW}"', PW)
+    out = _hidden(text)
+    assert out == text.replace(S, MARK).replace(T, MARK)
+
+
+def test_a_two_line_value_goes_whole() -> None:
+    assert _hidden(f'user,{PW}\nbob,"{S}\n{T}"\nal,x\n') == f'user,{PW}\nbob,"{MARK}"\nal,{MARK}\n'
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        f'bob,{S},5" pipe\nal,{T},x\n',  # an inch mark opens no cell
+        f'bob,{S},"open\nal,{T},x\n',  # nor does a quote nothing closes
+        f'bob,{S},"open\nal,{T},"x"\n',
+        f'bob,{S},"' + "y" * 9000 + f'\nal,{T},x"\n',  # or closes too late
+    ],
+)
+def test_a_stray_quote_does_not_swallow_the_rows_below(rows: str) -> None:
+    text = f"user,{PW},note\n{rows}"
+    assert _hidden(text) == text.replace(S, MARK).replace(T, MARK)
+
+
+def test_prose_still_ends_a_table() -> None:
+    text = f'user,{PW},note\nThen "he\nsaid", and left, today\n'
+    assert redact_text(text)[0] == text
+
+
+def test_the_gateway_holds_a_multi_line_row() -> None:
+    prose = "lorem ipsum dolor sit amet " * 6
+    text = prose + "\n" + EXPORTS["LastPass"].replace("<note>", '"a\nb"') + prose * 6
+    for size in (1, 7):
+        stream = Holdback(OutputGuard.default(), 64)
+        sent = "".join(stream.feed(text[i : i + size]) for i in range(0, len(text), size))
+        assert S not in sent
+        assert T not in sent
+
+
+@pytest.mark.parametrize("unit", ['"\n', '"a\n', '",', 'x,"y\nz"\n', ',"\n"', 'x,"' + "y" * 60])
+def test_csv_rows_stay_linear(unit: str) -> None:
+    _slow(unit, f"x,{PW},y\n")

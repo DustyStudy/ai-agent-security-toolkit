@@ -23,6 +23,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 - Redaction: a `Cookie` or `Set-Cookie` value in quotes (`sid="..."`, as Python's `http.cookies` and Tornado write it), or one after a cookie that holds an apostrophe or is already redacted, is cut whole. Before, the marker was written and the value stayed next to it. **Action:** treat session cookies in logs and answers redacted by an earlier version as exposed.
 - Redaction: an `Authorization` token with a character such as `|`, `!` or `$` inside is cut whole. Before, a Laravel Sanctum token (`Bearer 7|...`) lost only its id and the secret part stayed. `Bearer 7|...` with no header name is now found too. **Action:** rotate Sanctum tokens that reached logs or answers redacted by an earlier version.
+- Redaction: a line break inside a quoted CSV or TSV cell no longer ends the table. Before, a password manager's export (LastPass, Bitwarden, KeePass) with one multi-line note kept the passwords after it, often with no finding at all.
 
 ### Fixed
 

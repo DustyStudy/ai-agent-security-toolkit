@@ -53,6 +53,19 @@ def _slow(unit: str, head: str = "") -> None:
         (f"curl -H 'Cookie: sid=\"{S}\"' https://x", f"curl -H 'Cookie: {COOKIE}' https://x"),
         (f'<code>Cookie: sid="{S}"</code>', f"<code>Cookie: {COOKIE}"),
         (f"Cookie: {COOKIE}; sid={S}", f"Cookie: {COOKIE}; {COOKIE}"),
+        # A quote that cannot close the header's string is part of the value.
+        (f'Cookie: prefs={{"theme":"dark"}}; sid={S}; csrf={T}', f"Cookie: {COOKIE}"),
+        (
+            f"curl -H 'X: 1' -H 'Cookie: cart=[{{\"id\":1}}]; sid={S}' https://x",
+            f"curl -H 'X: 1' -H 'Cookie: {COOKIE}' https://x",
+        ),
+        (f'Set-Cookie: sid="{S}', f"Set-Cookie: {COOKIE}"),
+        (f'He said "hi": Set-Cookie: sid="{S}".', f'He said "hi": Set-Cookie: {COOKIE}'),
+        (f"Cookie: a=b;\r\n sid={S}\r\nHost: x", f"Cookie: {COOKIE}\r\nHost: x"),
+        (
+            f'{{"log": "sent Cookie: a={{\\"b\\":1}}; sid={S}", "n": 1}}',
+            f'{{"log": "sent Cookie: {COOKIE}", "n": 1}}',
+        ),
     ],
 )
 def test_a_quoted_cookie_value_is_cut_whole(text: str, out: str) -> None:
@@ -78,6 +91,7 @@ def test_a_quoted_cookie_in_json_and_from_the_standard_library() -> None:
         ('x = "Cookie: a="; y = "z"', f'x = "Cookie: {COOKIE}"; y = "z"'),
         ('<a title="Cookie: a=">x</a> <b id="y">', f'<a title="Cookie: {COOKIE}">x</a> <b id="y">'),
         ("Cookie: oatmeal", "Cookie: oatmeal"),
+        ("h:\n  Cookie: a=b\n  Host: x=1", f"h:\n  Cookie: {COOKIE}\n  Host: x=1"),
     ],
 )
 def test_a_quote_that_closes_the_string_still_ends_the_cookie(text: str, out: str) -> None:
@@ -85,7 +99,7 @@ def test_a_quote_that_closes_the_string_still_ends_the_cookie(text: str, out: st
 
 
 @pytest.mark.parametrize(
-    "unit", ['cookie:a="', 'cookie:a="b\\"', 'a="b"', "a'", "cookie:a='b'c", "[REDACTED:x];"]
+    "unit", ['cookie:a="', 'cookie:a="b\\"', 'a="b"', "a'", "cookie:a='b'c", "[REDACTED:x];", "\\", ";\n a="]
 )
 def test_cookies_stay_linear(unit: str) -> None:
     _slow(unit, "Cookie: ")

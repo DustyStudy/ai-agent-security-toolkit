@@ -27,6 +27,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - Redaction: a CSV or sqlite3 row that holds a credential's name and value (`db_password,x`, `db_password|x`) loses the value. Before, the row was read as a table header: the value stayed and the names in the rows below it were redacted.
 - Redaction: the `<value>` of a .NET `<setting name="Password" ...>` is redacted (before, only its `serializeAs` attribute was), and so is an XML credential element's one-word value on its own line.
 - Redaction: a password that holds a `,`, `&`, `;` or blank is cut whole in a connection string (`Server=h;Password=a,b;`, ODBC `PWD={a;b}`), in `kubectl --from-literal=password=a,b` and in a quoted argument (`-var 'db_password=a b'`). Before, the part after that character stayed.
+- Redaction: a quoted value is cut to its real end when it holds a doubled quote (`'a''b'`) or, for a key that starts its line, runs on for up to 16 more lines; and a heredoc value (`password = <<EOT`) loses its lines, not only the `<<EOT`.
 
 ### Fixed
 

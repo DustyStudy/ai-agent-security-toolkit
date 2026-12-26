@@ -6,7 +6,7 @@ import functools
 import re
 from collections.abc import Callable
 
-from agentsec.middleware.redact.fragments import _REDACTED
+from agentsec.middleware.redact.fragments import _ESC_QUOTE, _REDACTED
 from agentsec.middleware.redact.rule import _Rule
 from agentsec.middleware.redact.values import (
     _ESCAPE,
@@ -19,6 +19,22 @@ from agentsec.middleware.redact.values import (
     _list_rule,
     _not_a_closer,
 )
+
+# A doubled quote inside a single-quoted value (YAML, PowerShell, SQL), if a quote still closes it.
+_DOUBLED = r"''(?=[^'\n]*+')"
+# Before a key that starts its line.
+_KEY_HEAD = re.compile(
+    r"(?m:^)[ \t]*+(?:-[ \t]+)?(?:export[ \t]+)?[\"']?[\w.-]{0,64}\Z",
+)
+
+
+def _quoted_rest(quote: str, unit: str) -> Callable[[re.Match[str]], re.Pattern[str]]:
+    """A quoted value's rest: its line and, when the key starts its line (YAML, .env), up to 16
+    more, if a quote at a line end closes it (an unclosed one does not withhold what follows)."""
+    line = "(?:" + unit + ")*+"
+    one = re.compile(line)
+    more = re.compile(line + r"(?:(?:\n" + line + "){1,16}+(?=" + quote + r"[ \t]*+(?:\r?\n|\Z)))?")
+    return lambda m: more if _KEY_HEAD.search(m.string, max(0, m.start() - 128), m.start()) else one
 
 
 def _assignment_rules(
@@ -58,7 +74,7 @@ def _assignment_rules(
             ),
             check=_not_a_closer,
             group=1,
-            rest=re.compile(r"(?:[^\"\\\n]|" + _ESCAPE + r")*+"),
+            rest=_quoted_rest('"', r"[^\"\\\n]|" + _ESCAPE),
         ),
         _Rule(
             kind,
@@ -66,13 +82,16 @@ def _assignment_rules(
             re.compile(
                 key
                 + _LITERAL_PREFIX
-                + r"'(?!\[REDACTED:[a-z_]+\]')((?:[^'\\\n]|"
+                # Not on Python's three quotes: they have their own rule.
+                + r"'(?!''|\[REDACTED:[a-z_]+\]')((?:[^'\\\n]|"
                 + _ESCAPE
+                + "|"
+                + _DOUBLED
                 + r"){1,4096})'?"
             ),
             check=_not_a_closer,
             group=1,
-            rest=re.compile(r"(?:[^'\\\n]|" + _ESCAPE + r")*+"),
+            rest=_quoted_rest("'", r"[^'\\\n]|" + _ESCAPE + "|" + _DOUBLED),
         ),
         # Python triple quotes ("""x""", '''x'''), which may span lines.
         *(
@@ -133,9 +152,7 @@ _CONN_PASSWORD = (
     + _CONN_CHAR
     + r"){1,256}+)"
 )
-_CONN_KEY = (
-    r"(?i:server|data source|host|uid|user id|database|initial catalog|driver)[ \t]*="
-)
+_CONN_KEY = r"(?i:server|data source|host|uid|user id|database|initial catalog|driver)[ \t]*="
 _CONN_BEFORE = re.compile(r"(?<![\w-])" + _CONN_KEY + r"[^\"'\r\n]*;[ \t]*\Z")
 _CONN_AFTER = re.compile(r"[^\"'\r\n]*?;[ \t]*" + _CONN_KEY)
 _HTML_REF_END = re.compile(r"&(?:amp|lt|gt|quot|apos|#\w{2,7})\Z")
@@ -252,6 +269,27 @@ def _yaml_block(indicator: str, indent: str = "") -> str:
 
 
 _YAML_BLOCK = _yaml_block(r"[|>][1-9+-]{0,2}")
+
+# A heredoc (HCL, Ruby, PHP): <<EOT, <<-EOT, <<~EOT, <<<'EOT', then up to 256 lines (group 3) to
+# the one that starts with the word. It starts at the "<<", so text without one costs nothing;
+# the key before it is checked in code.
+_HEREDOC = re.compile(
+    r"<<<?[-~]?([\"']?)([A-Za-z_]\w{0,63})\1(?:[ \t]*+\r?\n)++[ \t]*+"
+    + _REDACTED
+    + r"((?=\S)(?!\2(?!\w))[^\r\n]*+(?:\r?\n(?![ \t]*+\2(?!\w))[^\r\n]*+){0,255}+)"
+    r"(?=\r?\n[ \t]*+\2(?!\w))"
+)
+
+
+def _heredoc_of(name: str) -> Callable[[re.Match[str]], bool]:
+    """A check: the heredoc is the value of a ``name`` key, and not only a reference."""
+    key = re.compile(name + _ESC_QUOTE + r"[ \t]*(?:[:?]?=>?|:)[ \t]*\Z")
+    return lambda m: (
+        m.string[max(0, m.start() - 8) : m.start()].rstrip(" \t")[-1:] in ("=", ">", ":")
+        and key.search(m.string, max(0, m.start() - 128), m.start()) is not None
+        and not _REFERENCE.fullmatch(m.group(3).strip())
+    )
+
 
 _URL_QUOTE = r"[\"'<>`](?![\s,:;}\])]|$)"
 # A field list's flag word under a credential label (Password:\n- required), not a value.

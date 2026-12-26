@@ -9,6 +9,7 @@ from agentsec.middleware.redact.formats import (
     _CLOSE_TAGS,
     _CONN_PASSWORD,
     _EXPR_VALUE,
+    _HEREDOC,
     _KEY_PATH,
     _LINE_START,
     _LINE_VALUE,
@@ -29,6 +30,7 @@ from agentsec.middleware.redact.formats import (
     _YAML_INLINE,
     _YAML_NV_BLOCK,
     _assignment_rules,
+    _heredoc_of,
     _line_rest,
     _not_scheme_reference,
     _nvu_name,
@@ -84,9 +86,7 @@ from agentsec.middleware.redact.values import (
 )
 
 # The text of a <value> element. Cut at the cap, it runs on to the next tag or line end.
-_XML_VALUE = (
-    r"([^<\s](?:(?:[^<\n]{0,4094}[^<\s])?(?=[ \t]*(?i:</value>))|[^<\n]{4095}+(?=[^<\n])))"
-)
+_XML_VALUE = r"([^<\s](?:(?:[^<\n]{0,4094}[^<\s])?(?=[ \t]*(?i:</value>))|[^<\n]{4095}+(?=[^<\n])))"
 _NVU_UNIT = r"[^\s,;}\]\"']"  # one character of an unquoted name=value value
 
 
@@ -435,9 +435,7 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
                     r"(?i:<name>)[ \t]*[^<\s]{0,128}?"
                     + name
                     + r"[ \t]*(?i:</name>)\s*(?:(?i:<description>)[^<]{0,1024}"
-                    r"(?i:</description>)\s*)?(?i:<value>)[ \t]*"
-                    + _REDACTED
-                    + _XML_VALUE
+                    r"(?i:</description>)\s*)?(?i:<value>)[ \t]*" + _REDACTED + _XML_VALUE
                 ),
                 1,
                 _TAG_REST,
@@ -523,10 +521,14 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
     # A YAML block scalar (password: |, >-, |2) holds the value on the indented lines after it;
     # the value runs while lines keep the first line's indent.
     *(
-        _Rule(kind, "secret", re.compile(name + _ESC_QUOTE + _YAML_BLOCK), group=2)
+        rule
         for kind, name in (
             ("password_assignment", _PW_NAME),
             ("secret_assignment", _CREDENTIAL_NAME),
+        )
+        for rule in (
+            _Rule(kind, "secret", re.compile(name + _ESC_QUOTE + _YAML_BLOCK), group=2),
+            _Rule(kind, "secret", _HEREDOC, check=_heredoc_of(name), group=3),
         )
     ),
     # Plain on-disk credential formats with no "=" or ":" after the key: a YAML list under the

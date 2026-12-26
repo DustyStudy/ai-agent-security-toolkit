@@ -179,6 +179,17 @@ def test_a_stray_quote_does_not_swallow_the_rows_below(rows: str) -> None:
     assert _hidden(text) == text.replace(S, MARK).replace(T, MARK)
 
 
+@pytest.mark.parametrize(
+    "row",
+    [
+        f'bob,x,"see\nuser,{PW}\nal,{S}\nend"\n',  # a table inside the quoted cell
+        f'"see\nuser,{PW}\nal,{S}\nend"\n',  # and in a row that ends the table
+    ],
+)
+def test_a_table_inside_a_quoted_cell_is_still_read(row: str) -> None:
+    _hidden(f"user,{PW},note\n{row}")
+
+
 def test_prose_still_ends_a_table() -> None:
     text = f'user,{PW},note\nThen "he\nsaid", and left, today\n'
     assert redact_text(text)[0] == text
@@ -358,3 +369,57 @@ def test_a_reference_in_a_connection_string_stays(text: str) -> None:
 )
 def test_connection_strings_stay_linear(unit: str) -> None:
     _slow(unit, f"server=h;{PW}=")
+
+
+# --- Quoted values that go on: a doubled quote, more lines, a heredoc -----------------------------
+
+
+@pytest.mark.parametrize(
+    ("text", "out"),
+    [
+        (f"{PW}: '{S1}''{S2}'\nx: 'y'\n", f"{PW}: '{MARK}'\nx: 'y'\n"),
+        (f"f({PW}='{S1}''{S2}''', user='x')", f"f({PW}='{MARK}', user='x')"),
+        (f'{PW}: "{S1}\n  {S2}"\nx: "y"\n', f'{PW}: "{MARK}"\nx: "y"\n'),
+        (f"- {PW}: '{S1}\n\n  {S2}'\n", f"- {PW}: '{MARK}'\n"),
+        (f'export DB_PASSWORD="{S}\r\n{T}"\r\nX=1\r\n', f'export DB_PASSWORD="{MARK}"\r\nX=1\r\n'),
+        *(
+            (
+                f"{PW} = {op}\n\n  {S}\n{T}\n  EOT\nx = 1\n",
+                f"{PW} = {MARK}\n\n  {MARK}\n  EOT\nx = 1\n",
+            )
+            for op in ("<<EOT", "<<-EOT", "<<~EOT", "<<'EOT'", "<<<EOT")
+        ),
+    ],
+)
+def test_a_value_that_goes_on_is_cut_whole(text: str, out: str) -> None:
+    assert _hidden(text) == out
+
+
+@pytest.mark.parametrize(
+    ("text", "out"),
+    [
+        ("x = ''\n", "x = ''\n"),
+        (f"{PW} = '' if a else 'b'\n", f"{PW} = '' if a else 'b'\n"),
+        (f"{PW} = '''{S}'''\n", f"{PW} = '''{MARK}'''\n"),
+        (f'{PW} <<- "{S}"\n', f'{PW} <<- "{MARK}"\n'),
+        # A quote or heredoc nothing closes does not withhold what follows.
+        (f"{PW}: '{S}'' and more\n", f"{PW}: '{MARK}'' and more\n"),
+        (f'{PW}: "{S}\nuser: bob\nx: "y"\n', f'{PW}: "{MARK}\nuser: bob\nx: "y"\n'),
+        (f'{PW}: "{S}\n' + "y\n" * 20 + '"\n', f'{PW}: "{MARK}\n' + "y\n" * 20 + '"\n'),
+        (f'say {PW}: "{S}\nthe "end"\n', f'say {PW}: "{MARK}\nthe "end"\n'),
+        (f"{PW} = <<EOT\nline\n", f"{PW} = {MARK}\nline\n"),
+        ("cat <<EOF\nline\nEOF\n", "cat <<EOF\nline\nEOF\n"),
+        (f"name = <<EOF\n{PW}\nEOF\n", f"name = <<EOF\n{PW}\nEOF\n"),
+    ],
+)
+def test_text_after_a_quoted_value_stays(text: str, out: str) -> None:
+    assert redact_text(text)[0] == out
+
+
+@pytest.mark.parametrize(
+    "unit",
+    ["''", f"{PW}='a''", f'{PW}="a\n', "a\n", f"{PW}=<<A\nb\n", "=<<A\nb\nA\n", "=<<A\n\n"],
+)
+@pytest.mark.parametrize("head", ["", f"{PW}: '", f'{PW}: "', f"{PW} = <<EOT\n"])
+def test_long_values_stay_linear(unit: str, head: str) -> None:
+    _slow(unit, head)

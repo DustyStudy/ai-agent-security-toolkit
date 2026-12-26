@@ -31,7 +31,7 @@ from agentsec.middleware.redact.values import _list_rule, _not_a_reference
 # What a token goes on through after a character outside the token set (Laravel Sanctum's
 # "7|<token>"): only while more of it follows, so closing punctuation stays, and not into an
 # HTML reference or the next field (&user=, ,host:).
-_TOKEN_TAIL = (
+_AUTH_TAIL = (
     r"(?:(?!&#?\w{1,10};|[&,;][\w.-]{1,64}(?::|=[^\s=\"']))"
     r"[|!$*@#,;()&^?%]++[._~+/=:-]*+[A-Za-z0-9][A-Za-z0-9._~+/=:-]*+)*+"
 )
@@ -136,7 +136,7 @@ _VENDOR_RULES: tuple[_Rule, ...] = (
             + r"(?:\[REDACTED:[a-z0-9_]+\])*+("
             + _AUTH_PARAMS
             + r"|[A-Za-z0-9._~+/=:-]+"
-            + _TOKEN_TAIL
+            + _AUTH_TAIL
             + ")"
         ),
         group=1,
@@ -155,7 +155,7 @@ _VENDOR_RULES: tuple[_Rule, ...] = (
             + r"(?:\[REDACTED:[a-z0-9_]+\])*+("
             + _AUTH_PARAMS
             + r"|[A-Za-z0-9._~+/=:-]{12,}"
-            + _TOKEN_TAIL
+            + _AUTH_TAIL
             + ")"
         ),
         group=1,

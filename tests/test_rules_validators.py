@@ -7,7 +7,8 @@ no_host, fence_open and table_rule linear with the same matches (tests/test_stag
 1.2.0 took the 999-character cap off labels (md_defined, md_label, md_ref_def), read a definition
 in a definition list (md_ref_def) and let tag_attr read an attribute right after a quoted
 value (tests/test_secfix_dec25_detect.py). 1.3.0 skips control characters before a definition's
-destination (md_ref_def): Python-Markdown keeps them and a browser strips them.
+destination (md_ref_def): Python-Markdown keeps them and a browser strips them; and reads any
+character but a space after a backslash in one, as markdown-it does.
 """
 
 from __future__ import annotations
@@ -89,7 +90,7 @@ FROZEN = [
     (
         "markdown",
         "_MD_REF_DEF",
-        "(?:^|(?<=\\r))(?=\\ufeff?(?:[ \\t]*(?:>|[-+*:][ \\t]|\\d{1,9}[.)][ \\t]|\\[\\^(?:\\\\[\\s\\S]|[^\\[\\]\\\\])++\\]:))*[ \\t]*\\[((?:\\\\[\\s\\S]|[^\\[\\]\\\\])*+)\\]:[ \\t]*(?:(?:\\r\\n|\\r|\\n)[ \\t>]*)?(?:<((?:\\\\.|[^<>\\n\\\\])*)>|<*+[\\x00-\\x08\\x0e-\\x1f\\x7f]*+([^\\x00-\\x20\\x7f]+)))",
+        "(?:^|(?<=\\r))(?=\\ufeff?(?:[ \\t]*(?:>|[-+*:][ \\t]|\\d{1,9}[.)][ \\t]|\\[\\^(?:\\\\[\\s\\S]|[^\\[\\]\\\\])++\\]:))*[ \\t]*\\[((?:\\\\[\\s\\S]|[^\\[\\]\\\\])*+)\\]:[ \\t]*(?:(?:\\r\\n|\\r|\\n)[ \\t>]*)?(?:<((?:\\\\(?:(?:\\r\\n|[\\r\\n])[ \\t>]*+|[^\\r\\n])|[^<>\\n\\\\])*)>|<*+[\\x00-\\x08\\x0e-\\x1f\\x7f]*+(?=[^\\x00-\\x20\\x7f])((?:\\\\[^ \\r\\n]|[^\\x00-\\x20\\x7f\\\\])*+(?:\\\\[\\r\\n]?+)?+)))",
         40,
     ),
     (

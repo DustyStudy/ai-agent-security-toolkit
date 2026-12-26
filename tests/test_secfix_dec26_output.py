@@ -204,3 +204,199 @@ def test_the_control_character_scan_is_linear() -> None:
     for text in ("https://ok.com" + "\x01" * 150_000 + "@", "\x01@" * 75_000, "[r]:\x01 " * 30_000):
         with cpu_budget(10, repr(text[:16])):
             v.check(text)
+
+
+# --- a pair of parentheses, then a bracket --------------------------------------------------------
+
+
+def flagged(out) -> bool:
+    return any(v.validator in ("exfil_link", "egress_allowlist") for v in out.violations)
+
+
+@GUARDS
+@pytest.mark.parametrize(
+    "dest",
+    [
+        "//ok.com:()([@evil.example/p)",
+        "//ok.com:(a)(b]@evil.example/p)",
+        "//ok.com:()(\\[@evil.example/p)",
+        "//ok.com:(((a)))((b)[@evil.example/p)",
+        "//ok.com:()([@evil.example/p) 't'",
+    ],
+)
+def test_a_destination_with_a_pair_is_read_past_a_bracket(dest: str, guard: OutputGuard) -> None:
+    for form in (f"![x]({dest})", f"[x]({dest})"):
+        out = guard.process(form)
+        assert flagged(out) and "evil.example" not in out.text
+
+
+@GUARDS
+@pytest.mark.parametrize(
+    "text",
+    [
+        "see [the docs](https://ok.com/wiki/Foo_(bar)_(baz)) now",
+        "![x](https://ok.com/a_(b)(c[d]).png)",
+        "handlers[i](left, right) and f[i](g(x), y)",
+        "call[0](a(b)(c[d])) then m[k](x)(y[z])",
+    ],
+)
+def test_pairs_in_an_allowed_url_or_code_pass(text: str, guard: OutputGuard) -> None:
+    out = guard.process(text)
+    assert out.text == text and not out.violations
+
+
+# --- markdown-it keeps a tab or line end after a backslash in a destination -----------------------
+
+ESCAPED = pytest.mark.parametrize("c", ["\t", "\n", "\x0b", "\x0c", "\r", "\r\n"])
+
+
+@GUARDS
+@ESCAPED
+@pytest.mark.parametrize(
+    "form",
+    [
+        "![x](https://ok.com\\%s@evil.example/p)",
+        "![x](//ok.com\\%s@evil.example/p)",
+        "[x](https://ok.com\\%s@evil.example/p)",
+        "![x](<https://ok.com\\%s@evil.example/p>)",
+        "![x](//ok.com:(a)\\%s@evil.example/p)",
+        "![x][r]\n\n[r]: <https://ok.com\\%s@evil.example/p>",
+    ],
+)
+def test_a_destination_is_read_past_an_escaped_tab_or_line_end(
+    form: str, c: str, guard: OutputGuard
+) -> None:
+    out = guard.process(form.replace("%s", c))
+    assert flagged(out) and "evil.example" not in out.text
+
+
+@GUARDS
+@ESCAPED
+def test_a_definition_is_read_past_an_escaped_tab_or_line_end(c: str, guard: OutputGuard) -> None:
+    out = guard.process(f"![x][r]\n\n[r]: https://ok.com\\{c}@evil.example/p")
+    # Past a line end the host is unreadable, so nothing can be removed: withheld.
+    assert flagged(out) and (not out.allowed or "evil.example" not in out.text)
+
+
+@GUARDS
+def test_an_escaped_line_end_in_a_quote_skips_the_quote_marker(guard: OutputGuard) -> None:
+    for dest in ("https://ok.com\\\n> @evil.example/p", "<https://ok.com\\\n> @evil.example/p>"):
+        assert "evil.example" not in guard.process(f"> ![x]({dest})").text
+
+
+@GUARDS
+@pytest.mark.parametrize(
+    "text",
+    [
+        "See [the docs](https://ok.com/a).\\\n@alice wrote them.",  # a hard line break
+        "See https://ok.com\\\n@alice wrote them.",
+        "![x](https://ok.com/a.png)\\\nnext line",
+        "[r]: https://ok.com/a\\\nnext line",
+    ],
+)
+def test_a_hard_break_after_a_url_is_kept(text: str, guard: OutputGuard) -> None:
+    out = guard.process(text)
+    assert out.text == text and not out.violations
+
+
+# --- a "[" and a stray backtick: markdown-it takes no code span -----------------------------------
+
+
+@BOTH
+@pytest.mark.parametrize(
+    "text",
+    [
+        "[ ` %s ` `",
+        "See [note and `%s` and a stray ` here",
+        "[a `%s` ` b] tail",
+        "see [1 and `%s` then `` ok",
+        "`x` [ `a` `%s` `",
+    ],
+)
+def test_a_bracket_and_a_stray_backtick_take_the_code_span(text: str, renderer: str) -> None:
+    assert active(text.replace("%s", "<form action=/del>"), renderer)
+    assert active(text.replace("%s", "<meta http-equiv=refresh content='0;url=/x'>"), renderer)
+    assert images(text.replace("%s", IMG), renderer)
+
+
+@BOTH
+@pytest.mark.parametrize(
+    "text",
+    [
+        "[ ` <form> `",
+        "` <form> ` `",
+        "[see] `<form>` and `a`",
+        "`a[0]` and `<form>` then a stray `",
+        "`<form>` and [a stray ` here",
+        "[x and `<form>`\n\na stray ` in the next paragraph",
+    ],
+)
+def test_a_code_span_with_no_such_pair_stays_code(text: str, renderer: str) -> None:
+    assert not active(text, renderer)
+
+
+# --- a bare URL that some autolinkers end before the last "@" -------------------------------------
+
+
+@GUARDS
+@pytest.mark.parametrize("scheme", ["https://", "www."])
+@pytest.mark.parametrize(
+    "rest",
+    [
+        "\u00a0@ok.com/x",
+        "\u3000@ok.com/x",
+        "\u2028@ok.com/x",
+        "\ufeff@ok.com/x",
+        "(@ok.com/x",
+        "[@ok.com/x",
+        ":" + "a" * 60 + "@ok.com/x",
+        "&",
+        "&#.ok.com",
+    ],
+)
+def test_a_bare_url_is_also_read_up_to_its_first_name(
+    rest: str, scheme: str, guard: OutputGuard
+) -> None:
+    out = guard.process(f"see {scheme}notes.evil.example{rest} now")
+    assert flagged(out) and "evil.example" not in out.text
+
+
+@pytest.mark.parametrize("rest", ["\u00a0.ok.com", "(.ok.com", "&.ok.com", "..ok.com", "._.ok.com"])
+def test_a_wildcard_does_not_cover_the_name_before_it(rest: str) -> None:
+    v = ExfilLinkValidator(["*.ok.com"], markdown_renderer="commonmark")
+    assert v.check(f"see https://evil.example{rest}/x now")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "see https://ok.com (or https://ok.com/a) and **https://ok.com/b**.",
+        "clone https://jane.doe@ok.com/repo or https://git@ok.com:10443/repo",
+        "https://ok.com?a=1&b=2 and https://ok.com/?a=1&amp;b=2",
+        "call https://api.{region}.ok.com/v1 or https://$HOST.ok.com/v1",
+        '{"a":"https://ok.com/a","b":"https://ok.com/x"}',
+    ],
+)
+def test_ordinary_bare_urls_on_allowed_hosts_pass(text: str) -> None:
+    v = ExfilLinkValidator(["ok.com", "*.ok.com"], markdown_renderer="commonmark")
+    assert not v.check(text)
+
+
+def test_the_new_readings_are_linear() -> None:
+    v = ExfilLinkValidator(["ok.com"], markdown_renderer="commonmark")
+    for text in (
+        "[r]:a\\\n" * 20_000,
+        "[r]:<a\\\n" * 20_000,
+        "](a\\\n" * 25_000,
+        "](//a\\\n" * 20_000,
+        "](<\\\n \t" * 20_000,
+        "](//a()" * 15_000 + ")" * 15_000,
+        "https://" + "a-" * 60_000 + "(@ok.com",
+        "https://a(@" * 15_000,
+    ):
+        with cpu_budget(15, repr(text[:12])):
+            v.check(text)
+    guard = DangerousContentValidator(markdown_renderer="commonmark")
+    for text in ("[`a` " * 30_000 + "`", "[" * 75_000 + "`a`" * 25_000):
+        with cpu_budget(5, repr(text[:12])):
+            guard.check(text)

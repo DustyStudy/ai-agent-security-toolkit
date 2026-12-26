@@ -8,7 +8,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 - Output guard: a backtick glued to a bare URL (``https://host/a` ... ` ``) no longer opens a code span. GitHub-style clients make it part of the link, so an image, form or meta refresh after it was live but read as code. **Action:** inline code in such a paragraph is now checked like other text; put a space before the backtick.
 - Output guard, egress allow-list and link blocklist: a URL with a control character before its real host (`https://allowed.host<U+0000>@other.host/`) is now also read whole. Before, it was judged by the part up to the control character, while markdown clients go to `other.host`. Terminal colour codes after an allowed URL are still accepted; an answer that has a URL removed can get U+FFFD in place of a control character.
-- Output guard: a markdown link or image with parentheses nested more than 32 deep is now read to its end. Some renderers (commonmark.js, older marked) accept such a link, and the guard judged it by the host before the parentheses.
+- Output guard: a markdown link or image with parentheses in it is now read to its end. With a bracket after a pair (`//allowed.host:()([@other.host)`), or pairs nested more than 32 deep (commonmark.js, older marked), the guard judged it by the host before the parentheses.
+- Output guard: a tab or line end after a backslash in a link or image destination no longer ends it. markdown-it keeps reading, to the real host after an `@`.
+- Output guard: inline code is checked like other text in a paragraph with a `[` before it and an unpaired backtick after it. markdown-it shows no code there, so a form, meta refresh or image in it was live.
+- Output guard, egress allow-list and link blocklist: a bare URL is now also judged by the first host in it (`https://other.host<U+00A0>@allowed.host/`, `https://other.host(@allowed.host/`, `https://other.host&`), where GitHub-style and markdown-it autolinks end it. **Behaviour change:** under a wildcard, a template such as `https://a.b.{region}.allowed.host` is refused for `a.b`.
 
 ### Added
 

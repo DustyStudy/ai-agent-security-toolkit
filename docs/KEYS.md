@@ -109,8 +109,8 @@ An expired token gets the same 401 as an unknown one. Revocation always wins:
 - **Empty file** (or only comments): no static tokens are accepted. Logs `holds no tokens`.
 - **Deleted file**: no static tokens are accepted until the file is back. Logs `is gone`.
 - **File that does not parse** (a typo): logs `pdp token file ... not parsed` and keeps only the
-  tokens it had that still appear in the new text. A line you deleted stays revoked. A
-  token you added only takes effect once the file parses.
+  tokens it had whose own line is still valid. A line you deleted, commented out, let expire
+  or mistyped is revoked. A token you added only takes effect once the file parses.
 - **File that cannot be read** (permissions): no static tokens until a read succeeds.
 
 Per-session credentials (`--session-key`) still work in each of these cases. To revoke

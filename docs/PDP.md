@@ -9,7 +9,7 @@ audit log stay on the PDP host, out of reach of the agent and of the developer's
 | `POST /v1/check/input` | live credentials, prompt injection; `untrusted: true` taints the session | `AgentMiddleware.screen_input` |
 | `POST /v1/check/tool-call` | the tool policy: allowlist, arguments, DLP, limits, taint, data flow, DNS | `ToolGuard` / `agentsec hook` |
 | `POST /v1/check/tool-result` | injection in a tool result; a hit taints the session and withholds the result | the hook's `PostToolUse` scan |
-| `POST /v1/check/output` | `OutputGuard.default()`: secrets, PII, exfil links, active markup | `AgentMiddleware.screen_output` |
+| `POST /v1/check/output` | `OutputGuard.default()` under the caller's profile: secrets, PII, exfil links, active markup | `AgentMiddleware.screen_output` |
 | `/envoy/ext_authz/...` | MCP `tools/call` in a request Envoy forwards | — |
 
 Spec: [`src/agentsec/pdp/openapi.yaml`](../src/agentsec/pdp/openapi.yaml), also served at
@@ -47,21 +47,32 @@ agentsec pdp serve --policy policy.yaml --state-dir /var/lib/agentsec-pdp \
   dropped, however slowly it trickles. `--max-concurrent` (default 256) is a
   pre-authentication ceiling on open connections: with that many open, stalled ones included, a
   new one is closed at once, before any token is read. It bounds sockets, not work; the per-caller
-  quotas below bound work. One request per connection.
+  quotas below bound work. One request per connection. A tool name over 1024 characters is a 400,
+  and output over 200,000 characters is blocked unread.
 * **Per-caller quotas**: `--caller-concurrent` (checks in flight per caller, default 16) and
   `--requests-per-minute` (no limit unless set), and the per-tenant values set with `--tenants`
   (below), apply after authentication, per caller. Over a quota the PDP answers `429` with
   a `Retry-After` header; every agentsec client reads that as `block`. See [STATE.md](STATE.md).
+* **Large checks**: checks run in one process, and one of 200,000 characters can take a second of
+  CPU or more. A check with a body over 2 KiB (32 KiB for a scan that asks a classifier) therefore
+  waits its turn: one at a time per caller, two in all, `429` after 30 s. While it waits for a
+  DNS answer or a busy session it lets another check run, then waits for a new turn. One caller
+  with many slow checks in flight then no longer runs the others into their 5 s client timeout.
+  Callers get about equal shares of the turns, however many checks each has in flight. A caller
+  that sends bodies in a tight loop, or several callers flooding at once, can still slow the
+  others that far: set `--requests-per-minute` if callers are not trusted to pace themselves.
 * **Clearing a session**: taint outlives restarts, and only an operator can lift it:
   `agentsec pdp clear-session --state-dir DIR --caller NAME [--session ID] [--audit FILE]`
   (see [STATE.md](STATE.md#clearing-a-session)).
 * **Profiles**: a `profile:` in the policy file wins, then `--profile strict|balanced|monitor`,
-  then `$AGENTSEC_PROFILE`, else `balanced` (`agentsec.profiles`); the answers and the tool
-  checks use the same one. Answers are `agentsec.types.Outcome` fields (empty
-  `reason_code` on allow) plus `reasons`. `strict` answers `block` where approval
+  then `$AGENTSEC_PROFILE`, else `balanced` (`agentsec.profiles`); the answers, the tool
+  checks, the output check and the classifier use the same one, or the tenant's own.
+  Answers are `agentsec.types.Outcome` fields (empty `reason_code` on allow) plus `reasons`.
+  `strict` answers `block` where approval
   is needed (no approver behind the PDP); `balanced` answers `ask`; `--block-approvals` forces
   `block`. `monitor` answers `log` with `would_block: true` where `strict` would `ask` or
-  `block`.
+  `block`, and for output it would have redacted; it sends no `redacted` text, so deliver the
+  text as it is.
 * **Audit**: `--audit audit.jsonl` appends each decision (`pdp_decision`, plus the tool guard's
   own records) to a hash-chained log.
 
@@ -81,7 +92,8 @@ The TypeScript SDK is on npm as `@dustystudy/agentsec-pdp`. The Java SDK is not 
 yet, so build it from `sdks/java`.
 
 The SDKs have no runtime dependencies. `https` is required except to a loopback host; loopback
-requests never go through a proxy.
+requests never go through a proxy, whatever `HTTP_PROXY` or Node's proxy settings say. A token
+that is not a valid HTTP header value is refused when the client is built.
 
 ## Scoped credentials for tool servers
 

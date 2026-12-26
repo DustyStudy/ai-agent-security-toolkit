@@ -15,8 +15,9 @@ slow client times out after ``io_timeout_s``, more than ``max_concurrent`` conne
 (a ceiling on threads, taken before the caller is known) are dropped. Per caller, after
 authentication: more than ``caller_concurrent`` checks in flight, or ``requests_per_minute``
 in a minute, are 429 with ``Retry-After``; a tenant entry may set its own. Quotas are counted
-in the engine's state store, so replicas sharing it share them. Every failure is a non-200
-answer, which every agentsec client reads as ``block``.
+in the engine's state store, so replicas sharing it share them. Larger checks also wait their
+turn, one per caller at a time (:data:`HEAVY_BYTES`). Every failure is a non-200 answer, which
+every agentsec client reads as ``block``.
 """
 
 from __future__ import annotations
@@ -25,8 +26,11 @@ import hashlib
 import json
 import ssl
 import sys
+import threading
 import time
-from collections.abc import Mapping
+from collections import Counter
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +44,7 @@ from agentsec._httpserve import (
     drain_unread,
     has_body,
 )
+from agentsec.middleware.classifier import EnsembleScanner
 from agentsec.pdp.auth import ENVOY_TOKEN_HEADER, authenticate, bearer_token
 from agentsec.pdp.auth import MIN_TOKEN_CHARS as MIN_TOKEN_CHARS  # re-exported
 from agentsec.pdp.auth import load_tokens as load_tokens  # re-exported
@@ -57,6 +62,7 @@ _CHECKS = {
     "/v1/check/tool-result": "check_tool_result",
     "/v1/check/output": "check_output",
 }
+_LOG_ESCAPES = {c: f"\\x{c:02x}" for c in (*range(0x20), *range(0x7F, 0xA0), ord("\\"))}
 _BODYLESS = frozenset({"GET", "HEAD", "DELETE", "OPTIONS"})
 _RPC_KEYS = frozenset({"jsonrpc", "id", "method", "params", "result", "error"})
 _CALL_KEYS = frozenset({"name", "arguments", "_meta", "task"})
@@ -65,6 +71,102 @@ _CALL_KEYS = frozenset({"name", "arguments", "_meta", "task"})
 def _folds_to(method: str, target: str = "tools/call") -> bool:
     # Unicode case folding, as Go's EqualFold also maps the Kelvin sign to "k".
     return method.casefold() == target or method.lower() == target
+
+
+# A check of a body larger than this can take seconds of CPU, all in this process under one GIL.
+# Only HEAVY_SLOTS of them run at once, each for another caller, so one caller's large bodies
+# do not run every other caller's checks into their clients' 5 s timeout.
+# shortcut: a scan that waits for its classifier service keeps its slot (up to that service's 5 s
+# timeout a piece); give it back there too if a slow service holds up other checks.
+# shortcut: smaller checks are bounded by the in-flight quota only, and with several callers
+# flooding at once the rest slow down; run checks in a process pool if that is not enough.
+HEAVY_BYTES = 2048
+HEAVY_BYTES_CLASSIFIER = 32 * 1024  # for a scan that mostly waits for its classifier
+HEAVY_SLOTS = 2
+HEAVY_WAIT_S = 30.0
+
+
+class _NoSlot(RuntimeError):
+    """A check that gave its slot back while it waited got no new one in time."""
+
+
+class _HeavyChecks:
+    """The slots large checks run in: the waiting caller served longest ago goes next. A slot is
+    for CPU work: a check gives it back (:meth:`idle`) while it waits for DNS or its session."""
+
+    def __init__(self) -> None:
+        self._changed = threading.Condition()
+        self._running: set[str] = set()
+        self._waiting: Counter[str] = Counter()
+        # Callers here now -> the number of their last turn. One that just came gets a place
+        # behind every caller already waiting, and before the one served last. Not 0: a caller
+        # sending one check at a time would then always go before one with several in flight.
+        self._served: dict[str, float] = {}
+        self._turns = 0
+        self._here = threading.local()  # .caller: whose slot this thread runs in, if any
+
+    def _next(self) -> str | None:
+        if len(self._running) >= HEAVY_SLOTS:
+            return None
+        ready = [c for c in self._waiting if c not in self._running]
+        return min(ready, key=self._served.__getitem__, default=None)
+
+    def _enter(self, caller: str) -> bool:
+        with self._changed:
+            self._waiting[caller] += 1
+            self._served.setdefault(caller, self._turns - 0.5)
+            mine = self._changed.wait_for(lambda: self._next() == caller, HEAVY_WAIT_S)
+            self._waiting[caller] -= 1
+            if not self._waiting[caller]:
+                del self._waiting[caller]
+            if mine:
+                self._running.add(caller)
+                self._turns += 1
+                self._served[caller] = self._turns
+                self._here.caller = caller
+            self._moved(caller)
+        return mine
+
+    def _leave(self, caller: str) -> None:
+        self._here.caller = None
+        with self._changed:
+            self._running.discard(caller)
+            self._moved(caller)
+
+    def _moved(self, caller: str) -> None:
+        if caller not in self._waiting and caller not in self._running:
+            self._served.pop(caller, None)
+        self._changed.notify_all()
+
+    @contextmanager
+    def slot(self, caller: str, size: int, limit: int = HEAVY_BYTES) -> Iterator[bool]:
+        """Whether ``caller`` may run a check of ``size`` bytes now; over ``limit``, in its turn.
+        Never ask for a slot under a session's lease: the wait can outlast it."""
+        if size <= limit:
+            yield True
+            return
+        mine = self._enter(caller)
+        try:
+            yield mine
+        finally:
+            if mine and self._here.caller is not None:  # None: idle() got no slot back
+                self._leave(caller)
+
+    @contextmanager
+    def idle(self) -> Iterator[bool]:
+        """Give this thread's slot back for a wait that uses no CPU, then wait for a new turn
+        (:class:`_NoSlot` if none comes). Yields False, and does nothing, if it has no slot.
+        Never under a session's lease, as for :meth:`slot`."""
+        caller = getattr(self._here, "caller", None)
+        if caller is None:
+            yield False
+            return
+        self._leave(caller)
+        try:
+            yield True
+        finally:  # also after an error: a check whose lookup failed still has work to do
+            if not self._enter(caller):
+                raise _NoSlot("no slot for a large check")
 
 
 class PdpServer(CappedServer):
@@ -106,6 +208,8 @@ class PdpServer(CappedServer):
         self.envoy_identity_header = envoy_identity_header
         self.caller_concurrent = caller_concurrent
         self.requests_per_minute = requests_per_minute
+        self.heavy = _HeavyChecks()
+        engine.sessions.idle = self.heavy.idle
         super().__init__(address, _Handler, max_concurrent=max_concurrent)
 
     def get_request(self) -> tuple[Any, Any]:
@@ -179,7 +283,9 @@ class _Handler(DeadlineHandler):
         self.request.settimeout(self.server.io_timeout_s)  # per read
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 - stdlib signature
-        sys.stderr.write(f"agentsec pdp: {self.address_string()} {format % args}\n")
+        # As http.server does: a request line may hold terminal escapes or forge a log line.
+        message = (format % args).translate(_LOG_ESCAPES)
+        sys.stderr.write(f"agentsec pdp: {self.address_string()} {message}\n")
 
     def _send(
         self, status: int, body: dict[str, Any] | bytes, headers: dict[str, str] | None = None
@@ -289,15 +395,25 @@ class _Handler(DeadlineHandler):
         if not self._admitted(caller):
             return
         try:
-            body = json.loads(raw, object_pairs_hook=_unique_keys)
-            if not isinstance(body, dict):
-                raise BadRequest("body must be a JSON object")
-            # A per-session credential binds the session: the body cannot name another.
-            started = time.monotonic()
-            out = getattr(self.server.engine, method)(caller, body, session=session)
-            _count(out, started)
+            scans = method in ("check_input", "check_tool_result")
+            waits = scans and isinstance(self.server.engine.rules(caller).scanner, EnsembleScanner)
+            limit = HEAVY_BYTES_CLASSIFIER if waits else HEAVY_BYTES
+            with self.server.heavy.slot(caller, len(raw), limit) as mine:
+                if not mine:
+                    self._busy()
+                    return
+                body = json.loads(raw, object_pairs_hook=_unique_keys)
+                if not isinstance(body, dict):
+                    raise BadRequest("body must be a JSON object")
+                # A per-session credential binds the session: the body cannot name another.
+                started = time.monotonic()
+                out = getattr(self.server.engine, method)(caller, body, session=session)
+                _count(out, started)
         except (BadRequest, ValueError) as exc:
             self._send(400, decision("block", "pdp.bad_request", [str(exc)]))
+            return
+        except _NoSlot:
+            self._busy()
             return
         finally:
             self.server.release(caller)
@@ -322,13 +438,12 @@ class _Handler(DeadlineHandler):
             self._fail(503, "pdp.unavailable", "state store unavailable")
             return False
         if wait is not None:
-            self._send(
-                429,
-                decision("block", "pdp.rate_limited", ["caller quota reached"]),
-                {"Retry-After": str(wait)},
-            )
+            self._busy("caller quota reached", wait)
             return False
         return True
+
+    def _busy(self, why: str = "too many large checks are running", wait: int = 1) -> None:
+        self._send(429, decision("block", "pdp.rate_limited", [why]), {"Retry-After": str(wait)})
 
     def _one(self, name: str) -> str | None:
         # Two copies are ambiguous (a proxy may append its own after the client's): none.
@@ -381,7 +496,14 @@ class _Handler(DeadlineHandler):
         if not self._admitted(caller):
             return
         try:
-            self._envoy_calls(caller, message, session)
+            # Everyone behind one Envoy shares its token: one client's share is its identity's.
+            with self.server.heavy.slot(f"{caller}\0{session}", len(raw)) as mine:
+                if mine:
+                    self._envoy_calls(caller, message, session)
+                else:
+                    self._busy()
+        except _NoSlot:
+            self._busy()
         finally:
             self.server.release(caller)
 

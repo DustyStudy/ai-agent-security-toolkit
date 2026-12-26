@@ -267,6 +267,13 @@ class Session:
             found = argchecks.value_fingerprints(value, windows=windows)
         except argchecks.Unreadable:
             found = None
+        self.record_fingerprints(source, found, windows, any_sink=any_sink)
+
+    def record_fingerprints(
+        self, source: str, found: set[bytes] | None, windows: set[bytes], *, any_sink: bool = False
+    ) -> None:
+        """Store what :meth:`record_sensitive` computed (``found`` None: unreadable). The PDP
+        computes outside its session lease and calls this under it. Changes both sets."""
         with _COMMIT_LOCK:
             if source not in self.sensitive_sources:
                 self.sensitive_sources.append(source)

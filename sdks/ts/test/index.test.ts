@@ -4,6 +4,8 @@ import { createServer, type Server } from "node:http";
 import { readFileSync } from "node:fs";
 import { createPublicKey } from "node:crypto";
 import type { AddressInfo } from "node:net";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import {
   PdpClient, allowed, canonicalJson, argsDigest, verifyCredential, CredentialError, ReplayCache, parseArgs, kidFor,
 } from "../src/index.ts";
@@ -126,6 +128,90 @@ function fake(handler: (body: string, auth: string | undefined) => [number, stri
     srv.listen(0, "127.0.0.1", () => resolve([srv, `http://127.0.0.1:${(srv.address() as AddressInfo).port}`]));
   });
 }
+
+test("a loopback request never goes through a proxy", async () => {
+  // In child processes: Node reads the proxy settings at startup.
+  const [pdp, url] = await fake(() => [200, '{"action":"block"}']);
+  const seen: string[] = [];
+  const proxy = createServer((req, res) => {
+    seen.push(req.url!);
+    res.end('{"action":"allow"}');
+  });
+  proxy.on("connect", (req, socket) => {
+    seen.push(req.url!);
+    socket.destroy();
+  });
+  await new Promise<void>((done) => proxy.listen(0, "127.0.0.1", done));
+  const via = `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`;
+  const src = new URL("../src/index.ts", import.meta.url).href;
+  const ask = `import(${JSON.stringify(src)}).then(async (m) => {
+    const http = (await import("node:http")).default;
+    if (process.env.SET_GLOBAL) http.setGlobalProxyFromEnv?.();
+    const d = await new m.PdpClient(process.env.PDP + "/", "tok", 5000).check("tool-call", { tool: "t" });
+    console.log(JSON.stringify([d.action, d.reason_code ?? null]));
+  })`;
+  try {
+    for (const extra of [{}, { NODE_USE_ENV_PROXY: "1" }, { SET_GLOBAL: "1" }]) {
+      for (const base of [url, url.replace("127.0.0.1", "localhost")]) {
+        const env = { ...process.env, HTTP_PROXY: via, http_proxy: via, NO_PROXY: "", no_proxy: "", PDP: base, ...extra };
+        const { stdout } = await promisify(execFile)(process.execPath, ["-e", ask], { env, timeout: 20_000 });
+        assert.equal(stdout.trim(), '["block",null]', JSON.stringify(extra)); // the real PDP's answer
+      }
+    }
+    assert.deepEqual(seen, []);
+  } finally {
+    for (const s of [pdp, proxy]) {
+      s.closeAllConnections();
+      s.close();
+    }
+  }
+});
+
+test("a loopback PDP that redirects, trickles, cuts or upgrades its answer blocks", async () => {
+  let hits = 0;
+  const srv = createServer((req, res) => {
+    hits++;
+    const how = req.url!.split("/")[1];
+    if (how === "redirect") return res.writeHead(302, { location: "/ok/v1/check/input" }).end();
+    if (how === "ok") return res.end('{"action":"allow"}');
+    if (how === "upgrade") return req.socket.write("HTTP/1.1 101 X\r\nConnection: Upgrade\r\nUpgrade: x\r\n\r\n");
+    res.writeHead(200, { "content-length": "100" });
+    res.write(" ");
+    if (how === "cut") return setTimeout(() => res.destroy(), 20);
+    const drip = setInterval(() => res.write(" "), 20);
+    res.on("close", () => clearInterval(drip));
+  });
+  await new Promise<void>((done) => srv.listen(0, "127.0.0.1", done));
+  const url = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+  try {
+    const ask = (how: string, slashes = "") => new PdpClient(`${url}/${how}${slashes}`, "tok", 400).check("input", { text: "x" });
+    assert.equal((await ask("ok", "///")).action, "allow"); // a base path, trailing slashes dropped
+    hits = 0;
+    for (const how of ["redirect", "cut", "drip", "upgrade"]) {
+      const started = Date.now();
+      const d = await ask(how);
+      assert.equal(d.reason_code, "pdp.unavailable", how);
+      assert.ok(Date.now() - started < 3000, how);
+    }
+    assert.equal(hits, 4); // the redirect was not followed
+  } finally {
+    srv.closeAllConnections();
+    srv.close();
+  }
+});
+
+test("a token that is not a header value is refused, and never quoted", () => {
+  for (const bad of ["", "SECRETVALUE\0", "SECRETVALUE\x01", "SECRETVALUE\x7f", "\ufeffSECRETVALUE", "SECRETVALUE\n"]) {
+    assert.throws(() => new PdpClient("http://127.0.0.1:9", bad), (e: Error) => /token/.test(e.message) && !e.message.includes("SECRETVALUE"));
+  }
+  new PdpClient("http://127.0.0.1:9", "caf\xe9-tok~");
+});
+
+test("a long run of slashes in the URL costs linear time", () => {
+  const started = Date.now();
+  new PdpClient("https://h/" + "/".repeat(200_000) + "x", "tok");
+  assert.ok(Date.now() - started < 1000);
+});
 
 test("client returns decisions and fails closed", async () => {
   let answer: [number, string] = [200, JSON.stringify({ action: "allow", reason_code: null, remediation: "", risk: 0, reasons: [] })];

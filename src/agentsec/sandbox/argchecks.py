@@ -1005,6 +1005,16 @@ def record_strings(value: Any) -> list[tuple[str, bool]]:
     return found
 
 
+def _nfkc_len(text: str) -> int:
+    """``text``'s length as :func:`_plain` reads it: NFKC makes 18 characters of one U+FDFA.
+    In pieces (one CPython build normalises a long expanding text in quadratic time), so an
+    accent on a piece's edge may count one more."""
+    if text.isascii():
+        return len(text)
+    pieces = (text[i : i + 4096] for i in range(0, len(text), 4096))
+    return sum(len(unicodedata.normalize("NFKC", piece)) for piece in pieces)
+
+
 def value_fingerprints(
     value: Any, inner: Inner | None = None, windows: set[bytes] | None = None
 ) -> set[bytes]:
@@ -1017,7 +1027,7 @@ def value_fingerprints(
     result, so a caller can count them against MAX_WINDOWS, not MAX_FINGERPRINTS."""
     found = record_strings(value)
     parts = [s for s, _key in found]
-    if sum(map(len, parts)) > MAX_RECORD_CHARS:
+    if sum(map(_nfkc_len, parts)) > MAX_RECORD_CHARS:
         raise Unreadable("too large to check")
     out: set[bytes] = set()
     texts = list(parts)

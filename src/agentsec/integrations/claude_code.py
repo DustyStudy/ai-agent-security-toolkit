@@ -44,8 +44,8 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Iterator, Mapping
-from contextlib import AbstractContextManager, contextmanager
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -219,6 +219,10 @@ class SessionBackend(Protocol):
 
     def locked(self, session_id: str) -> AbstractContextManager[None]: ...
 
+    @property
+    def idle(self) -> Callable[[], AbstractContextManager[object]]:
+        """Entered, with no session locked, around a wait that uses no CPU (a DNS lookup)."""
+
     def load(self, session_id: str) -> Session: ...
 
     def record(
@@ -314,7 +318,9 @@ def _resolve(host: str) -> list[str]:
     return found[0]
 
 
-def _resolve_urls(policy: Policy, name: str, args: Any) -> Resolver:
+def _resolve_urls(
+    policy: Policy, name: str, args: Any, sessions: SessionBackend | None = None
+) -> Resolver:
     """Resolve the call's URL hosts now, and return a resolver that only replays the answers.
 
     A slow DNS server would otherwise stall every other hook process behind the lock. A host
@@ -323,7 +329,8 @@ def _resolve_urls(policy: Policy, name: str, args: Any) -> Resolver:
     answers: dict[str, list[str]] = {}
 
     def lookup(host: str) -> list[str]:
-        answers[host] = _resolve(host)
+        with nullcontext() if sessions is None else sessions.idle():
+            answers[host] = _resolve(host)
         return answers[host]
 
     def replay(host: str) -> list[str]:
@@ -358,10 +365,11 @@ def _scan_result(
     state_dir: str | Path,
     audit: str | Path | None,
     sessions: SessionBackend | None = None,
+    profile: str | None = None,
 ) -> HookResult:
     """Scan a PostToolUse event's ``tool_response``; on a hit, taint the session and tell the
     model. The result is already in the model's context, so this only warns and taints."""
-    scanner = build_scanner(service_only=True)
+    scanner = build_scanner(profile=profile, service_only=True)
     # A failed call's error text ("error") can carry an order as well (an MCP error body).
     text = "\n".join(_strings([event.get("tool_response"), event.get("error")]))
     limit = scanner.max_scan_chars
@@ -631,6 +639,7 @@ def handle(
     own_remote: bool = False,
     local_checks: bool = True,
     sessions: SessionBackend | None = None,
+    profile: str | None = None,
 ) -> HookResult:
     """Decide one hook event. Raises on malformed input; the caller must turn that into BLOCK.
 
@@ -644,6 +653,8 @@ def handle(
 
     ``sessions``: keep session state there instead of ``state_dir`` files (the PDP's shared
     store); not with ``own_remote``, whose starting git state is file-only.
+
+    ``profile``: picks the classifier setting for a tool-result scan (default: the policy's).
     """
     if sessions is not None and own_remote:
         raise ValueError("own_remote needs file sessions")
@@ -652,7 +663,7 @@ def handle(
     if event_name == "UserPromptSubmit" and "tool_name" not in event:
         return _prompt(event)
     if event_name in NOT_GATED and "tool_name" in event:
-        return _scan_result(event, state_dir, audit, sessions)
+        return _scan_result(event, state_dir, audit, sessions, profile or policy.profile)
     # Fail closed: an input that names a tool is a call to gate unless its event is known not
     # to be one. A missing or misspelt event name must not wave a tool call through unaudited.
     if event_name != "PreToolUse" and (event_name in NOT_GATED or "tool_name" not in event):
@@ -707,7 +718,11 @@ def handle(
         # <data>.attacker.example is itself exfiltration, so a call that taint, DLP or a limit
         # refuses, or that the person may decline, must not reach a name server.
         if early.verdict == Verdict.ALLOW and not blocked:
-            resolver = _resolve_urls(policy, name, call.arguments)
+            # Asked again: another hook may have tainted the session while git ran.
+            with lock():
+                early = ToolGuard(policy)._evaluate(call, load())
+            if early.verdict == Verdict.ALLOW:
+                resolver = _resolve_urls(policy, name, call.arguments, sessions)
     with lock():
         logger = AuditLogger(FileSink(audit), actor="claude-code") if audit else None
         guard = ToolGuard(policy, audit=logger, resolver=resolver)

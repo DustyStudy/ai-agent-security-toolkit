@@ -62,7 +62,10 @@ public final class PdpClient {
     if (host == null) return false;
     String h = host.replaceAll("^\\[|\\]$", "");
     if (h.equals("localhost")) return true;
-    if (!h.matches("[0-9.]+|[0-9a-fA-F:]+")) return false; // literal addresses only: no DNS
+    // Literal addresses only: a name is looked up (also "cafe" or "999.1.1.1"), and could
+    // point elsewhere by the time the token is sent.
+    if (h.matches("127(\\.(25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)){3}")) return true;
+    if (!h.contains(":") || !h.matches("[0-9a-fA-F:]+")) return false;
     try {
       return InetAddress.getByName(h).isLoopbackAddress();
     } catch (Exception e) {
@@ -80,10 +83,13 @@ public final class PdpClient {
     if (u.getUserInfo() != null || u.getQuery() != null || u.getFragment() != null) {
       throw new IllegalArgumentException("PDP URL must be a plain base URL");
     }
-    if (token == null || token.isEmpty() || token.contains("\r") || token.contains("\n")) {
-      throw new IllegalArgumentException("PDP token is empty or has a line break");
+    // Checked here, never quoted: the JDK's own error would put the token in the reasons.
+    if (token == null || !token.matches("[\\t\\x20-\\x7e\\x80-\\xff]+")) {
+      throw new IllegalArgumentException("PDP token is empty or not a valid header value");
     }
-    this.base = url.replaceAll("/+$", "");
+    int end = url.length();
+    while (end > 0 && url.charAt(end - 1) == '/') end--;
+    this.base = url.substring(0, end);
     this.token = token;
     this.timeout = timeout;
     HttpClient.Builder b =

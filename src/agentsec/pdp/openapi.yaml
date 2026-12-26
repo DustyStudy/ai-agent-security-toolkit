@@ -25,7 +25,9 @@ paths:
               properties:
                 text: {type: string, minLength: 1}
                 session_id: {type: string}
-                source: {type: string, description: Where the text came from (audit only).}
+                source:
+                  type: string
+                  description: Where the text came from. Named in the audit log and, cut to 200 characters, as the session's taint source.
                 untrusted:
                   type: boolean
                   default: false
@@ -44,7 +46,7 @@ paths:
               type: object
               required: [tool, session_id]
               properties:
-                tool: {type: string, minLength: 1}
+                tool: {type: string, minLength: 1, maxLength: 1024}
                 arguments: {type: object, default: {}}
                 session_id: {type: string, minLength: 1}
                 call_id: {type: string}
@@ -62,7 +64,7 @@ paths:
               type: object
               required: [tool, session_id, result]
               properties:
-                tool: {type: string, minLength: 1}
+                tool: {type: string, minLength: 1, maxLength: 1024}
                 session_id: {type: string, minLength: 1}
                 result: {description: Any JSON value.}
       responses:
@@ -131,8 +133,8 @@ components:
         remediation: {type: string}
         risk: {type: number, minimum: 0, maximum: 1}
         reasons: {type: array, items: {type: string}}
-        would_block: {type: boolean, description: Monitor profile only; true when strict would block or ask.}
-        redacted: {type: string, description: Output check only; the text with sensitive parts redacted.}
+        would_block: {type: boolean, description: Monitor profile only; true when strict would block or ask or redact.}
+        redacted: {type: string, description: "Output check only, never under the monitor profile: the text with sensitive parts redacted."}
         credential:
           type: string
           description: |
@@ -145,7 +147,7 @@ components:
         application/json:
           schema: {$ref: "#/components/schemas/Decision"}
     Error:
-      description: Bad request (400), unauthorized (401), too large (413), Content-Length missing (411), caller quota reached (429, with Retry-After), state store unavailable (503) or error (500). Always action block.
+      description: Bad request (400), unauthorized (401), too large (413), Content-Length missing (411), caller quota reached or no slot for a large check (429, with Retry-After), state store unavailable (503) or error (500). Always action block.
       content:
         application/json:
           schema: {$ref: "#/components/schemas/Decision"}

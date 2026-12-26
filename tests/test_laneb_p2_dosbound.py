@@ -55,13 +55,24 @@ def _run(text: str, deadline: float) -> tuple[BaseException | None, float, float
     return (raised[0] if raised else None), end - start, end - fired
 
 
-@pytest.mark.parametrize("size", [200_000], ids=["200k"])
+# 60k escapes to a 188k argument: the longest one still read (past the 200k scan limit it is
+# blocked at once, see below).
+@pytest.mark.parametrize("size", [60_000], ids=["60k"])
 def test_a_timed_out_check_on_the_worst_case_stops_within_one_scan(size):
-    exc, _, overrun = _run(_json_escaped_pct_lines(size), deadline=2.0)
+    exc, _, overrun = _run(_json_escaped_pct_lines(size), deadline=0.3)
     assert isinstance(exc, Cancelled)
     # redact.py checks CANCEL before each rule, so the overrun is at most one rule's scan of the
-    # 625k argument: measured 0-15 ms on a laptop (it was ~22 s, one whole scan, before).
+    # argument: measured 0-15 ms on a laptop (it was ~22 s, one whole scan, before).
     assert overrun < 1.5 * BUDGET_SCALE, f"ran {overrun:.3f} s past the deadline"
+
+
+def test_an_argument_past_the_scan_limit_is_blocked_without_decoding_it():
+    text = _json_escaped_pct_lines(200_000)
+    guard = group_policy("g", Policy(), protected=["ZEBRA-CANARY-7f3a9b"]).argument_guard
+    start = time.monotonic()
+    result = guard.process(argument_text(json.dumps({"u": text}), {"u": text}))
+    assert not result.allowed
+    assert time.monotonic() - start < 1.5 * BUDGET_SCALE  # was 6 s
 
 
 def test_an_unset_cancel_changes_nothing():

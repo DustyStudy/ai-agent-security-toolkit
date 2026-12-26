@@ -157,6 +157,8 @@ class OutputGuard:
             violations.extend(found)
             if any(x.action == Action.BLOCK for x in found):
                 blocked = True
+                if any((x.detail or {}).get("kind") == "scan_limit" for x in found):
+                    break  # too long to scan, so withheld unread: skip the slower validators
             elif any(x.action == Action.REDACT for x in found):
                 current = v.sanitize(current)
                 # Fail closed: if the validator still objects to its own sanitised output it

@@ -67,8 +67,15 @@ def _chain_keys(args: argparse.Namespace) -> tuple[list[bytes], bool]:
     """The verify keys, and whether the only one is the first-run fallback key (which must not
     make a pre-1.0 unkeyed log fail: nobody asked for a keyed log)."""
     specs = list(getattr(args, "key", None) or [])
-    keys = [k for k in (load_chain_key(s) for s in specs) if k is not None]
     if specs:
+        keys = [k for k in map(load_chain_key, specs) if k is not None]
+        if len(keys) != len(specs):
+            # "" (an unset variable in a script) or none: dropping it would let a keyed log that
+            # was stripped and rebuilt without its key pass.
+            raise ValueError(
+                "--key needs env:NAME, file:PATH or kms:PATH; for an unkeyed log leave it out "
+                "and pass --allow-unkeyed"
+            )
         return keys, False
     default = load_chain_key(os.environ.get(ENV_CHAIN_KEY) or "")  # never makes a key
     if default is not None:
@@ -197,6 +204,14 @@ def failed(result: VerifyResult) -> int | None:
     return None
 
 
+def warn_unkeyed(file: Any) -> None:
+    print(
+        f"warning: {clean(str(file))} is unkeyed (written before 1.0 or with "
+        "AGENTSEC_AUDIT_KEY=none): anyone with write access could have rebuilt it",
+        file=sys.stderr,
+    )
+
+
 def run_verify(args: argparse.Namespace) -> int:
     """``agentsec audit verify``: 0 intact, 1 tampered/truncated/policy fail, 2 usage error."""
     result, checkpoints = _verify(args)
@@ -210,11 +225,7 @@ def run_verify(args: argparse.Namespace) -> int:
         return 2
     print(f"OK: {result.records_checked} record(s), chain intact ({result.status})")
     if result.status == "unkeyed":
-        print(
-            f"warning: {clean(str(args.file))} is unkeyed (written before 1.0 or with "
-            "AGENTSEC_AUDIT_KEY=none): anyone with write access could have rebuilt it",
-            file=sys.stderr,
-        )
+        warn_unkeyed(args.file)
     if checkpoints:
         # A signature proves who made a checkpoint, not that it is the newest: an older one
         # replayed hides a cut tail. Pass the whole anchor directory, so every anchor is checked.
@@ -241,11 +252,10 @@ def cmd_keygen(args: argparse.Namespace) -> int:
             print(f"wrote chain key {args.out}; set AGENTSEC_AUDIT_KEY=file:{args.out}")
         else:
             private, public = generate_signing_key()
-            _write_private(Path(args.out), private)
-            _files.write_file(args.out + ".pub", public, _files.PUBLIC)
-            print(f"wrote {args.out} (keep on the agent host) and {args.out}.pub (verifiers)")
-    except FileExistsError:
-        print(f"error: {args.out} exists; not overwriting a key", file=sys.stderr)
+            pub = _files.create_key_pair(args.out, private, public)
+            print(f"wrote {args.out} (keep on the agent host) and {pub} (verifiers)")
+    except FileExistsError as exc:
+        print(f"error: {exc.filename} exists; not overwriting a key", file=sys.stderr)
         return 2
     except OSError as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -287,6 +297,8 @@ def cmd_export(args: argparse.Namespace) -> int:
         if out is spool:
             spool.seek(0)
             shutil.copyfileobj(spool, sys.stdout)
+    if result.status == "unkeyed" and result.records_checked:
+        warn_unkeyed(args.file)
     return 0
 
 
@@ -338,7 +350,9 @@ def register(subparsers: Any) -> None:
         "audit-keygen", help="Create an audit chain key or an Ed25519 checkpoint signing key."
     )
     kg.add_argument("kind", choices=["chain", "signing"])
-    kg.add_argument("out", help="file to create (mode 0600; never overwritten)")
+    kg.add_argument(
+        "out", help="file to create (mode 0600; neither it nor its .pub is ever overwritten)"
+    )
     kg.set_defaults(func=cmd_keygen)
 
     ex = subparsers.add_parser(

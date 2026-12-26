@@ -1080,7 +1080,9 @@ class ToolGuard:
     async def _abegin(
         self, call: ToolCall, session: Session, refuse: str | None = None
     ) -> Decision:
-        decision = self._first_check(call, session, refuse)
+        # Off the event loop: reading and logging large arguments takes seconds, even for a call
+        # that is then denied. _commit checks again what another call changed meanwhile.
+        decision = await asyncio.to_thread(self._first_check, call, session, refuse)
         if self.policy_hook is None or decision.verdict == Verdict.DENY:
             return decision
         try:

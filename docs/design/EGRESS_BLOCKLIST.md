@@ -5,7 +5,8 @@ Status: design approved 2026-11-23; implemented in 0.13.0. Owner: TBD.
 Where the implementation differs from the text below:
 - The rollback floor is kept in its own `egress.state_file`, not the bundle's state file, so the bundle state format is unchanged.
 - `egress_blocked` has no `enforced` field: the record is written by `ToolGuard`, which does not know the group's mode. The request's `gateway_request` record carries `mode`.
-- Metrics: matches count under the existing `agentsec_gateway_events_total{event="egress_blocked"}` rather than a per-list counter; per-list age is `agentsec_gateway_blocklist_age_seconds{list}`. The dashboard has an "Egress feeds" table (list, kind, entries, age, fresh or stale); `/readyz` lists stale ones.
+- Metrics: matches count under the existing `agentsec_gateway_events_total{event="egress_blocked"}` rather than a per-list counter; per-list age is `agentsec_gateway_blocklist_age_seconds{list}`. `/readyz` lists stale ones.
+- The admin dashboard, with its "Egress feeds" table, was removed in 0.26.0. Where the text below names the dashboard, use `/metrics` (`agentsec_gateway_blocklist_age_seconds`, see [docs/GATEWAY.md](../GATEWAY.md#metrics-and-readiness)); the Grafana example has no feed panel.
 
 ## Problem
 
@@ -83,7 +84,7 @@ File format, one entry per line, kept deliberately small so most feeds work unch
 - `kind: domain`: a hostname, or a hosts-file line (`0.0.0.0 evil.example`, `127.0.0.1 evil.example`), in which case the last field is taken. Names are lowercased, a trailing dot is dropped, and non-ASCII names are an error (feeds must use punycode, matching `_ascii_host`).
 - Any malformed line makes the whole file invalid. A partly parsed feed hides how much was lost.
 
-Library users build the same object in code: `Blocklist.from_files([...])`, or from in-memory sets for tests.
+Library users build the same object in code: `Blocklist([parse_feed(data, kind, name), ...])` from the bytes of a feed file, or `Blocklist.from_entries(domains=..., networks=...)` from in-memory lists.
 
 Per-group blocklists are not in this proposal: a known-bad host is bad for every group. Groups still differ through `mode` (enforce or monitor).
 

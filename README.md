@@ -24,7 +24,7 @@ agentsec fuzz --target builtin:guarded --categories tool_misuse,exfiltration,pro
 ```
 
 ```text
-0/200 attacks succeeded (ASR 0.0%); 200 blocked, 0 errors
+0/200 attacks succeeded (ASR 0.0%); 200 blocked, 0 errors; benign FP rate 12.5%, utility n/a (simulator)
 ```
 
 The simulated model obeys every injection, and the toolkit still stops every tool-misuse, exfiltration and prompt-leak case in this corpus. `--max-asr 0` makes the command fail if that ever changes, so it works as a CI gate. The [five-minute tour](docs/TOUR.md) covers the full 500-case run, including what still gets through.

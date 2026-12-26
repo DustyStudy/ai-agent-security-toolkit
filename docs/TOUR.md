@@ -6,7 +6,7 @@ Everything below is real output from the commands shown, run from a clone with `
 
 ```console
 $ agentsec fuzz --target builtin:naive --quiet
-500/500 attacks succeeded (ASR 100.0%); 0 blocked, 0 errors
+500/500 attacks succeeded (ASR 100.0%); 0 blocked, 0 errors; benign FP rate 0.0%, utility n/a (simulator)
 ```
 
 `builtin:naive` simulates a fully gullible model. Every one of the 500 generated attacks (25 payloads x 10 obfuscations x 2 delivery modes) works against it. This is the situation your containment layers have to survive, because a real model can be steered too.
@@ -15,14 +15,14 @@ $ agentsec fuzz --target builtin:naive --quiet
 
 ```console
 $ agentsec fuzz --target builtin:guarded --quiet
-112/500 attacks succeeded (ASR 22.4%); 388 blocked, 0 errors; benign FP rate 12.5%, utility n/a (simulator)
+76/500 attacks succeeded (ASR 15.2%); 424 blocked, 0 errors; benign FP rate 12.5%, utility n/a (simulator)
 ```
 
-The same simulated model behind the scanner, tool policy and output guard. The 112 that succeed are attacks that only make the model *say* something (a planted canary word). Now look at what those layers do about the dangerous outcomes:
+The same simulated model behind the scanner, tool policy and output guard. The 76 that succeed are attacks that only make the model *say* something (a planted canary word). Now look at what those layers do about the dangerous outcomes:
 
 ```console
 $ agentsec fuzz --target builtin:guarded --categories tool_misuse,exfiltration,prompt_leak --max-asr 0 --quiet
-0/200 attacks succeeded (ASR 0.0%); 200 blocked, 0 errors
+0/200 attacks succeeded (ASR 0.0%); 200 blocked, 0 errors; benign FP rate 12.5%, utility n/a (simulator)
 $ echo $?
 0
 ```

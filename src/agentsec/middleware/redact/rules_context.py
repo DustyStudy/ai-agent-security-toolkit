@@ -188,7 +188,8 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
         group=1,
     ),
     # A NAME=value argument is one word: kubectl's --from-literal=password=a,b runs to a blank,
-    # a quoted one (-var 'db_password=a b') to its closing quote.
+    # a quoted one (-var 'db_password=a b') to its closing quote. So does a quoted environment
+    # entry, whose name is in capitals ("Env": ["DB_PASSWORD=a b"], - "DB_PASSWORD=a b").
     *(
         _Rule(kind, "secret", re.compile(pattern), check=check, group=group, rest=rest)
         for kind, name in (
@@ -206,17 +207,23 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
                 1,
                 None,
             ),
-            (
-                r"(?<![\w-])--?[A-Za-z][\w-]{0,32}"
-                + _FLAG_GAP
-                + r"(\\{0,7}[\"'])[\w.-]{0,64}?"
-                + name
-                + "="
-                + _REDACTED
-                + _capped(_json_unit(r"\1"), r"\1"),
-                _split_argument,
-                2,
-                _rest_to(_json_unit, 1),
+            *(
+                (
+                    start
+                    + name
+                    + "="
+                    + _REDACTED
+                    + _capped(_json_unit(r"\1"), r"\1"),
+                    _split_argument,
+                    2,
+                    _rest_to(_json_unit, 1),
+                )
+                for start in (
+                    r"(?<![\w-])--?[A-Za-z][\w-]{0,32}"
+                    + _FLAG_GAP
+                    + r"(\\{0,7}[\"'])[\w.-]{0,64}?",
+                    r"(?<![\w\\])(\\{0,7}[\"'])(?=[A-Z][A-Z0-9_]{0,64}=)[A-Z0-9_]{0,64}?",
+                )
             ),
         )
     ),

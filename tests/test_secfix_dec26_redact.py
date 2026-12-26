@@ -432,6 +432,15 @@ def test_xml_stays_linear(unit: str) -> None:
         f"terraform apply -var 'db_{PW}={S1} {S2}' -auto",
         f'docker run -e "API_TOKEN={S1};{S2}" img',
         json.dumps(["terraform", "-var", f"db_{PW}={S1} {S2}", "x"]),
+        f"jdbc:sqlserver://h:1433;databaseName=x;user=sa;{PW}={S1},{S2};encrypt=true",
+        f"jdbc:sqlserver://h:1433;databaseName=x;user=sa;{PW}={{{S1};{S2}}};encrypt=true",
+        f"Provider=SQLOLEDB;Addr=h;Password={S1},{S2};",
+        f"Server=h; Password = {S1},{S2}; Database=x",
+        f'<add connectionString="Server=h;User Id=sa;Password={S1}&quot;{S2};Database=x" />',
+        json.dumps({"Env": ["PATH=/bin", f"MYSQL_ROOT_PASSWORD={S1} {S2}", "X=1"]}, indent=1),
+        json.dumps({"m": json.dumps({"Env": [f"MYSQL_ROOT_PASSWORD={S1} {S2}", "X=1"]})}),
+        f'environment:\n  - "DB_PASSWORD={S1} {S2}"\n',
+        f'Environment="DB_PASSWORD={S1} {S2}"',
     ],
 )
 def test_a_separator_in_a_password_does_not_end_it(text: str) -> None:
@@ -454,6 +463,8 @@ def test_a_separator_in_a_password_does_not_end_it(text: str) -> None:
         ("curl -d 'password=", "&next=/x' https://x"),
         ('msg = "password=', ' was reset"'),
         ("Server=h;Password=", ","),
+        ("&quot;cs&quot;: &quot;Server=h;Password=", "&quot;, &quot;b&quot;: 1"),
+        ('sh -c "DB_PASSWORD=', ' ./run; FOO=1 make"'),
     ],
 )
 def test_text_after_a_password_stays(before: str, after: str) -> None:
@@ -468,9 +479,17 @@ def test_text_after_a_password_stays(before: str, after: str) -> None:
         "Server={0};Password={1};Database={2}",
         "terraform apply -var 'db_password=$PW x'",
         "kubectl create secret generic db --from-literal=password=$PW",
+        # Words where the password goes: the one-word rules find nothing either.
+        'gh issue create --title "password=None crashes the login form"',
+        'git commit -m "token=None is now refused, see the changelog"',
+        'grep -rn "password=secret in config" docs/',
+        'docker run --label "secret=false for this image" alpine',
+        "curl -d 'password=YOUR_PASSWORD and more text' https://example.com",
+        'helm install x --set "db_password=see the vault entry"',
+        "Use Server=h;Password=the one from the vault, please;Database=x",
     ],
 )
-def test_a_reference_in_a_connection_string_stays(text: str) -> None:
+def test_a_reference_or_prose_where_a_password_goes_stays(text: str) -> None:
     assert redact_text(text)[0] == text
 
 
@@ -483,6 +502,9 @@ def test_a_reference_in_a_connection_string_stays(text: str) -> None:
         f"server=h;{PW}=a b;x ",
         f"-v '{PW}=a ",
         f"--from-literal={PW}=a,",
+        f"{PW} = a&quot;b;",
+        "'DB_PASSWORD=a b ",
+        '"A=',
     ],
 )
 def test_connection_strings_stay_linear(unit: str) -> None:

@@ -6,7 +6,7 @@ import functools
 import re
 from collections.abc import Callable
 
-from agentsec.middleware.redact.fragments import _ESC_QUOTE, _REDACTED
+from agentsec.middleware.redact.fragments import _ESC_QUOTE, _NOT_LITERAL, _REDACTED
 from agentsec.middleware.redact.rule import _Rule
 from agentsec.middleware.redact.values import (
     _ESCAPE,
@@ -142,9 +142,13 @@ _SPLIT_VALUE = (
 # The password of a connection string (Server=h;Password=a,b c;Database=x) runs to the next ";":
 # ODBC braces ({a;b}) whole, or up to a ";" that a field or the end follows, or up to the closing
 # quote; else one word, since prose may follow.
-_CONN_CHAR = r"(?:[^;\"'\r\n\\]|\\(?!\\{0,6}[\"']))"
+# A character of it may be an HTML reference (web.config); &quot; before a separator is a closer.
+_CONN_CHAR = (
+    r"(?:&(?:(?:amp|lt|gt);|(?:quot|apos|#x?\d{2,3});(?![\s,;:}\])<&]|\Z))"
+    r"|[^;\"'\r\n\\]|\\(?!\\{0,6}[\"']))"
+)
 _CONN_PASSWORD = (
-    r"(?m)(?<![\w.-])(?i:password|pwd)="
+    r"(?m)(?<![\w.-])(?i:password|pwd)[ \t]*+=[ \t]*+"
     + _REDACTED
     + r"(\{(?:[^}\"\r\n]|\}\}){1,256}+\}|"
     + _CONN_CHAR
@@ -152,12 +156,29 @@ _CONN_PASSWORD = (
     + _CONN_CHAR
     + r"){1,256}+)"
 )
-_CONN_KEY = r"(?i:server|data source|host|uid|user id|database|initial catalog|driver)[ \t]*="
+_CONN_KEY = (
+    r"(?i:server|data source|host|addr(?:ess)?|port|uid|user(?: ?id|name)?|database(?:name)?|dbname"
+    r"|dsn|initial catalog|driver|provider|encrypt|trusted_connection"
+    r"|(?:integrated|persist) security(?: info)?)[ \t]*="
+)
 _CONN_BEFORE = re.compile(r"(?<![\w-])" + _CONN_KEY + r"[^\"'\r\n]*;[ \t]*\Z")
 _CONN_AFTER = re.compile(r"[^\"'\r\n]*?;[ \t]*" + _CONN_KEY)
 _HTML_REF_END = re.compile(r"&(?:amp|lt|gt|quot|apos|#\w{2,7})\Z")
 _SEPARATOR = re.compile(r"[\s,&;]")
 _NEXT_FIELD = re.compile(r"[\s,&;][\w.-]{1,64}[ \t]*[=:]")
+_FIRST_WORD = re.compile(_NOT_LITERAL + r"([^\s,&;]*+)")
+
+
+def _first_word_holds(m: re.Match[str], group: int) -> bool:
+    """The value's first word is one the assignment rules redact, so a rule for the whole value
+    lengthens a finding and makes none of prose ("password=None crashes the form"). A word too
+    short for them counts if a digit follows."""
+    first = _FIRST_WORD.match(m.string, m.start(group), m.end(group))
+    if first is None:
+        return False
+    if len(first.group(1)) < 4:
+        return re.search(r"\d", m.group(group)) is not None
+    return _holds_value(first)
 
 
 def _split_password(m: re.Match[str]) -> bool:
@@ -172,17 +193,18 @@ def _split_password(m: re.Match[str]) -> bool:
     listed = _CONN_BEFORE.search(s, max(0, m.start() - 256), m.start()) or _CONN_AFTER.match(
         s, end, end + 256
     )
-    return listed is not None and _holds_value(m)
+    return listed is not None and _first_word_holds(m, 1) and _holds_value(m)
 
 
 def _split_argument(m: re.Match[str]) -> bool:
-    """A quoted NAME=value argument whose value holds a separator, and is not a list of fields."""
+    """A quoted NAME=value whose value holds a separator, and is not a list of fields."""
     value = m.group(2)
     return (
         _SEPARATOR.search(value) is not None
         and not re.match(r"\\{0,7}[\"']", value)
         and not _REFERENCE.match(value)
         and not _NEXT_FIELD.search(value)
+        and _first_word_holds(m, 2)
     )
 
 

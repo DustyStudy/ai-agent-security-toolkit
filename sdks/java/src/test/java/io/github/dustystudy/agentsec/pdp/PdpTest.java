@@ -75,6 +75,19 @@ public final class PdpTest {
       bigThrew = true;
     }
     check(bigThrew, "long 2^53+1 accepted");
+    // Arguments the caller parsed itself: only a number that is exactly its double.
+    for (String n : new String[] {"1.0000000000000001", "1E-400", "0.1000000000000000055"}) {
+      boolean threw = false;
+      try {
+        Json.canonical(List.of(new java.math.BigDecimal(n)));
+      } catch (IllegalArgumentException e) {
+        threw = true;
+      }
+      check(threw, "BigDecimal " + n + " accepted");
+    }
+    check(
+        Json.canonical(List.of(new java.math.BigDecimal("0.10"), new java.math.BigInteger("7"), 5L, 3, 0.1f)).startsWith("[0.1,7,5,3,0.1"),
+        "exact numbers refused");
 
     Map<String, Object> cr = (Map<String, Object>) v.get("credential");
     PublicKey key = Credentials.publicKey((String) cr.get("public_key_pem"));
@@ -161,7 +174,7 @@ public final class PdpTest {
     }
     check(Json.canonical(List.of("\ud83d\ude00")).equals("[\"\ud83d\ude00\"]"), "surrogate pair");
 
-    for (String bad : new String[] {"{\"a\":1,\"a\":2}", "[1,]", "01", "\"\u0001\"", "nul", "{} x"}) {
+    for (String bad : new String[] {"{\"a\":1,\"a\":2}", "[1,]", "01", "\"\u0001\"", "nul", "{} x", "\"\\u+041\"", "\"\\u-041\"", "\"\\u00g1\""}) {
       boolean threw = false;
       try {
         Json.parse(bad);
@@ -232,6 +245,20 @@ public final class PdpTest {
         threw = true;
       }
       check(threw, "accepted URL " + bad);
+    }
+
+    for (String bad : new String[] {"", "SECRETVALUE\0", "SECRETVALUE\u0001", "SECRETVALUE\u007f", "\uFEFFSECRETVALUE", "SECRETVALUE\n"}) {
+      String message = null;
+      try {
+        new PdpClient("http://127.0.0.1:9", bad, Duration.ofSeconds(1));
+      } catch (IllegalArgumentException e) {
+        message = e.getMessage();
+      }
+      check(message != null && !message.contains("SECRETVALUE"), "a token that is no header value is refused, unquoted");
+    }
+    for (String h : new String[] {"127.0.0.1", "127.255.0.9", "[::1]", "::1", "localhost"}) check(PdpClient.isLoopback(h), "loopback " + h);
+    for (String h : new String[] {"cafe", "db", "10.0.0.1", "127.0.0.999", "999.1.1.1", "127.0.0.1.example", "[::2]"}) {
+      check(!PdpClient.isLoopback(h), "not loopback " + h);
     }
 
     if (failures > 0) {

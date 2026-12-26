@@ -201,12 +201,9 @@ public final class Json {
         case 'r': b.append('\r'); break;
         case 't': b.append('\t'); break;
         case 'u':
-          if (i + 4 > s.length()) throw err("bad \\u escape");
-          try {
-            b.append((char) Integer.parseInt(s.substring(i, i + 4), 16));
-          } catch (NumberFormatException x) {
-            throw err("bad \\u escape");
-          }
+          // parseInt alone also reads a sign ("+041").
+          if (i + 4 > s.length() || !s.substring(i, i + 4).matches("[0-9a-fA-F]{4}")) throw err("bad \\u escape");
+          b.append((char) Integer.parseInt(s.substring(i, i + 4), 16));
           i += 4;
           break;
         default:
@@ -238,7 +235,12 @@ public final class Json {
     } else if (v instanceof Boolean) {
       b.append(v.toString());
     } else if (v instanceof Number) {
-      b.append(esNumber(((Number) v).doubleValue()));
+      String text = esNumber(((Number) v).doubleValue());
+      // A BigDecimal of 1.0000000000000001 reads as the double 1: a credential for 1 would verify it.
+      if (!(v instanceof Double || v instanceof Float) && new BigDecimal(v.toString()).compareTo(new BigDecimal(text)) != 0) {
+        throw new IllegalArgumentException("number is not exactly a double and cannot be bound");
+      }
+      b.append(text);
     } else if (v instanceof String) {
       str(b, (String) v, canon);
     } else if (v instanceof List) {

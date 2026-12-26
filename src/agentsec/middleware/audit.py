@@ -50,6 +50,7 @@ from typing import IO, Any, Protocol, TypeVar
 from agentsec import _files
 from agentsec.middleware.redact import (
     DEFAULT_MAX_SCAN_CHARS,
+    _folded,
     find_sensitive,
     fold,
     redact_text,
@@ -60,6 +61,7 @@ from agentsec.middleware.redact import (
 from agentsec.middleware.redact import (
     Rule as _Rule,
 )
+from agentsec.middleware.redact.fold import _scan_fold_char
 from agentsec.middleware.redact.formats import _URL_QUOTE
 from agentsec.types import REASON_CODE, ranked_by_data
 
@@ -472,19 +474,49 @@ def rotation_sig(old_key: bytes, seq: Any, prev_hash: Any, old_kid: str, new_kid
 # The end of a cut text that may be the start of a secret no rule matches without its end (a JWT
 # needs its last part, a URL password its "@"): a run of token characters, or a URL password as
 # the url_credentials rule reads one, with any character but a blank, a slash or a quote that
-# closes the URL (so minified JSON after a URL is not one).
+# closes the URL (so minified JSON after a URL is not one). The user name before it may hold
+# such quotes in pairs (https://"me":...): the JSON after a URL starts with an odd one.
 _RUN_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._~+/=%-"
 _URL_CHAR = r"[^\s/@\"'<>`]|" + _URL_QUOTE
+_USER_RUN = r"[^\s:/@\"'<>`]*+"
+_QUOTED_USER = rf"{_USER_RUN}(?:(?:[\"'`]{_USER_RUN}[\"'`]|<{_USER_RUN}>){_USER_RUN})++"
 _OPEN_URL_PASSWORD = re.compile(
-    rf":(?:\\*+/){{2}}(?:(?!:)(?:{_URL_CHAR}))*+:"
+    rf":(?:\\*+/){{2}}(?:{_QUOTED_USER}|(?:(?!:)(?:{_URL_CHAR}))*+):"
     rf"((?:{_URL_CHAR})*+(?:@(?:(?![?#])(?:{_URL_CHAR}))*+)*+[\"'<>`]?)\Z"
 )
 
 
+# A \u, \U or \x escape the cut split, with the first half of its surrogate pair if any, or a
+# split terminal colour code.
+_SPLIT_ESCAPE = re.compile(
+    r"(?<!\\)(?:\\++u[dD][89abAB][0-9a-fA-F]{2})?\\++(?:[uU][0-9a-fA-F]{0,7}|x[0-9a-fA-F]?)?\Z"
+    r"|\x1b\[[0-?]{0,64}\Z"
+)
+
+
 def _open_secret(text: str) -> int:
-    """Where a secret that the end of ``text`` may have cut starts (its length: none)."""
-    url = _OPEN_URL_PASSWORD.search(text)
-    return min(len(text.rstrip(_RUN_CHARS)), url.start(1) if url else len(text))
+    """Where a secret that the end of ``text`` may have cut starts (its length: none), in any
+    view the rules read: as written, with its escapes decoded (as _redact_escaped decodes them),
+    and each of those folded."""
+    found = len(text)
+    level = text
+    maps: list[list[int]] = []
+    while True:
+        end = m.start() if (m := _SPLIT_ESCAPE.search(level)) else len(level)
+        for view, origin in ((level[:end], None), _folded(level[:end], _scan_fold_char, True)):
+            url = _OPEN_URL_PASSWORD.search(view)
+            at = min(len(view.rstrip(_RUN_CHARS)), url.start(1) if url else len(view))
+            if at == len(view):
+                continue
+            at = at if origin is None else origin[at]
+            for pos in reversed(maps):  # back to where the escape that wrote it starts
+                at = bisect.bisect_left(pos, at)
+            found = min(found, at)
+        decoded = _REPR_ESCAPE.sub(_unescape, level) if len(maps) < 3 else level
+        if decoded == level:
+            return found
+        maps.append(_decode_map(level))
+        level = decoded
 
 
 class _RecordFullError(Exception):

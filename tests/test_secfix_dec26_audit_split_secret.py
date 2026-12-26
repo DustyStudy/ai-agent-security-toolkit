@@ -86,6 +86,48 @@ def test_url_password_in_json_with_escaped_slashes():
     assert not _leaks(_log(output=text), password)
 
 
+@pytest.mark.parametrize("user", ['"me"', "a'b'", "<user>", "`u`x", "o'neil", ""])
+def test_url_password_after_a_user_name_with_quotes(user):
+    password = _chars(9000, ALNUM + "!,:&")
+    _everywhere(password, f"clone https://{user}:{password}@git.example/r.git")
+
+
+def _esc(chars: str, form: str) -> str:
+    return "".join(form.format(ord(c)) for c in chars)
+
+
+FORMS = ["\\u{:04x}", "\\u{:04X}", "\\x{:02x}", "\\U{:08x}", "\\\\u{:04x}", "\\\\\\\\u{:04x}"]
+
+
+@pytest.mark.parametrize("form", FORMS)
+@pytest.mark.parametrize("escaped", ["//", ":", "://"])
+def test_url_password_after_an_escaped_url_start(form, escaped):
+    password = _chars(9000, ALNUM + "!,:&")
+    head = "postgres://admin:".replace(escaped, _esc(escaped, form))
+    text = f'backup failed {{"dsn":"{head}{password}@db.example"}} ' + "retry later " * 400
+    _everywhere(password, text)
+
+
+@pytest.mark.parametrize("sep", ["\u200b//", "/\u200b/", "\uff0f\uff0f", "/\x1b[0m/", "/\u0301/"])
+def test_url_password_after_a_url_start_only_the_folded_text_shows(sep):
+    password = _chars(9000, ALNUM + "!,:&")
+    _everywhere(password, f"connect postgres:{sep}admin:{password}@db.example now")
+
+
+@pytest.mark.parametrize("form", [*FORMS, "\x1b[01;31m"])
+def test_a_token_whose_characters_are_escaped_across_the_cut(form):
+    # .NET writes "+" as an escape. The cut falls on each character of the last one.
+    first, rest = _chars(3000), _chars(3000)
+    mark = _esc("-", form) if "{" in form else form
+    for shift in range(len(mark) + 2):
+        pad = "x " * 100 + " " * shift
+        gap = _chars(WINDOW - len(pad) - len(first) - 2 * len(mark))
+        token = first + mark + gap
+        text = f"{pad}{token}{mark}{rest}.{_chars(342)}"
+        for secret in (first, gap):
+            assert not _leaks(_log(output=text), secret)
+
+
 @pytest.mark.parametrize("inner", ["\\t", "\\n", "\\x20", "[", "&"])
 def test_a_match_inside_the_split_password_does_not_uncover_it(inner):
     # A rule that matches inside it makes the record hold the text with its escapes decoded: a
@@ -119,6 +161,7 @@ ORDINARY = {
     "json_in_json": json.dumps('{"url":"http://h.example:80","k":[' + '"v",' * 4000 + "0]}"),
     "code": "def f(a, b):\n    return a + b\n" * 500,
     "csv": "1,2,3\n" * 3000,
+    "json_escaped": json.dumps({"url": "http://h.example:80/", "s": "a <b>\n\u00e9 " * 2000}),
     "query": "https://u:p@h.example?" + "a=1&b=2&" * 2000,
     "no_spaces": "你好，世界。" * 3000,
 }

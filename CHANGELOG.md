@@ -28,6 +28,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 ### Security
 
 - **A model answer of about 2,000 characters could freeze the LiteLLM proxy for many seconds.** A run of blanks after `Action` or `Action Input` took cubic time in the text tool-call parser, and lines of `~`, unclosed fences, unclosed `<code>` tags and unclosed JSON strings took quadratic time. All are now linear and find the same calls.
+- The audit log could keep the first characters of a secret over 4,096 characters long (a JWT with many claims, a URL password) when it ran past the point where a long field is cut. None of it is written now. The preview of such a field ends where the secret starts, and so does that of a field that ends in one unbroken run of token characters (a large base64 blob); `sha256` and `length` are as before.
 
 ## [1.1.0] - 2026-12-25
 

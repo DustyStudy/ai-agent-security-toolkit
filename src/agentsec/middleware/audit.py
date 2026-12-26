@@ -50,6 +50,7 @@ from typing import IO, Any, Protocol, TypeVar
 from agentsec import _files
 from agentsec.middleware.redact import (
     DEFAULT_MAX_SCAN_CHARS,
+    _folded,
     find_sensitive,
     fold,
     redact_text,
@@ -60,6 +61,8 @@ from agentsec.middleware.redact import (
 from agentsec.middleware.redact import (
     Rule as _Rule,
 )
+from agentsec.middleware.redact.fold import _scan_fold_char
+from agentsec.middleware.redact.formats import _URL_QUOTE
 from agentsec.types import REASON_CODE, ranked_by_data
 
 _LOG = logging.getLogger("agentsec.audit")
@@ -85,7 +88,8 @@ _REPLICA_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")  # agreed with the 
 # reason_code, remediation, agent_id: longer text is cut and its SHA-256 kept, like a data key.
 TOP_FIELD_CHARS = 512
 # A string is cut to its kept length plus this many chars before it is redacted: the rest is
-# dropped from the record anyway, and a secret across the kept length is still read whole.
+# dropped from the record anyway, and a secret across the kept length is still read whole,
+# unless it is longer than this: _kept ends the kept part before such a one.
 REDACT_LOOKAHEAD = 4096
 # Chars redacted per record (keys, values and argv lines). Redaction CPU grows with chars, so
 # a char budget bounds it where a field count would not (256 fields of 8k chars is 2M). Past
@@ -467,11 +471,52 @@ def rotation_sig(old_key: bytes, seq: Any, prev_hash: Any, old_kid: str, new_kid
     return hmac.new(old_key, _canonical(msg), hashlib.sha256).hexdigest()
 
 
-def _kept(text: str, limit: int, cut: bool) -> str:
-    """The first ``limit`` chars of redacted ``text``. Of a text cut before redaction, also
-    REDACT_LOOKAHEAD fewer than it has: a secret the cut split may not have matched, and a
-    long redaction before it (a key block) would otherwise shift it into the kept part."""
-    return text[: max(min(limit, len(text) - REDACT_LOOKAHEAD), 0) if cut else limit]
+# The end of a cut text that may be the start of a secret no rule matches without its end (a JWT
+# needs its last part, a URL password its "@"): a run of token characters, or a URL password as
+# the url_credentials rule reads one, with any character but a blank, a slash or a quote that
+# closes the URL (so minified JSON after a URL is not one). The user name before it may hold
+# such quotes in pairs (https://"me":...): the JSON after a URL starts with an odd one.
+_RUN_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._~+/=%-"
+_URL_CHAR = r"[^\s/@\"'<>`]|" + _URL_QUOTE
+_USER_RUN = r"[^\s:/@\"'<>`]*+"
+_QUOTED_USER = rf"{_USER_RUN}(?:(?:[\"'`]{_USER_RUN}[\"'`]|<{_USER_RUN}>){_USER_RUN})++"
+_OPEN_URL_PASSWORD = re.compile(
+    rf":(?:\\*+/){{2}}(?:{_QUOTED_USER}|(?:(?!:)(?:{_URL_CHAR}))*+):"
+    rf"((?:{_URL_CHAR})*+(?:@(?:(?![?#])(?:{_URL_CHAR}))*+)*+[\"'<>`]?)\Z"
+)
+
+
+# A \u, \U or \x escape the cut split, with the first half of its surrogate pair if any, or a
+# split terminal colour code.
+_SPLIT_ESCAPE = re.compile(
+    r"(?<!\\)(?:\\++u[dD][89abAB][0-9a-fA-F]{2})?\\++(?:[uU][0-9a-fA-F]{0,7}|x[0-9a-fA-F]?)?\Z"
+    r"|\x1b\[[0-?]{0,64}\Z"
+)
+
+
+def _open_secret(text: str) -> int:
+    """Where a secret that the end of ``text`` may have cut starts (its length: none), in any
+    view the rules read: as written, with its escapes decoded (as _redact_escaped decodes them),
+    and each of those folded."""
+    found = len(text)
+    level = text
+    maps: list[list[int]] = []
+    while True:
+        end = m.start() if (m := _SPLIT_ESCAPE.search(level)) else len(level)
+        for view, origin in ((level[:end], None), _folded(level[:end], _scan_fold_char, True)):
+            url = _OPEN_URL_PASSWORD.search(view)
+            at = min(len(view.rstrip(_RUN_CHARS)), url.start(1) if url else len(view))
+            if at == len(view):
+                continue
+            at = at if origin is None else origin[at]
+            for pos in reversed(maps):  # back to where the escape that wrote it starts
+                at = bisect.bisect_left(pos, at)
+            found = min(found, at)
+        decoded = _REPR_ESCAPE.sub(_unescape, level) if len(maps) < 3 else level
+        if decoded == level:
+            return found
+        maps.append(_decode_map(level))
+        level = decoded
 
 
 class _RecordFullError(Exception):
@@ -1113,6 +1158,7 @@ class AuditLogger:
         cut = len(text) > TOP_FIELD_CHARS + REDACT_LOOKAHEAD
         if cut:  # as _redact_head: the cut tail is dropped and the kept part is short of it
             text = text[: TOP_FIELD_CHARS + REDACT_LOOKAHEAD]
+        raw = text
         if self._redact:
             try:
                 if len(text) <= 64 and REASON_CODE.match(
@@ -1127,7 +1173,7 @@ class AuditLogger:
             except _RecordFullError:
                 return RECORD_CAP_MARKER
         if cut:
-            return f"{_kept(text, TOP_FIELD_CHARS, cut)}...sha256:{_sha256(text)}"
+            return f"{self._kept(text, TOP_FIELD_CHARS, raw)}...sha256:{_sha256(text)}"
         if len(text) > TOP_FIELD_CHARS:
             return f"{text[:TOP_FIELD_CHARS]}...sha256:{_sha256(text)}"
         return text
@@ -1388,7 +1434,7 @@ class AuditLogger:
             if o is p:
                 out[i] = w
             elif len(w) > cap:
-                out[i] = _kept(o, self._max_field_chars, True)
+                out[i] = self._kept(o, self._max_field_chars, p)
         return out
 
     def _clean_item(self, key: Any, value: Any, keep: bool, labels: Sequence[str] = ()) -> Any:
@@ -1422,6 +1468,7 @@ class AuditLogger:
         cut = len(text) > self._max_field_chars + REDACT_LOOKAHEAD
         if cut:  # as _redact_head: the cut tail is dropped and the kept part is short of it
             text = text[: self._max_field_chars + REDACT_LOOKAHEAD]
+        raw = text
         if self._redact:
             try:
                 _spend(len(text))
@@ -1438,7 +1485,7 @@ class AuditLogger:
         ):
             return f"sha256:{_sha256(text)}"
         if cut:
-            return f"{_kept(text, self._max_field_chars, cut)}...sha256:{_sha256(text)}"
+            return f"{self._kept(text, self._max_field_chars, raw)}...sha256:{_sha256(text)}"
         if len(text) > self._max_field_chars:
             return f"{text[: self._max_field_chars]}...sha256:{_sha256(text)}"
         return text
@@ -1556,13 +1603,30 @@ class AuditLogger:
             return text, len(text), False
         return text, len(text) + size - keep_chars - REDACT_LOOKAHEAD, True
 
+    def _kept(self, text: str, limit: int, raw: str) -> str:
+        """The first ``limit`` chars of redacted ``text``, which was ``raw`` (cut), and
+        REDACT_LOOKAHEAD fewer than it has: a secret the cut split may not have matched, and a
+        long redaction before it (a key block) would otherwise shift it into the kept part. One
+        that may be longer than that is left out: only what the text redacted without it begins
+        with too is kept. Found in ``raw``, as redaction may decode an escape in it to a blank."""
+        end = max(min(limit, len(text) - REDACT_LOOKAHEAD), 0)
+        at = _open_secret(raw) if self._redact else len(raw)
+        if at < len(raw) - REDACT_LOOKAHEAD // 2:  # half: redactions inside it may lengthen it
+            try:
+                head = self._redact_head(raw[:at], at)[0]
+            except (_RecordFullError, RecursionError):
+                return ""
+            end = min(end, len(os.path.commonprefix([text, head])))
+        return text[:end]
+
     def _clean_str(self, text: str, keep: bool = False) -> Any:
+        raw = text[: self._max_field_chars + REDACT_LOOKAHEAD]
         text, length, cut = self._redact_head(text, self._max_field_chars)
         if not self._log_content and not keep and length > self._preview_chars:
             return {"sha256": _sha256(text), "length": length}
         if cut:
             return {
-                "truncated": _kept(text, self._max_field_chars, cut),
+                "truncated": self._kept(text, self._max_field_chars, raw),
                 "sha256": _sha256(text),
                 "length": length,
             }

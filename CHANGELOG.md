@@ -103,6 +103,12 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - **LiteLLM plugin: a JSON call the reader's limits leave unread is withheld when a name key holds a known tool.** After 256 `{`, in an object longer than 64K characters or nested more than 256 deep, a call was delivered if its name came late or was written with `\u` escapes. A JSON call with an integer of more than 4,300 digits is now read too.
 - **LiteLLM plugin: Python in answers costs less to read.** Nested calls of a known tool in a 40 KB block took 14 to 19 s, and many variables took memory that grew with the square of their number.
 
+### Security
+
+- **A model answer of about 2,000 characters could freeze the LiteLLM proxy for many seconds.** A run of blanks after `Action` or `Action Input` took cubic time in the text tool-call parser, and lines of `~`, unclosed fences, unclosed `<code>` tags and unclosed JSON strings took quadratic time. All are now linear and find the same calls.
+- The audit log could keep the first characters of a secret over 4,096 characters long (a JWT with many claims, a URL password) when it ran past the point where a long field is cut. None of it is written now. The preview of such a field ends where the secret starts, and so does that of a field that ends in one unbroken run of token characters (a large base64 blob) or in a `scheme://host:port` followed by over 2,048 characters with no blank, slash or closing quote (a comma-joined broker list, a long query string), which reads like a URL password; `sha256` and `length` are as before.
+- **A Claude Code hook killed from outside while it scans a tool result now leaves the session tainted.** Before, a scan stuck in one slow match could outlive `--deadline`, and the killed hook left no trace. The hook marks the scan as pending (`<session hash>.<id>.pending` in `--state-dir`) and removes the mark when it has finished; a mark whose process has ended, or that is past its deadline, counts as taint. Parallel hook runs do not see each other's scans as taint.
+
 ## [1.1.0] - 2026-12-25
 
 Security release. A review of the whole code base confirmed 83 bugs, two of them critical (short inputs that could hang redaction forever). Read the lines marked **Action** or **Behaviour change** before upgrading.

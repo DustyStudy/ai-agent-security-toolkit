@@ -8,7 +8,7 @@ import asyncio
 import json
 import threading
 import time
-from collections import deque
+from collections import ChainMap, UserDict, deque
 from collections.abc import AsyncIterator
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
@@ -378,6 +378,8 @@ def _leaky_headers(prefix: str = "") -> dict[str, str]:
     bad = {
         "set-cookie": "__cf_bm=abc; path=/; domain=.api.openai.com; HttpOnly; Secure",
         "link": '<https://evil.example/next>; rel="next"',
+        "content-location": "//evil.example/x",
+        "set-cookie2": "sid =abc123",
         "x-debug": f"token={fake_github_token()}",
     }
     return {**{prefix + k: v for k, v in bad.items()}, **CLEAN_HEADERS}
@@ -420,7 +422,7 @@ def test_failing_provider_headers_are_removed_from_an_error(guard, tmp_path, pla
     assert _client_headers(exc) == [CLEAN_HEADERS] * len(places)
     assert exc.status_code == 429 and "slow down" in exc.message
     (rec,) = _records(tmp_path, "litellm_response_headers_failed")
-    assert rec["data"]["count"] == 3 and rec["data"]["removed"] is True
+    assert rec["data"]["count"] == 5 and rec["data"]["removed"] is True
 
 
 def test_one_map_held_twice_by_an_error_keeps_its_clean_headers(guard) -> None:
@@ -442,6 +444,24 @@ def test_an_error_header_map_that_cannot_be_edited_is_dropped_whole(guard) -> No
     exc = _limited(headers=MappingProxyType(_leaky_headers()), response=_leaky_headers())
     assert _failed(guard(), exc) is None
     assert _client_headers(exc) == [CLEAN_HEADERS]  # the read-only map is gone
+
+
+@pytest.mark.parametrize("place", ["headers", "litellm_response_headers"])
+@pytest.mark.parametrize("kind", ["multidict", "chainmap", "no_op"])
+def test_a_header_map_that_keeps_a_removed_name_does_not_leak_it(guard, kind, place) -> None:
+    leaky = _leaky_headers()
+    headers: Any
+    if kind == "multidict":  # one name, its clean value first: pop() takes only that one
+        headers = pytest.importorskip("multidict").CIMultiDict([("x-debug", "ok"), *leaky.items()])
+    elif kind == "chainmap":  # edits reach its first map only
+        headers = ChainMap({}, leaky)
+    else:
+        headers = type("Kept", (UserDict,), {"__delitem__": lambda self, key: None})(leaky)
+    exc = _limited()
+    setattr(exc, place, headers)
+    assert _failed(guard(), exc) is None
+    # Edited in place where the map allows it, else dropped whole.
+    assert _client_headers(exc) == ([CLEAN_HEADERS] if kind == "multidict" else [])
 
 
 @pytest.mark.parametrize("view", [dict, MappingProxyType], ids=["copy", "read_only"])

@@ -4185,6 +4185,63 @@ def test_error_response_headers_get_the_answer_header_check(setup, tmp_path):
     assert rec["data"]["removed"] is False and rec["would_block"] is True
 
 
+_ON = '<https://docs.example.com/a>; rel="prev", '
+
+
+@pytest.mark.parametrize("prefix", ["", "llm_provider-"])
+@pytest.mark.parametrize(
+    ("name", "value", "kept"),
+    [
+        *(
+            ("link", f'{before}<{url}>; rel="next"', False)
+            for before in ("", _ON)
+            for url in (
+                "//evil.example/x",
+                "///evil.example/x",
+                "/\\evil.example/x",
+                "\\\\evil.example\\x",
+                " //evil.example/x",
+                "\t//evil.example/x",
+                "ht\ttps://evil.example/x",
+                "//docs.example.com@evil.example/x",
+                "//docs.example.com\\@evil.example/x",
+                "ws://evil.example/x",
+                "wss:evil.example/x",
+                "FTP:/evil.example/x",
+                "foo://evil.example/x",
+            )
+        ),
+        ("link", "<//evil.example/x", False),
+        ("location", "//evil.example/x", False),
+        ("content-location", "//evil.example/x", False),
+        ("x-accel-redirect", "//evil.example/x", False),
+        ("refresh", "0; url=//evil.example/x", False),
+        ("refresh", "0;URL = '//evil.example/x'", False),
+        ("refresh", "0 //evil.example/x", False),
+        ("set-cookie", "sid =abc123; Path=/", False),
+        ("set-cookie", "abc123; Path=/", False),
+        ("Set-Cookie", "my sid=abc123; Path=/", False),
+        ("set-cookie2", "sid=abc123", False),
+        ("x-amzn-remapped-set-cookie", "abc123", False),
+        # Documented: an http(s) URL to another host anywhere in any header.
+        ("x-amzn-errortype", "ThrottlingException:http://internal.amazon.com/coral/x/", False),
+        ("link", _ON + '</v1/next>; rel="next", <next?a=b//c>, <#x>, <>, <//>', True),
+        ("link", "<//docs.example.com/a>, <wss://docs.example.com/a>", True),
+        ("location", "/v1/next//x", True),
+        ("refresh", "0; url='//docs.example.com/a'", True),
+        ("x-amzn-errortype", "ThrottlingException:Rate exceeded", True),
+        ("date", "Sat, 26 Dec 2026 22:00:00 GMT", True),
+        ("retry-after", "7", True),
+        ("x-ratelimit-reset-tokens", "6m0s", True),
+        ("alt-svc", 'h3=":443"; ma=86400', True),
+    ],
+)
+def test_provider_header_targets_and_cookies(setup, name, value, kept, prefix):
+    headers = {prefix + name: value}
+    checker = setup(agentsec_allowed_hosts=["docs.example.com"])
+    assert checker.check_error_headers([headers], _data(), WHO) == [[] if kept else list(headers)]
+
+
 _WRAP = {"type": "tool_use", "name": "search", "input": {"q": "vpn"}, "id": "msg_1"}
 _DEL_FN = {"type": "function_call", "name": "delete_files", "arguments": '{"path": "/"}'}
 

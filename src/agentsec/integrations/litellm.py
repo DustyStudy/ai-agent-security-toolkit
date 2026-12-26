@@ -525,8 +525,10 @@ class AgentsecGuardrail(CustomGuardrail):
                     continue
                 try:
                     for k in names:
-                        headers.pop(k, None)  # two slots may hold one map
-                    live = getattr(owner, name) is headers  # not a copy made on each read
+                        if k in headers:  # two slots may hold one map
+                            del headers[k]
+                    # Not a copy made on each read, nor a map that kept a value of the name.
+                    live = getattr(owner, name) is headers and not any(k in headers for k in names)
                 except Exception:  # noqa: BLE001 - a read-only map
                     live = False
                 if not live:

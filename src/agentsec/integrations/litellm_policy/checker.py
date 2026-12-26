@@ -92,10 +92,14 @@ from agentsec.middleware.dlp import (
 )
 from agentsec.middleware.risk import refused
 from agentsec.middleware.validators import (
+    ExfilLinkValidator,
     GuardResult,
     argument_text,
 )
 from agentsec.types import decided, redaction
+
+_LINK_TARGET = re.compile(r"<([^>]*)")
+_REFRESH = re.compile(r"(?i)^[\s\d.]*[;,\s]*(?:url\s*=\s*)?['\"]?")  # what precedes its URL
 
 
 class Checker(_RequestChecks):
@@ -536,15 +540,21 @@ class Checker(_RequestChecks):
 
     def _failed_headers(self, headers: Mapping[str, Any]) -> list[str]:
         """The names of the provider response headers that fail the output check, each read as
-        ``name: value``."""
+        ``name: value``. A cookie fails by its name, whatever its syntax."""
+        guard = self.config.output_guard
+        hosts = [x for x in guard.validators if isinstance(x, ExfilLinkValidator)]
         failed = []
         for k, v in headers.items():
             _live()
             text = f"{k}: {v}"
-            r = self.config.output_guard.process(text)
+            r = guard.process(text)
             # A Link to another host fails too: links pass only in answer text, for its reader.
             link = any(x.validator == "exfil_link" for x in r.violations)
-            if not r.allowed or r.text != text or link:
+            # The text check reads no "//host" or wss: target: a Link's <...>, or the whole value.
+            targets = [_REFRESH.sub("", str(v)).rstrip("'\""), *_LINK_TARGET.findall(str(v))]
+            link = link or any(x.refuses_target(t) for x in hosts for t in targets)
+            cookie = str(k).lower().endswith(("cookie", "cookie2"))
+            if cookie or link or not r.allowed or r.text != text:
                 failed.append(k)
         return failed
 

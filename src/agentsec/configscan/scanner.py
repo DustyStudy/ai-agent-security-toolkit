@@ -424,6 +424,16 @@ def _other_drive(base: Path, path: Path) -> bool:
     return False
 
 
+def _no_lookup(base: Path, path: Path) -> bool:
+    """Whether to look ``path`` up could connect to a host the repo chose: a share, or another
+    drive. The home folder of the user running the scan may stand on another drive."""
+    if _remote(str(path)):
+        return True
+    return _other_drive(base, path) and not _within(
+        (os.path.expanduser("~"),), os.path.abspath(path)
+    )
+
+
 other_drive = _other_drive
 remote = _remote
 
@@ -560,11 +570,7 @@ def _expand(scan: ConfigScan, origin: str, base: Path, refs: list[str]) -> list[
             # Decided before any lookup, as _follow does: a UNC path or another drive is not
             # stat-ed. _follow reports a file outside the root.
             paths = _joined(base, ref)
-            folders = [
-                p
-                for p in paths
-                if not (_remote(str(p)) or _other_drive(base, p)) and os.path.isdir(p)
-            ]
+            folders = [p for p in paths if not _no_lookup(base, p) and os.path.isdir(p)]
             out += [p for p in paths if p not in folders]
             if not folders:
                 continue
@@ -714,15 +720,10 @@ def _follow(
         if key in done:
             continue
         done.add(key)
-        try:
-            inside = os.path.commonpath([os.path.normcase(top), key]) == os.path.normcase(top)
-            local = not _remote(full)
-        except ValueError:  # another drive
-            inside = local = False
-        if not inside:
+        if not _within((top,), full):
             # Decided before any lookup: stat-ing a UNC path, or another drive that may be a
             # network share, connects to the host it names. A local one is reported if it exists.
-            if not local or os.path.isfile(full):
+            if _no_lookup(Path(top), Path(full)) or os.path.isfile(full):
                 detail = f"loads {show(full)}, outside the scanned root: not pinned or scanned"
                 scan.findings.append(ConfigFinding(origin, "unparsed", detail))
             continue

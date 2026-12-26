@@ -28,10 +28,11 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 ### Security
 
 - `scan-config` reports a `~/` path that an instruction or config file loads from the home folder, as it does an absolute path. **Action:** a repo that imports `@~/...` now gets an `unparsed` finding where that file exists; move the file into the repo or drop the import.
-- `scan-config --vector-db` finds a top-level `services` key in every YAML spelling (indented, anchored, tagged, escaped, complex, one-line JSON).
-- `scan-config --vector-db` reports a service whose `extends` chain is over 4 levels or whose parent cannot be read, as `unparsed`; before, it passed without a word.
+- `scan-config --vector-db` finds a top-level `services` key in every YAML spelling (indented, anchored, tagged, `!!binary`, escaped, complex, one-line JSON).
+- `scan-config --vector-db` reports a service whose `extends` chain is over 4 levels or whose parent cannot be read, as `unparsed`; before, it passed without a word. A parent's own `extends.file` is read from the parent's folder, variables in `extends`, `env_file` and mounts are resolved from the project `.env`, and `extends` is applied before `compose.override.yml` is merged, as Compose does.
+- `scan-config --vector-db` reports what a Compose `include:` brings in that the scan cannot check, as `unparsed`: a file it does not read, or one given other variables or paths. **Action:** scan from the folder that holds the included files.
 - `scan-config --vector-db` no longer crashes on a YAML tag that does not fit its value (`!!bool maybe`): the file is `unparsed`.
-- `scan-workflows` sees an agent named through a static `env:` value (`${{ env.AGENT }}`), or by index (`matrix['tool']`).
+- `scan-workflows` sees an agent named through a static `env:` or `matrix:` value anywhere in a `${{ }}` (`env.AGENT`, `matrix['tool']`, `matrix.cfg.agent`, `format('{0}', env.AGENT)`), or through another `env:` value.
 
 ## [1.1.0] - 2026-12-25
 

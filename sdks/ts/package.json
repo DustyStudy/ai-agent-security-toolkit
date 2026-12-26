@@ -1,6 +1,6 @@
 {
   "name": "@dustystudy/agentsec-pdp",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "agentsec policy decision point client and scoped-credential verifier",
   "license": "MIT",
   "repository": {

@@ -56,6 +56,11 @@ def open_fd(
 ) -> int:
     """A write descriptor, the file created with ``mode`` if it is new. Truncates unless
     ``append``; ``exclusive`` fails if the file exists; ``nofollow`` fails on a link."""
+    # Windows creates the target of a dangling link even with O_EXCL, and has no O_NOFOLLOW.
+    # shortcut: a link planted between this check and the open is followed there (making one
+    # needs a privilege); open with CreateFileW and FILE_FLAG_OPEN_REPARSE_POINT if that matters.
+    if (exclusive or (nofollow and not hasattr(os, "O_NOFOLLOW"))) and os.path.islink(path):
+        raise FileExistsError(errno.EEXIST, "is a link", os.fspath(path))
     flags = os.O_WRONLY | os.O_CREAT | _BINARY
     if nofollow:
         flags |= getattr(os, "O_NOFOLLOW", 0)  # Windows: making a link needs a privilege

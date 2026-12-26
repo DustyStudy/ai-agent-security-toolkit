@@ -780,6 +780,14 @@ def test_keygen_never_follows_a_planted_link(tmp_path, dangling):
     assert not target.exists() if dangling else target.read_text() == "victim"
 
 
+def test_exclusive_create_refuses_a_link_before_opening(tmp_path, monkeypatch):
+    # Windows follows a dangling link even with O_EXCL; runs where links cannot be made.
+    monkeypatch.setattr(os.path, "islink", lambda path: True)
+    for argv in (["audit-keygen", "signing"], ["audit-keygen", "chain"]):
+        assert cli.main([*argv, str(tmp_path / "k.pem")]) == 2
+    assert not list(tmp_path.iterdir())
+
+
 def test_keygen_never_writes_over_a_planted_public_key(tmp_path, capsys):
     out = tmp_path / "k.pem"
     planted = tmp_path / "k.pem.pub"

@@ -240,8 +240,7 @@ def run_verify(args: argparse.Namespace) -> int:
 
 def _write_private(path: Path, data: bytes) -> None:
     # Created 0600 and never over an existing file: a key is not silently replaced.
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "wb") as fh:
+    with _files.open_write(path, 0o600, exclusive=True, binary=True) as fh:
         fh.write(data)
 
 

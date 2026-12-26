@@ -471,7 +471,8 @@ def test_text_that_only_mentions_git_commit_is_not_blocked(repo, tmp_path, monke
 def test_braces_that_group_nothing_are_left_alone():
     posix = claude_code_git._posix_text
     assert posix("git -C ${D} commit; @{a=1}") == "git -C ${D} commit; @{a=1}"
-    assert posix(f"if (1) {{cd .{BS}a}}") == f"if (1) (cd .{BS * 2}a)"
+    sep = BS * 2 if os.sep == BS else "/"  # off Windows pwsh reads \ as a path separator
+    assert posix(f"if (1) {{cd .{BS}a}}") == f"if (1) (cd .{sep}a)"
 
 
 def test_mention_search_stays_linear():

@@ -20,6 +20,7 @@ from agentsec.middleware.validators import (
     OutputGuard,
     SecretLeakValidator,
 )
+from agentsec.sandbox import Policy
 from tests.conftest import fake_aws_key
 from tests.timing import cpu_budget
 
@@ -153,7 +154,8 @@ def test_a_failing_scan_taints_the_session(tmp_path, monkeypatch):
         "session_id": "s1",
         "tool_response": "hello",
     }
-    assert "scan_error" in handle(event, None, tmp_path).stdout
+    policy = Policy.from_dict({"tools": {}})
+    assert "scan_error" in handle(event, policy, tmp_path).stdout
     assert any("scan_error" in p.read_text() for p in tmp_path.rglob("*") if p.is_file())
 
 

@@ -303,7 +303,7 @@ helm install gateway ./deploy/helm/agentsec-gateway -f my-values.yaml
 ```yaml
 # my-values.yaml
 replicaCount: 3
-image: {repository: ghcr.io/dustystudy/ai-agent-security-toolkit, tag: "1.0.3"}   # or set digest
+image: {repository: ghcr.io/dustystudy/ai-agent-security-toolkit, tag: "1.1.0"}   # or set digest
 redis: {existingSecret: gateway-redis}
 targetPort: 4180                         # the Service sends traffic to the proxy, not the gateway
 config:

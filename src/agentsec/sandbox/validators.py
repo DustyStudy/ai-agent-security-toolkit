@@ -643,12 +643,13 @@ def _raw_is_resolved(value: str, resolved: str, roots: Sequence[str]) -> bool:
     return False
 
 
-def check_path(value: str, rule: ArgRule) -> tuple[list[str], str]:
+def check_path(value: str, rule: ArgRule, *, judged: bool = False) -> tuple[list[str], str]:
     """Resolve ``value`` once and check that one result against roots, files_roots and the
     deny patterns. Returns ``(errors, resolved)``: hand a tool ``resolved``, not ``value``.
 
     Every check runs on the same string, so a symlink retargeted between two lookups cannot
-    pass one check with one target and another check with another.
+    pass one check with one target and another check with another. ``judged``: a policy hook,
+    policy check or approver is shown ``value``, so it must name the resolved path.
     """
     ok, resolved = path_within_roots(value, rule.roots)
     if not ok:
@@ -663,6 +664,11 @@ def check_path(value: str, rule: ArgRule) -> tuple[list[str], str]:
         value, resolved, rule.roots
     ):
         return ["path has a symlink, '.' or '..' below its root (pattern/enum)"], resolved
+    # So must the text that someone outside the guard says yes to.
+    if judged and not _raw_is_resolved(value, resolved, rule.roots):
+        return [
+            "path has a symlink, '.' or '..' below its root (policy hook, policy check or approver)"
+        ], resolved
     normalized = PurePosixPath(resolved.replace("\\", "/")).as_posix()
     return [
         f"resolved path matches denied pattern {pat!r}"

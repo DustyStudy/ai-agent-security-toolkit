@@ -460,7 +460,19 @@ class ToolGuard:
 
     def _evaluate(self, call: ToolCall, session: Session) -> Decision:
         decision = self._builtin_evaluate(call, session)
-        if not self.policy_checks or decision.verdict == Verdict.DENY:
+        if decision.verdict == Verdict.DENY:
+            return decision
+        if self._judged(decision):
+            args = self.policy.tools[call.name].args
+            renamed = tuple(
+                f"argument {name!r}: {err}"
+                for name, value in call.arguments.items()
+                if name in args and args[name].type == "path"
+                for err in check_path(value, args[name], judged=True)[0]
+            )
+            if renamed:
+                return Decision(Verdict.DENY, call.name, renamed, dlp_matches=decision.dlp_matches)
+        if not self.policy_checks:
             return decision
         ctx = CheckContext(
             self.policy,
@@ -494,6 +506,17 @@ class ToolGuard:
                 dlp_matches=decision.dlp_matches,
             )
         return decision
+
+    def _judged(self, decision: Decision | None) -> bool:
+        """Whether a policy hook, policy check or approver is shown the call (``None``: may be).
+
+        Only a call that asked for approval has reasons when it is allowed.
+        """
+        return bool(
+            self.policy_hook is not None
+            or self.policy_checks
+            or (self.approver is not None and (decision is None or decision.reasons))
+        )
 
     def _builtin_evaluate(self, call: ToolCall, session: Session) -> Decision:
         """:meth:`evaluate` without the URL checks that need DNS (see :meth:`_dns_checked`).
@@ -1246,7 +1269,7 @@ class ToolGuard:
         rule = self._rule(call.name)
         if rule is not None:
             with _scope(_CALL_ID, cid):
-                call = self._pin_paths(call, rule, session)
+                call = self._pin_paths(call, rule, session, decision)
         try:
             result = fn(**call.arguments)
         except Exception as exc:
@@ -1286,7 +1309,7 @@ class ToolGuard:
         rule = self._rule(call.name)
         if rule is not None:
             with _scope(_CALL_ID, cid):
-                call = self._pin_paths(call, rule, session)
+                call = self._pin_paths(call, rule, session, decision)
         try:
             if _is_coroutine_callable(fn):
                 result = await fn(**call.arguments)
@@ -1314,22 +1337,31 @@ class ToolGuard:
             text = exc
         self.record_result(call_name, text, session)
 
-    def _pin_paths(self, call: ToolCall, rule: ToolRule, session: Session) -> ToolCall:
+    def _pin_paths(
+        self,
+        call: ToolCall,
+        rule: ToolRule,
+        session: Session,
+        decision: Decision | None = None,
+    ) -> ToolCall:
         """Hand the tool the symlink-free path the guard checked, re-checked just before the call.
 
         The tool would otherwise resolve the raw string again later, so a symlink retargeted
         after authorization (say, while an approver waited) could escape the roots or reach a
         denied file. A race on the components of the resolved path itself remains; see
         docs/SANDBOX.md. The call stays counted against its limits when this refuses it.
+        ``decision``: the one that allowed the call; without it, a configured approver counts
+        as asked.
         """
         args = dict(call.arguments)
+        judged = self._judged(decision) and not self.policy.monitor  # monitor recorded it already
         for name, arg_rule in rule.args.items():
             value = args.get(name)
             if arg_rule.type != "path" or not isinstance(value, str):
                 continue
             # The path checks run on the one resolution the tool is handed, not a second lookup.
             errors = check_arg(value, arg_rule, resolver=self._resolver)
-            path_errors, resolved = check_path(value, arg_rule)
+            path_errors, resolved = check_path(value, arg_rule, judged=judged)
             errors += path_errors
             if errors:
                 reasons = tuple(
@@ -1339,11 +1371,11 @@ class ToolGuard:
                     monitored = Decision(Verdict.ALLOW, call.name, reasons, would_block=True)
                     self._audit_decision(call, session, monitored)
                     continue  # the tool gets the argument as the model wrote it
-                decision = Decision(Verdict.DENY, call.name, reasons)
-                self._audit_decision(call, session, decision)
+                refused = Decision(Verdict.DENY, call.name, reasons)
+                self._audit_decision(call, session, refused)
                 if session.plan is not None:  # the tool never ran: give its plan step back
                     session.plan.release(call.name, call.arguments)
-                raise ToolDenied(decision)
+                raise ToolDenied(refused)
             args[name] = resolved
         return ToolCall(name=call.name, arguments=args, id=call.id)
 

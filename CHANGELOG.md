@@ -25,6 +25,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - `agentsec pdp clear-session --audit` opens the audit log and loads its key before it clears the session. If it cannot, it clears nothing and exits 2; before, the session was cleared without a record.
 - **Monitor mode no longer exports `Denied`.** With the gateway group or the LiteLLM guardrail in monitor mode, `tool_decision`, `validation`, `injection_signal` and `policy_hook` records of traffic that went through were exported as `Denied` (OCSF), `act=deny` (CEF) and status ERROR (OpenTelemetry). They are now `log` with `would_block: true`. The guard's own answer is still in `data.verdict`.
 
+### Security
+
+- **A policy hook, policy check or approver no longer says yes to one path while the tool opens another.** They saw a `type: path` argument as the model wrote it and the tool got the resolved path, so `public/../private/x`, or a link below a root, passed a rule or a person that allowed only `public/`. When one of them is asked, a path with a symlink, `.`, `..` or a trailing slash below its root is now refused (`arg.invalid`), also if a folder becomes a link while they decide. What they receive is unchanged. **Action:** if you use one of them, have tools pass real paths, not paths through links below a root.
+
 ## [1.1.0] - 2026-12-25
 
 Security release. A review of the whole code base confirmed 83 bugs, two of them critical (short inputs that could hang redaction forever). Read the lines marked **Action** or **Behaviour change** before upgrading.

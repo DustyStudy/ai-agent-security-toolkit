@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +23,7 @@ def cmd_hook(args: argparse.Namespace) -> int:
     from agentsec.integrations import hook_deadline
 
     dog: hook_deadline.Watchdog | None = None
+    taint: Callable[[], None] | None = None
     try:
         dog = hook_deadline.Watchdog(hook_deadline.seconds(getattr(args, "deadline", None)), "hook")
         from agentsec.integrations import claude_code
@@ -37,6 +40,12 @@ def cmd_hook(args: argparse.Namespace) -> int:
             raise
         if not isinstance(event, dict):
             raise ValueError("hook input must be a JSON object")
+        sid, state_dir = event.get("session_id"), args.state_dir
+        if event.get("hook_event_name") in claude_code.NOT_GATED and isinstance(sid, str) and sid:
+            # The tool has run, so a result this hook does not finish reading may already be in
+            # the model's context. A marker, not the state file: that needs the lock.
+            taint = functools.partial(claude_code.mark_taint, state_dir, sid, "result not checked")
+            dog.on_expire = taint
         policy = Policy.from_yaml(args.policy)
         try:
             profiles.require_allowed(policy.profile, allow=args.allow_monitor, component="hook")
@@ -66,15 +75,32 @@ def cmd_hook(args: argparse.Namespace) -> int:
             print(result.stdout, flush=True)
         if result.stderr:
             print(result.stderr, file=sys.stderr, flush=True)
+        elif result.exit_code == 0 and (unused := _unenforced(policy)):
+            print(f"agentsec hook: not enforced here: {unused}", file=sys.stderr, flush=True)
         return result.exit_code
     except Exception as exc:
         if dog is not None and not dog.claim():
             return 2
+        line = f"agentsec hook: blocked, {type(exc).__name__}: {exc}"
+        if taint is not None:
+            try:
+                taint()
+            except OSError as failed:
+                line += f"; the session could not be tainted ({type(failed).__name__})"
         try:
-            print(f"agentsec hook: blocked, {type(exc).__name__}: {exc}", file=sys.stderr)
+            print(line, file=sys.stderr)
         except OSError:
             pass  # stderr is gone; the exit code still blocks
         return 2
+
+
+def _unenforced(policy: Policy) -> str:
+    """The data-flow rule a policy author wrote that this hook does nothing with, since it
+    does not record what tools return. dlp_results and value_labels are left out: the strict
+    and balanced profiles set them for everyone (docs/REFERENCE.md says so instead)."""
+    rules = [r for r in policy.tools.values() if r.allow]
+    pair = any(r.returns_sensitive for r in rules) and any(r.public_sink for r in rules)
+    return "returns_sensitive to public_sink (this hook does not record results)" if pair else ""
 
 
 def register(sub: Any) -> None:

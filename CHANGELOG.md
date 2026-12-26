@@ -12,13 +12,197 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Changed
 
-- **SIEM searches see more decisions.** OCSF `action` and CEF `act` are now set on gateway and LiteLLM records that had none, such as `gateway_input_blocked`, and `audit summary` counts them as `deny` or `allow`. One refused request can write several `Denied` records: count requests by `data.request_id` where a record has it, else by `session_id`. A `gateway_rejected` record that only repeats an audited block (`input_blocked`, `outbound_blocked`, ...) has no action. The severities of agentsec's own records do not change, and the same ones force an immediate anchor as before. A record your own code logs with `action: block` under a `gateway_*` or `litellm_*` name, or as `validation`, `tool_decision`, `injection_signal` or `policy_hook` with `allowed`, `blocked` or `verdict` in its data, is now ranked by that data: it no longer forces an anchor or raises the severity. Use another event name to keep that.
+- **SIEM searches see more decisions.** OCSF `action` and CEF `act` are now set on gateway and LiteLLM records that had none, such as `gateway_input_blocked`, and `audit summary` counts them as `deny` or `allow`. CEF `act` is also set on the PDP's `pdp_decision` records. One refused request can write several `Denied` records: count requests by `data.request_id` where a record has it, else by `session_id`. A `gateway_rejected` record that only repeats an audited block (`input_blocked`, `outbound_blocked`, ...) has no action. The severities of agentsec's own records do not change, and the same ones force an immediate anchor as before. A record your own code logs with `action: block` under a `gateway_*` or `litellm_*` name, or as `validation`, `tool_decision`, `injection_signal` or `policy_hook` with `allowed`, `blocked` or `verdict` in its data, is now ranked by that data: it no longer forces an anchor or raises the severity. Use another event name to keep that.
 - `S3ObjectLockAnchor(retain_days=...)` refuses more than 36500 days.
 - The Splunk and Sentinel examples read the reason code from OCSF `policy.uid`, where every record has it.
 
 ### Fixed
 
 - **Monitor mode no longer exports `Denied`.** With the gateway group or the LiteLLM guardrail in monitor mode, `tool_decision`, `validation`, `injection_signal` and `policy_hook` records of traffic that went through were exported as `Denied` (OCSF), `act=deny` (CEF) and status ERROR (OpenTelemetry). They are now `log` with `would_block: true`. The guard's own answer is still in `data.verdict`.
+
+## [1.1.0] - 2026-12-25
+
+Security release. A review of the whole code base confirmed 83 bugs, two of them critical (short inputs that could hang redaction forever). Read the lines marked **Action** or **Behaviour change** before upgrading.
+
+### Security
+
+#### Gateway
+
+- Security: AGENTSEC_PROFILE=monitor in the environment no longer turns off output blocking in the gateway or the LiteLLM plugin when the config sets an enforcing profile or mode. The variable is used only when the config names no profile.
+- Changed: in the gateway, an explicit mode: enforce under a monitor profile now enforces tool calls as well as answers, with the balanced settings. A tool policy file's own profile: monitor still wins on the model path.
+- Changed: profile: strict set in the gateway config (or agentsec_profile: strict in LiteLLM) now applies the strict link allowlist to answers. Links to hosts outside output.allowed_hosts (LiteLLM: agentsec_allowed_hosts) are removed. Action: list the hosts your answers may link to before upgrading.
+- Security: tool calls on the gateway's /mcp endpoint are enforced under profile: monitor too, with the balanced settings. Action: a monitor rollout that uses /mcp will now see denials for calls its policy refuses.
+- Security: a remote image URL, or inline data that is not an image, gets a 400 input_blocked in monitor mode too. Before, monitor mode only logged it and the model server could fetch the address. Action: clients in a monitor rollout must send images inline as data:image/... URLs.
+- Security: a holdback stream cut short by a check timeout or an internal error now records and checks the text already delivered. A new gateway_check_timeout record with stage: delivered and severity: high means that check timed out too. Action: add it to alerts that match only stage: output.
+- Fixed: tool-call arguments count toward the check deadline of a holdback stream, so long but valid tool calls are less likely to time out.
+- Security: in proxy_jwt mode, failed authentications from a shared proxy address no longer lock out valid users behind it. Past listen.auth_failures_per_min, only requests whose assertion fails get the 429.
+- Security: listen.auth_failures_per_min counts IPv6 clients per /64.
+- Fixed: a malformed finish_reason from the upstream no longer causes an internal error.
+- Gateway (`proxy_jwt`): past `listen.auth_failures_per_min`, assertions from that client address are still verified, but at most 2 at once for all such addresses together. A valid one is served; a failed one, or one that finds both slots taken, gets 429 `auth_rate_limited`. Addresses under the limit keep their own 8 slots, so a flood from one address no longer causes 503 `busy` for the others. If all your users share one proxy address, look for `gateway_auth_failed` records and fix the source of the failures: past the limit, valid requests that arrive together can get a 429.
+- CEF, OCSF and syslog exports: `gateway_check_timeout` with `stage: delivered` (text reached the client and could not be checked) is now CEF severity 8, like `gateway_output_violation_after_delivery`; other check timeouts stay at 5. The short stub sent when a collector refuses a record now keeps `stage`.
+- A check deadline that passes while the records of a finished output check are being written no longer cuts those records short, logs the answer twice, or withholds an answer whose check had finished.
+
+#### Policy decision point and SDKs
+
+- Security: the PDP's output check and classifier use the caller's own profile (policy file, --profile or tenant), not $AGENTSEC_PROFILE. Behaviour change: a strict PDP now applies the strict egress allow-list to output, which also removes URLs the balanced link check does not see, such as ones escaped inside JSON.
+- Security: PDP tenants' tool policies are built under the tenant's profile, else the server's. Behaviour change: strict tenants, and policy-only tenants of a strict server, get the tighter strict limits and argument checks. Action: a tenant whose `profile` disagrees with the `profile:` in its policy file now stops the server at startup; make them agree.
+- Changed: under the monitor profile, /v1/check/output answers `log` with `would_block: true` and no longer sends `redacted` text. Deliver the text as it is.
+- Security: a PDP check with a body over 2 KiB (32 KiB for a scan that asks a classifier) waits its turn: one at a time per caller, two per process, 429 `pdp.rate_limited` after 30 s. Set --requests-per-minute if callers are not trusted to pace themselves.
+- Security: output and gateway arguments over 200,000 characters are blocked at once instead of after seconds of decoding (same decision as before).
+- Security: PDP session records keep at most 64 taint sources of 200 characters each. Behaviour change: a tool name over 1024 characters is a 400.
+- Security: when the PDP token file does not parse, only tokens whose own line is valid stay. Behaviour change: a typo on a token's own line, commenting it out, or listing it twice now revokes it at once.
+- Fixed: a UTF-8 byte order mark in the PDP token file no longer becomes part of the first caller's name. Action: that caller now gets its tenant settings and a new session, so taint recorded under the old name does not carry over. Caller names with invisible or control characters are refused; the PDP does not start with such a file.
+- Security: the PDP request log escapes control characters.
+- Fixed: verify_credential raises CredentialError, not RecursionError, on deeply nested raw arguments.
+- Security (TypeScript SDK): requests to a loopback PDP never go through a proxy, even with NODE_USE_ENV_PROXY or a global proxy agent. Action: upgrade @dustystudy/agentsec-pdp to 1.0.2 (the Go and Java SDK fixes are in 1.0.1).
+- Security (TypeScript, Go and Java SDKs): a token that is not a valid HTTP header value is refused when the client is built, without being quoted.
+- Security (Java SDK): only loopback literals and `localhost` count as loopback, \u escapes need four hex digits, and BigDecimal or BigInteger arguments that are not exactly a double cannot be bound to a credential.
+- PDP: a large check no longer holds its turn while it waits for a DNS answer or a busy session. Before, one tool call with a slow URL host could make every other check over 2 KiB wait up to 5 s and be blocked by the client's timeout. A check that gets no new turn within 30 s is answered 429 (block).
+- PDP: turns for large checks are shared evenly between callers. Before, a caller with several checks in flight, such as a shared gateway token, was starved by callers sending one at a time.
+- Policy files: a blank `profile:` (or `profile: null`) now counts as no profile, so the profile of the PDP, tenant, gateway or LiteLLM plugin applies. Before, it silently fell back to $AGENTSEC_PROFILE or `balanced`, even on a `strict` server. If a policy file has a blank `profile:` and you relied on the looser limits, write `profile: balanced` in it.
+- TypeScript SDK: a `101 Switching Protocols` answer from a loopback PDP is now a block. Before, `check()` never settled and ignored its timeout.
+
+#### Claude Code hook
+
+- Security: a tool result too long for `agentsec hook` to read whole (over about 1,200,000 characters) taints the session (`scan_truncated`). Before, its middle was not read and the result counted as clean.
+- Security: the Claude Code hook's commit check no longer runs any program the repository names (filter, fsmonitor, hook, signing, lazy-fetch or embedded bare repository config), and starts no git for a call the policy denies.
+- Security: the hook starts git by absolute path, only from PATH entries outside the checkout. If git is only on PATH inside the repository, commits are denied: install git elsewhere.
+- Security: a comment that ends in a line continuation, or an apostrophe in a comment or here-doc, no longer hides a command from `pattern` and `deny_patterns`. A command with more than 16 lines that hold a `#` and end in a continuation is denied.
+- Security: the commit check now sees commits inside a double-quoted `$(...)`, `bash -c`, here-docs, between comments with apostrophes, and in PowerShell script blocks. A line that only quotes the words `git commit` is denied while a changed or untracked file holds a live credential.
+- Security: with `git add` before a commit, untracked files of the whole repository are scanned, also from a subfolder, and UTF-16 files are read. An untracked file with a token at the repository root can now deny a commit made in a subfolder: ignore or remove the file.
+- Security: a tool result that `agentsec hook` could not finish scanning (deadline or error) now taints the session, so later side-effecting calls ask or are denied.
+- Changed: `agentsec hook` now enforces `rate_limit` across runs; it was ignored before. The balanced (120 calls per 60 s) and strict (30 per 60 s) profiles set one, so a busy session may see new denials: raise `rate_limit` in the policy if needed.
+- Changed: commits are denied in a bare repository stored inside a checkout, and in a partial clone when an object the check needs is missing (fetch it first).
+- Changed: files with a git filter (git-crypt, nbstripout) are scanned as they are on disk. With the stock Git LFS config, changed LFS files are left out of the worktree scan, since the commit records only a pointer.
+- Added: `agentsec hook` warns on stderr when a policy allows both a `returns_sensitive` and a `public_sink` tool, a rule it does not enforce.
+- Security: `agentsec hook` also reads a PowerShell line with `--%` that ends in a backtick, and a Bash backslash before CR LF, with the next line as its own command. Before, that second command could pass an allowlist `pattern` or miss `deny_patterns`. Action: a Bash command continued with CR LF is now refused by a `pattern` that forbids newlines, so send LF.
+- Security: the commit check refuses a repository whose git filter name has a non-ASCII character. Such a filter could not be switched off, so its command ran inside the hook.
+- Security: the hook never starts a `git` found in the session's project (its working folder or `CLAUDE_PROJECT_DIR`) or in any checkout around a folder it reads, also when the commit runs in another folder. Action: if your only `git` sits inside the project folder, commits are denied until one outside it is on `PATH`.
+- Security: a `git commit` inside `bash -c`, `-Command`, `eval` or `$(...)` is denied when it cannot be checked (too much untracked data, a git error, a folder with a variable or wildcard, a `-C` folder that does not exist). Findings are reported even when a later step fails.
+- Security: a quoted `-C "my dir"`, quoted operators, long options, or another commit on the same line no longer hide a commit from the check.
+- Security: Git LFS files are read when the command line could change the LFS filter (`-c filter.lfs...`, `git lfs uninstall`, `--attr-source`, ...).
+- Security: with a here-doc or a string over several lines, `deny_patterns` on `Bash` are also checked with quote characters and backslashes removed. Quoted text at the start of a line that spells a denied command can now be denied.
+- Security: `--allow-own-remote-push` no longer exempts a push that contains a carriage return.
+- Fixed: read-only git commands (`git --no-pager log --grep commit`) and commits whose message mentions `git commit` are no longer denied because of untracked files, unless the line has `#`, `$`, a backtick or a here-doc.
+- Fixed: `gh pr create --title "Fix #12" \` continued on the next line no longer fails an allowlist `pattern` in Bash.
+- Fixed: `git commit -a` with a large changed LFS file works after `git lfs install --skip-smudge`.
+
+#### Sandbox
+
+- Security: argument checks normalise long, fast-expanding text in pieces, so it no longer costs quadratic CPU on some Python builds.
+- Security: `SafeCommandRunner` refuses more git forms that ran a program past its checks: `git bisect view`/`visualize` (and any `bisect` form not on a reviewed list, custom terms included), `git merge-index`, `git shell`, and options hidden behind a `--` that git reads as an option's value (`git grep -e -- -O<cmd>`). As a side effect, `git grep -n -- -Ofoo` is refused; put the pattern before `--` or use `-e`.
+- Security: `SafeCommandRunner` refuses git commands when the repository's own config sets `includeIf.*.path`, `gc.recentObjectsHook`, `lfs.extension.*.clean`/`smudge` or `lfs.customtransfer.*.path`/`args`, and `git worktree remove` when it sets `extensions.worktreeConfig`. It pins `help.autocorrect=0` and `rebase.instructionFormat=%s`.
+- Behaviour change: `git commit` and git commands that write files (`checkout`, `merge`, `rebase`, `stash`, `reset` and others) are refused when the repository's config has an `include.path` that is relative or points inside `cwd_roots`. Include the file by an absolute or `~/` path outside the roots.
+- Behaviour change: with Git LFS set up in any config scope (Git for Windows does this in its system config), git commands that write files are refused when the repository's own config sets `core.sshCommand`, `core.gitProxy`, `core.askPass` or a `credential.helper`. `git subtree`, `svn`, `p4` and the CVS/Arch importers are refused with those keys on every setup. Move the setting to your global config.
+- Behaviour change: in a repository with checked-out submodules or nested repositories, `git add .`, `git add -u`/`-A` and `git rm` are refused when their paths match one, because git would run that repository's own filters and hooks. Add files by name instead. `stash`, `rebase`, `merge`, `pull`, `subtree` and `describe --dirty` are refused when `.gitmodules` does not name the nested repository.
+- Security: when `HOME` or `XDG_CONFIG_HOME` puts git's global config file inside `cwd_roots`, `SafeCommandRunner` runs git with an empty global config.
+- Security: `WebhookApprover` no longer copies the guard's reason sentences into the Slack or Teams message, because they could quote a host or argument name the model chose. The message now lists reason codes with fixed text (`arg.ssrf: ...`), and the approval page still shows the full reasons. Update anything that parses the old message text.
+- Security: two `ToolGuard`s sharing a `Session` no longer reuse each other's data-flow answer for the same call.
+- Security: `SafeCommandRunner` closes more ways a git command could run a program from a nested repository or the repository config: an option value counted as a path (`git add -u --chmod +x`), a branch whose `.gitmodules` renames a submodule (`checkout`, `switch`, `stash branch`, `merge`/`rebase --autostash`), options placed after `--`, aliases named `remote-*`, `merge-*` or `credential-*`, `git lfs checkout`/`pull` with an included config file, and the `merge-recursive-ours`/`-theirs` commands.
+- Changed: for `git fetch`, `pull`, `remote`, `subtree`, `request-pull`, `lfs`, `quiltimport` and the foreign-VCS commands, any word after `--` that starts with `-` is refused, even with `allowed_options: ["--"]`.
+- Changed: git commands are refused when the repository config sets an alias starting with `remote-`, `merge-` or `credential-`, a remote whose name starts with `-`, or a remote group that lists one. Rename or remove these.
+- Changed: when a directory below the work tree holds a `.git`, commands that write files (`checkout`, `merge`, `rebase`, `reset`, `stash` and similar) and `git lfs` first read every version of `.gitmodules` in the history. They are refused if a version is not plain ASCII config, if all versions together name more than 64 submodules, or if the read takes longer than the runner's `timeout`; raise `timeout` for large repositories.
+- Changed: beside a nested repository, `git pull` and `git subtree` run with autostash off and refuse `--autostash` (`branch.<name>.mergeOptions` too). Run `git fetch`, then `git merge --autostash` or `git rebase --autostash`.
+- Changed: beside a checked-out nested repository, `git add`, `stage` and `rm` treat an option that may take a separate value (`--chmod +x`) as naming the whole work tree and are refused. Write `--chmod=+x` and name the files.
+- Changed: when `HOME` (on Windows also `USERPROFILE` or `HOMEDRIVE`+`HOMEPATH`) puts `~/.ssh/config` inside `cwd_roots`, git uses `ssh -F /dev/null`, so no ssh config file is read and a system-level `core.sshCommand` is overridden. Set `GIT_SSH_COMMAND` yourself, or move `HOME` outside the roots, if you need one.
+- Changed: `git lfs` is refused when the repository's own config includes a file inside `cwd_roots`; include it by an absolute path outside the roots.
+
+#### Redaction, DLP and OCR
+
+- Redaction: `field`, `field_name` and `field_id` name the `value` beside them in YAML and other non-JSON text, as `name` and `key` do.
+- Security: text with many blank lines after a YAML `password: |` block, or repeated command wrappers (`sudo`, `env`, ...), no longer hangs redaction, DLP or the audit log.
+- Security: a table with many credential columns (CSV, Markdown or HTML) is scanned in linear time, and a cancelled request stops inside the table scan.
+- Security: `screen_attachment` reads up to 20 frames of an animated or multi-page image instead of only the first. **Behaviour change:** an image with more than 20 frames now returns `available=False` (not screened), so callers that refuse unscreened attachments will refuse long GIFs.
+- Security: `screen_attachment` reads text drawn only in an image's alpha channel. An image with transparency takes three OCR calls instead of one, and the 20 s limit per attachment now covers single images too.
+- Security: `screen_attachment` opens only PNG, JPEG, GIF, WebP, BMP, TIFF and JPEG 2000 data. An EPS file labelled `image/png` no longer reaches Ghostscript and is reported as not screened.
+- Redaction and DLP: numbered credential names (`password1`, `API_KEY_2`, `access_token_2`), `credential`, `licenseKey`, `appsecret` and dotted `api.key` are now redacted in text, as the audit log already did for keys. **Behaviour change:** more text is redacted, and prompts holding such values are blocked where `on_secret: block` is set.
+- Redaction: the password column of psql expanded output (`\x`, `psql -x`) is redacted, and holdback streaming holds such a record until it can be checked.
+- DLP: a PIN given as a number (`{"pin": 4821}`) is redacted in text. **Behaviour change:** as a tool argument it is now blocked under the default policy, as the string form already was.
+- DLP: `dlp.allow[].match.pattern` is checked at load. **Action needed:** a pattern over 512 characters, or one that takes over 50 ms on a 1 KB adversarial input (such as `(\w+\.?)+@corp\.example\.org`), is now a config error, so check your policies before upgrading; write it without the nested repeat (`[\w.]+@corp\.example\.org`). A value longer than 1,024 characters is never allowed by a pattern.
+- Redaction: a number of up to 4 digits after a credential name is read (`password2024`, `API_KEY_2`, `session_token2`, `credential_1`), as are `credential`, `license.key` and `licence_key`. `token1`, `auth1` and `pass1` in plain text are still not read.
+- Redaction: tables with a `credential` or `session_token` column, and psql output with unicode line style (aligned and expanded), are read. A `credential` column holds only cells with 6 or more characters in a row and a digit.
+- Redaction: one `$(...)` or `{{...}}` reference no longer clears a table row that has several credential columns.
+- Redaction: names and code are no longer cut in `credential=azure_cred`, `credential: managed-identity`, `license_key: Apache-2.0`, `password2 = password1` and `if password: return`. A value that only ends in a credential word (`password: x9qLicenseKey`) is cut again.
+- Gateway streaming: a table header is recognised before its text is released, so rows after a very wide header or psql record rule no longer leak. Behaviour change: the rest of such a response is held until it can be checked as a whole.
+- Gateway streaming: a long value in an open HTML cell is held for every credential name the redactor reads.
+- OCR: a GIF that is damaged or holds more frames than Pillow read now returns `available=False`. Behaviour change: some slightly malformed GIFs that used to pass now count as not screened.
+- OCR: 16-bit and 32-bit integer grey images are scaled before reading. Grey outside 0-65535, floating point grey and 16-bit grey with a transparent colour return `available=False`.
+- DLP, action needed: the load check for `allow` patterns is stricter. A pattern that backtracks without bound, such as `(?:g1|g1g|g)+@corp\.example\.org`, is now a config error at load. Test your policy file before upgrading and rewrite such patterns without the nested or overlapping repeat (`[\w.]+@corp\.example\.org`).
+- DLP: allow patterns get 1 second of CPU time per scanned text or tool call. Past it, the remaining matches are not allowed by a pattern and the normal action applies.
+
+#### Injection detection and output guard
+
+- Security: the injection scanner no longer hangs on a link definition followed by long runs of spaces (3 KB could cost 38 s of CPU).
+- Security: with the ML classifier on, text that only looks like JSON (a no-break space in front, very deep nesting) no longer makes the scan raise and lose the regex result. It is classified as prose.
+- Security: the classifier reads every value of a repeated JSON key, and orders split into short keys. A long digit run no longer makes its data check quadratic.
+- Security: the Claude Code hook taints the session when scanning a tool result fails (signal `scan_error`).
+- Security: under `markdown_renderer: python-markdown`, image and link destinations are read as Python-Markdown reads them (across line ends and spaces), and a paragraph with an unmatched backtick run gets no code-span exemption.
+- Security: reference labels over 999 characters are resolved under both renderers.
+- Security: math delimiters can no longer hide images, scripts or forms in a fake code span or fence.
+- Behaviour change: URLs in `mermaid` fences count as fetched images, so those to hosts outside the allowed list are rewritten, `click` links included. If your answers contain such diagrams, add the hosts to `output.allowed_hosts` (LiteLLM: `agentsec_allowed_hosts`).
+- Behaviour change: a fenced example after display math that does not open and close on lines of its own is now checked, and so is inline code in a paragraph where math could take its backtick (for example `$5 or` followed by a code span that holds `$`). With `output.active_content: block`, such an answer that contains a `<form>` can be withheld.
+- Security: text direction set in a tag with a quoted `<` or `>` in an earlier attribute is removed, and a hidden element written that way no longer splits a secret past DLP.
+- Security: a caller's message with a role and `type: reasoning` (or another model item type) now counts as new in the cross-request risk window.
+- Output guard: U+0002 and U+0003 are removed from answers before the checks and recorded as `control_characters`. Python-Markdown deletes them, so they could split a tag, URL or key that the client then joined. ACTION: alerting or dashboards that list validator names should add `control_characters`.
+- Output guard (`python-markdown`): attribute lists (`{: onclick=... src=... style=... dir=... }`) are read as HTML attributes. An `on*` handler in one withholds the answer.
+- Output guard (`python-markdown`): a fence with an info string Python-Markdown refuses (```` ``` python title=x ````), and the fences after it, are now checked. Inline code inside or after an unclosed raw HTML block is checked too. ACTION: if your client renders CommonMark, set `markdown_renderer: commonmark`. The library default is `python-markdown`; the gateway and LiteLLM default is already `commonmark`.
+- Output guard (`python-markdown`): turn on Python-Markdown's `fenced_code` extension in the client. Without it, fenced HTML is live and this check does not see it.
+- Output guard (`python-markdown`): an image label that is not defined falls back to the alt text, and reference definitions inside definition lists are read.
+- Output guard: URLs in mermaid node data are read as YAML (escapes, tabs, anchors, tags, block values) and with `%%{...}%%` directives removed.
+- Output guard: direction set in CSS with a comment before the colon (`direction/**/:rtl`) is removed.
+- Output guard: `\begin{...}`, `\ce{}` and `\pu{}` count as math that can take a backtick or fence line, and a code span no longer runs across table rows.
+- Fixed: answers with many indexed calls (`ops[i](a, b)`) or local link examples in code were withheld under `python-markdown`.
+- Fixed: a fenced HTML example after display math (`$$...$$`) was withheld.
+- Fixed: a mermaid example inside another fence made later links count as external images.
+- Classifier: an injection split over JSON keys and values is read in document order.
+
+#### Audit log and export
+
+- Security: an audit record that cannot be written or synced (full disk, I/O error) no longer breaks the hash chain of the running process: what reached the file is cut off again. If it cannot be cut off (an append-only file), later writes are refused until it can.
+- Security: the cost of one audit record is bounded for many small values too. List items, object entries and label checks count towards the record's 1,048,576-character budget (some 2,300 distinct keys use it up), and one `[TRUNCATED:record_cap]` marker stands for the rest of a list or object. Field names, short values and deny reasons are read first and stay readable. Redaction no longer holds the chain lock.
+- Security: `ToolGuard.aauthorize`/`aexecute` run the argument checks and the request's audit record in a worker thread, so one large call no longer stalls the event loop. `agentsec.policy_checks` plugins are now called from that thread on the async path.
+- Fixed: OCSF, OpenTelemetry and CEF exports, SIEM stubs and `audit summary` now carry the decision, reason code, risk and would_block of ToolGuard and PDP records. PDP blocks export as Blocked (span status ERROR). Calls allowed only by monitor mode export as OCSF Observed/Logged with is_alert true and CEF severity 6, not as Allowed: check SIEM rules that relied on the old values. `audit summary` counts PDP input, output and tool-result decisions, so its totals can rise.
+- Changed: `--key` with an empty value or `none` is an error (exit 2) in `audit verify`, `audit summary` and `audit-export`; a script whose key variable was unset used to pass a rebuilt unkeyed log. For an unkeyed log leave out `--key` and pass `--allow-unkeyed`. `audit-export` now warns on stderr when a log is unkeyed.
+- Fixed: a record the SIEM refuses because of text in its actor, session or agent id (400, 413, 422, or a 403 on an oversized record) is sent as a stub without caller text, instead of being dropped or holding up the feed.
+- Security: the audit log and DLP argument checks treat `{"id"|"field"|"field_name"|"field_id": "password", "value": ...}` and `{"type": "password", "value": ...}` like the `name`/`value` form. A DLP policy that blocks credentials in tool arguments now blocks these calls too.
+- Security: `audit-keygen signing` refuses (exit 2) when `<out>.pub` exists, and never writes through a link planted there.
+- Security: a {name, value} object in tool arguments is checked under every credential or SSN name it gives. An extra id such as `{"id": "ssn", "name": "password", "value": ...}` no longer gets the password past DLP or into the audit log in clear.
+- DLP and the audit log also read `id`, `field`, `field_name` and `field_id`, and `type: password`, as the name of the `value` beside them. A tool call that fills a password field this way is now blocked where credentials are blocked. An id or field that is only `token`, `auth` or an ordinary `*_key` (`{"field": "issue_key", "operator": "eq", "value": ...}`) is treated as a column name and is not blocked.
+- The audit record's redaction budget now also charges for label words and string escapes, so many short JSON, escaped or labelled strings can no longer take 10 seconds or more to log. Very large arguments of that kind are cut to `[TRUNCATED:record_cap]` sooner than before, and a long list of strings can be withheld whole.
+- The verdict, action, reason code, would_block flag and call id of a decision are always logged before its reasons, so argument names chosen by the caller cannot blank them in the audit file or the SIEM export.
+- `agentsec audit summary` counts a PDP tool call by what the PDP answered: a call blocked because approvals are blocked is a `deny`, and one that monitor mode let go on is an `allow`. These denials are listed under the calling client instead of `claude-code`, and `--actor <client>` now includes them.
+- The gateway's `/readyz` answers 503 `audit_unwritable` while a failed audit write cannot be undone and further writes are refused.
+
+#### Scanners, GitHub Action and deploy examples
+
+- Security: the GitHub Action no longer runs Python modules planted in the scanned workspace (venv.py, pip/, json.py). Every Python it starts is isolated (-I) and the install runs outside the workspace. Update the pinned action SHA.
+- Security: --sarif, --json, --md and -o replace an output path that is a symlink instead of writing through it (except under /dev and /proc). If you point a report at a link on purpose, pass the real path.
+- Security: scan-config --vector-db reads only files inside the scanned folder. An env_file or mounted config in a parent folder, at an absolute path outside it, on a share or on another drive is reported and not opened: scan from the folder that holds them all.
+- scan-config follows every spelling of OpenCode and Crush globs (./x, //, [^x], extglobs, nested or unclosed braces, links inside the folder). A pattern with a brace, bracket or extglob group that matches no file is now an 'unparsed' finding. Files matched for the first time show as new against existing pins: review them and re-pin.
+- scan-config follows Aider's load, model-settings-file and model-metadata-file options, their AIDER_ variables, and .aider.conf.yml keys written with leading dashes. Existing pin files show those files as new once.
+- scan-config reports an agentsec hook handler whose type is missing or not "command" as unguarded, because it never runs the command line.
+- scan-config, scan-workflows, inventory and corpus no longer look up a link's target before checking it. A link to a network share, a device path or another drive is listed but not followed, and is flagged where an agent would read through it.
+- scan-workflows reports a job whose local action holds a NEL, U+2028 or U+2029 character, and reports a workflow whose YAML aliases repeat jobs or steps past a work limit as unparsed.
+- inventory keeps its report when a pyproject.toml is hostile or deeply nested. Past 1000 AI dependencies in one manifest, the rest are listed without line numbers and an 'oversized' finding is added.
+- corpus scan and scan-config --vector-db report a named pipe instead of waiting on it forever. corpus scan, scan-config and scan-workflows escape control characters in error messages.
+- Deploy examples: the Istio policy sends every request to the PDP (exempt health checks with notPaths; body-less GET and DELETE now depend on the PDP too), the Splunk plaintext TCP input is off by default and local-only, and the PDP image and Envoy are pinned by digest with hash-checked installs. If you deployed the old Istio or Splunk example, apply the change to your copy.
+- scan-config: globs in OpenCode, Crush and Aider settings are expanded (braces, extglobs, brackets) to decide which links they reach, so files behind a link are pinned and scanned for patterns such as `docs/{rules,guides}/*.{md,mdc}`. A link that leaves the config's folder is reported.
+- scan-config: a glob that can lead outside its folder once expanded (`.{./x.md,y}`, `[.][.]/x.md`, `{,x}/a.md`) is reported as `unparsed`. So is one that leaves a group open or expands to too many patterns. Close the bracket or list the paths separately to clear it.
+- scan-config and scan-workflows: a path over 4096 characters or more than 255 folders deep is reported and not looked up. Such a path could make a scan take minutes.
+- scan-config --vector-db: when `.env` is a link out of the scanned folder and a service's image name uses a variable, the service is reported as `unparsed`. Scan from the folder that holds the real file.
+- scan-config: Aider keys with trailing dashes (`read-:`) are followed. Values under short forms of `set-env` and Aider's API key options (`set:`, `api:`) are withheld from output and pin files. Re-pin if you use such a key.
+- scan-config: monorepos where many links lead to the same folders (pnpm, npm workspaces) no longer fail with "too many files behind links" on patterns such as `packages/**/AGENTS.md`.
+- Report files (`--sarif`, `--json`, `--md`, `-o`): a link at the report path is replaced unless it is one of the process's open files (`/dev/stdout`, `/dev/stderr`, `/dev/fd/N`, `/proc/self/fd/N`). Links elsewhere under `/dev`, including `/dev/shm`, are no longer written through.
+
+#### LiteLLM guardrail
+
+- LiteLLM guardrail: a hosted MCP approval request (Responses `mcp_approval_request`) now goes through ToolGuard like any other tool call, streamed or not (Medium). Before, a tool the policy denies could reach the client for approval and then run. Action: if you use hosted MCP with `require_approval`, name each MCP tool you allow in the policy, with its arguments, or the answer is withheld (`tool_call_withheld`). Tools with `side_effects: true` are withheld under taint `deny`, because offering an `mcp` tool taints the request.
+- LiteLLM guardrail: a `/v1/responses` request whose `input` approves a denied `mcp_approval_request` is refused with 400 `[agentsec:tool_call_withheld]`. Known limit: with `previous_response_id` the tool name is not in the request, so the check of the earlier answer is what applies.
+- LiteLLM guardrail: a repeated key in the JSON of a raw `/v1/messages` SSE frame now blocks the stream (`stream_blocked`). Before, the first value reached the client unchecked (Low).
+- LiteLLM guardrail: when a provider error is withheld, its `param`, `type` and `code` fields are now checked and overwritten too; the HTTP status is kept (Low).
+- LiteLLM guardrail: client headers named `X-Amzn-SageMaker-*` (any spelling) are refused with 400 `unsupported_param`, as `model_id` and `X-Amzn-Bedrock-*` already were (Low). This includes `X-Amzn-SageMaker-Custom-Attributes` and `X-Amzn-SageMaker-Session-Id`. Action: set these on the deployment in `model_list`.
+- LiteLLM plugin: output DLP now also reads a provider error's `param`, `type`, `code` and the upstream error object LiteLLM relays (`provider_error_body`, including unknown fields and `provider_specific_fields`), and removes them when the error is withheld.
+- LiteLLM plugin: `headers`, `extra_headers` and `provider_specific_header.extra_headers` must be JSON objects. A list of pairs, a JSON string or an empty list is refused (400 `unsupported_param`), because LiteLLM reads pairs as headers and they skipped the header-name check. Action: send headers as an object.
 
 ## [1.0.3] - 2026-12-24
 

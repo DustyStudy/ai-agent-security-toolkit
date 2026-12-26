@@ -181,7 +181,11 @@ _EXPR_VALUE = (
 
 
 # Each node property must end at a blank, so a run of "!" has one reading (no exponential
-# split). Blank lines inside the block are part of it. ``indicator``: the block header;
+# split). Blank lines inside the block are part of it. A line of only blanks has one reading, a
+# blank line (read as a value line too, a failed match was exponential in them); one of other
+# whitespace (a no-break space, a form feed) is a value line, so the lines after it stay in the
+# value. Blank lines after the value are read past the group, so a name after them is still
+# found. ``indicator``: the block header;
 # ``indent``: what the value's indent must start with (group bi is that indent).
 def _yaml_block(indicator: str, indent: str = "") -> str:
     return (
@@ -191,7 +195,8 @@ def _yaml_block(indicator: str, indent: str = "") -> str:
         + indent
         + r"[ \t]+)"
         + _REDACTED
-        + r"(\S[^\r\n]*(?:(?:\r?\n[ \t]*(?=\r?\n))*\r?\n(?P=bi)[^\r\n]*){0,256})"
+        + r"(\S[^\r\n]*+(?:(?:\r?\n[ \t]*+(?=\r?\n))*+\r?\n(?P=bi)(?![ \t]*+\r?\n)[^\r\n]*+){0,256})"
+        + r"(?:\r?\n[ \t]*+(?=\r?\n))*+"
     )
 
 
@@ -204,7 +209,9 @@ _NOT_A_FLAG_WORD = r"(?!(?i:required|optional|yes|no|none|n/a)[ \t]*(?:<|\r?\n|\
 # {name, value} objects: the field that names the entry and the one that holds its value
 # (HAR, k8s/ECS env, SSM Name/Value, CloudFormation ParameterKey/ParameterValue, 1Password
 # label/value, Beanstalk OptionName/Value).
-_NV_LABEL = r"(?i:name|key|label|parameter_?(?:key|name)|option_?name|variable)"
+_NV_LABEL = (
+    r"(?i:name|key|label|parameter_?(?:key|name)|option_?name|variable|field(?:_?(?:name|id))?)"
+)
 _NV_VALUE = r"(?i:value|parameter_?value)"
 # Other fields of the same object between the two, field by field (so the scan never leaves
 # the object): a string, number or literal, or an object or array ("tags": {}) nested up to 3

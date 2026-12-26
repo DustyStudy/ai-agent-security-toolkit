@@ -75,6 +75,16 @@ func isLoopback(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
+// validToken: a non-empty HTTP header value (tab, visible ASCII, obs-text).
+func validToken(token string) bool {
+	for i := 0; i < len(token); i++ {
+		if b := token[i]; (b < 0x20 && b != '\t') || b == 0x7f {
+			return false
+		}
+	}
+	return token != ""
+}
+
 // NewClient checks the URL: https, or http to a loopback host only.
 func NewClient(baseURL, token string, timeout time.Duration) (*Client, error) {
 	u, err := url.Parse(baseURL)
@@ -87,8 +97,8 @@ func NewClient(baseURL, token string, timeout time.Duration) (*Client, error) {
 	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 		return nil, errors.New("PDP URL must be a plain base URL")
 	}
-	if token == "" || strings.ContainsAny(token, "\r\n") {
-		return nil, errors.New("PDP token is empty or has a line break")
+	if !validToken(token) {
+		return nil, errors.New("PDP token is empty or not a valid header value")
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	if isLoopback(u.Hostname()) {

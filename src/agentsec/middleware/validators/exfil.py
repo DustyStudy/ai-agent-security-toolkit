@@ -21,6 +21,7 @@ from agentsec.middleware.validators.urls import (
     _NO_HOST,
     _URL_TRIM,
     _data_url_texts,
+    _diagram_urls,
     _fetched_urls,
     _linked_urls,
 )
@@ -60,7 +61,8 @@ class ExfilLinkValidator:
     Any URL to a host outside ``allowed_hosts`` is reported. Images are always
     treated as violations; plain links honour ``links_action``, except that a link carrying
     a credential gets ``action``: one click sends it. Markup in a fenced code block is shown
-    as code, so its URLs are links, not images.
+    as code, so its URLs are links, not images; but a ``mermaid`` block is drawn, and every URL
+    in it counts as an image.
     """
 
     name = "exfil_link"
@@ -81,14 +83,16 @@ class ExfilLinkValidator:
         self.markdown_renderer = _check_renderer(markdown_renderer)
 
     def _external_urls(self, text: str) -> tuple[list[str], list[str]]:
-        images = _fetched_urls(_outside_fences(text, self.markdown_renderer))
+        images = _fetched_urls(
+            _outside_fences(text, self.markdown_renderer), self.markdown_renderer
+        ) + [u for u in _diagram_urls(text) if not self._host_less(u)]
         image_set = set(images)
         bad_images = [u for u in images if self._bad_hosts(u)]
         # A link with no host ("//", "https:") cannot reach another host, and sanitize cannot
         # remove it, so counting it would withhold answers such as code with "fn[x](// ...".
         bad_links = [
             u
-            for u in _linked_urls(text)
+            for u in _linked_urls(text, self.markdown_renderer)
             if u not in image_set and not self._host_less(u) and self._bad_hosts(u)
         ]
         return bad_images, bad_links

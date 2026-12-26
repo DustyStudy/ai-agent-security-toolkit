@@ -133,6 +133,8 @@ def test_long_values_are_bounded():
         ("prompt", {"blocked": True}, 7),
         ("prompt", {}, 1),
         ("tool_request", {}, 1),
+        ("gateway_check_timeout", {"stage": "output"}, 5),
+        ("gateway_check_timeout", {"stage": "delivered"}, 8),  # unchecked text got out
     ],
 )
 def test_severity_ranks_denials_and_findings_above_routine_activity(event, data, expected):

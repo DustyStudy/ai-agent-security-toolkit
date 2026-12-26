@@ -58,7 +58,7 @@ def cmd_scan_config(args: argparse.Namespace) -> int:
             # Acceptances come from the reviewed pin file only, never from the scanned tree.
             accepted = load_accepted(pins_path)
     except (OSError, ValueError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        print(f"error: {show(str(exc), 1000)}", file=sys.stderr)  # may hold a scanned file's name
         return 2
     flagged = {f.item for f in scan.findings if f.kind in ACCEPTABLE}
     for item_id in args.accept or []:
@@ -79,7 +79,9 @@ def cmd_scan_config(args: argparse.Namespace) -> int:
         try:
             blocking += scan_vector_dbs(args.path)
         except OSError as exc:
-            print(f"error: {exc}", file=sys.stderr)
+            print(
+                f"error: {show(str(exc), 1000)}", file=sys.stderr
+            )  # may hold a scanned file's name
             return 2
     findings = blocking + pin_findings
     if args.sarif:
@@ -142,7 +144,7 @@ def cmd_scan_config(args: argparse.Namespace) -> int:
                     keep.setdefault(item_id, record)
         save_pins(args.pins, scan.fingerprints, keep)
     except OSError as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        print(f"error: {show(str(exc), 1000)}", file=sys.stderr)  # may hold a scanned file's name
         return 2
     print(f"pinned {len(scan.items)} item(s) to {args.pins}", file=sys.stderr)
     return 0

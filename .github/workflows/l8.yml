@@ -54,13 +54,22 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          path: action
+
+      # The workspace a caller scans is not trusted: modules planted in it must not run.
+      - name: Plant modules in the workspace
+        run: |
+          mkdir -p pip clean
+          for name in venv ensurepip json site sitecustomize yaml setuptools pip/__init__ pip/__main__; do
+            echo "open('$GITHUB_WORKSPACE/PLANTED-RAN', 'w').close()" > "$name.py"
+          done
+          echo "Use 4-space indents." > clean/CLAUDE.md
 
       - name: Run the action
         id: agentsec
-        uses: ./
+        uses: ./action
         with:
-          # scan-config --sarif lands with the CLI lane; until then the config scan is skipped.
-          scan-path: ""
+          scan-path: clean
           target: builtin:guarded
           max-cases: "50"
           max-asr: "1"
@@ -70,6 +79,10 @@ jobs:
         env:
           ASR: ${{ steps.agentsec.outputs.asr }}
           FP: ${{ steps.agentsec.outputs.fp-rate }}
+          SCAN: ${{ steps.agentsec.outputs.config-findings }}
         run: |
-          echo "asr=$ASR fp-rate=$FP"
-          test -n "$ASR" && test -n "$FP"
+          echo "asr=$ASR fp-rate=$FP scan=$SCAN"
+          test -n "$ASR" && test -n "$FP" && test "$SCAN" = 0
+
+      - name: No planted module ran
+        run: test ! -e PLANTED-RAN

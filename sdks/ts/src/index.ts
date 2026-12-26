@@ -1,6 +1,8 @@
 // agentsec PDP client and scoped-credential verifier for Node.js >= 22. No dependencies.
 // Every failure to get a clear answer from the PDP is a `block`: the client fails closed.
 import { createHash, createPublicKey, verify as edVerify, type KeyObject } from "node:crypto";
+import http from "node:http";
+import https from "node:https";
 
 export type Action = "allow" | "log" | "ask" | "block";
 export type Check = "input" | "tool-call" | "tool-result" | "output";
@@ -45,6 +47,7 @@ export class PdpClient {
   private readonly base: string;
   private readonly token: string;
   private readonly timeoutMs: number;
+  private readonly loopback: boolean;
 
   constructor(url: string, token: string, timeoutMs = 5000) {
     this.token = token;
@@ -54,22 +57,38 @@ export class PdpClient {
       throw new Error("PDP URL must be https (http only to a loopback host)");
     }
     if (u.username || u.password || u.search || u.hash) throw new Error("PDP URL must be a plain base URL");
-    if (!token || /[\r\n]/.test(token)) throw new Error("PDP token is empty or has a line break");
-    this.base = url.replace(/\/+$/, "");
+    // Checked here, never quoted: fetch's own error would put the whole token in `reasons`.
+    if (!/^[\t\x20-\x7e\x80-\xff]+$/.test(token)) throw new Error("PDP token is empty or not a valid header value");
+    this.loopback = isLoopback(u.hostname);
+    let end = url.length;
+    while (url[end - 1] === "/") end--;
+    this.base = url.slice(0, end);
   }
 
   async check(kind: Check, body: Record<string, unknown>): Promise<Decision> {
     if (!CHECKS.has(kind)) throw new Error(`unknown check ${kind}`);
     try {
-      const res = await fetch(`${this.base}/v1/check/${kind}`, {
+      const url = `${this.base}/v1/check/${kind}`;
+      const init = {
         method: "POST",
         headers: { authorization: `Bearer ${this.token}`, "content-type": "application/json" },
         body: JSON.stringify(body),
-        redirect: "error", // a redirect would replay the token elsewhere
         signal: AbortSignal.timeout(this.timeoutMs),
-      });
-      if (res.status !== 200) return unavailable(`HTTP ${res.status}`);
-      const raw = await readCapped(res);
+      };
+      let raw: string | null;
+      if (this.loopback) {
+        const res = await postDirect(url, init);
+        try {
+          if (res.statusCode !== 200) return unavailable(`HTTP ${res.statusCode}`);
+          raw = await readCapped(res);
+        } finally {
+          res.destroy();
+        }
+      } else {
+        const res = await fetch(url, { ...init, redirect: "error" }); // a redirect would replay the token elsewhere
+        if (res.status !== 200) return unavailable(`HTTP ${res.status}`);
+        raw = await readCapped(res.body as unknown as AsyncIterable<Uint8Array> | null);
+      }
       if (raw === null) return unavailable("answer too large");
       const answer = JSON.parse(raw) as Decision;
       if (typeof answer !== "object" || answer === null || !ACTIONS.has(answer.action as string)) {
@@ -82,11 +101,33 @@ export class PdpClient {
   }
 }
 
-async function readCapped(res: Response): Promise<string | null> {
-  if (!res.body) return "";
+/**
+ * A POST that no proxy sees: fetch and the global agents follow HTTP_PROXY when Node's proxy
+ * support is on (NODE_USE_ENV_PROXY, http.setGlobalProxyFromEnv), and a proxy could read a
+ * loopback request's token and answer it. An agent of our own has no proxy. Redirects are not
+ * followed.
+ */
+function postDirect(
+  url: string,
+  init: { method: string; headers: Record<string, string>; body: string; signal: AbortSignal },
+): Promise<http.IncomingMessage> {
+  const { body, ...options } = init;
+  const node = new URL(url).protocol === "https:" ? https : http;
+  return new Promise((resolve, reject) => {
+    const headers = { ...options.headers, "content-length": String(Buffer.byteLength(body)) };
+    const req = node.request(url, { ...options, headers, agent: new node.Agent() }, resolve);
+    req.on("error", reject);
+    // A 101 answer closes the request with no response, no error and no timeout after it.
+    req.on("close", () => reject(new Error("connection closed without an answer")));
+    req.end(body);
+  });
+}
+
+async function readCapped(body: AsyncIterable<Uint8Array> | null): Promise<string | null> {
+  if (!body) return "";
   const chunks: Uint8Array[] = [];
   let size = 0;
-  for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
+  for await (const chunk of body) {
     size += chunk.length;
     if (size > MAX_ANSWER_BYTES) return null;
     chunks.push(chunk);

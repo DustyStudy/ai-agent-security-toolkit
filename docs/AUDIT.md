@@ -97,7 +97,7 @@ agentsec audit verify audit.jsonl --key file:/etc/agentsec/chain.key \
 check: it prints nothing and exits 0 on a log with no records, unless a checkpoint shows the log was
 cut; summary prints nothing for a log that
 fails them. Repeat `--key` to verify across a key rotation (section 1a). A chain key, given or from `AGENTSEC_AUDIT_KEY`,
-means the log must be keyed: to verify an old unkeyed log, run with `AGENTSEC_AUDIT_KEY=` and no `--key`. Library: `verify_file(path, checkpoint=, keys=)`
+means the log must be keyed: to verify an old unkeyed log, run with `AGENTSEC_AUDIT_KEY=`, no `--key` and `--allow-unkeyed`. A `--key` that names no key (empty, from an unset variable in a script, or `none`) is an error (exit 2). Library: `verify_file(path, checkpoint=, keys=)`
 returns `VerifyResult.status` in `keyed | unkeyed | broken | truncated | unknown_key | key_required`
 (`require_keyed=` defaults to true when `keys` are given; `checkpoint=` takes one checkpoint or a list,
 all of which must match).
@@ -107,7 +107,7 @@ all of which must match).
 Checkpoints carry a key id (`kid`). Rotating the signing key, a KMS-wrapped key and encrypted PEM files are in [KEYS.md](KEYS.md).
 
 ```bash
-agentsec audit-keygen signing /etc/agentsec/checkpoint.pem   # writes .pem (0600) and .pem.pub
+agentsec audit-keygen signing /etc/agentsec/checkpoint.pem   # writes .pem (0600) and .pem.pub; neither may exist
 ```
 
 ```python
@@ -204,6 +204,20 @@ digest only ever covers long text. Retrieval records (`litellm_retrieval`) likew
 `sha256` per chunk: it is the chunk's provenance id, the same digest the index stores, so a row can be
 matched to an indexed chunk.
 
+**One record has a redaction budget.** Redacting a record is charged 1,048,576 characters at most: its
+text, plus 32 for each list item or object entry, about 400 for each new label checked (some 2,300
+distinct keys use it up), 32 for each word that may be a label (`key`, `auth`, `token`) each time the
+text is read, and more for text with string escapes or non-ASCII characters. Past that a value is
+`[TRUNCATED:record_cap]`, and one marker stands for the rest of its list or object (for all of a list of
+strings too long to read as one command line). Field names and short values such as the verdict,
+action, reason code and call id are read first, then the tool name and the deny reasons, so a large
+argument cannot blank them.
+
+**A write that fails is undone.** When a record cannot be written or synced (a full disk, an I/O error)
+the call raises and what reached the file is cut off again, so the chain goes on once there is room. If
+it cannot be cut off (an append-only file, say), later writes are refused until it can, and the
+gateway's `/readyz` answers 503 `audit_unwritable` meanwhile.
+
 ### 5a. Value fingerprints in violation details
 
 Output-validator violation messages never quote the answer: a JSON schema violation names the schema
@@ -256,14 +270,16 @@ records those two write.
 
 The `validation` record of a redacted answer is `allow`, since the answer went out; `gateway_output_changed` or `litellm_output_changed` beside it is the `log`. In monitor mode nothing is redacted, so that record has `would_block: true`: the finding went out.
 
-A holdback stream can find a violation after it has sent part of the answer. If the part already sent holds everything the answer was refused for, every record of the finding is a plain `log`, since the client has it. If any of it was only in the held part, or the gateway could not check the sent part on its own (out of time, say), `validation` and `gateway_output_changed` are what they are for any refusal: `block`, or `log` with `would_block: true` in monitor mode. `gateway_output_violation_after_delivery` is a `log` either way: it reports what went out.
+A holdback stream can find a violation after it has sent part of the answer. If the part already sent holds everything the answer was refused for, every record of the finding is a plain `log`, since the client has it. If any of it was only in the held part, or the gateway could not check the sent part on its own (out of time, say), `validation` and `gateway_output_changed` are what they are for any refusal: `block`, or `log` with `would_block: true` in monitor mode. `gateway_output_violation_after_delivery` is a `log` either way: it reports what went out. So is `gateway_check_timeout` with `stage: delivered` (`output.check_timeout`): the client has text that no check finished on.
+
+Some requests are refused in monitor mode too, and their records are `block` there as well: a remote image or inline data that is not an image (`input.remote_attachment`), too many text parts to check, and calls on `/mcp`, which are enforced under the monitor profile.
 
 - **No `action`** means no decision: `gateway_request`, `gateway_mcp_request` and `litellm_request` (written before the checks), start and reload records, `litellm_opt_out_ignored` (the checks ran anyway), upstream failures, `dlp_match`, `prompt` and `model_output`, and a `gateway_rejected` whose block another record already holds (`input_blocked`, `outbound_blocked`, `assistant_prefill`, `too_many_parts`). The guard's `egress_blocked` has none either: the call's `tool_decision` carries it.
 - **One refused request can write several `block` records** (`injection_signal` and `gateway_input_blocked`; `tool_decision` and `gateway_tool_calls_withheld`). Count requests, not records: by `data.request_id` where a record has it (`gateway_rejected`, `gateway_auth_failed`, `gateway_error`), else by `session_id`, which holds the same id on the gateway's other request records. On `/mcp` one `session_id` covers all of a user's calls.
 - **`reason_code` is a fixed set**, never content or a tool name: `injection.pattern`, `input.*`, `dlp.*`, `tool.*`, `output.*`, `egress.blocklisted`, `retrieval.*`, `final_body.<reason>`, `budget.exceeded`, `policy.external_*`, `identity.unauthenticated`, `gateway.<error code>` and `litellm.internal_error`, and the tool guard's own codes ([SANDBOX.md](SANDBOX.md)). A call a policy check plugin denied is `tool.denied`; the plugin's name and reason are in `data.reasons`. On LiteLLM, input too long or of a kind no check can read is `input.too_large` or `input.unscannable`, although `data.code` (what the client sees) is `injection` or `dlp_input`.
 - **Severity and anchoring ignore this `action`.** They come from the event and its `data`, as before: a 401 or 429 is a `block` with low severity, and it waits for the next anchor instead of forcing one, so refused callers cannot make the gateway wait for S3 or Rekor. This goes by the record's name and data, so it also covers records your own code logs under a `gateway_*` or `litellm_*` name, or as `tool_decision`, `validation`, `injection_signal` or `policy_hook` with `verdict`, `allowed` or `blocked` in the data. Give your own records another name if their `block` must anchor at once.
 - `data.enforced` and `data.verdict` keep their meaning. In monitor mode `data.verdict` is what the guard answered; the top-level `action` is what happened.
-- Exports: OCSF `action` is `Allowed`, `Denied` or `Observed` and `policy.uid` is the reason code. CEF `act` is `allow` or `deny`: monitor mode's `log` is `allow`, any other `log` has no `act`. `audit summary` uses the CEF words.
+- Exports: OCSF `action` is `Allowed`, `Denied` or `Observed` and `policy.uid` is the reason code. CEF `act` is `allow` or `deny`: monitor mode's `log` is `allow`, any other `log` has no `act`. `audit summary` uses the CEF words. The PDP's `pdp_decision` keeps its fields in `data`, and the exports read them there; the summary counts its `log` as `allow`.
 
 ## 6. Export: OCSF and OpenTelemetry
 
@@ -272,7 +288,9 @@ A holdback stream can find a violation after it has sent part of the answer. If 
   (verifies as `audit verify` does, with the same options, printing each record as OCSF JSON once it
   has passed; exit 1 if the log fails). Records map to OCSF 1.5 API Activity (6003) with the security-control
   profile: `action_id`/`disposition_id` from the decision, `policy.uid` = `reason_code`,
-  `risk_score` = risk × 100, chain fields in `metadata.uid` and `unmapped`.
+  `risk_score` = risk × 100, chain fields in `metadata.uid` and `unmapped`. The decision is read from the
+  top-level fields, or from `data` in the guard's `tool_decision` and the PDP's `pdp_decision` records. A
+  call allowed only because of monitor mode is `Observed`/`Logged` with `is_alert: true`, not `Allowed`.
 - **OpenTelemetry GenAI**: `TeeSink(FileSink(...), BackgroundSink(OtelSink()))`. Tool events become
   `execute_tool {gen_ai.tool.name}` spans with `gen_ai.operation.name`, `gen_ai.tool.name`,
   `gen_ai.tool.call.id`, `gen_ai.agent.id`, `gen_ai.conversation.id`; decisions go in `agentsec.*`

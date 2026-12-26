@@ -89,8 +89,16 @@ TOP_FIELD_CHARS = 512
 REDACT_LOOKAHEAD = 4096
 # Chars redacted per record (keys, values and argv lines). Redaction CPU grows with chars, so
 # a char budget bounds it where a field count would not (256 fields of 8k chars is 2M). Past
-# it each string is RECORD_CAP_MARKER: dropped, never written unredacted.
+# it a value is RECORD_CAP_MARKER, and one marker stands for the rest of its list or object:
+# dropped, never written unredacted.
 MAX_RECORD_CHARS = 1 << 20
+# What costs CPU whatever its length is charged as chars too: each list item or dict entry, and
+# each run of the text rules on a label (two for a name not seen lately, about 0.3 ms).
+ITEM_CHARS = 32
+PROBE_CHARS = 192
+# Each word that may be a label (_LABEL_HINT), for every time the rules read its text:
+# text dense with labels costs some 10 times what plain text of its length does.
+HINT_CHARS = 32
 RECORD_CAP_MARKER = "[TRUNCATED:record_cap]"
 _RECORD = threading.local()  # .budget: chars left to redact in the record this thread builds
 # A keyed chain changes keys only through this record: written under the new key, it carries
@@ -161,17 +169,46 @@ class FileSink:
             fsync = os.environ.get(ENV_FSYNC, "").lower() in ("1", "true", "yes")
         self._fsync = fsync
         self._lock = threading.Lock()
+        # An append not known to be whole: (offset, its bytes, its record's hash).
+        self._torn: tuple[int, bytes, Any] | None = None
         # Create it 0640 (or ``mode``) whatever the umask: a umask-000 service otherwise made it
         # world-writable.
         os.close(os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, mode))
 
     def write(self, record: dict[str, Any]) -> None:
-        line = _line(record) + "\n"
-        with self._lock, self.path.open("a", encoding="utf-8") as fh:
-            fh.write(line)
-            fh.flush()
-            if self._fsync:
-                os.fsync(fh.fileno())
+        line = (_line(record) + os.linesep).encode()
+        with self._lock:
+            self._undo(record.get("prev_hash"))  # raises while a failed append cannot be undone
+            try:
+                # Unbuffered: a buffer would be flushed again on close, after the undo.
+                with self.path.open("ab", buffering=0) as fh:
+                    if fh.seekable():  # a pipe (a container's stdout) has nothing to undo
+                        self._torn = (fh.seek(0, os.SEEK_END), line, record.get("hash"))
+                    done = 0
+                    while done < len(line):  # a raw write may be short (a full disk, a quota)
+                        done += fh.write(line[done:])
+                    if self._fsync:
+                        os.fsync(fh.fileno())
+            except BaseException:
+                with contextlib.suppress(OSError):  # the next write tries again
+                    self._undo()
+                raise
+            self._torn = None
+
+    def _undo(self, prev_hash: Any = None) -> None:
+        """Cut what a failed append left in the file. The caller was told the record was not
+        written and its chain did not advance, so a record after the leftover would never verify.
+        Bytes that are not that append's (the file was rotated, or repaired by another sink) and
+        a record ``prev_hash`` chains onto are left alone."""
+        if self._torn is None:
+            return
+        offset, line, written = self._torn
+        with contextlib.suppress(FileNotFoundError), self.path.open("r+b") as fh:
+            fh.seek(offset)
+            left = fh.read(len(line) + 1)
+            if left and line.startswith(left) and (prev_hash is None or prev_hash != written):
+                fh.truncate(offset)
+        self._torn = None
 
     def first_record(self) -> dict[str, Any] | None:
         """The first record, or None (no file, empty, or not a JSON object)."""
@@ -183,9 +220,16 @@ class FileSink:
         return rec if isinstance(rec, dict) else None
 
     def check_writable(self) -> None:
-        """Raise OSError if the file cannot be opened for append (a /readyz probe, no record)."""
-        with self._lock, self.path.open("a", encoding="utf-8"):
-            pass
+        """Raise OSError if the file cannot be opened for append, or holds a failed append
+        that cannot be undone, so every write is refused (a /readyz probe, no record)."""
+        with self._lock:
+            if self._torn is not None:
+                # Opened as _undo does, but not cut: only a write knows its prev_hash, so
+                # whether another logger has resumed after the record left there.
+                with contextlib.suppress(FileNotFoundError), self.path.open("r+b"):
+                    pass
+            with self.path.open("a", encoding="utf-8"):
+                pass
 
     @property
     def chain_key(self) -> str:
@@ -430,13 +474,26 @@ def _kept(text: str, limit: int, cut: bool) -> str:
     return text[: max(min(limit, len(text) - REDACT_LOOKAHEAD), 0) if cut else limit]
 
 
-def _spend(chars: int) -> bool:
-    """Take ``chars`` from the record's redaction budget: False once it is spent."""
+class _RecordFullError(Exception):
+    """The record's redaction budget is spent: what was being read becomes RECORD_CAP_MARKER."""
+
+
+def _spend(chars: int) -> None:
+    """Take ``chars`` from the record's redaction budget; raises once it is spent."""
     left = getattr(_RECORD, "budget", None)
     if left is None:  # not inside log()
-        return True
+        return
     _RECORD.budget = left - chars
-    return left >= chars
+    if left < chars:
+        raise _RecordFullError
+
+
+def _spend_hints(text: str) -> None:
+    """Charge for the words in ``text`` that may be labels, before the rules read it. Text
+    that is not ASCII is read three times: as written, folded, and stripped."""
+    if getattr(_RECORD, "budget", None) is not None:
+        cost = HINT_CHARS * sum(1 for _ in _LABEL_HINT.finditer(fold(text)))
+        _spend(cost if text.isascii() else 3 * cost + ITEM_CHARS)
 
 
 def _sha256(text: str) -> str:
@@ -908,23 +965,37 @@ class AuditLogger:
         """Append one record. ``fields`` (positional, so a ``data`` key can never set it): the
         optional top-level fields in ``RECORD_FIELDS`` (``reason_code``, ``action``, ``risk``,
         ``would_block``; ``agent_id`` and ``replica_id`` default to this logger's)."""
+        # Cleaned before the chain lock is taken: a large record takes a second or so to redact,
+        # and every other logger on this file would wait for it.
+        outer = getattr(_RECORD, "budget", None)  # a value whose repr() logs: keep ours
         _RECORD.budget = MAX_RECORD_CHARS
-        top = self._top_fields(fields or {})
+        try:
+            top = self._top_fields(fields or {})
+            # Names, short fields and the tool first, then our own reasons (they quote names the
+            # caller chose), so that neither those nor a large argument can use up the budget
+            # and blank the verdict, action or call id beside them.
+            names = {k: self._clean_data_key(k) for k in data}
+            values: dict[str, Any] = {
+                k: self._clean_field(k, data[k])
+                for k in sorted(data, key=lambda k: _clean_order(k, data[k]))
+            }
+            body: dict[str, Any] = {
+                "session_id": self._clean_key(self.session_id),
+                "actor": self._clean_key(self.actor),
+                "event": self._clean_key(event),
+                "data": _unique_keys((name, values[k]) for k, name in names.items()),
+                **top,
+            }
+        finally:
+            _RECORD.budget = outer
         head = self._head
         with head.lock:
             record: dict[str, Any] = {
                 "seq": head.seq,
                 "ts": self._clock().isoformat(),
-                "session_id": self._clean_key(self.session_id),
-                "actor": self._clean_key(self.actor),
-                "event": self._clean_key(event),
-                "data": _unique_keys(
-                    (self._clean_data_key(k), self._clean_field(k, v)) for k, v in data.items()
-                ),
-                **top,
+                **body,
                 "prev_hash": head.prev_hash,
             }
-            _RECORD.budget = None
             if head.secret is not None:
                 record["alg"] = HMAC_ALG
                 record["key_id"] = head.kid
@@ -1053,6 +1124,8 @@ class AuditLogger:
                 text = _redact_spans(text, _named_values(text))
             except RecursionError:
                 return "[REDACTED:too_deep]"
+            except _RecordFullError:
+                return RECORD_CAP_MARKER
         if cut:
             return f"{_kept(text, TOP_FIELD_CHARS, cut)}...sha256:{_sha256(text)}"
         if len(text) > TOP_FIELD_CHARS:
@@ -1065,7 +1138,7 @@ class AuditLogger:
             if key == "reasons" and isinstance(value, list | tuple):
                 # Our own sentences, one per check: each is cleaned alone. Read as a (name,
                 # value) pair or an argv, "... (github_token)" erased the deny reason after it.
-                return [self._clean(v, keep) for v in value]
+                return self._clean_list(value, keep)
             return self._clean_item(key, value, keep=keep)
         except RecursionError:  # nesting too deep to walk: never logged raw, never lost silently
             return "[REDACTED:too_deep]"
@@ -1112,6 +1185,34 @@ class AuditLogger:
         return cp
 
     # -- internals ---------------------------------------------------------
+    def _clean_list(self, values: Iterable[Any], keep: bool) -> list[Any]:
+        """Each of ``values`` cleaned; one marker for the rest once the budget is spent."""
+        out: list[Any] = []
+        try:
+            for v in values:
+                if self._redact:
+                    _spend(ITEM_CHARS)
+                out.append(self._clean(v, keep))
+        except _RecordFullError:
+            out.append(RECORD_CAP_MARKER)
+        return out
+
+    def _clean_pairs(
+        self, items: Iterable[tuple[Any, Any]], labels: Sequence[str], keep: bool
+    ) -> Iterator[tuple[str, Any]]:
+        """A dict's entries cleaned, as :meth:`_clean_list` does a list's items."""
+        try:
+            for k, v in items:
+                if self._redact:
+                    _spend(ITEM_CHARS)
+                # Keys are redacted too: an agent can put a secret in a key as easily as a value.
+                yield (
+                    self._clean_data_key(k, keep),
+                    self._clean_item(k, v, keep, labels if _nv_value_key(k) else ()),
+                )
+        except _RecordFullError:
+            yield RECORD_CAP_MARKER, RECORD_CAP_MARKER
+
     def _clean(self, value: Any, keep: bool = False) -> Any:
         if isinstance(value, str) and type(value) is not str:
             value = str.__str__(value)  # its own methods (len, lower, isascii) may lie
@@ -1138,15 +1239,8 @@ class AuditLogger:
                     for k, v in items
                 ]
             # {"name": "DB_PASSWORD", "value": x} is the assignment DB_PASSWORD=x, as DLP reads it.
-            label = _nv_label(items) if self._redact else None
-            # Keys are redacted too: an agent can put a secret in a key as easily as a value.
-            return _unique_keys(
-                (
-                    self._clean_data_key(k, keep),
-                    self._clean_item(label if _nv_value_key(k, label) else k, v, keep),
-                )
-                for k, v in items
-            )
+            labels = _nv_labels(items) if self._redact else []
+            return _unique_keys(self._clean_pairs(items, labels, keep))
         if isinstance(value, KeysView | ValuesView | ItemsView):
             # dict views carry .mapping; collections.abc views (a Mapping subclass, ChainMap)
             # only the private _mapping.
@@ -1184,7 +1278,7 @@ class AuditLogger:
                 return [
                     self._clean(name, keep),
                     "[REDACTED:cli_credential]",
-                    *(self._clean(v, keep) for v in value[2:]),
+                    *self._clean_list(value[2:], keep),
                 ]
             if (
                 isinstance(name, str)
@@ -1209,12 +1303,12 @@ class AuditLogger:
                 return [
                     self._clean(name, keep),
                     self._clean_item(name, item, keep),
-                    *(self._clean(v, keep) for v in value[2:]),
+                    *self._clean_list(value[2:], keep),
                 ]
         if self._redact and isinstance(value, list | tuple):
             value = self._argv_list(value)
         if isinstance(value, list | tuple | set | frozenset):
-            return [self._clean(v, keep) for v in value]
+            return self._clean_list(value, keep)
         if isinstance(value, float) and not math.isfinite(value):
             return repr(value)  # "nan", "inf": NaN/Infinity are not JSON other parsers accept
         if self._redact and isinstance(value, int | float) and not isinstance(value, bool):
@@ -1258,6 +1352,8 @@ class AuditLogger:
         (["--password", x] as argv); each part's own findings are left to its cleaning."""
 
         def find(text: str) -> list[tuple[int, int, str]]:
+            _spend(ITEM_CHARS)  # the line, then again each part something was found in
+            _spend_hints(text)
             found = find_sensitive(text, max_scan_chars=len(text), raw=True, escapes=True)
             if self.detectors:
                 found += find_sensitive(
@@ -1270,8 +1366,7 @@ class AuditLogger:
         # the record budget bounds it instead.
         whole, cap = parts, self._max_field_chars + REDACT_LOOKAHEAD
         parts = [p[:cap] for p in parts]
-        if not _spend(sum(map(len, parts)) + len(parts)):
-            return [RECORD_CAP_MARKER] * len(parts)
+        _spend(sum(map(len, parts)) + len(parts))
         merged: list[list[Any]] = []
         for a, b, kind in sorted(_argv_only(parts, find)):
             if merged and a < merged[-1][1]:
@@ -1296,18 +1391,24 @@ class AuditLogger:
                 out[i] = _kept(o, self._max_field_chars, True)
         return out
 
-    def _clean_item(self, key: Any, value: Any, keep: bool) -> Any:
+    def _clean_item(self, key: Any, value: Any, keep: bool, labels: Sequence[str] = ()) -> Any:
+        """``value`` read under ``key``, or under each of ``labels`` (_nv_labels) if any."""
         value = _huge(value)
-        if self._redact and value is not None:
-            kind = _item_kind(key, value)
-            if kind is not None:
-                # {"password": "x"} is the assignment password=x: the whole value goes,
-                # whatever it looks like (short, spaced, or starting like something else).
-                return f"[REDACTED:{kind}]"
-            if _ssn_key(_key_text(key)[-200:]):
-                # {"ssn": "123456789"}: every value under it is read after its label, as DLP.
-                return _ssn_relabel(self._clean(value, keep))
-        return self._clean(value, keep)
+        names: Sequence[Any] = labels or (key,)
+        try:
+            if self._redact and value is not None:
+                for name in names:
+                    if (kind := _item_kind(name, value)) is not None:
+                        # {"password": "x"} is the assignment password=x: the whole value
+                        # goes, whatever it looks like (short, spaced, or starting like
+                        # something else).
+                        return f"[REDACTED:{kind}]"
+                if any(_ssn_key(_key_text(name)[-200:]) for name in names):
+                    # {"ssn": "123456789"}: every value under it is read after its label, as DLP.
+                    return _ssn_relabel(self._clean(value, keep))
+            return self._clean(value, keep)
+        except _RecordFullError:
+            return RECORD_CAP_MARKER
 
     def _clean_key(self, key: Any) -> str:
         text = _key_text(key)
@@ -1322,9 +1423,11 @@ class AuditLogger:
         if cut:  # as _redact_head: the cut tail is dropped and the kept part is short of it
             text = text[: self._max_field_chars + REDACT_LOOKAHEAD]
         if self._redact:
-            if not _spend(len(text)):
+            try:
+                _spend(len(text))
+                text = self._redact_escaped(_relabel_json(text))
+            except _RecordFullError:
                 return RECORD_CAP_MARKER
-            text = self._redact_escaped(_relabel_json(text))
         # A key carries content as easily as a value, so it gets the same length policy. The
         # hash stays in the key, so two long keys cannot collapse into one. A literal
         # "sha256:..." key is hashed too, so it cannot pose as another key's hash.
@@ -1380,11 +1483,16 @@ class AuditLogger:
         findings are mapped onto the most decoded text and redacted there together, so a
         value is redacted whole whether its backslash is an escape or a literal character.
         """
+        _spend_hints(text)
         levels = [text]
         while len(levels) < 4 and "\\" in levels[-1] and len(text) <= DEFAULT_MAX_SCAN_CHARS:
             decoded = _REPR_ESCAPE.sub(_unescape, levels[-1])
             if decoded == levels[-1]:
                 break
+            # Each decoded level is mapped back, read by every rule, and its result read again.
+            _spend(3 * ITEM_CHARS + 2 * len(decoded))
+            _spend_hints(decoded)
+            _spend_hints(decoded)
             levels.append(decoded)
         if len(levels) == 1:
             return self._redact_data(redact_text(text, raw=True)[0])
@@ -1430,17 +1538,16 @@ class AuditLogger:
         out.append(deepest[cursor:])
         return self._redact_data("".join(out))
 
-    def _redact_head(self, text: str, keep_chars: int) -> tuple[str | None, int, bool]:
+    def _redact_head(self, text: str, keep_chars: int) -> tuple[str, int, bool]:
         """``text`` cut to ``keep_chars`` + REDACT_LOOKAHEAD, then redacted, so a huge string
         costs what a short one does. Returns (text, its length with the cut tail counted,
-        whether it was cut); text is None past the record's budget."""
+        whether it was cut)."""
         size = len(text)
         cut = size > keep_chars + REDACT_LOOKAHEAD
         if cut:
             text = text[: keep_chars + REDACT_LOOKAHEAD]
         if self._redact:
-            if not _spend(len(text)):
-                return None, 0, False
+            _spend(len(text))
             # Data only: the actor (often an address) goes through _clean_key and stays.
             text = self._redact_escaped(_relabel_json(text))
             # After the label rules, so a value they redact whole is not cut first.
@@ -1450,10 +1557,7 @@ class AuditLogger:
         return text, len(text) + size - keep_chars - REDACT_LOOKAHEAD, True
 
     def _clean_str(self, text: str, keep: bool = False) -> Any:
-        cleaned, length, cut = self._redact_head(text, self._max_field_chars)
-        if cleaned is None:
-            return RECORD_CAP_MARKER
-        text = cleaned
+        text, length, cut = self._redact_head(text, self._max_field_chars)
         if not self._log_content and not keep and length > self._preview_chars:
             return {"sha256": _sha256(text), "length": length}
         if cut:
@@ -1566,6 +1670,7 @@ def _relabel_json(text: str) -> str:
     A value with no such label stays as written; the text rules then run on the result."""
     if len(text) > DEFAULT_MAX_SCAN_CHARS or not _hinted(_LABEL_HINT, text):
         return text  # past the scan limit the text rules withhold it whole; no label to lose
+    _spend_hints(text)
     out: list[str] = []
     cursor = pos = 0
     # What failed decodes may cost, so the scan stays near linear: the chars each read, and the
@@ -1735,8 +1840,8 @@ def _text_labelled(m: re.Match[str], text: str) -> str:
     return whole[:a] + new + whole[b:]
 
 
-def _nv_value_key(key: Any, label: str | None) -> bool:
-    return label is not None and isinstance(key, str) and key.lower() in _NV_VALUE_KEYS
+def _nv_value_key(key: Any) -> bool:
+    return isinstance(key, str) and _nv_field(key) in _NV_VALUE_KEYS
 
 
 nv_value_key = _nv_value_key
@@ -1744,27 +1849,28 @@ nv_value_key = _nv_value_key
 
 def _relabel(node: Any) -> Any:
     if isinstance(node, _Pairs):
-        label = _nv_label(node)
+        labels = _nv_labels(node)
         return _Pairs(
-            (k, _labelled(label if _nv_value_key(k, label) else str(k), v))  # type: ignore[arg-type]
+            (k, _labelled(v, *(labels if labels and _nv_value_key(k) else [str(k)])))
             for k, v in node
         )
     if isinstance(node, dict):
-        return {k: _labelled(str(k), v) for k, v in node.items()}
+        return {k: _labelled(v, str(k)) for k, v in node.items()}
     if isinstance(node, list):
         if len(node) == 2 and isinstance(node[0], str):  # a [name, value] pair
-            return [_relabel(node[0]), _labelled(node[0], node[1])]
+            return [_relabel(node[0]), _labelled(node[1], node[0])]
         return [_relabel(v) for v in node]
     if isinstance(node, str):
         return _relabel_json(node)  # JSON inside a JSON string
     return node
 
 
-def _labelled(name: str, value: Any) -> Any:
+def _labelled(value: Any, *names: str) -> Any:
     if value is not None:
-        if (kind := _key_kind(name[-200:], value)) is not None:
-            return f"[REDACTED:{kind}]"
-        if _ssn_key(name[-200:]):
+        for name in names:
+            if (kind := _key_kind(name[-200:], value)) is not None:
+                return f"[REDACTED:{kind}]"
+        if any(_ssn_key(name[-200:]) for name in names):
             return _ssn_relabel(_relabel(value))
     return _relabel(value)
 
@@ -1824,29 +1930,74 @@ _SECRET_NAMES = frozenset(
 
 
 # {name, value} objects (HAR and Postman headers, k8s/ECS env, SSM Name/Value, CloudFormation
-# ParameterKey/ParameterValue, 1Password label/value): the field naming the entry, and the
-# field holding its value. Shared with DLP's structural walk so the two read the same pairs.
+# ParameterKey/ParameterValue, 1Password label/value, form-filling tools' id/value and
+# field/value): the field naming the entry, and the field holding its value. Compared without
+# case, "_" and "-". Shared with DLP's structural walk so the two read the same pairs.
 _NV_LABEL_KEYS = frozenset(
     {"name", "key", "label", "parameterkey", "parametername", "optionname", "variable"}
 )
-_NV_VALUE_KEYS = frozenset({"value", "parametervalue"})
+# These name a form field, or as often a column in a filter: _column_name is no label here.
+_NV_ID_KEYS = frozenset({"id", "field", "fieldname", "fieldid"})
+_NV_VALUE_KEYS = frozenset({"value", "parametervalue", "fieldvalue"})
 
 
-def _nv_label(pairs: Iterable[tuple[Any, Any]]) -> str | None:
-    """The credential or SSN name a {name, value} object gives its value field, else None."""
+def _nv_field(key: str) -> str:
+    return key.lower().replace("_", "").replace("-", "")
+
+
+_KEY_KINDS = frozenset(
+    {"api", "access", "secret", "private", "signing", "encryption", "auth", "session", "ssh"}
+    | {"master", "account"}
+)
+_MAX_NV_LABELS = 8
+
+
+def _column_name(name: str) -> bool:
+    """A credential name that is as often a plain column or token: issue_key, foreign_key,
+    token, auth (not api_key, access_token or basic_auth)."""
+    *before, last = [w.lower() for w in _KEY_WORDS.findall(fold(name))] or [""]
+    if last == "key":
+        return _KEY_KINDS.isdisjoint(before)
+    return not before and last in ("token", "auth")
+
+
+def _nv_labels(pairs: Iterable[tuple[Any, Any]]) -> list[str]:
+    """The credential and SSN names a {name, value} object gives its value field. All of
+    them: an ssn or pin label redacts only some values, so one put first must not hide the
+    password label after it ({"id": "ssn", "name": "password", "value": x})."""
+    pairs = list(pairs)
+    # Rows with an id or a name and no value field label nothing: checking a name is not cheap.
+    if not any(_nv_value_key(k) for k, _ in pairs):
+        return []
+    labels: dict[str, None] = {}
     for k, v in pairs:
-        if isinstance(k, str) and k.lower() in _NV_LABEL_KEYS and isinstance(v, str):
-            if _credential_key(v[-200:]) is not None or _ssn_key(v[-200:]):
-                return v
-    return None
+        if not (isinstance(k, str) and isinstance(v, str)):
+            continue
+        field, name = _nv_field(k), v[-200:]
+        if field in _NV_LABEL_KEYS or field in _NV_ID_KEYS:
+            named = _credential_key(name) is not None and not (
+                field in _NV_ID_KEYS and _column_name(name)
+            )
+            if named or _ssn_key(name):
+                labels[name] = None
+        elif field == "type" and len(v) <= 64 and fold(v).strip().lower() in _PASSWORD_WORDS:
+            # An HTML input's type=password. Not every credential word: a lexer's
+            # {"type": "token", "value": ...} names no secret.
+            labels["password"] = None
+        if len(labels) > _MAX_NV_LABELS:
+            # Crafted (n_ame, na_me, ... for each): read as the strictest names, or each value
+            # field would be checked under each label.
+            return ["password", "ssn"]
+    return list(labels)
 
 
-nv_label = _nv_label
+nv_labels = _nv_labels
 
 
 def _probe(key: str, value: str) -> str | None:
     """The secret kind the text rules give ``value`` in ``key=value``, else None."""
     prefix = f"{key}="
+    _spend(PROBE_CHARS + min(len(value), DEFAULT_MAX_SCAN_CHARS))
     for f in find_sensitive(prefix + value):
         if f.category == "secret" and f.start == len(prefix):
             return f.kind
@@ -1900,6 +2051,8 @@ def _named_credential_key(key: str) -> str | None:
     return None
 
 
+named_credential_key = _named_credential_key
+
 _SHORT_FLAG = re.compile(r"-{1,2}[A-Za-z][\w-]{0,30}")
 
 
@@ -1915,6 +2068,7 @@ def _command_flag(name: str, flag: str) -> bool:
     if name.startswith("-"):
         # A long flag (--verbose) or a bare short one (-v) is the next flag; -Xsecret9 is a value.
         return flag.startswith("--") or len(flag) == 2
+    _spend(PROBE_CHARS)
     return any(f.start == len(text) for f in find_sensitive(text + "x" * 8))
 
 
@@ -2178,6 +2332,7 @@ def _ssn_relabel(value: Any) -> Any:
         text = value if isinstance(value, str) else json.dumps(value)
         if sum(map(str.isdigit, text)) < 9:  # an SSN has nine digits: skip the scan
             return value
+        _spend(PROBE_CHARS)  # under nested SSN labels a value is read again at each level
         labelled = redact_text(f"ssn: {text}", raw=True)[0]
         if labelled.startswith("ssn: ") and labelled != f"ssn: {text}":
             return labelled[5:]
@@ -2371,6 +2526,16 @@ def verify_file(
     if bad:  # the reader stopped there, so name it rather than a checkpoint "truncated"
         return VerifyResult(False, result.records_checked, None, bad[0], "broken")
     return result
+
+
+def _clean_order(key: str, value: Any) -> int:
+    """When a data field is cleaned: scalars cheap to clean first, such as a verdict (not a
+    list, a dict or long text), then the tool's name, the reasons and the rest."""
+    if value is None or isinstance(value, int | float):
+        return 0
+    if isinstance(value, str) and len(value) <= TOP_FIELD_CHARS:
+        return 0
+    return {"tool": 1, "reasons": 2}.get(key, 3)
 
 
 def _key_text(key: Any) -> str:

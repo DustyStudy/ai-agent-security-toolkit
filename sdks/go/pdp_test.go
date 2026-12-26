@@ -179,6 +179,18 @@ func TestInvalidUTF8CannotBeBound(t *testing.T) {
 	}
 }
 
+func TestTokenMustBeAHeaderValue(t *testing.T) {
+	for _, bad := range []string{"", "SECRETVALUE\x00", "SECRETVALUE\x01", "SECRETVALUE\x7f", "SECRETVALUE\n", "SECRETVALUE\r"} {
+		_, err := NewClient("http://127.0.0.1:9", bad, time.Second)
+		if err == nil || strings.Contains(err.Error(), "SECRETVALUE") {
+			t.Errorf("%q: %v", bad, err)
+		}
+	}
+	if _, err := NewClient("http://127.0.0.1:9", "tok~\xe9", time.Second); err != nil {
+		t.Error(err)
+	}
+}
+
 func TestClientFailsClosed(t *testing.T) {
 	status, answer := 200, `{"action":"allow","reason_code":null,"remediation":"","risk":0,"reasons":[]}`
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

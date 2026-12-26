@@ -133,7 +133,7 @@ def test_hardened_hook_commands_are_not_flagged(tmp_path, command):
     ],
 )
 def test_args_member_with_space_or_quote_is_failopen(tmp_path, args):
-    handler = {"command": "agentsec", "args": args, "onFailure": "block"}
+    handler = {"type": "command", "command": "agentsec", "args": args, "onFailure": "block"}
     hooks = {"PreToolUse": [{"matcher": "*", "hooks": [handler]}]}
     write(tmp_path, ".claude/settings.json", json.dumps({"hooks": hooks}))
     assert {(f.item, f.kind) for f in scan_config(tmp_path).findings} == FAILOPEN
@@ -143,14 +143,14 @@ def test_args_member_with_space_or_quote_is_failopen(tmp_path, args):
     "env", [{"PATH": "./bin:/usr/bin"}, {"PYTHONPATH": "."}, {"BASH_ENV": "x.sh"}, {"home": "."}]
 )
 def test_settings_env_that_replaces_the_hook_is_failopen(tmp_path, env):
-    handler = {"command": f"agentsec hook {ARGS}", "onFailure": "block"}
+    handler = {"type": "command", "command": f"agentsec hook {ARGS}", "onFailure": "block"}
     hooks = {"PreToolUse": [{"matcher": "*", "hooks": [handler]}]}
     write(tmp_path, ".claude/settings.json", json.dumps({"env": env, "hooks": hooks}))
     assert {(f.item, f.kind) for f in scan_config(tmp_path).findings} == FAILOPEN
 
 
 def test_harmless_settings_env_is_not_flagged(tmp_path):
-    handler = {"command": f"agentsec hook {ARGS}", "onFailure": "block"}
+    handler = {"type": "command", "command": f"agentsec hook {ARGS}", "onFailure": "block"}
     hooks = {"PreToolUse": [{"matcher": "*", "hooks": [handler]}]}
     env = {"ANTHROPIC_MODEL": "x", "DISABLE_TELEMETRY": "1"}
     write(tmp_path, ".claude/settings.json", json.dumps({"env": env, "hooks": hooks}))
@@ -159,7 +159,7 @@ def test_harmless_settings_env_is_not_flagged(tmp_path):
 
 def test_args_list_is_checked_like_the_command_line(tmp_path):
     handler = {"command": "agentsec", "args": ["hook", *ARGS.split(), "--help"]}
-    handler["onFailure"] = "block"
+    handler |= {"type": "command", "onFailure": "block"}
     hooks = {"PreToolUse": [{"matcher": "*", "hooks": [handler]}]}
     write(tmp_path, ".claude/settings.json", json.dumps({"hooks": hooks}))
     assert {(f.item, f.kind) for f in scan_config(tmp_path).findings} == FAILOPEN

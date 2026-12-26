@@ -15,9 +15,9 @@ from typing import Any
 
 from agentsec.integrations.litellm_policy.calls import (
     _Call,
-    _json_ok,
     _mark,
     _tool_names,
+    parse_call,
     tool_calls,
 )
 from agentsec.integrations.litellm_policy.config import (
@@ -95,10 +95,6 @@ from agentsec.middleware.validators import (
     GuardResult,
     argument_text,
 )
-from agentsec.middleware.validators import (
-    unique_keys as _unique_keys,
-)
-from agentsec.sandbox.adapters import parse_openai_tool_call
 from agentsec.types import decided, redaction
 
 
@@ -598,24 +594,7 @@ class Checker(_RequestChecks):
 
     def _tool_call(self, c: _Ctx, call: _Call) -> bool:
         """Whether the call may go out: ToolGuard (policy, taint, argument DLP) and secrets."""
-        raw = call.arguments
-        if call.custom and isinstance(raw, str) and not (raw.lstrip()[:1] == "{" and _json_ok(raw)):
-            # A freeform input (Codex's apply_patch), judged as LiteLLM's chat bridge sends it.
-            raw = json.dumps({"input": raw})
-        raw = raw if isinstance(raw, str) else "{}" if raw is None else json.dumps(raw)
-        parsed, refusal = parse_openai_tool_call(
-            {
-                "id": call.id or "",
-                "type": "function",
-                "function": {"name": call.name, "arguments": raw},
-            }
-        )
-        if refusal is None:
-            try:
-                # The client gets exactly this string: refuse what parsers read differently.
-                json.loads(raw or "{}", object_pairs_hook=_unique_keys)
-            except (ValueError, RecursionError):
-                refusal = "Tool call refused: duplicate key in arguments"
+        raw, parsed, refusal = parse_call(call)
         if refusal is not None:
             c.log.log(
                 "litellm_tool_call_malformed",

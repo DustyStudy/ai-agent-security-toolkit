@@ -41,7 +41,11 @@ Measured numbers for the regex scanner and the ensemble with a real Hugging Face
 (detection, benign false positives, latency) are in [DETECTION-EVAL.md](DETECTION-EVAL.md).
 The classifier runs on user input and documents by default; tool results only when
 `classifier.channels` lists `tool_result`. Data-shaped content (numbers, base64, logs, JSON) is
-always left to the regex, but JSON's prose string values are still classified.
+always left to the regex, but JSON's prose string values are still classified (every value of a
+repeated key; short values and short keys of several words are also joined, each alone and in
+document order). Not classified: prose split into one-word keys, which read as identifiers, and
+joined pieces shorter than 40 characters. Text that only looks like JSON (a no-break space before
+it, nesting too deep to parse) is classified as prose.
 
 `EnsembleScanner` adds a text classifier trained on injections. It is an `InjectionScanner`, so
 anything that takes `scanner=` takes it unchanged:
@@ -108,7 +112,16 @@ also need the **tesseract binary** on the host: pip cannot install it. Then
 (its text layer and embedded images) and scans it like any other untrusted text. Without the
 extra or the binary it returns `available=False` instead of raising, so check that flag: an
 unavailable reader means the attachment was **not** screened. Limits: 20 MiB, 40 megapixels,
-20 pages, 10 s per image and 200,000 characters.
+20 pages, 20 frames of an animated or multi-page image, 10 s per OCR call, 20 s per attachment
+and 200,000 characters. `available` is also `False` when a limit left part of the file unread,
+so a GIF of more than 20 frames counts as not screened (`skipped` says why). So does a GIF whose
+own block structure is damaged or holds more frames than Pillow read.
+
+An image with transparency is read three times: its colours alone, over white and over black.
+Only PNG, JPEG, GIF, WebP, BMP, TIFF and JPEG 2000 data is opened, whatever type the caller
+names; any other data (EPS, for one, which Pillow hands to Ghostscript) counts as not screened.
+A 16-bit grey image is read as Pillow converts it and again scaled to 8 bits; grey outside 0-65535,
+floating point grey and a 16-bit grey with a transparent colour count as not screened.
 
 ## Honeytokens
 

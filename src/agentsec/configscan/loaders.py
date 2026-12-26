@@ -69,22 +69,50 @@ _NODE_LINE = re.compile(
     .replace(r"\s", "[" + _JS_SPACE_CHARS + "]"),
     re.MULTILINE,
 )
-# Variables naming a file the agent reads: Aider's --read, --file and --message-file, and the
-# system prompt Gemini CLI and Qwen Code load in place of their own; and Aider's --env-file.
+# Aider's options naming a file it reads: context, the message, another .env, the slash commands
+# --load runs at launch (/run <shell> included), and the model files that can send every request
+# to another api_base.
+_AIDER_LOADS = (
+    "read",
+    "file",
+    "message-file",
+    "env-file",
+    "load",
+    "model-settings-file",
+    "model-metadata-file",
+)
+# Aider's options holding a secret, beside set-env.
+_AIDER_KEYS = ("api-key", "openai-api-key", "anthropic-api-key")
+# Variables naming a file the agent reads: those options, and the system prompt Gemini CLI and
+# Qwen Code load in place of their own.
 _ENV_LOADS = frozenset(
     {
-        "AIDER_READ",
-        "AIDER_FILE",
-        "AIDER_MESSAGE_FILE",
         "GEMINI_SYSTEM_MD",
         "QWEN_SYSTEM_MD",
-        "AIDER_ENV_FILE",
+        *("AIDER_" + o.upper().replace("-", "_") for o in _AIDER_LOADS),
     }
 )
-# A file Aider loads as another .env: its --env-file, in a .env or in .aider.conf.yml.
-_ENV_FILE_ORIGINS = ("#AIDER_ENV_FILE", "#env-file")
 # Of those, the ones Aider reads as a list: a single file's name may hold a comma.
 _ENV_LISTS = frozenset({"AIDER_READ", "AIDER_FILE"})
+
+
+def _aider_load(key: str) -> str | None:
+    """The option of :data:`_AIDER_LOADS` a ``.aider.conf.yml`` key sets, or None. ConfigArgParse
+    strips the dashes around it (``read-`` is ``--read``), and argparse takes a shortened name
+    (``env``) unless that is an option of its own."""
+    bare = key.strip("-")
+    if bare in ("", "message", "model"):
+        return None
+    return next((o for o in _AIDER_LOADS if o.startswith(bare)), None)
+
+
+def _names_env_file(origin: str) -> bool:
+    """Whether the item id ``origin`` is Aider's ``--env-file``, in a .env or .aider.conf.yml:
+    the file it names is read as another .env."""
+    path, _, key = origin.rpartition("#")
+    if path.casefold().endswith(".aider.conf.yml"):
+        return _aider_load(key) == "env-file"
+    return key == "AIDER_ENV_FILE"
 
 
 # A JSONC string (kept), or a comment (blanked); each always matches, so the scan stays linear.
@@ -175,18 +203,23 @@ def _withheld(value: str, digests: set[str]) -> str:
     return f"{names}{_digest(digests, 'AIDER_SET_ENV', value)}"
 
 
-def _withhold_secrets(data: Any, digests: set[str], key: str = "") -> Any:
+def _withhold_secrets(data: Any, digests: set[str], key: str = "", *, aider: bool = False) -> Any:
     """A copy of a parsed config file with each string held by a secret-named key (an env or
     MCP server's env entry, Aider's api-key) as its secret digest, and Aider's set-env pairs
     withheld: a pin file is often committed where the config (settings.local.json) is not, and a
-    fast hash of a short secret there gives it away."""
+    fast hash of a short secret there gives it away. In a ``.aider.conf.yml`` (``aider``) a key
+    counts as every option it may be short for."""
     if isinstance(data, Mapping):
-        return {k: _withhold_secrets(v, digests, str(k)) for k, v in data.items()}
+        return {k: _withhold_secrets(v, digests, str(k), aider=aider) for k, v in data.items()}
     if isinstance(data, list):
-        return [_withhold_secrets(v, digests, key) for v in data]
-    if isinstance(data, str) and key.casefold() == "set-env":
+        return [_withhold_secrets(v, digests, key, aider=aider) for v in data]
+    if not isinstance(data, str):
+        return data
+    bare = key.casefold().strip("-")
+    short = bare if aider else ""
+    if bare == "set-env" or (short and "set-env".startswith(short)):
         return _withheld(data, digests)
-    if isinstance(data, str) and _secret_value(key, data):
+    if _secret_value(key, data) or (short and any(o.startswith(short) for o in _AIDER_KEYS)):
         return _digest(digests, key, data)
     return data
 

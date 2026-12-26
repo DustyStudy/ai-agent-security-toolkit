@@ -23,6 +23,7 @@ from __future__ import annotations
 import asyncio
 import bisect
 import contextlib
+import dataclasses
 import hashlib
 import itertools
 import json
@@ -32,6 +33,7 @@ from collections.abc import AsyncIterator, Callable, MutableMapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from agentsec import profiles
 from agentsec.gateway.config import NAMESPACE, GatewayConfig, McpUpstream
 from agentsec.gateway.names import name_key, owner_key
 from agentsec.gateway.outbound import join_budget
@@ -59,7 +61,7 @@ from agentsec.middleware.validators import (
 )
 from agentsec.sandbox.blocklist import Blocklist
 from agentsec.sandbox.guard import Session, ToolDenied, ToolGuard
-from agentsec.types import decided
+from agentsec.types import decided, redaction
 
 if TYPE_CHECKING:
     from agentsec.state import StateStore
@@ -493,11 +495,15 @@ class McpGateway:
             # mismatch. shortcut: these pins only grow (an upstream that keeps renaming tools
             # leaks memory); cap them if such an upstream turns up.
             first_seen = self._first_seen.setdefault(name, ToolPins())
+            # Enforced under the monitor profile too: the gateway would run the refused call.
+            policy = caller.gp.mcp_policy or caller.gp.policy
+            if policy.monitor:  # a GroupPolicy built in code, without its enforcing copy
+                policy = dataclasses.replace(policy, profile=profiles.DEFAULT)
             client = GuardedMCPClient(
                 _Namespaced(raw, name),
                 # this request's rules only
                 ToolGuard(
-                    caller.gp.policy,
+                    policy,
                     audit=state.audit.bind(
                         email_key=caller.gp.dlp.fingerprint_key,
                         detectors=caller.gp.dlp.detectors,
@@ -758,9 +764,14 @@ class McpGateway:
                 enforced=True,
             )
             return self._error("tool result withheld: it could not be scanned")
+        redacts = any(v.action == Action.REDACT for v in found)
         log.log(
             "gateway_mcp_result",
-            decided(_result_code(why[0]), enforce) if why else {"action": "allow"},
+            decided(_result_code(why[0]), enforce)
+            if why
+            else redaction("output.redacted", enforce)
+            if redacts
+            else {"action": "allow"},
             tool=name,
             score=round(scan.score, 2),
             signals=scan.signals,

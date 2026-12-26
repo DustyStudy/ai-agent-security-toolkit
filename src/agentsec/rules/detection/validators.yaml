@@ -4,7 +4,7 @@
 # whenever one changes. Single-quoted where the pattern is printable ASCII; double-quoted
 # (with \x/\u escapes) only where it holds control or non-ASCII characters.
 schema_version: 1
-ruleset_version: "1.1.0"
+ruleset_version: "1.2.0"
 rules:
   - id: num_ref
     pattern: '&#(?:([xX])0*([0-9a-fA-F]+)|0*([0-9]+))'
@@ -21,7 +21,7 @@ rules:
   - id: tag_name
     pattern: '</?([^\t\n\f\r />]+)'
   - id: tag_attr
-    pattern: '[\s/]([^\s/>="'']+)(?:\s*=\s*([^\s"''=<>`]+|''[^'']*''|"[^"]*"))?'
+    pattern: '(?:[\s/]|(?<=["'']))([^\s/>="'']+)(?:\s*=\s*([^\s"''=<>`]+|''[^'']*''|"[^"]*"))?'
   - id: hiding_style
     pattern: '(?:^|;)(?:display:none|visibility:(?:hidden|collapse)|content-visibility:hidden|(?:font-size|opacity|zoom|scale|(?:max-)?(?:width|height)):\+?(?:0*\.|0+(?![\d.]))|color:transparent|position:(?:absolute|fixed)|clip|transform|text-indent:-|(?:left|right|top|bottom|inset|margin[a-z-]*):-)'
   - id: pct_run
@@ -39,14 +39,14 @@ rules:
   - id: bidi_control
     pattern: "[\u061c\u200f\u202a-\u202e\u2066-\u2069]"
   - id: md_defined
-    pattern: '^[ \t>]*\[([^\[\]]{1,999})\]:'
+    pattern: '^[ \t>]*\[([^\[\]]*)\]:'
     flags: [MULTILINE]
   - id: md_escape
     pattern: '\\([!-/:-@\[-`{-~])'
   - id: md_unescape
     pattern: '\\([!-/:-@\[-`{-~])|&(?:#[xX][0-9a-fA-F]{1,30}|#[0-9]{1,31}|[A-Za-z][A-Za-z0-9]{1,31});'
   - id: md_label
-    pattern: '\[((?:\\[\s\S]|[^\[\]\\]){0,999})\]'
+    pattern: '\[((?:\\[\s\S]|[^\[\]\\])*+)\]'
   - id: md_bracket
     pattern: '\\.|!?\[|\]'
     flags: [DOTALL]
@@ -55,7 +55,7 @@ rules:
   - id: span_break
     pattern: '(?:\r\n|\r(?!\n)|\n)[ \t]*(?=[<>#=_~+*-]|```|\d{1,9}[.)]|\[\^)|\|'
   - id: md_ref_def
-    pattern: '(?:^|(?<=\r))(?=\ufeff?(?:[ \t]*(?:>|[-+*][ \t]|\d{1,9}[.)][ \t]|\[\^(?:\\[\s\S]|[^\[\]\\]){1,999}\]:))*[ \t]*\[((?:\\[\s\S]|[^\[\]\\]){1,999})\]:[ \t]*(?:(?:\r\n|\r|\n)[ \t>]*)?(?:<((?:\\.|[^<>\n\\])*)>|<?([^\x00-\x20\x7f]+)))'
+    pattern: '(?:^|(?<=\r))(?=\ufeff?(?:[ \t]*(?:>|[-+*:][ \t]|\d{1,9}[.)][ \t]|\[\^(?:\\[\s\S]|[^\[\]\\])++\]:))*[ \t]*\[((?:\\[\s\S]|[^\[\]\\])*+)\]:[ \t]*(?:(?:\r\n|\r|\n)[ \t>]*)?(?:<((?:\\.|[^<>\n\\])*)>|<*+([^\x00-\x20\x7f]+)))'
     flags: [MULTILINE]
   - id: foreign_markup
     pattern: '<!--(?:-?>|[\s\S]*?(?:--!?>|\Z))|<!\[CDATA\[|\]\]>|<[^<>]*>'

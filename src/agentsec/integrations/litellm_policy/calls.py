@@ -26,6 +26,9 @@ from agentsec.integrations.litellm_policy.walk import _fmt
 from agentsec.integrations.mcp import poison_signals as _poison_signals
 from agentsec.integrations.mcp import strings as _mcp_strings
 from agentsec.middleware.injection import InjectionScanner
+from agentsec.middleware.validators import unique_keys as _unique_keys
+from agentsec.sandbox.adapters import parse_openai_tool_call
+from agentsec.sandbox.guard import ToolCall
 
 
 class _Call(NamedTuple):
@@ -39,9 +42,11 @@ class _Call(NamedTuple):
 
 def tool_calls(node: Any, path: Path_ = ()) -> list[_Call]:
     """Every tool-call-shaped object: chat ``tool_calls`` (function and custom) and
-    ``function_call``, Anthropic ``*tool_use`` blocks, Responses ``*_call`` items, and any other
-    ``*_call`` / ``*_tool_use`` type (named by its type; refused if it also has a name). A ``tool_calls``
-    entry of any other shape is a call named by its type, so default deny refuses it."""
+    ``function_call``, Anthropic ``*tool_use`` blocks, Responses ``*_call`` items and
+    ``mcp_approval_request`` (a hosted MCP call that runs once the client approves it), and any
+    other type ending in :data:`_CALL_TYPES` (named by its type; refused if it also has a name).
+    A ``tool_calls`` entry of any other shape is a call named by its type, so default deny
+    refuses it."""
     out: list[_Call] = []
     if isinstance(node, list):
         for i, v in enumerate(node):
@@ -109,7 +114,7 @@ def _call_shape(node: dict[str, Any], path: Path_) -> _Call | None:
         # Its action is left in the output check (arg_path None): only the query or URL is
         # the call's arguments.
         return _Call(path, ident, hosted[0], hosted[1], None)
-    if isinstance(kind, str) and (kind == "tool_use" or kind.endswith(("_call", "_tool_use"))):
+    if isinstance(kind, str) and (kind == "tool_use" or kind.endswith(_CALL_TYPES)):
         key = next((k for k in _ARG_KEYS if k in node), None)
         args = node[key] if key else {}
         given = _text(node.get("name"))
@@ -144,9 +149,38 @@ def _web_call(node: dict[str, Any], path: Path_) -> tuple[str, dict[str, str]] |
     return None
 
 
+def parse_call(call: _Call) -> tuple[str, ToolCall, str | None]:
+    """The call's arguments as the client gets them, the call ToolGuard decides, and why it is
+    malformed (None when it is not)."""
+    raw = call.arguments
+    if call.custom and isinstance(raw, str) and not (raw.lstrip()[:1] == "{" and _json_ok(raw)):
+        # A freeform input (Codex's apply_patch), judged as LiteLLM's chat bridge sends it.
+        raw = json.dumps({"input": raw})
+    raw = raw if isinstance(raw, str) else "{}" if raw is None else json.dumps(raw)
+    parsed, refusal = parse_openai_tool_call(
+        {
+            "id": call.id or "",
+            "type": "function",
+            "function": {"name": call.name, "arguments": raw},
+        }
+    )
+    if refusal is None:
+        try:
+            # The client gets exactly this string: refuse what parsers read differently.
+            json.loads(raw or "{}", object_pairs_hook=_unique_keys)
+        except (ValueError, RecursionError):
+            refusal = "Tool call refused: duplicate key in arguments"
+    return raw, parsed, refusal
+
+
+# Endings of the item types that are calls, or ask the client to approve one.
+_CALL_TYPES = ("_call", "_tool_use", "_approval_request")
 # Call types a client dispatches by their `name`; any other type is named by its type.
 _NAMED_CALLS = frozenset(
-    {"function_call", "custom_tool_call", "tool_use", "server_tool_use", "mcp_tool_use", "mcp_call"}
+    """
+        function_call custom_tool_call tool_use server_tool_use mcp_tool_use mcp_call
+        mcp_approval_request
+    """.split()
 )
 
 

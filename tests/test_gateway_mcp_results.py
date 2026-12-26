@@ -101,7 +101,11 @@ def screened(tmp_path, result, **group):
     out = run(main())
     (full,) = [r for r in sink.records if r["event"] == "gateway_mcp_result"]
     record = full["data"]
-    if not record["withheld"]:
+    if not record["withheld"] and "secret_leak" in record["validators"]:
+        # Redacted and delivered; monitor mode redacts nothing, so there it would have blocked.
+        assert (full["action"], full["reason_code"]) == ("log", "output.redacted")
+        assert full.get("would_block") is (None if record["enforced"] else True)
+    elif not record["withheld"]:
         assert full["action"] == "allow" and "reason_code" not in full
     else:  # monitor mode delivered it: never a block
         assert full["action"] == ("block" if record["enforced"] else "log")
@@ -324,6 +328,12 @@ def test_monitor_mode_records_and_delivers(tmp_path):
     assert out == result
     assert record["withheld"] is True and record["enforced"] is False
     assert record["validators"] == ["secret_leak"]
+
+
+def test_monitor_mode_says_a_secret_it_did_not_redact_would_block(tmp_path):
+    result = text_result(f"aws_access_key_id = {fake_aws_key()}")
+    out, record = screened(tmp_path, result, mode="monitor")
+    assert out == result and record["withheld"] is False
 
 
 def test_group_policy_chooses_between_blocking_and_spotlighting(tmp_path):

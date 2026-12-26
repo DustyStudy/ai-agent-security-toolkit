@@ -25,6 +25,7 @@ from agentsec.gateway.holdback import Holdback
 from agentsec.gateway.names import owner_key
 from agentsec.gateway.policyset import GroupPolicy
 from agentsec.middleware.audit import AuditLogger
+from agentsec.middleware.cancel import CANCEL, Cancelled
 from agentsec.middleware.pipeline import AgentMiddleware
 from agentsec.sandbox.guard import Session
 from agentsec.types import decided
@@ -132,7 +133,8 @@ class _Streaming(_Screening):
             self._audit_cut_stream(held, mw, log, enforce)
             log.log("gateway_client_disconnected", released_chars=len(held.released))
             raise
-        except HttpError:
+        except HttpError:  # a window check past its deadline
+            self._audit_cut_stream(held, mw, log, enforce)
             raise
         except Exception as e:
             # Any other failure mid-stream still gets a record of what was already delivered;
@@ -152,22 +154,38 @@ class _Streaming(_Screening):
                 # A cut stream without a usage event is charged max_tokens: an upper bound.
                 self._budget.charge(owner_key(user), _tokens_used(usage, max_tokens))
 
+        tool_calls = [calls[i] for i in sorted(calls)]
         raw = {
             "choices": [
                 {
                     "message": {
                         "role": "assistant",
                         "content": held.text or None,
-                        "tool_calls": [calls[i] for i in sorted(calls)],
+                        "tool_calls": tool_calls,
                     },
                     "finish_reason": finish,
                 }
             ],
             "usage": usage,
         }
-        checks.chars += len(held.text)
+        checks.chars += len(held.text) + len(str(tool_calls))  # as in buffer mode
         sent = held.released
-        result = self._check_response(raw, mw, session, enforce, log, gp, checks, sent)
+        try:
+            result = self._check_response(raw, mw, session, enforce, log, gp, checks, sent)
+        except Exception as e:
+            # Tool calls are checked before the text: a check that ends there (past its deadline,
+            # say) leaves the text the client already has unchecked and in no record.
+            self._audit_cut_stream(held, mw, log, enforce)
+            if isinstance(e, HttpError):
+                raise
+            _LOG.error("holdback stream %s failed", request_id, exc_info=e)
+            log.log(
+                "gateway_error",
+                decided("gateway.internal_error", True),
+                error=type(e).__name__,
+                released_chars=len(sent),
+            )
+            raise HttpError(500, "internal error", "internal_error", audited=True) from None
         msg, final_reason = result["choices"][0]["message"], result["choices"][0]["finish_reason"]
         final = msg.get("content") or ""
         if not final.startswith(sent):
@@ -202,23 +220,40 @@ class _Streaming(_Screening):
             buffered=held.buffering,
         )
 
-    @staticmethod
     def _audit_cut_stream(
-        held: Holdback, mw: AgentMiddleware, log: AuditLogger, enforce: bool
+        self, held: Holdback, mw: AgentMiddleware, log: AuditLogger, enforce: bool
     ) -> None:
         """Record what a holdback stream delivered before it was cut short.
 
         The final check of a finished answer never runs on a cut stream, so the text the
         client already has would otherwise be in no record, and a violation in it (a secret
         longer than the window, say) would go unnoticed. Recorded like a finished answer: the
-        ``model_output`` record holds the checked text, never what a validator removed.
+        ``model_output`` record holds the checked text, never what a validator removed. The
+        check has its own deadline; past it, a record says the delivered text was not checked.
         """
         sent = held.released
         if not sent:
             return
+        checks = self._check_budget(len(sent))
+        token = CANCEL.set(checks)
+        checks.resume()
         try:
-            checked = mw.screen_output(sent, sent)
-            if not checked.allowed or checked.text != sent:
+            try:
+                checked = mw.screen_output(sent, sent)
+            except Cancelled:
+                checked = None
+            CANCEL.set(None)  # the check is over: its own records must not be cancelled too
+            if checked is None:
+                log.log(
+                    "gateway_check_timeout",
+                    # Already sent, and nobody knows what is in it: not ``would_block``.
+                    {"action": "log", "reason_code": "output.check_timeout"},
+                    severity="high",
+                    stage="delivered",
+                    released_chars=len(sent),
+                    enforced=False,
+                )
+            elif not checked.allowed or checked.text != sent:
                 log.log(
                     "gateway_output_violation_after_delivery",
                     _DELIVERED,
@@ -229,6 +264,8 @@ class _Streaming(_Screening):
                 )
         except Exception:  # noqa: BLE001 - the stream's own failure is what gets reported
             _LOG.warning("could not audit a cut-off stream", exc_info=True)
+        finally:
+            CANCEL.reset(token)
 
     async def _stream_events(
         self, send: Send, events: Generator[dict[str, Any], None, None], request_id: str

@@ -136,12 +136,14 @@ def _check_agentsec_hook(scan: ConfigScan, rel: str, data: Any) -> None:
     ``"onFailure": "block"``, without which a hook that times out or crashes lets the call run,
     or a command line that does more than start the ``agentsec`` program (shell syntax anywhere,
     ``python -m``, a relative path, a launcher), or an ``async``/``asyncRewake`` handler, which
-    runs in the background and cannot block, or ``"disableAllHooks": true`` beside it.
+    runs in the background and cannot block, or a handler whose ``type`` is not ``command``,
+    which never runs the command line, or ``"disableAllHooks": true`` beside it.
     A file that does not register the hook has nothing to check: it may be registered elsewhere.
     """
     hooks = data.get("hooks") if isinstance(data, Mapping) else None
     groups = hooks.get("PreToolUse") if isinstance(hooks, Mapping) else None
     narrow: list[str] = []
+    mistyped: list[str] = []
     covered = failopen = chained = launched = background = registered = False
     for group in groups if isinstance(groups, list) else []:
         handlers = group.get("hooks") if isinstance(group, Mapping) else None
@@ -154,6 +156,10 @@ def _check_agentsec_hook(scan: ConfigScan, rel: str, data: Any) -> None:
             if not _names_agentsec_hook(line := " ".join(map(str, parts))):
                 continue
             registered = True
+            if handler.get("type") != "command":
+                # A prompt, http or agent handler ignores "command"; Claude Code requires a type.
+                mistyped.append(show(json.dumps(handler.get("type"), default=repr), 40))
+                continue
             if _SHELL.search(line):
                 # `agentsec hook ... || true` turns the blocking exit status 2 into 0, and
                 # `true || agentsec hook` never runs it.
@@ -183,6 +189,11 @@ def _check_agentsec_hook(scan: ConfigScan, rel: str, data: Any) -> None:
     item = f"{rel}#hooks.PreToolUse"
     if narrow and not covered:
         detail = f'agentsec hook does not see every tool ({"; ".join(narrow)}): use matcher "*"'
+        scan.findings.append(ConfigFinding(item, "unguarded", detail))
+    if mistyped and not covered:
+        detail = (
+            f'agentsec hook has type {", ".join(mistyped)}: it runs only with "type": "command"'
+        )
         scan.findings.append(ConfigFinding(item, "unguarded", detail))
     env = data.get("env") if registered else None
     env = env if isinstance(env, Mapping) else {}

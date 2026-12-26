@@ -5,7 +5,6 @@ from __future__ import annotations
 import logging
 from collections import Counter
 from collections.abc import Callable, Sequence
-from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -218,6 +217,19 @@ class AgentMiddleware:
         if self.output_guard is None:
             return GuardResult(text=text, allowed=True)
         result = self.output_guard.process(text)
+        if sent and not result.allowed:
+            # Still under the deadline, and never in the way of the refusal: this only labels it.
+            try:
+                alone = result if sent == text else self.output_guard.process(sent)
+                result.delivered = not (_blocking(result) - _blocking(alone))
+            except Exception as e:  # noqa: BLE001 - Cancelled too: still a refusal, so ``block``
+                _LOG.warning("could not check what a stream already sent: %s", type(e).__name__)
+        # The check is over: a deadline that passes from here on must not cut its records short.
+        with uncancelled():
+            self._log_output(text, result)
+        return result
+
+    def _log_output(self, text: str, result: GuardResult) -> None:
         # result.text, never the original: what a validator blocked or redacted (a protected
         # string, say, which the audit log's own secret masking does not know) stays out.
         self._log(
@@ -229,32 +241,21 @@ class AgentMiddleware:
         for v in result.violations:
             if v.detail is not None and v.detail.get("surface") is not None:
                 self._log(ev.DLP_MATCH, **v.detail)
-        late = bool(sent) and not result.allowed
-        if late:
-            # After the records above, and never in the way of the refusal: this only labels it.
-            try:
-                alone = result if sent == text else self.output_guard.process(sent)
-                result.delivered = not (_blocking(result) - _blocking(alone))
-            except Exception as e:  # noqa: BLE001 - Cancelled too: still a refusal, so ``block``
-                _LOG.warning("could not check what a stream already sent: %s", type(e).__name__)
         if result.violations:
             top: dict[str, Any] = {"action": "allow"}
             if result.delivered:
                 top = {"action": "log", "reason_code": "output.blocked"}
             elif not result.allowed:
                 top = decided("output.blocked", not self.report_only)
-            # The check above may have used up the time this record needs.
-            with uncancelled() if late else nullcontext():
-                self._log(
-                    ev.VALIDATION,
-                    top,
-                    violations=[
-                        {"validator": v.validator, "message": v.message, "action": v.action.value}
-                        for v in result.violations
-                    ],
-                    allowed=result.allowed,
-                )
-        return result
+            self._log(
+                ev.VALIDATION,
+                top,
+                violations=[
+                    {"validator": v.validator, "message": v.message, "action": v.action.value}
+                    for v in result.violations
+                ],
+                allowed=result.allowed,
+            )
 
     def _plugin_scan(self, text: str, scan: ScanResult) -> tuple[ScanResult, list[str]]:
         """``scan`` with every plugin scanner's findings added (a plugin that flags, flags), and

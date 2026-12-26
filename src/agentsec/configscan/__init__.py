@@ -71,6 +71,7 @@ from agentsec.configscan.scanner import (
     read_small,
     scan_config,
     through_link,
+    walk,
     within,
 )
 
@@ -142,6 +143,7 @@ __all__ = [
     "show",
     "split_accepted",
     "through_link",
+    "walk",
     "within",
 ]
 

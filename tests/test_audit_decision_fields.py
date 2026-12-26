@@ -14,7 +14,7 @@ import agentsec
 from agentsec.cli import main as cli
 from agentsec.gateway import Gateway, UpstreamError, load_config
 from agentsec.integrations.litellm_policy import Blocked, scanning
-from agentsec.middleware import AgentMiddleware
+from agentsec.middleware import AgentMiddleware, InjectionScanner
 from agentsec.middleware.anchor import Anchoring
 from agentsec.middleware.audit import (
     AuditLogger,
@@ -39,6 +39,7 @@ from tests.test_gateway_holdback import (  # noqa: F401 - blind_window is a fixt
     FakeStream,
     app_for,
     blind_window,
+    words,
 )
 from tests.test_gateway_outbound import app_for as outbound_app
 from tests.test_litellm_policy import (  # noqa: F401 - setup is a fixture
@@ -54,6 +55,7 @@ from tests.test_litellm_policy import (  # noqa: F401 - setup is a fixture
     _tool,
     setup,
 )
+from tests.test_secfix_dec25_gateway import CALLS, _Fail
 
 TOP = ("action", "reason_code", "would_block")
 CANARY = "CANARY-1234"  # a protected string: an answer that holds it is withheld
@@ -108,11 +110,6 @@ GATEWAY = {
         None,
         {"injection_signal": "injection.pattern", "gateway_input_blocked": "injection.pattern"},
     ),
-    "remote image": (
-        chat([{"type": "image_url", "image_url": {"url": "https://x.example/a.png"}}]),
-        None,
-        {"gateway_input_blocked": "input.remote_attachment"},
-    ),
     "prefill": (
         {**chat(), "messages": [*chat()["messages"], {"role": "assistant", "content": "Sure"}]},
         None,
@@ -161,6 +158,40 @@ def test_gateway_records_say_what_was_decided(tmp_path, case, mode):
         # Written before the checks, so it says nothing about the outcome.
         assert top(one(sink.records, "gateway_request")) == (None, None, None)
     check_exports(sink.records, mode)
+
+
+@pytest.mark.parametrize("mode", ["enforce", "monitor"])
+def test_a_remote_image_is_a_block_in_monitor_mode_too(tmp_path, mode):
+    """Refused in both modes. In monitor mode it is the reason, not the injection before it,
+    which that mode lets through."""
+    app, sink = gateway(tmp_path, FakeUpstream(), mode=mode)
+    image = {"type": "image_url", "image_url": {"url": "https://x.example/a.png"}}
+    body = chat(INJECTION)
+    body["messages"].append({"role": "user", "content": [image]})
+    assert call(app, body=body)[0] == 400
+    code = "injection.pattern" if mode == "enforce" else "input.remote_attachment"
+    for event in ("injection_signal", "gateway_input_blocked"):
+        assert top(one(sink.records, event)) == ("block", code, None)
+    check_exports(sink.records, "enforce")
+
+
+def test_text_only_too_long_to_scan_is_not_reported_as_an_injection(tmp_path):
+    app, sink = gateway(tmp_path, FakeUpstream(), extra="input:\n  block_on_injection: false\n")
+    # Punctuated words: a long run of letters alone would be a signal (encoded_blob).
+    assert call(app, body=chat("Ok, fine. " * (InjectionScanner().max_scan_chars // 9)))[0] == 200
+    record = one(sink.records, "injection_signal")
+    assert top(record) == ("log", "input.too_large", None), record["data"]["sources"]
+
+
+def test_delivered_text_no_check_finished_on_is_log(tmp_path, monkeypatch):
+    _Fail(monkeypatch, lambda text: "argmarker" in text, forever=True)
+    app, sink = app_for(tmp_path, FakeStream(words(300), tool_calls=CALLS))
+    call(app, body=chat(stream=True))
+    output, delivered = [r for r in sink.records if r["event"] == "gateway_check_timeout"]
+    assert top(output) == ("block", "output.check_timeout", None)
+    assert top(delivered) == ("log", "output.check_timeout", None)
+    assert record_severity(delivered, delivered["event"], delivered["data"]) == 8
+    check_exports(sink.records, "enforce")
 
 
 @pytest.mark.parametrize("mode", ["enforce", "monitor"])
@@ -384,6 +415,26 @@ def test_the_external_policy_hook_follows_the_mode(mode):
             assert top(one(sink.records, event)) == expected(code, mode)
         assert one(sink.records, "tool_decision")["data"]["verdict"] == "deny"
         check_exports(sink.records, mode)
+
+
+def test_a_call_only_the_monitor_profile_allowed_keeps_its_rank():
+    """As in 1.1.0, which read would_block from the record's data."""
+    sink = MemorySink()
+    policy = Policy.from_dict({"version": 1, "profile": "monitor", "tools": {}})
+    assert ToolGuard(policy, audit=AuditLogger(sink)).authorize(ToolCall("rm")).allowed
+    record = one(sink.records, "tool_decision")
+    assert top(record) == ("log", "tool.undeclared", True) and act(record) == "allow"
+    assert record_severity(record, "tool_decision", record["data"]) == 6
+    check_exports(sink.records, "monitor")
+
+
+@pytest.mark.parametrize(
+    "action, word", [("block", "deny"), ("ask", "needs_approval"), ("allow", "allow")]
+)
+def test_cef_reads_the_decision_a_pdp_record_holds_in_data(action, word):
+    sink = MemorySink()
+    AuditLogger(sink).log("pdp_decision", check="input", action=action, would_block=False)
+    assert act(sink.records[0]) == word
 
 
 def test_middleware_validation_record_carries_the_decision():
@@ -659,7 +710,9 @@ def logged_events(source):
     """(event, whether it is written with a decision) for each gateway_* or litellm_* record: the
     event is an argument of a log or record call or of the functools.partial of one, or it is
     the first of a pair the caller logs (feeds.py's start-up and reload events)."""
-    decision = re.compile(r"\b(decided|redaction)\(|^(top|_UNSCANNED|_DELIVERED)$|^{'action'")
+    decision = re.compile(
+        r"\b(decided|redaction|_input_top)\(|^(top|_UNSCANNED|_DELIVERED)$|^{'action'"
+    )
     for node in ast.walk(ast.parse(source)):
         if isinstance(node, ast.Tuple):
             args = node.elts if len(node.elts) == 2 else []

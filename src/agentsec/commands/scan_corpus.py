@@ -19,7 +19,7 @@ def cmd_corpus(args: argparse.Namespace) -> int:
     try:
         entries, findings = scan_corpus(args.paths)
     except (OSError, ValueError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        print(f"error: {show(str(exc), 1000)}", file=sys.stderr)  # may hold a scanned file's name
         return 2
     count = len(entries)
     rows = [{"item": show(f.item), "kind": f.kind, "detail": show(f.detail)} for f in findings]

@@ -31,7 +31,9 @@ from agentsec.gateway.policyset import (
     GroupPolicy,
     PolicySet,
     default_mode,
+    enforced_profile,
     group_policy,
+    mcp_tool_policy,
     stream_settings,
     tool_policy,
 )
@@ -327,14 +329,16 @@ def load_bundle(
             raise BundleError(f"{where}: group {group!r} is never used (an earlier entry wins)")
         if not isinstance(tools, str) or tools not in contents:
             raise BundleError(f"{where}.tools must name a signed policy file")
-        if tools not in parsed:
-            try:
-                parsed[tools] = tool_policy(contents[tools], profile)
-            except (PolicyError, yaml.YAMLError) as err:
-                raise BundleError(f"{tools}: {err}") from None
         mode = e.get("mode", default_mode(profile))
         if not isinstance(mode, str) or mode not in {"enforce", "monitor"}:
             raise BundleError(f"{where}.mode must be 'enforce' or 'monitor'")
+        key = (tools, enforced_profile(profile, mode))
+        if key not in parsed:
+            try:
+                policy = tool_policy(contents[tools], key[1])
+                parsed[key] = policy, mcp_tool_policy(contents[tools], policy, profile)
+            except (PolicyError, yaml.YAMLError) as err:
+                raise BundleError(f"{tools}: {err}") from None
         models = None if e.get("models") is None else _strs(e["models"], f"{where}.models")
         mcp = _strs(e.get("mcp", []), f"{where}.mcp")
         if mcp_upstreams is not None and set(mcp) - mcp_upstreams:
@@ -369,7 +373,7 @@ def load_bundle(
             dlp = DlpPolicy.from_dict(e.get("dlp"), resolve_secret=resolve_secret)
             entry = group_policy(
                 group,
-                parsed[tools],
+                parsed[key][0],
                 mode=mode,
                 models=models,
                 allowed_hosts=_strs(
@@ -382,6 +386,8 @@ def load_bundle(
                 markdown_renderer=output.get("markdown_renderer", "commonmark"),
                 mcp=mcp,
                 dlp=dlp,
+                profile=profile,
+                mcp_policy=parsed[key][1],
                 **flags,
             )
         except ValueError as err:  # DlpConfigError, or settings that conflict

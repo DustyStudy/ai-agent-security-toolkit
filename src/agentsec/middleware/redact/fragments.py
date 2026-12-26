@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import re
 
 from agentsec.middleware.redact.rule import _PATTERNS
@@ -85,35 +86,66 @@ _ASSIGN_OP = (
 )
 # At the start of a line, KEY=>value (no space before the "=") is a value that starts with ">".
 _LINE_OP = r"(?:=(?=>)|" + _ASSIGN_OP + ")"
+# A number may follow an unambiguous name (password2, DB_PASSWORD_1, apiKey2), as the audit
+# log's key rule reads it. Not pass, pw, a bare token or sig: "pass1: ok" is test output.
+_NUM = r"(?:[_-]{0,2}\d{1,4})?"
+# A token with a word before it (session_token2, githubToken_2), not a bare token1.
+_TOKEN_NUM = r"(?:(?:(?<=[A-Za-z0-9][_-]token)|(?<=[A-Za-z0-9]token))[_-]{0,2}\d{1,4})?"  # noqa: S105
+# A lookbehind, not a second group of names: the parser would factor their "p" out, which
+# leaves the prefilter "p" to look for instead of "pass" and "pw".
+_PW_NUM = r"(?:(?<!pass)(?<!pw)[_-]{0,2}\d{1,4})?"
 # PGPASSWORD / SSHPASS / MYSQL_PWD: the tool-specific prefix is part of the word, so the
 # lookbehind alone would skip them.
 _PW_NAME = (
     _KEY_START
-    + r"(?i:(?:pg|ssh|mysql_?)?(?:password|pass[ \t]?phrase|passcode|passwd|pwd|pass|pw))"
+    + r"(?i:(?:pg|ssh|mysql_?)?(?:password|pass[ \t]?phrase|passcode|passwd|pwd|pass|pw)"
+    + _PW_NUM
+    + ")"
 )
 _PW_KEY = _PW_NAME + _ESC_QUOTE + _ASSIGN_OP + _NOT_LITERAL
 # The separator after auth/psk up to the value, for the value-shape lookaheads below.
 _AUTH_SEP = r"\\{0,7}[\"']?\]?[ \t]*[:=][ \t]*\\{0,7}[\"']?"
+_PIN_VALUE = _AUTH_SEP + r"\d{4,12}(?![\w.-])"
 _FETCH_MODE = r"(?i:same-origin|include|omit)"
 # api_key=..., client_secret: ..., "access_token": "...", AccountKey=... (Azure). The key must
 # sit right before the separator, so max_tokens: 1024 or secretary=x do not match. A "key"
 # name may be written as words (API Key, the AWS console's "Secret access key").
+# "credential" is not a SigV4 scope (Credential=AKIA.../20260101/us-east-1/...), whose key id
+# has its own rule, nor an annotation's type (credential: TokenCredential).
+_LICENSE_KEY = r"licen[sc]e[_.-]?key"
+_CREDENTIAL_ALT = (
+    r"|credential"
+    + _NUM
+    + r"(?!=[^\s/&,;]{1,128}?(?:/|%2f)\d{8}(?:/|%2f))(?!"
+    + _AUTH_SEP
+    + r"(?-i:[A-Z])[A-Za-z.]{0,64}credentials?(?![^\s\"',;)\]}|=]))"
+)
 _CREDENTIAL_NAME = (
     _KEY_START
-    + r"(?i:api[ \t_-]?key|client[_-]?secret|secret|(?:access|auth|refresh|identity)?[_-]?"
+    + r"(?i:(?:api[ \t_.-]?key|(?:app|client)[_-]?secret|secret|"
+    + _LICENSE_KEY
+    + ")"
+    + _NUM
+    + r"|(?:access|auth|refresh|identity)?[_-]?"
     + _NOT_PAGING
     + "token"
-    r"|account[ \t_.-]?key|shared[ \t_-]?access[ \t_-]?key|sig"  # sig=: Azure SAS
+    + _TOKEN_NUM
+    + _CREDENTIAL_ALT
+    + r"|(?:account[ \t_.-]?key|shared[ \t_-]?access[ \t_-]?key)"
+    + _NUM
+    + r"|sig"  # sig=: Azure SAS
     # Ocp-Apim-Subscription-Key, x-functions-key; X-Amz-/X-Goog-Signature and a query
     # string's Signature= (CloudFront) sign a URL that works until it expires.
     r"|ocp-apim-subscription-key|subscription[ \t-]key|x-functions-key"
     r"|x-(?:amz|goog)-signature|(?<=[?&])signature(?![ \t]*=[ \t]*(?:\{|(?i:rsa|sha|hmac)))"
     # A PIN is 4-12 digits (pin = "GPIO17" names a pin); fetch's credentials: "include",
     # "same-origin" and "omit" are a request mode (the word alone: include.x is a value).
-    r"|pin(?=" + _AUTH_SEP + r"\d{4,12}(?![\w.-]))"
+    r"|pin(?=" + _PIN_VALUE + ")"
     # Quoted, the word is the whole string; unquoted, only closers follow it to the line end
     # (credentials: "include x" and include, x hold more than the mode).
-    r"|credentials(?!\\{0,7}[\"']?\]?[ \t]*[:=][ \t]*(?:\\{0,7}\""
+    r"|credentials"
+    + _NUM
+    + r"(?!\\{0,7}[\"']?\]?[ \t]*[:=][ \t]*(?:\\{0,7}\""
     + _FETCH_MODE
     + r"\\{0,7}\"|\\{0,7}'"
     + _FETCH_MODE
@@ -124,6 +156,8 @@ _CREDENTIAL_NAME = (
     # WordPress AUTH_KEY ...
     # Dotted too, as Java .properties and Hadoop write them (jwt.secret.key, fs.s3a.secret.key).
     r"|(?:private|secret|signing|encryption|master|auth|(?:secret[ \t_.-]?)?access)[ \t_.-]?key"
+    + _NUM
+    +
     # fs.azure.account.key.<account>.blob.core.windows.net
     # (only a storage host, so a URL path holding "account.key.x=" is not one)
     r"|account\.key\.[\w-]{1,63}\.(?:blob|dfs|file|queue|table)\.core\.[\w.-]{1,48}"
@@ -139,9 +173,38 @@ _CREDENTIAL_NAME = (
     r"[^\s\"',;]{8})"
     r")"
 )
+# The names for a value that names a credential (password = db_password is code). Fewer than the
+# key names, since each one here clears a value: "password1" is a password people use, and
+# "x9qLicenseKey" or "tr0ubl3Credential" may be one.
+_PW_WORD = _PW_NAME.replace(_PW_NUM, "")
+_CREDENTIAL_WORD = functools.reduce(
+    lambda name, new: name.replace(*new),
+    (
+        (_CREDENTIAL_ALT, ""),
+        ("|" + _LICENSE_KEY, ""),
+        (r"api[ \t_.-]?key", r"api[ \t_-]?key"),
+        (r"(?:app|client)[_-]?secret", r"client[_-]?secret"),
+        (_TOKEN_NUM, ""),
+        (_NUM, ""),
+    ),
+    _CREDENTIAL_NAME,
+)
 # A JSON number ({"maxToken": 1024}); a bare number ending a line (PIN=1234) still counts.
 _NOT_NUMBER = r"(?!-?\d+(?:\.\d+)?[,}\]])"
-_CREDENTIAL_FIELD = _CREDENTIAL_NAME + _ESC_QUOTE + _ASSIGN_OP + _NOT_LITERAL + _NOT_NUMBER
+# A PIN is a number in JSON too ({"pin": 4821}): its name takes only 4-12 digits.
+_CREDENTIAL_FIELD = (
+    "(?:"
+    + _KEY_START
+    + r"(?i:pin)(?="
+    + _PIN_VALUE
+    + r")\\{0,7}[\"']?\]?[ \t]*[:=][ \t]*|"
+    + _CREDENTIAL_NAME
+    + _ESC_QUOTE
+    + _ASSIGN_OP
+    + _NOT_LITERAL
+    + _NOT_NUMBER
+    + ")"
+)
 
 # Edges for tokens, SSNs, cards and header/command names: not \b, which counts "_" as a word
 # character, so Markdown _KEY_ / __KEY__ (rendered as the bare key), MY_ghp_..., _123-45-6789_
@@ -216,15 +279,19 @@ _MYSQLADMIN_NEW = (
 # Up to 4 wrappers between a command's start and the command itself: sudo -u root --, env -i,
 # nice -n 5, timeout 5, nohup, time, exec, xargs, a VAR=x assignment, ssh [-p 22] host,
 # kubectl/docker exec ... (up to 8 words). Their arguments are options, numbers or VAR=x, so
-# prose ("time to run mysqladmin") is not one.
+# prose ("time to run mysqladmin") is not one. Each argument has one reading (a second one made
+# a failed match exponential): "-a 5" is one item, "-i A=1" and "-i env" two, and "--a" a dash
+# and the rest.
+_WRAPPER = r"(?:sudo|doas|env|nice|ionice|time|exec|command|xargs|nohup|timeout|stdbuf|taskset)"
 _WRAPPER_ARGS = (
-    r"(?:[ \t]+(?:-[A-Za-z][ \t]+[^\s;&|<>=-][^\s;&|<>]{0,63}|-{1,2}[^\s;&|<>]{0,32}"
+    r"(?:[ \t]+(?:-[A-Za-z][ \t]+(?!(?:\w{1,64}=[^\s\"';&|]{0,256}+|"
+    + _WRAPPER
+    + r")[ \t])[^\s;&|<>=-][^\s;&|<>]{0,63}"
+    r"|-(?![A-Za-z][ \t]+\d)[^\s;&|<>]{0,33}"
     r"|\d[\w.]{0,15}|\w{1,64}=[^\s\"';&|]{0,256}+)){0,8}"
 )
 _CMD_PREFIX = (
-    r"(?:(?:(?:sudo|doas|env|nice|ionice|time|exec|command|xargs|nohup|timeout|stdbuf|taskset)"
-    + _WRAPPER_ARGS
-    + r"|\w{1,64}=[^\s\"';&|]{0,256}+"
+    r"(?:(?:" + _WRAPPER + _WRAPPER_ARGS + r"|\w{1,64}=[^\s\"';&|]{0,256}+"
     r"|ssh(?:[ \t]+-[A-Za-z](?:[ \t]+[^\s;&|<>-][^\s;&|<>]{0,63})?){0,8}[ \t]+[^\s;&|<>-][^\s;&|<>]{0,128}"
     r"|(?:kubectl|oc|docker|podman)[ \t]+exec(?:[ \t]+[^\s;&|<>]{1,64}){1,8}?"
     r")[ \t]+){0,4}"

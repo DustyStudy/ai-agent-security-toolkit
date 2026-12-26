@@ -46,11 +46,6 @@ def cmd_pdp_serve(args: argparse.Namespace) -> int:
     if not (args.tokens_file or args.session_key):
         print("agentsec pdp: give --tokens-file, --session-key, or both", file=sys.stderr)
         return 2
-    try:
-        tenants = load_tenants(args.tenants) if args.tenants else {}
-    except ValueError as e:
-        print(f"agentsec pdp: {e}", file=sys.stderr)
-        return 2
     # A path, file:, env: or kms: spec; an encrypted PEM reads AGENTSEC_KEY_PASSPHRASE[_FILE].
     key = load_private_key(args.signing_key) if args.signing_key else None
     tokens = TokenFile(
@@ -67,6 +62,15 @@ def cmd_pdp_serve(args: argparse.Namespace) -> int:
     policy = (
         load_policy(data, profile=profile) if isinstance(data, dict) else Policy.from_dict(data)
     )
+    try:
+        tenants = (
+            load_tenants(args.tenants, server_policy=data, server_profile=policy.profile)
+            if args.tenants
+            else {}
+        )
+    except ValueError as e:
+        print(f"agentsec pdp: {e}", file=sys.stderr)
+        return 2
     try:
         from agentsec.middleware.audit import AuditLogger, FileSink, log_unkeyed_start
 
@@ -136,6 +140,7 @@ def cmd_pdp_serve(args: argparse.Namespace) -> int:
 
 def cmd_pdp_keygen(args: argparse.Namespace) -> int:
     from agentsec import keys
+    from agentsec._files import create_key_pair
 
     key = keys.generate_private_key()
     public = keys.public_pem(key)
@@ -152,22 +157,7 @@ def cmd_pdp_keygen(args: argparse.Namespace) -> int:
             print(KEYGEN_ENCRYPT_HELP, file=sys.stderr)
             return 2
         private = keys.private_pem(key, passphrase)
-    # Created 0600 (private) and 0644 (public) and never overwritten: a key in place may be in
-    # use. O_EXCL also refuses a link planted at either path, and the mode ignores a loose
-    # umask, so no one else can swap the verify key. Both are opened before either is written.
-    pub = out.with_name(out.name + ".pub")
-    excl = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
-    fd = os.open(out, excl, 0o600)
-    try:
-        pub_fd = os.open(pub, excl, 0o644)
-    except BaseException:
-        os.close(fd)
-        out.unlink()
-        raise
-    with os.fdopen(fd, "wb") as fh:
-        fh.write(private)
-    with os.fdopen(pub_fd, "wb") as fh:
-        fh.write(public)
+    pub = create_key_pair(out, private, public)
     print(
         f"wrote {out} (private, give to the PDP) and {pub} (public, give to tool servers); "
         f"kid {keys.kid_for(key)}"

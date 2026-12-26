@@ -18,6 +18,7 @@ from datetime import datetime
 from typing import Any
 
 from agentsec.metrics import REASON_CODE
+from agentsec.middleware.cef import outcome
 from agentsec.middleware.ocsf import decision
 
 _TOOL_EVENTS = frozenset(
@@ -61,9 +62,10 @@ def span_name_and_attributes(record: dict[str, Any]) -> tuple[str, dict[str, Any
     verdict = decision(record)
     if verdict is not None:
         attrs["agentsec.action"] = verdict
+    fields = {**outcome(record), "replica_id": record.get("replica_id")}
     for field in ("reason_code", "risk", "would_block", "replica_id"):
-        if record.get(field) is not None:
-            attrs[f"agentsec.{field}"] = record[field]
+        if fields.get(field) is not None:
+            attrs[f"agentsec.{field}"] = fields[field]
     # OpenTelemetry attributes take only str, bool, int, float.
     clean = {k: v for k, v in attrs.items() if isinstance(v, str | bool | int | float) and v != ""}
     return name, clean

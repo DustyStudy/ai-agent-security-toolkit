@@ -377,6 +377,10 @@ def check_params(params: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, s
             links_action=Action.WARN,
             active_content=ACTIVE_CONTENT[active],
             markdown_renderer=renderer,
+            # As in the gateway: ``mode`` decides what is delivered. Left out, the guard would
+            # read $AGENTSEC_PROFILE again, and monitor there would switch off an explicit enforce.
+            report_only=False,
+            profile=profile if mode == "monitor" or profiles.enforcing(profile) else "balanced",
         ),
         # Tool arguments: secrets only, as in the gateway (PII and links are normal).
         "argument_guard": OutputGuard([_ArgSecrets()]),

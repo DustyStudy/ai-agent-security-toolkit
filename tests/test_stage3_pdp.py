@@ -336,6 +336,10 @@ def test_envoy_examples_strip_client_sent_agentsec_headers() -> None:
         text = json.dumps(docs)
         for header in ("x-agentsec-credential", "x-agentsec-decision"):
             assert json.dumps({"remove": header}) in text, (path.name, header)
+        custom = [d["spec"] for d in docs if d.get("spec", {}).get("action") == "CUSTOM"]
+        # An empty rule matches every request; one with paths lets /MCP or /messages past the PDP.
+        assert all({} in spec["rules"] for spec in custom)
+        assert custom or path.name == "envoy.yaml"
 
 
 # -- M2 ---------------------------------------------------------------------------------------

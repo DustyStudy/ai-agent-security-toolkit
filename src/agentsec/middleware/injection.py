@@ -1157,8 +1157,8 @@ _HIDE_OPEN = re.compile(
     # A markdown link reference definition's title shows nowhere: "[//]: # (order)".
     # In a quote or list item too, the destination or title on the next line.
     r"|(?m:^)(?:[ \t]{0,3}+(?:>|[-*+](?=[ \t])|\d{1,9}+[.)](?=[ \t]))[ \t]*+)*+"
-    r"[ \t]{0,3}\[(?:\\.|[^\\\[\]]){1,999}\]:[ \t]*\n?[ \t]*(?:<[^<>\n]*>|\S++)"
-    r"[ \t]*\n?[ \t]*(?P<mdq>[\"'(])",
+    r"[ \t]{0,3}\[(?:\\.|[^\\\[\]]){1,999}\]:[ \t]*+(?:\n[ \t]*+)?+(?:<[^<>\n]*>|\S++)"
+    r"[ \t]*+(?:\n[ \t]*+)?+(?P<mdq>[\"'(])",
     re.IGNORECASE,
 )
 _HIDDEN_WINDOW = 2_000  # how much of a hidden element is read, at most

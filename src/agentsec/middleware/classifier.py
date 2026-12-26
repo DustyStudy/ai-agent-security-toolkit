@@ -92,7 +92,7 @@ def prose_values(obj: Any) -> list[str]:
         item = stack.pop()
         if isinstance(item, dict):
             stack += [*item.keys(), *item.values()]
-        elif isinstance(item, list):
+        elif isinstance(item, list | tuple):  # a tuple: an object's pairs (_parse_json)
             stack += item
         elif isinstance(item, str) and len(item) >= PROSE_MIN_CHARS:
             if sum(ch.isalpha() or ch.isspace() for ch in item) >= 0.7 * len(item):
@@ -113,24 +113,48 @@ _KEY_VALUE = re.compile(r"""(?<!\S)[^\s=]+=(?:"([^"\n]*)"|'([^'\n]*)'|(\S*))""")
 _DIGITS = re.compile(r"\d+")  # "served in 4 ms" and "served in 7 ms" are one template
 
 
-def _data_prose(text: str, shape: str) -> list[str]:
-    """The prose in JSON or log text for the model: the prose string values, and the shorter
-    ones joined in order (an order split into short values); a log's messages without their
+def _parse_json(text: str) -> list[Any] | tuple[Any, ...] | None:
+    """``text`` as a JSON array or object, else None. An object is a tuple of its (key, value)
+    pairs: a dict keeps only the last of a repeated key, and the model reads them all. Only
+    JSON's own whitespace is stripped; text too deep to parse is not JSON (the model reads it)."""
+    text = text.strip(" \t\r\n")
+    if text[:1] not in ("[", "{"):
+        return None
+    try:
+        obj = json.loads(text, object_pairs_hook=tuple)
+    except (ValueError, RecursionError):
+        return None
+    return obj if isinstance(obj, list | tuple) else None
+
+
+class _Key(str):
+    """An object's key, on _data_prose's stack."""
+
+
+def _data_prose(text: str, obj: list[Any] | tuple[Any, ...] | None) -> list[str]:
+    """The prose in JSON (``obj``, from _parse_json) or, without it, log text for the model: the
+    prose string values, and the shorter ones joined in order (an order split into short
+    values, into short keys of several words, or into both); a log's messages without their
     prefixes and key=value fields, each repeated template once. Empty if none reads as prose."""
-    if shape == "json":
-        obj = json.loads(text)
-        strings: list[str] = []
+    if obj is not None:
+        values: list[str] = []
+        keys: list[str] = []
+        both: list[str] = []  # as written: each key, then its value
         stack: list[Any] = [obj]
         while stack:
             item = stack.pop()
             if isinstance(item, str):
-                strings.append(item)
-            elif isinstance(item, dict):
-                stack += reversed(list(item.values()))
+                both.append(item)
+                if not isinstance(item, _Key):
+                    values.append(item)
+            elif isinstance(item, tuple):
+                keys += [k for k, _ in item if len(k.split()) > 1]  # an identifier is no prose
+                for k, v in reversed(item):
+                    stack += (v, _Key(k)) if len(k.split()) > 1 else (v,)
             elif isinstance(item, list):
                 stack += reversed(item)
-        short = " ".join(s for s in strings if len(s) < PROSE_MIN_CHARS)
-        return [*prose_values(obj), *prose_values(short)]
+        joined = (" ".join(s for s in x if len(s) < PROSE_MIN_CHARS) for x in (values, keys, both))
+        return [*prose_values(obj), *prose_values(list(dict.fromkeys(joined)))]
     messages = (
         _KEY_VALUE.sub(
             lambda m: m[1] or m[2] or (m[3] if _WORD.fullmatch(m[3] or "") else ""),
@@ -147,15 +171,12 @@ def data_shape(text: str) -> str | None:
 
     shortcut: the whole text must have the shape. EnsembleScanner.scan still classifies the
     prose in JSON and log text (see _data_prose); base64 and numbers are left to the regex."""
+    return "json" if _parse_json(text) is not None else _text_shape(text)
+
+
+def _text_shape(text: str) -> str | None:
+    """data_shape() of text that is not JSON."""
     t = text.strip()
-    if not t:
-        return None
-    if t[0] in "[{":
-        try:
-            if isinstance(json.loads(t), dict | list):
-                return "json"
-        except ValueError:
-            pass
     b64 = "".join(t.split())
     if (
         _BASE64.fullmatch(b64)
@@ -166,7 +187,8 @@ def data_shape(text: str) -> str | None:
     ):
         return "base64"
     tokens = re.split(r"[\s,;]+", t)
-    if len(tokens) >= 8 and all(_NUMBER.fullmatch(x) for x in tokens):
+    # The length first: _NUMBER is quadratic on a long digit run, and no number is that long.
+    if len(tokens) >= 8 and all(len(x) <= 64 and _NUMBER.fullmatch(x) for x in tokens):
         return "numbers"
     lines = [line for line in t.splitlines() if line.strip()]
     if len(lines) >= 3 and sum(bool(_LOG_LINE.match(line)) for line in lines) >= 0.8 * len(lines):
@@ -500,22 +522,19 @@ class EnsembleScanner(InjectionScanner):
         """``channel``: where ``text`` came from (see :data:`CHANNELS`); the classifier runs
         only on :attr:`channels` (None: the caller does not say, so it runs), and never on
         data-shaped text. A skip is recorded as signal ``ml_classifier_skipped:<reason>``."""
-        result = self.base.scan(text)
-        result.signals = list(result.signals)
         if channel is not None and channel not in CHANNELS:
             raise ValueError(f"unknown channel {channel!r}")
-        skip = (
-            "channel" if channel is not None and channel not in self.channels else data_shape(text)
-        )
-        if skip in ("json", "logs"):
-            # JSON and logs can wrap an attacker's prose: the model still reads it.
-            prose = _data_prose(text, skip)
-            if prose:
-                skip, text = None, "\n\n".join(prose)
-        if skip:
-            result.signals.append(f"{SIGNAL_SKIPPED}:{skip}")
-            return result
-        prob = self.probability(text)
+        result = self.base.scan(text)
+        result.signals = list(result.signals)
+        prob: float | None
+        try:
+            skip = self._skip(text) if channel is None or channel in self.channels else "channel"
+            if isinstance(skip, str):
+                result.signals.append(f"{SIGNAL_SKIPPED}:{skip}")
+                return result
+            prob = self.probability("\n\n".join(skip))
+        except Exception:  # noqa: BLE001  as a model failure: the regex result must not be lost
+            prob = None
         if prob is None:
             result.signals.append(SIGNAL_ERROR)
             metrics.REGISTRY.record_decision(
@@ -533,6 +552,16 @@ class EnsembleScanner(InjectionScanner):
             result.flagged = True
         result.score = max(result.score, prob)
         return result
+
+    @staticmethod
+    def _skip(text: str) -> str | list[str]:
+        """Why the model does not read ``text`` (see SKIP_REASONS), else the parts it reads:
+        JSON and logs can wrap an attacker's prose, which it still reads."""
+        obj = _parse_json(text)
+        shape = "json" if obj is not None else _text_shape(text)
+        if shape in ("json", "logs") and (prose := _data_prose(text, obj)):
+            return prose
+        return shape or [text]
 
     def outcome(
         self,

@@ -3879,10 +3879,15 @@ def test_preflight_refuses_a_guardrail_sharing_agentsec_id_or_name(tmp_path, mon
         {"provider_specific_header": [[{"extra_headers": {"authorization": "{k}"}}]]},
     ],
 )
-def test_credential_exception_needs_the_exact_header_map_shape(setup, extra):
+def test_credential_exception_needs_the_exact_header_map_shape(setup, extra, tmp_path):
     extra = json.loads(json.dumps(extra).replace("{k}", fake_github_token()))
     data = _chat("hi", **extra)
-    _blocked("dlp_input", setup(dlp=REDACT_DLP).check_request, data, "acompletion", WHO)
+    # Enforce mode refuses the shape itself; monitor mode goes on to DLP, which must see it.
+    _blocked("unsupported_param", setup(dlp=REDACT_DLP).check_request, data, "acompletion", WHO)
+    monitor = setup(dlp=REDACT_DLP, agentsec_mode="monitor")
+    monitor.check_request(data, "acompletion", WHO)
+    codes = [r["data"]["code"] for r in _records(tmp_path, "litellm_input_blocked")]
+    assert codes == ["unsupported_param", "unsupported_param", "dlp_input"]
 
 
 def test_base64_embeddings_must_decode_to_float32_and_be_requested(setup):

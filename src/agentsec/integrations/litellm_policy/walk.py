@@ -399,18 +399,19 @@ def _credential(path: Path_) -> bool:
 _HEADER_MAPS = frozenset(
     {("headers",), ("extra_headers",), ("provider_specific_header", "extra_headers")}
 )
-# Any spelling of an X-Amzn-Bedrock-* header name: case, and separators a proxy may rewrite.
-_BEDROCK_HEADER = re.compile(r"[\W_]*x[\W_]*amzn[\W_]*bedrock", re.IGNORECASE)
+# Any spelling of an X-Amzn-Bedrock-* or X-Amzn-SageMaker-* header name: case, and separators a
+# proxy may rewrite.
+_AWS_SETTING_HEADER = re.compile(r"[\W_]*x[\W_]*amzn[\W_]*(?:bedrock|sagemaker)", re.IGNORECASE)
 
 
-def _header_names(data: Mapping[str, Any]) -> list[str]:
-    """The names in the header maps LiteLLM sends (see :data:`_HEADER_MAPS`)."""
+def _header_maps(data: Mapping[str, Any]) -> list[Any]:
+    """The header maps LiteLLM sends (see :data:`_HEADER_MAPS`), as given: one that is not a dict,
+    or a ``provider_specific_header`` entry that is not one, is in the list as it is."""
     maps = [data.get("headers"), data.get("extra_headers")]
     specific = data.get("provider_specific_header")
     for entry in specific if isinstance(specific, list) else [specific]:
-        if isinstance(entry, dict):
-            maps.append(entry.get("extra_headers"))
-    return [str(k) for m in maps if isinstance(m, dict) for k in m]
+        maps.append(entry.get("extra_headers") if isinstance(entry, dict) else entry)
+    return [m for m in maps if m is not None]
 
 
 # Provider tools known to read nothing from outside, by the last name _hosted gives them (the

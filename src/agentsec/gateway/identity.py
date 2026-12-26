@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 
 from agentsec.gateway.app.common import LOG as _LOG
 from agentsec.gateway.app.common import HttpError, Scope
+from agentsec.gateway.app.limits import _budget_key
 from agentsec.gateway.app.upstream import KEY_CHARS as _KEY_CHARS
 from agentsec.gateway.config import ConfigError, GatewayConfig, startup_secret
 from agentsec.gateway.proxy_jwt import ProxyJwtVerifier, TokenRejected
@@ -140,6 +141,7 @@ class IdentityMixin:
     _proxy_jwt: ProxyJwtVerifier | None
     _header_secret: bytes | None
     _auth_slots: asyncio.Semaphore
+    _limited_auth_slots: asyncio.Semaphore
     _control_pool: ThreadPoolExecutor
     _preauth_audit: _AuditBudget
     _refused_audit: _AuditBudget
@@ -186,32 +188,43 @@ class IdentityMixin:
         # client shares the sidecar's loopback address and must not 429 it. Unproven peers are.
         proven = self._proxy_jwt is None and self._header_source_ok(scope)
         store = None if proven else self._auth_failure_store()
-        # Fixed one-minute windows: a key per address and minute, gone a minute later.
-        key = f"authfail:{_peer(scope) or '-'}:{int(time.time() // 60)}"
+        # Fixed one-minute windows: a key per address (IPv6: per /64, since one host can take any
+        # address in it) and minute, gone a minute later.
+        key = f"authfail:{_budget_key(_peer(scope) or '-')}:{int(time.time() // 60)}"
+        limited = HttpError(
+            429, "too many failed authentications", "auth_rate_limited", retry_after=60
+        )
+        over = False
         # Off the event loop: a slow Redis or a locked sqlite file must not stall every request.
         if store is not None:
             failures = await self._off_loop(self._control_pool, store.get, key)
-            if int(failures or 0) >= self.config.auth_failures_per_min:
-                raise HttpError(
-                    429, "too many failed authentications", "auth_rate_limited", retry_after=60
-                )
+            over = int(failures or 0) >= self.config.auth_failures_per_min
+        # In proxy_jwt mode the peer is normally the proxy every user shares, and only the
+        # assertion tells them apart: over the limit it is still verified, in a few slots of its
+        # own so that a flood cannot take those of other addresses. A request whose assertion
+        # fails, or that finds no such slot free, gets the 429.
+        slots = self._limited_auth_slots if over else self._auth_slots
+        if over and (self._proxy_jwt is None or slots.locked()):
+            raise limited
         try:
-            return await self._identify_unlimited(scope, request_id)
+            return await self._identify_unlimited(scope, request_id, slots)
         except HttpError as e:
             if store is not None and e.status == 401:
+                if over:
+                    raise limited from None
                 await self._off_loop(self._control_pool, functools.partial(store.incr, key, ttl=60))
             raise
 
     async def _identify_unlimited(
-        self, scope: Scope, request_id: str
+        self, scope: Scope, request_id: str, slots: asyncio.Semaphore
     ) -> tuple[str, tuple[str, ...]]:
         """``(user, groups)`` as the identity-aware proxy asserted them. Raises HttpError."""
         if self._proxy_jwt is not None:
             # Unauthenticated work is bounded before any per-user limiter can apply: a flood of
             # bad assertions gets 503s instead of queueing up the worker threads.
-            if self._auth_slots.locked():
+            if slots.locked():
                 raise HttpError(503, "busy", "busy")
-            async with self._auth_slots:
+            async with slots:
                 # A JWKS refresh is blocking network I/O: keep it off the event loop.
                 user, groups = await self._off_loop(
                     self._control_pool, self._from_proxy_jwt, self._proxy_jwt, scope, request_id

@@ -17,7 +17,7 @@ from datetime import datetime
 from typing import Any
 
 from agentsec import __version__
-from agentsec.middleware.cef import record_severity
+from agentsec.middleware.cef import outcome, record_severity
 
 OCSF_VERSION = "1.5.0"
 CLASS_UID = 6003  # API Activity
@@ -35,11 +35,12 @@ _DECISIONS: dict[str, tuple[int, str, int, str]] = {
 
 
 def decision(record: dict[str, Any]) -> str | None:
-    """allow | log | ask | block for a record: its ``action`` field, else the guard's
-    ``verdict`` or the gateway's ``allowed`` or ``blocked`` in ``data`` (records from
-    1.0.3 and earlier, which carry no top-level ``action``)."""
-    action = record.get("action")
-    if action in _DECISIONS:
+    """allow | log | ask | block for a record: its ``action`` (see
+    :func:`~agentsec.middleware.cef.outcome`), else the guard's ``verdict`` or the gateway's
+    ``allowed`` or ``blocked`` in ``data`` (records from 1.1.0 and earlier, which carry no
+    top-level ``action``)."""
+    action = outcome(record).get("action")
+    if action is not None:
         return str(action)
     data = record.get("data")
     data = data if isinstance(data, dict) else {}
@@ -56,8 +57,8 @@ def decision(record: dict[str, Any]) -> str | None:
 def severity_id(record: dict[str, Any]) -> int:
     """OCSF severity 1 Informational .. 5 Critical, from the CEF severity of the record."""
     data = record.get("data")
-    data = data if isinstance(data, dict) else {}
-    cef = record_severity(record, str(record.get("event", "")), data)
+    event = str(record.get("event", ""))
+    cef = record_severity(record, event, data if isinstance(data, dict) else {})
     return 1 if cef <= 1 else 2 if cef <= 3 else 3 if cef <= 6 else 4 if cef <= 8 else 5
 
 
@@ -122,14 +123,14 @@ def to_ocsf(record: dict[str, Any]) -> dict[str, Any]:
             disposition_id=disposition_id,
             disposition=disposition,
         )
-    if record.get("would_block") is True:
+    found = outcome(record)
+    if found.get("would_block"):
         # Monitor mode: nothing was stopped, but a stricter profile would have.
         out["is_alert"] = True
         out["unmapped"]["would_block"] = True
-    if isinstance(record.get("reason_code"), str):
-        out["policy"] = {"uid": record["reason_code"], "name": record["reason_code"]}
-        out["message"] = record["reason_code"]
-    risk = record.get("risk")
-    if isinstance(risk, int | float) and not isinstance(risk, bool):
+    if (code := found.get("reason_code")) is not None:
+        out["policy"] = {"uid": code, "name": code}
+        out["message"] = code
+    if (risk := found.get("risk")) is not None:
         out["risk_score"] = round(float(risk) * 100)
     return out

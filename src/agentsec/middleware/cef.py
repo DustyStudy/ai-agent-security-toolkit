@@ -175,6 +175,8 @@ def severity(event: str, data: dict[str, Any]) -> int:
         return 3 if data.get("allowed") is True else 6
     if name == "mcp_result":
         return 6 if data.get("withheld") else 1
+    if name == "check_timeout" and data.get("stage") == "delivered":
+        return 8  # the client already has text that no check finished on
     if event == "tool_decision":
         return {"deny": 6, "needs_approval": 5}.get(str(data.get("verdict")), 3)
     if event == "pdp_decision":  # same scale as the guard's tool_decision
@@ -194,14 +196,38 @@ def severity(event: str, data: dict[str, Any]) -> int:
     return _SEVERITY.get(name, 1)
 
 
+_OUTCOME: dict[str, Callable[[Any], bool]] = {
+    "action": lambda v: isinstance(v, str) and v in ("allow", "log", "ask", "block"),
+    "reason_code": lambda v: isinstance(v, str) and v != "",
+    "risk": lambda v: isinstance(v, int | float) and not isinstance(v, bool) and 0 <= v <= 1,
+    "would_block": lambda v: isinstance(v, bool),
+}
+
+
+def outcome(record: dict[str, Any]) -> dict[str, Any]:
+    """The ``action``, ``reason_code``, ``risk`` and ``would_block`` a record carries: its
+    top-level fields, else the ones the guard and the PDP put in ``data``. Only for those two
+    events: ``action`` in another record's data (``dlp_match``, say) is not a decision."""
+    data = record.get("data")
+    sources = [record]
+    if record.get("event") in ("tool_decision", "pdp_decision") and isinstance(data, dict):
+        sources.append(data)
+    out: dict[str, Any] = {}
+    for name, valid in _OUTCOME.items():
+        for source in sources:
+            if valid(value := source.get(name)):
+                out[name] = value
+                break
+    return out
+
+
 def _record_severity(record: dict[str, Any], event: str, data: dict[str, Any]) -> int:
-    """``severity``, raised to 6 for a record whose top-level ``action`` is block or that a
-    stricter profile would have blocked (monitor mode), as the OCSF export ranks it. The
-    records of :func:`~agentsec.types.ranked_by_data` keep the severity of their event and data."""
+    """``severity``, raised to 6 for a record whose ``action`` is block or that a stricter
+    profile would have blocked (monitor mode), as the OCSF export ranks it. The records of
+    :func:`~agentsec.types.ranked_by_data` are ranked by their event and data alone."""
     sev = severity(event, data)
-    if ranked_by_data(event, data):
-        return sev
-    if record.get("action") == "block" or record.get("would_block") is True:
+    found = outcome({"event": event, "data": data} if ranked_by_data(event, data) else record)
+    if found.get("action") == "block" or found.get("would_block"):
         sev = max(sev, 6)
     return sev
 
@@ -213,12 +239,13 @@ _ACT = {"allow": "allow", "ask": "needs_approval", "block": "deny"}
 
 
 def act(record: dict[str, Any]) -> str | None:
-    """A record's top-level ``action`` in the guard's verdict words. ``log`` with ``would_block``
-    (monitor mode) is ``allow``, since nothing was stopped; any other ``log`` is no decision."""
-    action = record.get("action")
-    if action == "log":
-        return "allow" if record.get("would_block") is True else None
-    return _ACT.get(action) if isinstance(action, str) else None
+    """A record's ``action`` (see :func:`outcome`) in the guard's verdict words. ``log`` with
+    ``would_block`` (monitor mode) is ``allow``, since nothing was stopped; any other ``log`` is
+    no decision."""
+    found = outcome(record)
+    if found.get("action") == "log":
+        return "allow" if found.get("would_block") else None
+    return _ACT.get(found.get("action", ""))
 
 
 def _epoch_ms(timestamp: Any) -> int | None:
@@ -257,7 +284,7 @@ def format_cef(
         fields.append(("deviceExternalId", record["session_id"]))
     if (word := act(record)) is not None:
         fields.append(("act", word))
-    elif "verdict" in data:  # a record without the top-level action (1.0.3 and earlier)
+    elif "verdict" in data:  # a tool_decision from before 0.26, without an action
         fields.append(("act", data["verdict"]))
     if "tool" in data:
         fields += [("cs1", data["tool"]), ("cs1Label", "tool")]
@@ -265,8 +292,8 @@ def format_cef(
         fields += [("cs2", "; ".join(map(str, data["reasons"]))), ("cs2Label", "reasons")]
     if data.get("tool_session"):
         fields += [("cs5", data["tool_session"]), ("cs5Label", "guardSession")]
-    if isinstance(record.get("reason_code"), str):
-        fields += [("cs6", record["reason_code"]), ("cs6Label", "reasonCode")]
+    if (code := outcome(record).get("reason_code")) is not None:
+        fields += [("cs6", code), ("cs6Label", "reasonCode")]
     fields.append(("msg", data))
 
     head = "|".join(

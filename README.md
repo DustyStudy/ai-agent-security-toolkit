@@ -35,6 +35,8 @@ For the library without the fuzzer, run `pip install ai-agent-security-toolkit`.
 
 The [stable API](docs/API.md), policy schema, CLI and audit format follow semantic versioning from 1.0; the gateway is still Preview. Upgrading from 0.26? Several defaults are stricter, so read the [upgrade notes](CHANGELOG.md#100---2026-12-20) first.
 
+**New in 1.1.0:** a security release. A review of the whole code base found and fixed 83 bugs, two of them critical. Some checks are stricter, so read the upgrade notes in the [Changelog](CHANGELOG.md#110---2026-12-25) before you upgrade.
+
 **New in 1.0.3:** the LiteLLM guardrail moves to LiteLLM 1.113.7, which fixes a critical LiteLLM advisory, and refuses older versions. The LiteLLM Docker image starts again on a read-only filesystem. [Changelog](CHANGELOG.md#103---2026-12-24)
 
 ## What you can do
@@ -69,7 +71,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: DustyStudy/ai-agent-security-toolkit@4406f42762ff22fe25369c7ce16579b20ec6a3ce # v1.0.3
+      - uses: DustyStudy/ai-agent-security-toolkit@5008eeba14fc23d4572bd98ee9ae001bf20ad15b # v1.1.0
 ```
 
 The action can also fuzz an agent in the same job: see [the example and its costs](docs/EVAL.md#github-action). All inputs and outputs are in [action.yml](action.yml).

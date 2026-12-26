@@ -245,6 +245,26 @@ def _no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return out
 
 
+class BoundedYamlLoader(yaml.SafeLoader):
+    """Safe YAML with aliases and merge keys allowed, for files where they are ordinary (Compose,
+    workflows), but merges bounded: PyYAML copies every key a ``<<`` merges in, so nested merges
+    of ten aliases each make a 1 KB file take all the memory."""
+
+    MAX_MERGED = 500_000  # keys copied by merges in one document
+    _merged = 0
+
+    def flatten_mapping(self, node: Any) -> None:
+        for key, value in list(node.value):
+            if key.tag == _YAML_MERGE:
+                for source in value.value if isinstance(value, yaml.SequenceNode) else [value]:
+                    if isinstance(source, yaml.MappingNode):
+                        self.flatten_mapping(source)  # its own merges first, so its size is known
+                        self._merged += 1 + len(source.value)
+                        if self._merged > self.MAX_MERGED:
+                            raise ValueError("merge keys expand past the limit")
+        super().flatten_mapping(node)
+
+
 class _YamlLoader(yaml.SafeLoader):
     """Safe YAML that refuses what would let the scan and the agent read different things."""
 

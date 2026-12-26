@@ -8,6 +8,7 @@ import re
 from agentsec import rules
 from agentsec.middleware.validators.css import _CSS_COMMENT, css_decoded
 from agentsec.middleware.validators.markdown import _MD_LINK
+from agentsec.middleware.validators.tags import _closed_tags
 
 _RULES = rules.load("detection", "validators")
 
@@ -23,7 +24,7 @@ _MD_AUTOLINK = _RULES.compile("md_autolink")
 # A tag as a browser reads one in an HTML block, where CommonMark's stricter rule does not
 # apply ('<span hidden=x"y>', "<span/hidden>"): its name, attributes split at whitespace or
 # "/", a quote opening a value only after "=". It never holds "<", so each try stops at the
-# next one (linear).
+# next one (linear); _closed_tags reads one that does ('<span title="<"hidden>').
 _LAX_TAG = _RULES.compile("lax_tag")
 _TAG_NAME = _RULES.compile("tag_name")
 TAG_NAME = _TAG_NAME
@@ -109,6 +110,7 @@ def _rendered(text: str, breaks: re.Pattern[str], hide: int = 0) -> str:
     opened: dict[str, list[int]] = {}  # each name's open elements, by stack index
     hidden = -1  # stack index of the outermost open element that hides its content
     pos = i = 0
+    closed: dict[int, int] | None = None  # _closed_tags(text), read once it is needed
     while m := _MD_INLINE.search(text, i):
         i, end, keep, tag = m.start(), -1, "", None
         if text[i] == "\\":
@@ -148,6 +150,11 @@ def _rendered(text: str, breaks: re.Pattern[str], hide: int = 0) -> str:
                     keep = t[1] if t.re is _MD_AUTOLINK else "" if hide else _img_alt(t[0])
                     if hide and t.re is not _MD_AUTOLINK and not in_dest(i):
                         tag = t[0]
+            elif end == -1 and hide:
+                closed = _closed_tags(text) if closed is None else closed
+                if (stop := closed.get(i, -1)) != -1 and one_paragraph(i, stop):
+                    end = stop
+                    tag = None if in_dest(i) else text[i:end]
             if end == -1:
                 i += 1
                 continue
@@ -174,6 +181,7 @@ def _rendered(text: str, breaks: re.Pattern[str], hide: int = 0) -> str:
 
 
 _TABLE_PARTS = frozenset("table td th caption tr tbody thead tfoot colgroup col".split())
+_TABLE_TAG = re.compile(rf"</?({'|'.join(sorted(_TABLE_PARTS))})(?=[\t\n\f\r />])", re.IGNORECASE)
 # Between a table and the text around it, and between cells: a line break, and a NUL that
 # protected-string matching (which skips whitespace) does not read through.
 _TABLE_BREAK = "\n\x00\n"
@@ -216,12 +224,18 @@ def _fostered(text: str) -> str:
             joined.append("".join(fostered) + first[0])
         return out
 
-    for m in _LAX_TAG.finditer(text):
-        name = _TAG_NAME.match(m[0])[1].lower()  # type: ignore[index]
-        if name not in _TABLE_PARTS:
+    closed = _closed_tags(text) if "table" in text.lower() else {}
+    done = 0
+    for m in _TABLE_TAG.finditer(text):
+        start = m.start()
+        if start < done:
+            continue  # inside the last tag's quoted value
+        lax = _LAX_TAG.match(text, start)
+        if (done := lax.end() if lax else closed.get(start, 0)) == 0:
             continue
-        keep(text[pos : m.start()])
-        pos, end = m.end(), m[0][1] == "/"
+        name = m[1].lower()
+        keep(text[pos:start])
+        pos, end = done, text[start + 1] == "/"
         if name == "table":
             if end or (stack and not stack[-1][0]):  # "<table>" in a table closes it
                 while stack and stack[-1][0]:

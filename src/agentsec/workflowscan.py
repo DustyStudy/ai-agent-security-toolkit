@@ -18,17 +18,19 @@ from __future__ import annotations
 
 import os
 import re
-import stat
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from itertools import chain
 from pathlib import Path
 from typing import Any
 
 import yaml
 
+from agentsec._files import read_regular
 from agentsec.configscan import ConfigFinding, show
 from agentsec.configscan import read_small as _read_small
 from agentsec.configscan import through_link as _through_link
 from agentsec.configscan import within as _within
+from agentsec.configscan._base import BoundedYamlLoader
 
 MAX_FILE_BYTES = 1_000_000
 
@@ -81,15 +83,47 @@ def _events(workflow: Mapping[Any, Any]) -> set[str]:
     return set()
 
 
-def _steps(job: Mapping[Any, Any]) -> list[Mapping[Any, Any]]:
+class _TooMuch(Exception):
+    """The file costs more to check than :data:`_BUDGET`."""
+
+
+# What checking one workflow file may cost, about one unit a character searched and 100 a step.
+# YAML aliases let n jobs share one list of n steps, so a small file can ask for hours of work.
+_BUDGET = 10_000_000
+
+
+class _Work:
+    """One workflow file's budget, and the local action files read, kept over the whole scan."""
+
+    def __init__(self, actions: dict[Path, Any], agents: dict[Path, str | None]) -> None:
+        self.left = _BUDGET
+        self.reads = 0  # action files one step may still read, see _ACTION_READS
+        self.actions = actions  # parsed; _UNCHECKED when it cannot be
+        self.agents = agents  # the agent a script or Dockerfile names, "" for none, None: unread
+
+    def spend(self, cost: int) -> None:
+        self.left -= cost
+        if self.left < 0:
+            raise _TooMuch
+
+    def names_agent(self, value: str) -> bool:
+        self.spend(len(value))
+        return _AGENT.search(value) is not None
+
+
+def _steps(job: Mapping[Any, Any], work: _Work) -> Iterator[Mapping[Any, Any]]:
     steps = job.get("steps")
-    return [s for s in steps if isinstance(s, Mapping)] if isinstance(steps, list) else []
+    for step in steps if isinstance(steps, list) else ():
+        work.spend(100)
+        if isinstance(step, Mapping):
+            yield step
 
 
-def _write_access(permissions: Any) -> str:
+def _write_access(permissions: Any, work: _Work) -> str:
     if permissions is None:
         return "not set (the repository default may be read-write)"
     if isinstance(permissions, Mapping):
+        work.spend(100 * len(permissions))
         # Scope names come from the file, so they are escaped like any other scanned text.
         scopes = sorted(
             show(k, 40) for k, v in permissions.items() if isinstance(k, str) and v == "write"
@@ -98,38 +132,43 @@ def _write_access(permissions: Any) -> str:
     return "all" if permissions == "write-all" else "none"
 
 
-def _ungated_agent(job: Mapping[Any, Any], repo: Path | None = None) -> str | None:
+def _ungated_agent(job: Mapping[Any, Any], repo: Path | None, work: _Work) -> str | None:
     """The first ``uses:`` or ``run:`` (of the job or a step) that names an agent with no gate,
     or a local composite action (``uses: ./...``) under ``repo`` whose steps run one.
 
     Every match is checked: a gated step that only mentions an agent must not cover a later
     step that runs one.
     """
-    matrix = _matrix(job)
-    for step in (job, *_steps(job)):
-        if not _gated(job, step):
+    if _gated(job, work):
+        return None
+    matrix = _matrix(job, work)
+
+    def value(m: re.Match[str]) -> str:
+        found = matrix.get(m[1].casefold(), m[0])
+        work.spend(len(found))
+        return found
+
+    for step in chain([job], _steps(job, work)):
+        if not _gated(step, work):
             run = step.get("run")
             if matrix and isinstance(run, str):  # run: ${{ matrix.tool }} -p "$BODY"
-                step = {
-                    **step,
-                    "run": _MATRIX_REF.sub(lambda m: matrix.get(m[1].casefold(), m[0]), run),
-                }
-            found = _agent_in(step, repo, 0, frozenset(), [_ACTION_READS])
+                work.spend(len(run))
+                step = {"uses": step.get("uses"), "run": _MATRIX_REF.sub(value, run)}
+            work.reads = _ACTION_READS
+            found = _agent_in(step, repo, 0, frozenset(), work)
             if found is not None:
                 # First, so the shortened detail keeps it.
                 return f"{_UNCHECKED}: {found}" if found.endswith(_UNCHECKED) else found
-    if not _gated(job, {}):
-        for where, value in _containers(job):
-            if _AGENT.search(value):
-                return f"{where}: {value}"
+    for where, held in _containers(job, work):
+        if work.names_agent(held):
+            return f"{show(where, 50)}: {held}"
     return None
 
 
 _MATRIX_REF = re.compile(r"\$\{\{\s*matrix\.([A-Za-z0-9_-]+)\s*\}\}", re.IGNORECASE)
-_MATRIX_VALUES = 200  # matrix values read for one job
 
 
-def _matrix(job: Mapping[Any, Any]) -> dict[str, str]:
+def _matrix(job: Mapping[Any, Any], work: _Work) -> dict[str, str]:
     """The job's matrix keys (case-folded, as GitHub reads contexts) and their string values
     joined, from the lists and the ``include`` entries, for matching in ``run:``."""
     strategy = job.get("strategy")
@@ -137,40 +176,37 @@ def _matrix(job: Mapping[Any, Any]) -> dict[str, str]:
     if not isinstance(matrix, Mapping):
         return {}
     include = matrix.get("include")
-    rows = (
-        [matrix, *(r for r in include if isinstance(r, Mapping))]
-        if isinstance(include, list)
-        else [matrix]
-    )
     values: dict[str, list[str]] = {}
-    budget = _MATRIX_VALUES
-    for row in rows:
-        for key, given in row.items():
+    for row in chain([matrix], include if isinstance(include, list) else ()):
+        work.spend(10)
+        for key, given in row.items() if isinstance(row, Mapping) else ():
+            work.spend(10)
             for value in given if isinstance(given, list) else [given]:
-                if isinstance(key, str) and isinstance(value, str) and budget > 0:
-                    budget -= 1
+                work.spend(10)
+                if isinstance(key, str) and isinstance(value, str):
+                    work.spend(len(value))
                     values.setdefault(key.casefold(), []).append(value)
     return {k: " ".join(v) for k, v in values.items()}
 
 
-def _containers(job: Mapping[Any, Any]) -> list[tuple[str, str]]:
+def _containers(job: Mapping[Any, Any], work: _Work) -> Iterator[tuple[str, str]]:
     """The job's ``container:`` and ``services:`` as (where, value): image, options,
     entrypoint, command and env values, which run beside the steps with the same secrets."""
     services = job.get("services")
-    specs = [("container", job.get("container"))]
-    if isinstance(services, Mapping):
-        specs += [(f"services.{show(str(n), 40)}", s) for n, s in services.items()]
-    found = []
-    for where, spec in specs:
+    named = services.items() if isinstance(services, Mapping) else ()
+    specs = ((f"services.{n}", s) for n, s in named)
+    for where, spec in chain([("container", job.get("container"))], specs):
+        work.spend(100)
         if isinstance(spec, str):
             spec = {"image": spec}
         if not isinstance(spec, Mapping):
             continue
         env = spec.get("env")
-        values = [spec.get(k) for k in ("image", "options", "entrypoint", "command")]
-        values += list(env.values()) if isinstance(env, Mapping) else []
-        found += [(where, v) for v in values if isinstance(v, str)]
-    return found
+        values = (spec.get(k) for k in ("image", "options", "entrypoint", "command"))
+        for value in chain(values, env.values() if isinstance(env, Mapping) else ()):
+            work.spend(10)
+            if isinstance(value, str):
+                yield where, value
 
 
 _ACTION_DEPTH = 3  # local actions calling local actions
@@ -188,8 +224,21 @@ _YAML_ERRORS = (
 )
 
 
+class _LineBreak(ValueError):
+    """The text holds a character that ends a line to one YAML version only."""
+
+
+def _load(text: str) -> Any:
+    """A workflow or action file parsed, or one of :data:`_YAML_ERRORS`."""
+    # PyYAML (YAML 1.1) breaks lines at NEL, LS and PS; GitHub's YAML 1.2 reader does not, so
+    # the two can see different steps (an `if:` only one of them reads).
+    if any(c in text for c in "\x85\u2028\u2029"):
+        raise _LineBreak
+    return yaml.load(text.replace("\r\n", "\n"), Loader=BoundedYamlLoader)  # noqa: S506 - a SafeLoader
+
+
 def _agent_in(
-    step: Mapping[Any, Any], repo: Path | None, depth: int, seen: frozenset[str], budget: list[int]
+    step: Mapping[Any, Any], repo: Path | None, depth: int, seen: frozenset[str], work: _Work
 ) -> str | None:
     """The step's ``uses:`` or ``run:`` when it names an agent, or the local composite action
     it calls when one of that action's steps does."""
@@ -197,16 +246,19 @@ def _agent_in(
         value = step.get(key)
         if not isinstance(value, str):
             continue
-        if _AGENT.search(value):
+        if work.names_agent(value):
             return value
-        inner = _local_action_agent(value, repo, depth, seen, budget) if key == "uses" else None
+        try:
+            inner = _local_action_agent(value, repo, depth, seen, work) if key == "uses" else None
+        except ValueError:  # a path no file can have (a NUL in it): one job must not end the scan
+            inner = _UNCHECKED
         if inner is not None:
             return f"{value} -> {inner}"
     return None
 
 
 def _local_action_agent(
-    uses: str, repo: Path | None, depth: int, seen: frozenset[str], budget: list[int]
+    uses: str, repo: Path | None, depth: int, seen: frozenset[str], work: _Work
 ) -> str | None:
     """The agent the local action at ``uses: ./path`` runs: a composite action's step (its own
     local actions followed a few levels), a docker action's image, entrypoints, args or
@@ -216,15 +268,16 @@ def _local_action_agent(
     if repo is None or not uses.startswith("./"):
         return None
     rel = uses[2:].strip().rstrip("/")
+    work.spend(1000 + 20 * len(rel))  # each part of the path is looked up
+    if _through_link(repo, rel):  # before realpath, which would open a share it names
+        return _UNCHECKED  # not read, so not known to be clean
     folder = repo / rel
     real = os.path.realpath(folder)
     if real in seen:
         return None
-    if _through_link(repo, rel) or not _within((os.path.realpath(repo),), real):
-        return _UNCHECKED  # not read, so not known to be clean
-    if depth >= _ACTION_DEPTH or budget[0] <= 0:
+    if not _within((os.path.realpath(repo),), real) or depth >= _ACTION_DEPTH or work.reads <= 0:
         return _UNCHECKED
-    budget[0] -= 1
+    work.reads -= 1
     try:
         # Exact names, as GitHub's Linux runner reads them, even on a case-insensitive disk.
         names = set(os.listdir(folder))
@@ -233,16 +286,18 @@ def _local_action_agent(
     file = next((folder / n for n in ("action.yml", "action.yaml") if n in names), None)
     if file is None:
         if "Dockerfile" in names:  # the runner builds a folder with only a Dockerfile
-            return _file_agent("Dockerfile", repo, rel)
+            return _file_agent("Dockerfile", repo, rel, work)
         if any(n.casefold() in ("action.yml", "action.yaml", "dockerfile") for n in names):
             return _UNCHECKED  # a name GitHub may not read the way this disk does
         return None  # not an action (a reusable workflow, a typo): GitHub fails it
-    text = _read_small(file)
-    try:
-        action = yaml.safe_load(text) if text else None
-    except _YAML_ERRORS:
-        return _UNCHECKED
-    if text is None:  # unreadable, over the size limit or not UTF-8
+    if file not in work.actions:
+        text = None if _through_link(repo, f"{rel}/{file.name}") else _read_small(file)
+        try:  # None: linked out, unreadable, over the size limit or not UTF-8
+            work.actions[file] = _UNCHECKED if text is None else _load(text)
+        except _YAML_ERRORS:
+            work.actions[file] = _UNCHECKED
+    action = work.actions[file]
+    if action == _UNCHECKED:
         return _UNCHECKED
     runs = action.get("runs") if isinstance(action, Mapping) else None
     if not isinstance(runs, Mapping):
@@ -250,77 +305,79 @@ def _local_action_agent(
     using = runs.get("using")
     using = using.casefold() if isinstance(using, str) else ""  # GitHub accepts Composite
     if using == "docker":
-        return _docker_agent(runs, repo, rel)
+        return _docker_agent(runs, repo, rel, work)
     if using.startswith("node"):
         # Its JavaScript is read like a run: script, by name: one that names no agent is clean.
         scripts = [runs[k] for k in ("pre", "main", "post") if k in runs]
-        return next((f for f in (_file_agent(s, repo, rel) for s in scripts) if f), None)
+        return next((f for f in (_file_agent(s, repo, rel, work) for s in scripts) if f), None)
     if using != "composite":
         return None
-    for step in _steps(runs):
-        if _gated({}, step):  # the same author check as a workflow step's own if:
+    for step in _steps(runs, work):
+        if _gated(step, work):  # the same author check as a workflow step's own if:
             continue
-        found = _agent_in(step, repo, depth + 1, seen | {real}, budget)
+        found = _agent_in(step, repo, depth + 1, seen | {real}, work)
         if found is not None:
             return found
     return None
 
 
-def _docker_agent(runs: Mapping[Any, Any], repo: Path, rel: str) -> str | None:
+def _docker_agent(runs: Mapping[Any, Any], repo: Path, rel: str, work: _Work) -> str | None:
     """A docker action's image, entrypoints or args that name an agent, or the agent its
     local Dockerfile names."""
     image = runs.get("image")
     args = runs.get("args")
     values = [image, runs.get("entrypoint"), runs.get("pre-entrypoint")]
-    values += [runs.get("post-entrypoint"), *(args if isinstance(args, list) else [args])]
-    for value in values:
-        if isinstance(value, str) and _AGENT.search(value):
+    values.append(runs.get("post-entrypoint"))
+    for value in chain(values, args if isinstance(args, list) else [args]):
+        work.spend(10)
+        if isinstance(value, str) and work.names_agent(value):
             return value
     if isinstance(image, str) and not image.startswith("docker://"):
-        return _file_agent(image, repo, rel)  # a Dockerfile in the action's folder
+        return _file_agent(image, repo, rel, work)  # a Dockerfile in the action's folder
     return None
 
 
-def _file_agent(name: Any, repo: Path, rel: str) -> str | None:
+def _file_agent(name: Any, repo: Path, rel: str, work: _Work) -> str | None:
     """``name`` (relative to the action at ``repo/rel``) when its text names an agent; a file
     that cannot be read from inside the repository is not checked."""
     if not isinstance(name, str):
         return _UNCHECKED
     ref = f"{rel}/{name}"
-    real = os.path.realpath(repo / ref)
-    if _through_link(repo, ref) or not _within((os.path.realpath(repo),), real):
+    work.spend(1000 + 20 * len(ref))
+    file = repo / ref
+    if _through_link(repo, ref) or not _within((os.path.realpath(repo),), os.path.realpath(file)):
         return _UNCHECKED
-    text = _read_small(repo / ref)
-    if text is None:
-        return _UNCHECKED
-    found = _AGENT.search(text)
-    return f"{name}: {found.group(0)}" if found else None
+    if file not in work.agents:
+        text = _read_small(file)
+        found = _AGENT.search(text or "")
+        work.agents[file] = None if text is None else found[0] if found else ""
+    agent = work.agents[file]
+    return _UNCHECKED if agent is None else f"{name}: {agent}" if agent else None
 
 
-def _gated(job: Mapping[Any, Any], step: Mapping[Any, Any]) -> bool:
+def _gated(step: Mapping[Any, Any], work: _Work) -> bool:
     # Only the job's ``if:`` or the agent step's own keeps the agent from running: a condition
     # on some other step does not.
-    conditions = (job.get("if"), step.get("if"))
-    return any(_AUTHOR_GATE.search(c) for c in conditions if isinstance(c, str))
+    condition = step.get("if")
+    if not isinstance(condition, str):
+        return False
+    work.spend(len(condition))
+    return _AUTHOR_GATE.search(condition) is not None
 
 
-def _scan_file(path: Path, rel: str) -> list[ConfigFinding]:
+def _scan_file(
+    path: Path, rel: str, actions: dict[Path, Any], agents: dict[Path, str | None]
+) -> list[ConfigFinding]:
     try:
-        # As configscan: one descriptor, checked before the read. O_NONBLOCK keeps a FIFO from
-        # waiting for a writer; a device has no size, so a link to /dev/zero would read forever.
-        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
-        with os.fdopen(os.open(path, flags), "rb") as handle:
-            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
-                return [ConfigFinding(rel, "unparsed", "not a regular file")]
-            raw = handle.read(MAX_FILE_BYTES + 1)
+        raw = read_regular(path, MAX_FILE_BYTES)
+        if raw is None:
+            return [ConfigFinding(rel, "unparsed", "not a regular file")]
         if len(raw) > MAX_FILE_BYTES:
             return [ConfigFinding(rel, "unparsed", f"over {MAX_FILE_BYTES} bytes")]
-        text = raw.decode("utf-8-sig").replace("\r\n", "\n")
-        # PyYAML (YAML 1.1) breaks lines at NEL, LS and PS; GitHub's YAML 1.2 reader does not,
-        # so the two can see different steps (an `if:` only one of them reads).
-        if any(c in text for c in "\x85\u2028\u2029"):
-            return [ConfigFinding(rel, "unparsed", "NEL, LS or PS character: not checked")]
-        workflow = yaml.safe_load(text)
+        text = raw.decode("utf-8-sig")
+        workflow = _load(text)
+    except _LineBreak:
+        return [ConfigFinding(rel, "unparsed", "NEL, LS or PS character: not checked")]
     # One file PyYAML fails on (`!!bool maybe` is a KeyError) must not hide the others' results.
     except (OSError, *_YAML_ERRORS) as exc:
         return [ConfigFinding(rel, "unparsed", f"cannot read: {type(exc).__name__}")]
@@ -332,25 +389,32 @@ def _scan_file(path: Path, rel: str) -> list[ConfigFinding]:
         return []
     # Read from the text, not the parsed data: a file built from nested YAML aliases is small
     # to parse and enormous to walk.
-    secrets = sorted(set(_SECRET.findall(text)) - {"GITHUB_TOKEN"})
+    secrets = ", ".join(sorted(set(_SECRET.findall(text)) - {"GITHUB_TOKEN"})) or "none"
     # Local actions (uses: ./...) are read from the repository holding .github/workflows.
     folder = path.parent
     in_repo = (folder.name, folder.parent.name) == ("workflows", ".github")
     repo = folder.parent.parent if in_repo else None
     findings = []
-    for name, job in jobs.items():
-        if not isinstance(job, Mapping):
-            continue
-        step = _ungated_agent(job, repo)
-        if step is None:
-            continue
-        permissions = job["permissions"] if "permissions" in job else workflow.get("permissions")
-        detail = (
-            f"runs an agent ({show(step.strip(), 80)}) on {', '.join(events)} with no check on "
-            f"the author; write access: {_write_access(permissions)}; "
-            f"secrets in this workflow: {', '.join(secrets) or 'none'}"
-        )
-        findings.append(ConfigFinding(f"{rel}#{name}", "agent_untrusted_input", detail))
+    work = _Work(actions, agents)
+    try:
+        for name, job in jobs.items():
+            if not isinstance(job, Mapping):
+                continue
+            step = _ungated_agent(job, repo, work)
+            if step is None:
+                continue
+            work.spend(10 * len(step) + len(secrets))
+            access = _write_access(
+                job["permissions"] if "permissions" in job else workflow.get("permissions"), work
+            )
+            detail = (
+                f"runs an agent ({show(step.strip(), 80)}) on {', '.join(events)} with no check "
+                f"on the author; write access: {access}; secrets in this workflow: {secrets}"
+            )
+            findings.append(ConfigFinding(f"{rel}#{name}", "agent_untrusted_input", detail))
+    except _TooMuch:
+        detail = "too many steps, services or local actions to check (YAML aliases repeat them): "
+        findings.append(ConfigFinding(rel, "unparsed", detail + "the rest not checked"))
     return findings
 
 
@@ -378,13 +442,15 @@ def scan_workflows(root: str | Path) -> list[ConfigFinding]:
     """Scan ``root/.github/workflows`` (or a folder of workflow files, or one file)."""
     root = Path(root)
     files = workflow_files(root)
+    actions: dict[Path, Any] = {}
+    agents: dict[Path, str | None] = {}
     if root.is_file():
-        return _scan_file(root, root.name)
+        return _scan_file(root, root.name, actions, agents)
     findings: list[ConfigFinding] = []
     for path in files:
         rel = path.relative_to(root).as_posix()
         if _through_link(root, rel):
             findings.append(ConfigFinding(rel, "unparsed", f"a link out of {show(str(root))}"))
             continue
-        findings += _scan_file(path, rel)
+        findings += _scan_file(path, rel, actions, agents)
     return findings

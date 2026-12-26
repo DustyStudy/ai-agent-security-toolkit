@@ -300,6 +300,63 @@ def test_provider_error_text_is_output_checked(guard, tmp_path, monkeypatch) -> 
     _http("internal_error", 500, _failed, g, clean)  # LiteLLM would ignore any other exception
 
 
+ERROR = {"param": "messages[0]", "type": "invalid_request_error", "code": "invalid_value"}
+
+
+@pytest.mark.parametrize("field", ["param", "type", "code", "openai_code"])
+def test_secret_in_a_provider_error_field_is_overwritten(guard, field: str) -> None:
+    exc = _provider_error("bad request")
+    for k, v in {**ERROR, field: fake_github_token()}.items():
+        setattr(exc, k, v)
+    _http("error_withheld", 400, _failed, guard(), exc)
+    assert fake_github_token() not in json.dumps(vars(exc), default=str) + str(exc)
+    # LiteLLM builds the HTTP status from `code`: never empty.
+    assert exc.code == "400" and exc.param is None and exc.type is None
+
+
+def test_a_status_kept_in_code_survives_and_a_read_only_field_stops_nothing(guard) -> None:
+    class ProxyError(Exception):  # as LiteLLM's ProxyException: the status is only in `code`
+        message = property(lambda self: "bad request")  # first in the list, cannot be set
+
+    exc = ProxyError(fake_github_token())
+    exc.code, exc.param, exc.type = "404", fake_github_token(), "not_found"  # type: ignore[attr-defined]
+    _http("error_withheld", 500, _failed, guard(), exc)
+    assert exc.code == "404" and exc.param is None  # type: ignore[attr-defined]
+    assert fake_github_token() not in str(exc)
+
+
+@pytest.mark.parametrize("message", ["bad request", "bad {s}"])
+@pytest.mark.parametrize(
+    "extra",
+    [{"code": "{s}"}, {"note": "{s}"}, {"{s}": 1}, {"provider_specific_fields": {"a": ["{s}"]}}],
+    ids=["code", "unknown_field", "field_name", "provider_specific_fields"],
+)
+def test_secret_in_the_provider_body_litellm_carries_is_dropped(guard, extra, message) -> None:
+    # LiteLLM sets provider_error_body on an error mapped without `body` and relays its fields.
+    ssn = "SSN: " + "-".join(("219", "09", "9999"))
+    body = json.loads(json.dumps({"message": message, "type": "x", **extra}).replace("{s}", ssn))
+    exc = _provider_error(body["message"])
+    exc.body, exc.provider_error_body = None, body  # type: ignore[attr-defined]
+    _http("error_withheld", 400, _failed, guard(), exc)
+    assert exc.provider_error_body is None  # type: ignore[attr-defined]
+    assert ssn not in json.dumps(vars(exc), default=str) + str(exc)
+
+
+def test_clean_provider_error_body_is_kept(guard) -> None:
+    exc = _provider_error("bad request")
+    exc.provider_error_body = {"message": "bad request", "code": "model_not_found"}  # type: ignore[attr-defined]
+    assert _failed(guard(), exc) is None
+    assert exc.provider_error_body["code"] == "model_not_found"  # type: ignore[attr-defined]
+
+
+def test_clean_provider_error_fields_are_kept(guard) -> None:
+    exc = _provider_error("bad request")
+    for k, v in {**ERROR, "param": "api_key", "code": "invalid_api_key"}.items():
+        setattr(exc, k, v)
+    assert _failed(guard(), exc) is None
+    assert (exc.param, exc.type, exc.code) == ("api_key", ERROR["type"], "invalid_api_key")
+
+
 def test_provider_error_text_passes_in_monitor_mode(guard, tmp_path) -> None:
     exc = _provider_error(f"bad input {fake_github_token()}")
     assert _failed(guard(agentsec_mode="monitor"), exc) is None

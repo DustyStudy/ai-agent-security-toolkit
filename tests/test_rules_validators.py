@@ -6,7 +6,8 @@ until the freeze and ruleset_version are bumped together. 1.1.0 (stage 3) made r
 no_host, fence_open and table_rule linear with the same matches (tests/test_stage3_redos.py).
 1.2.0 took the 999-character cap off labels (md_defined, md_label, md_ref_def), read a definition
 in a definition list (md_ref_def) and let tag_attr read an attribute right after a quoted
-value (tests/test_secfix_dec25_detect.py).
+value (tests/test_secfix_dec25_detect.py). 1.3.0 skips control characters before a definition's
+destination (md_ref_def): Python-Markdown keeps them and a browser strips them.
 """
 
 from __future__ import annotations
@@ -88,7 +89,7 @@ FROZEN = [
     (
         "markdown",
         "_MD_REF_DEF",
-        "(?:^|(?<=\\r))(?=\\ufeff?(?:[ \\t]*(?:>|[-+*:][ \\t]|\\d{1,9}[.)][ \\t]|\\[\\^(?:\\\\[\\s\\S]|[^\\[\\]\\\\])++\\]:))*[ \\t]*\\[((?:\\\\[\\s\\S]|[^\\[\\]\\\\])*+)\\]:[ \\t]*(?:(?:\\r\\n|\\r|\\n)[ \\t>]*)?(?:<((?:\\\\.|[^<>\\n\\\\])*)>|<*+([^\\x00-\\x20\\x7f]+)))",
+        "(?:^|(?<=\\r))(?=\\ufeff?(?:[ \\t]*(?:>|[-+*:][ \\t]|\\d{1,9}[.)][ \\t]|\\[\\^(?:\\\\[\\s\\S]|[^\\[\\]\\\\])++\\]:))*[ \\t]*\\[((?:\\\\[\\s\\S]|[^\\[\\]\\\\])*+)\\]:[ \\t]*(?:(?:\\r\\n|\\r|\\n)[ \\t>]*)?(?:<((?:\\\\.|[^<>\\n\\\\])*)>|<*+[\\x00-\\x08\\x0e-\\x1f\\x7f]*+([^\\x00-\\x20\\x7f]+)))",
         40,
     ),
     (
@@ -186,7 +187,7 @@ FROZEN = [
 
 def test_every_rule_compiles_and_the_count_is_pinned() -> None:
     ruleset = rules.load("detection", "validators")
-    assert ruleset.ruleset_version == "1.2.0"
+    assert ruleset.ruleset_version == "1.3.0"
     assert len(ruleset.rules) == EXPECTED_RULES == len(FROZEN)
     for rule in ruleset.rules:
         assert isinstance(rule.compile(), re.Pattern), rule.id

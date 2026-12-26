@@ -7,6 +7,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 ### Security
 
 - Output guard: a backtick glued to a bare URL (``https://host/a` ... ` ``) no longer opens a code span. GitHub-style clients make it part of the link, so an image, form or meta refresh after it was live but read as code. **Action:** inline code in such a paragraph is now checked like other text; put a space before the backtick.
+- Output guard, egress allow-list and link blocklist: a URL with a control character before its real host (`https://allowed.host<U+0000>@other.host/`) is now also read whole. Before, it was judged by the part up to the control character, while markdown clients go to `other.host`. Terminal colour codes after an allowed URL are still accepted; an answer that has a URL removed can get U+FFFD in place of a control character.
 
 ### Added
 

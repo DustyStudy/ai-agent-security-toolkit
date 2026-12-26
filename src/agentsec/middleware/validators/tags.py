@@ -116,6 +116,22 @@ class _InTagEventHandler:
         return self._cut(text, sorted(spans), repl)
 
 
+_ANY_TAG = re.compile("</?" + _InTagEventHandler._BLIND.pattern[1:], re.IGNORECASE)
+_ANY_TAG_AT_EVERY_LT = re.compile(
+    "(?=(</?" + _InTagEventHandler._BLIND.pattern[1:].replace("[^\\t", "[^<\"'\\t") + "))",
+    re.IGNORECASE,
+)
+
+
+def _closed_tags(text: str) -> dict[int, int]:
+    """Start -> end of each start or end tag as a browser reads it, "<" and ">" allowed in
+    quoted values; and at every "<", as _InTagEventHandler's fourth pass (linear for the same
+    reason), so a fake tag before it hides none."""
+    spans = [m.span(1) for m in _ANY_TAG_AT_EVERY_LT.finditer(text)]
+    spans += [m.span() for m in _ANY_TAG.finditer(text)]  # last: the browser's reading wins
+    return {start: end + 1 for start, end in spans if text.startswith(">", end)}
+
+
 class _InTagFormAttribute(_InTagEventHandler):
     """``form=`` (an input or button outside any form joins one on the page by its id) and the
     ``formaction``/``formmethod``/... overrides, inside a tag, read as the event handlers are."""

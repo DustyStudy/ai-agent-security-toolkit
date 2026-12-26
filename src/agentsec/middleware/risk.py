@@ -198,7 +198,10 @@ class RiskWindow:
             unchecked = len(messages) - MAX_SHARED_NOVEL_CHECKS if self._store is not None else 0
             for i, m in enumerate(messages):
                 if isinstance(m, dict) and (
-                    m.get("role") == "assistant" or m.get("type") in _MODEL_ITEMS
+                    # Real Responses items carry no role: a caller's message with a role and
+                    # "type": "reasoning" is the caller's, not the model's.
+                    m.get("role") == "assistant"
+                    or (m.get("role") is None and m.get("type") in _MODEL_ITEMS)
                 ):
                     out.append(False)
                     continue

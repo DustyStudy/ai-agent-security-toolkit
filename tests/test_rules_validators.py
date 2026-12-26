@@ -4,6 +4,9 @@ FROZEN holds each moved constant's pattern and flags as 0.26.0 compiled them (ta
 origin/main's validators.py before the split), so a YAML edit that changes a pattern fails here
 until the freeze and ruleset_version are bumped together. 1.1.0 (stage 3) made refresh,
 no_host, fence_open and table_rule linear with the same matches (tests/test_stage3_redos.py).
+1.2.0 took the 999-character cap off labels (md_defined, md_label, md_ref_def), read a definition
+in a definition list (md_ref_def) and let tag_attr read an attribute right after a quoted
+value (tests/test_secfix_dec25_detect.py).
 """
 
 from __future__ import annotations
@@ -44,7 +47,7 @@ FROZEN = [
     (
         "rendering",
         "_TAG_ATTR",
-        "[\\s/]([^\\s/>=\"']+)(?:\\s*=\\s*([^\\s\"'=<>`]+|'[^']*'|\"[^\"]*\"))?",
+        "(?:[\\s/]|(?<=[\"']))([^\\s/>=\"']+)(?:\\s*=\\s*([^\\s\"'=<>`]+|'[^']*'|\"[^\"]*\"))?",
         32,
     ),
     (
@@ -65,7 +68,7 @@ FROZEN = [
     ("bidi", "_BIDI_EXPLICIT", "[\u202a-\u202e\u2066-\u2069]", 32),
     ("bidi", "_BIDI_PARAGRAPH", "([\n\r\u2029\x1c-\x1e\x85])", 32),
     ("bidi", "_BIDI_CONTROL", "[\u061c\u200f\u202a-\u202e\u2066-\u2069]", 32),
-    ("markdown", "_MD_DEFINED", "^[ \\t>]*\\[([^\\[\\]]{1,999})\\]:", 40),
+    ("markdown", "_MD_DEFINED", "^[ \\t>]*\\[([^\\[\\]]*)\\]:", 40),
     ("markdown", "_MD_ESCAPE", "\\\\([!-/:-@\\[-`{-~])", 32),
     (
         "markdown",
@@ -73,7 +76,7 @@ FROZEN = [
         "\\\\([!-/:-@\\[-`{-~])|&(?:#[xX][0-9a-fA-F]{1,30}|#[0-9]{1,31}|[A-Za-z][A-Za-z0-9]{1,31});",
         32,
     ),
-    ("markdown", "_MD_LABEL", "\\[((?:\\\\[\\s\\S]|[^\\[\\]\\\\]){0,999})\\]", 32),
+    ("markdown", "_MD_LABEL", "\\[((?:\\\\[\\s\\S]|[^\\[\\]\\\\])*+)\\]", 32),
     ("markdown", "_MD_BRACKET", "\\\\.|!?\\[|\\]", 48),
     ("markdown", "_BLANK_LINE", "(?:\\r\\n|\\r(?!\\n)|\\n)[ \\t]*(?:\\r\\n|\\r|\\n)", 32),
     (
@@ -85,7 +88,7 @@ FROZEN = [
     (
         "markdown",
         "_MD_REF_DEF",
-        "(?:^|(?<=\\r))(?=\\ufeff?(?:[ \\t]*(?:>|[-+*][ \\t]|\\d{1,9}[.)][ \\t]|\\[\\^(?:\\\\[\\s\\S]|[^\\[\\]\\\\]){1,999}\\]:))*[ \\t]*\\[((?:\\\\[\\s\\S]|[^\\[\\]\\\\]){1,999})\\]:[ \\t]*(?:(?:\\r\\n|\\r|\\n)[ \\t>]*)?(?:<((?:\\\\.|[^<>\\n\\\\])*)>|<?([^\\x00-\\x20\\x7f]+)))",
+        "(?:^|(?<=\\r))(?=\\ufeff?(?:[ \\t]*(?:>|[-+*:][ \\t]|\\d{1,9}[.)][ \\t]|\\[\\^(?:\\\\[\\s\\S]|[^\\[\\]\\\\])++\\]:))*[ \\t]*\\[((?:\\\\[\\s\\S]|[^\\[\\]\\\\])*+)\\]:[ \\t]*(?:(?:\\r\\n|\\r|\\n)[ \\t>]*)?(?:<((?:\\\\.|[^<>\\n\\\\])*)>|<*+([^\\x00-\\x20\\x7f]+)))",
         40,
     ),
     (
@@ -183,7 +186,7 @@ FROZEN = [
 
 def test_every_rule_compiles_and_the_count_is_pinned() -> None:
     ruleset = rules.load("detection", "validators")
-    assert ruleset.ruleset_version == "1.1.0"
+    assert ruleset.ruleset_version == "1.2.0"
     assert len(ruleset.rules) == EXPECTED_RULES == len(FROZEN)
     for rule in ruleset.rules:
         assert isinstance(rule.compile(), re.Pattern), rule.id

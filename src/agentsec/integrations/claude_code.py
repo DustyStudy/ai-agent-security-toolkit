@@ -311,19 +311,26 @@ def _scan_result(
     limit = scanner.max_scan_chars
     weight = {s.name: s.weight for s in scanner.signals}
 
+    def read(span: str) -> ScanResult:
+        """A scan that fails is a hit: the result is already in the model's context."""
+        try:
+            return scanner.scan(span)
+        except Exception:
+            return ScanResult(score=1.0, signals=["scan_error"], flagged=True)
+
     def scan(span: str) -> tuple[ScanResult, bool]:
         """(result, whether part of ``span`` went unread). NFKC can expand a character up to
         18-fold ("ﷺ"), so a span within the raw limit can still be cut after normalising
         (padding of "㎯" pushing an order past it): such a span is read again in pieces short
         enough that normalising cannot cut them. The pieces' signals are scored together, as
         the whole span would have been, so splitting cannot drop a combined hit."""
-        result = scanner.scan(span)
+        result = read(span)
         if result.flagged or not result.truncated:
             return result, False
         step = limit // 18
         seen: dict[str, None] = {}
         for start in range(0, len(span), step - _OVERLAP):
-            result = scanner.scan(span[start : start + step])
+            result = read(span[start : start + step])
             if result.flagged or result.truncated:
                 return result, result.truncated
             seen.update(dict.fromkeys(result.signals))

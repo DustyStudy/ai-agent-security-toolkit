@@ -8,7 +8,7 @@ from collections.abc import Iterable
 from agentsec import rules
 from agentsec.middleware.validators.base import Action, Violation
 from agentsec.middleware.validators.decoding import _unescape
-from agentsec.middleware.validators.markdown import _code_spans, _outside_fences
+from agentsec.middleware.validators.markdown import _code_spans, _list_attrs, _outside_fences
 from agentsec.middleware.validators.markdown import markdown_renderer as _check_renderer
 from agentsec.middleware.validators.tags import _InTagEventHandler, _InTagFormAttribute
 
@@ -62,9 +62,9 @@ _DANGEROUS_OUTSIDE_CODE = (
 )
 
 
-def _blank_code_spans(text: str) -> str:
+def _blank_code_spans(text: str, renderer: str = "python-markdown") -> str:
     """``text`` with inline code spans blanked (same length): a renderer shows them as text."""
-    spans = _code_spans(text)
+    spans = _code_spans(text, renderer)
     if not spans:
         return text
     parts: list[str] = []
@@ -106,12 +106,16 @@ class DangerousContentValidator:
         # Code in a fenced block is shown, never rendered.
         text = _outside_fences(text, self.markdown_renderer)
         decoded = _unescape(text)
-        prose = _blank_code_spans(text)
+        prose = _blank_code_spans(text, self.markdown_renderer)
         found = [
             label
             for pattern, label, check_decoded in _DANGEROUS
             if pattern.search(text) or (check_decoded and pattern.search(decoded))
         ] + [label for pattern, label, _ in _DANGEROUS_OUTSIDE_CODE if pattern.search(prose)]
+        if self.markdown_renderer == "python-markdown" and any(
+            name.startswith("on") for name, *_ in _list_attrs(prose)
+        ):
+            found.append("inline event handler")
         return [
             Violation(self.name, f"{label} in output", self.action)
             for label in dict.fromkeys(found)

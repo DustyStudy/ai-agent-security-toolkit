@@ -56,6 +56,31 @@ BASH = [
     "git status; git commi? -m x",
     # No escape to bash here, so the text as written counts too.
     r"echo '$'; git \commit -m 'x'",
+    # The escape read as an escape wherever a string seems to start, at any depth of quoting.
+    r"echo '$' ; git $'\x63ommit' -m x",
+    r"""echo "$'" ; git $'\x63ommit' -m x""",
+    "# it's $' fine\ngit $'\\x63ommit' -m x",
+    r"""bash -c "git \$'\\x63ommit' -m x" """,
+    r"""bash -c 'git $'"'"'\x63ommit'"'"' -m x'""",
+    r"""bash -c "bash -c \"git \\\$'\\\\x63ommit' -m x\"" """,
+    r"git -c a=\\x20b $'\x63ommit' -m x",
+    # What another shell than the tool's own reads.
+    "cmd //c git com^mit -m x",
+    "pwsh -NoProfile -c 'git co`mmit -m x'",
+    'pwsh -NoProfile -c \'git ("com"+"mit") -m x\'',
+    "pwsh -NoProfile -c 'git\u00a0commit -m x'",
+    # A glob without a letter of git, and a commit behind something else than a wrapper.
+    "/cmd/[f-h]?? commit -m x",
+    "bash <<< 'git {commit,-m,x}'",
+    "echo 'git {commit,-m,x}' | bash",
+    "mywrapper git {commit,-m,x}",
+    # A subcommand that a substitution gives.
+    "git $(echo commit) -m x",
+    "git com$()mit -m x",
+    "git $(echo com)mit -m x",
+    "git `echo commit` -m x",
+    'git "com$(true)mit" -m x',
+    "git com$(echo $(true))mit -m x",
 ]
 POWERSHELL = [
     "git\u00a0commit -m x",
@@ -65,10 +90,25 @@ POWERSHELL = [
     "git\u0085commit -m x",
     "git ('commit') -m x",
     'git ("com"+"mit") -m x',
+    "git $('commit') -m x",
+    "git @('commit','-m','x')",
     "git -c a.b=c ('{0}mit' -f 'com') -m x",
     "& git\u00a0('commit') -m x",
     'git "`u{63}ommit" -m x',
     "git comm[i]t -m x",
+    "cmd /c git com^mit -m x",
+    "& 'C:\\Git\\bin\\bash.exe' -c 'git $''\\x63ommit'' -m x'",
+    "$r = git ('com'+'mit') -m x",
+    "return git ('com'+'mit') -m x",
+    "git com\u2018\u2019mit -m x",
+    "git \u2018commit\u2019 -m x",
+    "git \u201ccommit\u201d -m x",
+    "git <#x#> commit -m x",
+    "git <#x#> ('com'+'mit') -m x",
+    "git <#x#> -c a=b <#y\n#> commit -m x",
+    "'<#'; git \u2018commit\u2019 -m x; '#>'",
+    'git "com$()mit" -m x',
+    'git "$([char]99)ommit" -m x',
 ]
 CASES = [("Bash", c) for c in BASH] + [("PowerShell", c) for c in POWERSHELL]
 
@@ -111,8 +151,21 @@ def test_unread_spelling_in_another_folder_is_checked(tmp_path):
         ("Bash", "cat <<EOF\nit's *\nEOF"),
         ("Bash", "awk '{print $1}' f*"),
         ("Bash", r"printf $'a\tb\n'"),
+        ("Bash", "git -C ${ROOT}/.. status"),
+        ("Bash", "git --git-dir=${D}/../.git --work-tree=. status"),
+        ("Bash", "git -c core.hooksPath=${H}/../hooks status"),
+        ("Bash", 'echo "see git * docs"'),
+        ("Bash", "# see git {add,commit}\nls"),
+        ("Bash", "awk '{print $1}' f.txt | sort | uniq -c"),
+        ("Bash", "x=`git status`; y=`git log -1`"),
+        ("Bash", "git log $(git rev-parse HEAD)"),
+        ("Bash", "ls g* c*"),
+        ("PowerShell", 'Write-Output "git (the tool)"'),
+        ("PowerShell", "# git (see docs) is required\nGet-ChildItem"),
         ("PowerShell", "git status | % { $_ }"),
         ("PowerShell", "git add (Get-ChildItem *.py)"),
+        ("PowerShell", "git stash drop stash@{0}"),
+        ("PowerShell", "git log $(git rev-parse HEAD)"),
         ("PowerShell", "git log --grep 'git (x)'"),
         ("PowerShell", "Write-Output (git status)"),
         ("PowerShell", "git\u00a0status"),
@@ -124,6 +177,13 @@ def test_commands_that_are_no_commit_start_no_git(repo, monkeypatch, tool, comma
 
     monkeypatch.setattr(claude_code_git, "_git", boom)
     assert commit_secrets(command, str(repo), tool) == []
+
+
+def test_folder_that_looks_like_an_escape_is_read_as_written(repo):  # noqa: F811
+    init_repo(repo / "143")
+    assert commit_secrets("bash -c 'git -C ./143 commit -m x'", str(repo)) == []
+    stage(repo / "143", "k.txt", f"token = {TOKEN}\n")
+    assert commit_secrets("bash -c 'git -C ./143 commit -m x'", str(repo)) != []
 
 
 def test_message_with_braces_or_escapes_reads_only_the_index_once(repo, monkeypatch):  # noqa: F811
@@ -157,6 +217,12 @@ def test_unread_words_stay_linear():
         "$'" + r"\x63" * n,
         "$'\\" * n,
         "git {,}" * (n // 10),
+        "\\" * n,
+        "\\/" * (n // 2),
+        "git <#" * (n // 6),
+        "git " + "<#x#>" * (n // 5) + "`pwsh",
+        "git `" * (n // 5),
+        "git [" * (n // 5),
     ):
         start = time.perf_counter()
         for tool in ("Bash", "PowerShell"):

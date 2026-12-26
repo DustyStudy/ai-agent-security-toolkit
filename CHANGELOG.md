@@ -25,6 +25,11 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - `agentsec pdp clear-session --audit` opens the audit log and loads its key before it clears the session. If it cannot, it clears nothing and exits 2; before, the session was cleared without a record.
 - **Monitor mode no longer exports `Denied`.** With the gateway group or the LiteLLM guardrail in monitor mode, `tool_decision`, `validation`, `injection_signal` and `policy_hook` records of traffic that went through were exported as `Denied` (OCSF), `act=deny` (CEF) and status ERROR (OpenTelemetry). They are now `log` with `would_block: true`. The guard's own answer is still in `data.verdict`.
 
+### Security
+
+- The write-back check fails closed when a `returns_sensitive` tool returns an async generator, any other async iterable or an awaitable, also inside another object. Before, a later `public_sink` call could repeat its data.
+- The Claude Code hook's commit check sees `git commit` spelled with bash braces, globs `$'\x63'` escapes or a command substitution, with cmd's `^`, and with PowerShell `( )` groups, `` `u{63} ``, `<# #>` comments, typographic quotes or non-ASCII blanks, also in a string that another shell runs. A git command it cannot read plainly is denied while a changed or untracked file holds a live credential.
+
 ## [1.1.0] - 2026-12-25
 
 Security release. A review of the whole code base confirmed 83 bugs, two of them critical (short inputs that could hang redaction forever). Read the lines marked **Action** or **Behaviour change** before upgrading.

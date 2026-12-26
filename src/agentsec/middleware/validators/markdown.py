@@ -443,7 +443,9 @@ def _code_spans(text: str, renderer: str = "python-markdown") -> list[tuple[int,
     reference label after "]", or a definition after "]:" (``[x](https://ok/`)``). Rather than
     mirror each renderer, a paragraph where a backtick run is escaped or sits between a "<" and
     a ">", or where a span opens after a line starting "<" (also in a quote or list item) or
-    after a "](", "][" or "]:", gets no code spans: it fails closed. After a line starting
+    after a "](", "][" or "]:", gets no code spans: it fails closed. Nor does one where a span
+    opens inside a bare URL (``https://ok/a` ``): GFM runs that on to a space or "<", backtick
+    included. After a line starting
     "<pre", "<script", "<style", "<textarea", "<!" or "<?" (an HTML block that may run past a
     blank line) no span counts. An HTML block (a line starting "<div" or "<x-y>") keeps backticks literal
     and runs to the blank line, so an unclosed tag after it ("<div>\n`<form a=b `") is live.
@@ -494,6 +496,8 @@ def _code_spans(text: str, renderer: str = "python-markdown") -> list[tuple[int,
         if not m[2]:
             break
     links = [m.start() for m in re.finditer(r"\][(\[:]", text)]
+    bare = [m.start() for m in re.finditer(r"www\.|://", text, re.IGNORECASE)]
+    bare_ends = [m.end() for m in re.finditer(r"[\t-\r <]", text)]
     math = [
         ([m.end() - 1 for m in o.finditer(text)], [m.start() for m in c.finditer(text)])
         for o, c in _MATH
@@ -543,6 +547,9 @@ def _code_spans(text: str, renderer: str = "python-markdown") -> list[tuple[int,
                 in_math[i] |= between(openers, outside[1], runs[k][0])
                 if in_math[i] and between(closers, runs[k][1], runs[j][0]):
                     unsure.add(here)
+            word = bisect.bisect_right(bare_ends, runs[k][0])
+            if between(bare, max(outside[1], bare_ends[word - 1] if word else 0), runs[k][0]):
+                unsure.add(here)
             outside = (here, runs[j][1])
             # Only an opener is checked here: "`![a](//x)`" closes after a "](" of its own.
             first = breaks[here - 1] if here else 0

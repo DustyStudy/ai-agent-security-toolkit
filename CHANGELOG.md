@@ -4,6 +4,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Security
+
+- Output guard: a backtick glued to a bare URL (``https://host/a` ... ` ``) no longer opens a code span. GitHub-style clients make it part of the link, so an image, form or meta refresh after it was live but read as code. **Action:** inline code in such a paragraph is now checked like other text; put a space before the backtick.
+
 ### Added
 
 - **Every gateway and LiteLLM block and allow record says so in the same fields.** `action` (`allow`, `log`, `block`), `reason_code` and, in monitor mode, `would_block` are now top-level fields of the records that decide something: input, outbound, output, tool, stream, MCP, budget, identity and other refusals, and the final allow of a request (NIST SP 800-53 AU-3). The tool guard's `tool_decision` and `policy_hook` records have them too, wherever the guard runs. The reason codes are a fixed set, never request content or a tool name. All earlier `data` keys keep their names and values, and old logs still verify and export as before. The fields and codes are in [docs/AUDIT.md](docs/AUDIT.md#5b-decisions-in-gateway-and-litellm-records).

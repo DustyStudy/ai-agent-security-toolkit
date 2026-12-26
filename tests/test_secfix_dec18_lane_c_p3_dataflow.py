@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import random
 import time
+from collections.abc import AsyncIterator, Iterator
 
 import pytest
 
@@ -100,6 +102,42 @@ def test_one_shot_result_fails_closed(make: object) -> None:
     guard = ToolGuard(POLICY, dlp=None)
     s = _session(guard, make())  # type: ignore[operator]
     assert s.sensitive_overflow
+    assert _verdict(guard, s, "post_comment", {"body": "hello"}) == "deny"
+
+
+async def _stream() -> AsyncIterator[str]:
+    yield "email carlos.mendez@corp.example"
+
+
+class _Awaitable:
+    def __await__(self) -> Iterator[None]:
+        yield
+
+
+class _Holder:
+    def __init__(self, held: object) -> None:
+        self.held = held
+
+
+@pytest.mark.parametrize("wrap", [lambda v: v, _Holder, lambda v: {"rows": [v]}])
+@pytest.mark.parametrize("make", [_stream, _Awaitable])
+def test_async_result_fails_closed(make: object, wrap: object) -> None:
+    guard, s = ToolGuard(POLICY, dlp=None), Session()
+    guard.record_result("get_customer", wrap(make()), s)  # type: ignore[operator]
+    assert s.sensitive_overflow
+    assert _verdict(guard, s, "post_comment", {"body": "hello"}) == "deny"
+
+
+def test_async_stream_through_aexecute_fails_closed() -> None:
+    guard, s = ToolGuard(POLICY, dlp=None), Session()
+
+    async def call() -> list[str]:
+        out = await guard.aexecute(
+            ToolCall("get_customer", {"id": "42"}), lambda id: _stream(), s
+        )
+        return [chunk async for chunk in out]
+
+    assert asyncio.run(call()) == ["email carlos.mendez@corp.example"]  # still not consumed
     assert _verdict(guard, s, "post_comment", {"body": "hello"}) == "deny"
 
 

@@ -34,7 +34,7 @@ import itertools
 import json
 import re
 import unicodedata
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Iterable, Iterator, Mapping
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
@@ -214,8 +214,9 @@ def strings(value: Any, depth: int = 0, shown: bool = True) -> Iterator[tuple[st
 def _fields(value: Any) -> Any:
     """What an object holds, as plain containers: ``model_dump()`` (pydantic, the MCP
     ``CallToolResult``), dataclass fields (slots too), ``__slots__``, ``vars()``, a mapping's
-    items, a re-iterable collection (deque, dict views). A one-shot iterator is not consumed
-    (the caller still needs it): it raises :class:`Unreadable`. Otherwise ``str()``."""
+    items, a re-iterable collection (deque, dict views). A one-shot iterator, sync or async,
+    or an awaitable is not consumed (the caller still needs it): it raises
+    :class:`Unreadable`. Otherwise ``str()``."""
     if isinstance(value, type):
         return str(value)
     try:
@@ -227,8 +228,8 @@ def _fields(value: Any) -> Any:
         if isinstance(value, Mapping):
             return dict(value.items())
         # Before the fields: a file object (StringIO, TextIOWrapper) has an empty __dict__.
-        if isinstance(value, Iterator):
-            raise Unreadable("a one-shot iterator cannot be checked")
+        if isinstance(value, Iterator | AsyncIterator | Awaitable):
+            raise Unreadable("a one-shot iterator or an awaitable cannot be checked")
         held: dict[str, Any] = {}
         for cls in type(value).__mro__:  # __slots__ of every class, also beside a __dict__
             slots = cls.__dict__.get("__slots__", ())

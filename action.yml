@@ -144,14 +144,14 @@ runs:
 
     - name: Upload scan-config SARIF
       if: inputs.upload-sarif == 'true' && steps.scan.outputs.sarif == 'true'
-      uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+      uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
       with:
         sarif_file: ${{ runner.temp }}/agentsec-sarif/config.sarif
         category: agentsec-config
 
     - name: Upload fuzz SARIF
       if: inputs.upload-sarif == 'true' && steps.fuzz.outputs.sarif == 'true'
-      uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+      uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
       with:
         sarif_file: ${{ runner.temp }}/agentsec-sarif/fuzz.sarif
         category: agentsec-fuzz

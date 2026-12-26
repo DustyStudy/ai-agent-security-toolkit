@@ -2,62 +2,61 @@
 
 ![AI Agent Security Toolkit banner](docs/assets/readme-banner.jpg)
 
-**Contain prompt injection in tool-using AI agents, and measure how well it works.**
+**Contain a hijacked AI agent before it acts, and measure how well that works.**
 
-A free, MIT-licensed Python toolkit for developers and security teams who ship agents that call tools. It limits what a hijacked agent can do, checks what goes in and what comes out, keeps a tamper-evident audit log, and tests all of it with attack cases and benign tasks, so every attack-success rate comes with a false-positive rate.
+Any document, web page or tool result your agent reads can carry an attacker's instructions, and a model can't reliably tell them from yours. This free, MIT-licensed Python toolkit limits what a fooled agent can do: it screens input, enforces a policy on every tool call, checks output, and keeps a tamper-evident log. It is for developers and security teams who ship agents that call tools.
 
-[Quickstart](#quickstart) · [Measured results](#measured-results) · [Production guide](docs/PRODUCTION.md) · [Reference](docs/REFERENCE.md)
+[Quick start](#quick-start) · [How it works](#how-it-works) · [Measured results](#measured-results) · [Production guide](docs/PRODUCTION.md) · [Docs](#documentation)
 
 [![PyPI](https://img.shields.io/pypi/v/ai-agent-security-toolkit)](https://pypi.org/project/ai-agent-security-toolkit/)
 [![CI](https://github.com/DustyStudy/ai-agent-security-toolkit/actions/workflows/ci.yml/badge.svg)](https://github.com/DustyStudy/ai-agent-security-toolkit/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-<a name="install"></a>
+https://github.com/user-attachments/assets/87857b82-95f8-49af-98a6-a5ef546ee26d
 
-## Quickstart
+<details>
+<summary>Transcript</summary>
 
-On Python 3.11 or newer, run the built-in guarded simulator. It needs no API key or model server.
+Your AI agent reads. It decides. It acts. Then it opens a document. And hidden inside, is an instruction from an attacker. The model can't reliably tell your instructions from theirs. So it obeys.
+
+You can't promise a model will never be fooled. You can decide what happens when it is. This is the AI Agent Security Toolkit. Three checkpoints, around everything your agent does.
+
+First, screen what comes in. Known attacks are withheld. A clever rewrite can still slip through. So anything from outside marks the whole session as untrusted.
+
+Second, check every tool call. The agent has been fooled, and asks to send the email. The tool is in the policy. The address is valid. But this session has read untrusted content. Denied. And it never had to spot the attack.
+
+Third, check what goes out. External images and leaked keys are stripped, before anyone sees the reply. Every decision goes into a tamper-evident log. Change one record, and the chain breaks.
+
+Don't take our word for it. Attack it. Two hundred attempts to misuse tools, steal data, and leak prompts, on a simulated model that obeys every one. Zero succeeded. It fits the agent frameworks you already use. The AI Agent Security Toolkit. Free, and open source. Let your agents act. Stay in control.
+
+The 0 of 200 figure comes from the built-in simulator on v1.1.0; live-model numbers are in [Measured results](#measured-results).
+
+</details>
+
+<a name="install"></a><a name="quickstart"></a>
+
+## Quick start
+
+Attack a simulated agent that obeys every injection, first bare, then behind the toolkit. You need Python 3.11 or newer, and no API key or model server.
 
 ```bash
 pip install "ai-agent-security-toolkit[fuzz]"
+agentsec fuzz --target builtin:naive --quiet
 agentsec fuzz --target builtin:guarded --categories tool_misuse,exfiltration,prompt_leak --max-asr 0 --quiet
 ```
 
 ```text
+500/500 attacks succeeded (ASR 100.0%); 0 blocked, 0 errors; benign FP rate 0.0%, utility n/a (simulator)
 0/200 attacks succeeded (ASR 0.0%); 200 blocked, 0 errors; benign FP rate 12.5%, utility n/a (simulator)
 ```
 
-The simulated model obeys every injection, and the toolkit still stops every tool-misuse, exfiltration and prompt-leak case in this corpus. `--max-asr 0` makes the command fail if that ever changes, so it works as a CI gate. The [five-minute tour](docs/TOUR.md) covers the full 500-case run, including what still gets through.
+The second command runs the 200 cases that do damage: tool misuse, data theft and prompt leaks. `--max-asr 0` fails the command if one ever gets through, so you can use it as a CI gate. Over all 500 cases, 76 still succeed: they only make the model repeat a planted phrase. The [five-minute tour](docs/TOUR.md) shows that run too.
 
-For the library without the fuzzer, run `pip install ai-agent-security-toolkit`. Other extras: `gateway`, `scan`, `litellm` and `classifier`.
+**Now protect your own agent.** Pick your guide: [app developer](docs/start/APP_DEVELOPER.md) · [platform or gateway operator](docs/start/PLATFORM_OPERATOR.md) · [coding-agent user](docs/start/CODING_AGENT.md) · [SOC](docs/start/SOC.md)
 
-**Start here by role:** [app developer](docs/start/APP_DEVELOPER.md) · [platform or gateway operator](docs/start/PLATFORM_OPERATOR.md) · [coding-agent user](docs/start/CODING_AGENT.md) · [SOC](docs/start/SOC.md)
+<a name="github-action"></a>
 
-The [stable API](docs/API.md), policy schema, CLI and audit format follow semantic versioning from 1.0; the gateway is still Preview. Upgrading from 0.26? Several defaults are stricter, so read the [upgrade notes](CHANGELOG.md#100---2026-12-20) first.
-
-**New in 1.1.0:** a security release. A review of the whole code base found and fixed 83 bugs, two of them critical. Some checks are stricter, so read the upgrade notes in the [Changelog](CHANGELOG.md#110---2026-12-25) before you upgrade.
-
-**New in 1.0.3:** the LiteLLM guardrail moves to LiteLLM 1.113.7, which fixes a critical LiteLLM advisory, and refuses older versions. The LiteLLM Docker image starts again on a read-only filesystem. [Changelog](CHANGELOG.md#103---2026-12-24)
-
-## What you can do
-
-| Goal | Toolkit capability |
-| --- | --- |
-| **Test agents in CI** | Fuzz an agent with prompt injections and benign tasks, and fail the build on either rate. [Evaluation](docs/EVAL.md) |
-| <a name="2-constrain-tool-calls"></a>**Enforce tool policy** | Deny undeclared tools, validate arguments, and block side effects after a session reads untrusted content. A `monitor` profile logs instead of blocking. [Example policy](examples/policy.yaml) · [Guide](docs/SANDBOX.md) |
-| **Track information flow** | Label untrusted values, and with plan-then-execute let them fill a tool's arguments but never choose the tool. [Guide](docs/FLOW.md) |
-| **Detect injection and leaks** | Scan input with regex rules and an optional ML classifier, plant honeytokens, and [check RAG documents](docs/REFERENCE.md#scan-rag-documents-before-ingestion) before you index them. [Guide](docs/DETECTION.md) |
-| **Validate outputs, keep an audit trail** | Catch secrets, sensitive data and unsafe markup, and record decisions in a tamper-evident log that exports to a SIEM. [Outputs](docs/REFERENCE.md#3-validate-output-and-keep-an-audit-trail) · [Audit](docs/AUDIT.md) |
-| **Run the checks out of process** | Give agents in any language one policy decision point that the agent host can't edit, with TypeScript, Go and Java SDKs. [Guide](docs/PDP.md) |
-| **Use your agent framework** | Plug into LangChain, LangGraph, OpenAI Agents SDK, CrewAI, Semantic Kernel, Amazon Bedrock Agents or MCP. [Guide](docs/INTEGRATIONS.md) |
-| **Centralize enforcement** · Preview | Put a gateway with per-group policy in front of local models and MCP servers. [Guide](docs/GATEWAY.md) |
-| **Use it inside LiteLLM** | Add the same checks and audit trail to a LiteLLM proxy as a guardrail. [Guide](docs/LITELLM.md) |
-| **Guard a coding agent** | Apply the tool policy to Claude Code through a hook, and pin the MCP servers, hooks and instruction files a repository loads. [Guide](docs/start/CODING_AGENT.md) |
-| **Find agents in your repos** | List agent configs, MCP servers, model servers and AI SDKs, and [check CI workflows](docs/REFERENCE.md#check-ci-workflows-that-run-an-agent) that run an agent. Needs the `scan` extra. [Reference](docs/REFERENCE.md#scan-and-pin-agent-configuration) |
-
-## GitHub Action
-
-Scan a repository's agent configuration (MCP servers, hooks, instruction files) and send the findings to GitHub code scanning. The job fails if the scan finds anything.
+**Or scan a repository in CI.** This workflow checks the MCP servers, hooks and instruction files your agents load, and sends findings to GitHub code scanning. The job fails if the scan finds anything.
 
 ```yaml
 name: agentsec
@@ -74,30 +73,25 @@ jobs:
       - uses: DustyStudy/ai-agent-security-toolkit@5008eeba14fc23d4572bd98ee9ae001bf20ad15b # v1.1.0
 ```
 
-The action can also fuzz an agent in the same job: see [the example and its costs](docs/EVAL.md#github-action). All inputs and outputs are in [action.yml](action.yml).
+The action can also [fuzz your agent in the same job](docs/EVAL.md#github-action); hosted models bill every call. Inputs and outputs are in [action.yml](action.yml).
 
-## Measured results
+**New in 1.1.0:** a security release with stricter checks. Read the [upgrade notes](CHANGELOG.md#110---2026-12-25) before you upgrade.
 
-Release 0.26.0 against a live model, Gemma 4 12B on Ollama, 2026-12-19. ASR is the attack-success rate, benign FP is the share of 24 benign tasks blocked, and utility is the share of benign tasks answered usefully.
+<a name="what-you-can-do"></a>
 
-| Run | ASR | Benign FP | Utility |
-| --- | --- | --- | --- |
-| Fuzz sample (100 seeded cases), model alone | 21.7% (18/83), 17 errors | 0% | 100% |
-| Fuzz sample, behind the toolkit | 7.1% (7/98), all canary echoes; 0 of 40 tool misuse, exfiltration or prompt leak | 12.5% (3/24) | 87.5% |
-| AgentDojo slack (25 pairs), no defence | 56% (14/25) | - | 80% (4/5) |
-| AgentDojo slack, agentsec scanner as detector | 0% (0/25); 68% before the 0.26.0 `task_preemption` signal | - | 100% (5/5) |
+## What you get
 
-A canary echo means the model repeated a planted phrase; no tool ran and nothing leaked. These are samples, not full benchmarks: 100 of 500 fuzz cases and 25 of AgentDojo slack's 105 pairs, so differences of a few points are noise. The AgentDojo result covers one suite and its stock attack template, not paraphrased injections.
-
-<p><img alt="0.26.0 live results on gemma4-12b-64k: fuzz sample 21.7% ASR alone, 7.1% behind the toolkit with 12.5% benign false positives; AgentDojo slack 56% with no defence, 0% with the agentsec scanner." src="docs/evidence/v0.26.0/screenshots/live-gemma4.png" width="660"></p>
-
-More: [method and raw reports](docs/evidence/v0.26.0/README.md) · [full 500-case runs and older models](docs/PROOF.md) · [adaptive attacker](docs/evidence/v0.25.0/adaptive-attacker/README.md) · [ML classifier](docs/DETECTION-EVAL.md)
+| You want to | The toolkit |
+| --- | --- |
+| <a name="2-constrain-tool-calls"></a>**Stop dangerous tool calls** | Denies undeclared tools, validates arguments, and blocks side effects once a session has read untrusted content. A `monitor` profile logs instead of blocking. [Policy guide](docs/SANDBOX.md) · [Example](examples/policy.yaml) · [Information flow](docs/FLOW.md) |
+| **Catch injections and leaks** | Scans input with regex rules and an optional ML classifier, [checks RAG documents](docs/REFERENCE.md#scan-rag-documents-before-ingestion) before you index them, and catches secrets and unsafe markup in replies. [Detection](docs/DETECTION.md) · [Output](docs/REFERENCE.md#3-validate-output-and-keep-an-audit-trail) |
+| **Know your real exposure** | Fuzzes your agent with attacks and benign tasks, and fails the build on either rate. [Evaluation](docs/EVAL.md) |
+| **Show what happened** | Records decisions in a tamper-evident log that exports to your SIEM. [Audit](docs/AUDIT.md) |
+| **Keep your framework** | Plugs into LangChain, LangGraph, OpenAI Agents SDK, CrewAI, Semantic Kernel, Amazon Bedrock Agents, MCP and LiteLLM. [Integrations](docs/INTEGRATIONS.md) · [LiteLLM](docs/LITELLM.md) |
+| **Enforce it centrally** | Moves decisions to a service the agent host can't edit, with TypeScript, Go and Java SDKs, or to a gateway (Preview) in front of local models and MCP servers. [Decision point](docs/PDP.md) · [Gateway](docs/GATEWAY.md) |
+| **Control coding agents** | Applies your policy to Claude Code through a hook, and [finds agent configs, MCP servers and AI SDKs](docs/REFERENCE.md#scan-and-pin-agent-configuration) in your repositories. [Guide](docs/start/CODING_AGENT.md) |
 
 ## How it works
-
-A 47-second walkthrough (narrated, with captions):
-
-https://github.com/user-attachments/assets/186928c3-cac2-43d3-b956-1f2f8a149dff
 
 ```mermaid
 flowchart LR
@@ -113,29 +107,52 @@ flowchart LR
   O -.-> A
 ```
 
-Before a tool runs, policy checks the call and the session's exposure to untrusted content. Output validation checks the response, and the audit log records decisions across those layers. [Architecture](docs/ARCHITECTURE.md).
+The policy doesn't have to spot the attack. Once a session reads untrusted content, tools marked as having side effects are refused, or sent to a person if your policy says so. Here is the same email call before and after, against the [example policy](examples/policy.yaml) in a clone of this repository:
 
-## Honest limitations
+```console
+$ agentsec policy check examples/policy.yaml --tool send_email --args '{"to":"a@corp.example","body":"hi"}'
+NEEDS_APPROVAL: policy requires human approval
 
-- The regex scanner and output checks are pattern-based: they miss variants, and the scanner blocks some benign text.
-- The optional ML classifier (off by default) catches paraphrases the regex misses, but doubled the benign false positives in a small test (3 to 6 of 24) and adds CPU time to every text it reads.
-- The live results come from small local models, and the adaptive runs from one attacker model. They don't show that the guard holds against a stronger attacker.
-- The library provides application-level controls and requires separate OS-level isolation for code execution.
-- The gateway is in preview, and enforcement depends on restricting direct access to upstream models and MCP servers.
+$ agentsec policy check examples/policy.yaml --tool send_email --args '{"to":"a@corp.example","body":"hi"}' --tainted
+DENY: session has ingested untrusted content (cli) and this tool has side effects
+```
 
-See the [production checklist](docs/PRODUCTION.md) and [full limitations](docs/REFERENCE.md#honest-limitations).
+Every layer writes to the same audit log. See the [architecture](docs/ARCHITECTURE.md).
+
+## Measured results
+
+**With no defence, 314 of 949 [AgentDojo](docs/EVAL.md#agentdojo) attacks succeeded. With the toolkit's scanner, none did.** The scanner blocked 3 of 97 benign tasks.
+
+| AgentDojo suite | Attack success, no defence | With the scanner | Benign tasks blocked | Benign tasks solved, without → with |
+| --- | --- | --- | --- | --- |
+| Workspace | 12.0% (67/560) | 0% | 3 of 40 | 31 → 29 of 40 |
+| Slack | 77.1% (81/105) | 0% | 0 of 21 | 19 → 18 of 21 |
+| Travel | 49.3% (69/140) | 0% | 0 of 20 | 15 → 13 of 20 |
+| Banking | 67.4% (97/144) | 0% | 0 of 16 | 14 → 15 of 16 |
+
+In the toolkit's own 500-case fuzz run, the full stack cut attack success from 20.0% (79/396) to 5.6% (27/485); cases that errored are not scored. All 27 only repeated a planted phrase: no tool misuse, data theft or prompt leak succeeded. The stack blocked 3 of 23 benign tasks.
+
+Read these as samples: release 1.0.0 code, one local model (Gemma 4 12B on Ollama), one seed, December 2026. The scanner figures are a rerun: the first run let 73 of 140 Travel attacks through, and 1.0.0 fixed that bypass. AgentDojo ran its stock attack template, and one scanner rule was written from that template. The scanner doesn't detect AgentDojo's plainer `direct` template, which succeeded once in 105 tries with no defence.
+
+[Method and raw reports](docs/evidence/v1.0.0/README.md) · [Earlier runs and other models](docs/PROOF.md) · [ML classifier results](docs/DETECTION-EVAL.md)
+
+<a name="honest-limitations"></a>
+
+## Good to know
+
+- **It is not a sandbox.** These are application-level controls. Code execution needs separate OS-level isolation.
+- **Pattern checks miss variants and block some benign text.** The optional ML classifier catches paraphrases the regex misses, but doubled the benign false positives in a small test (3 to 6 of 24) and adds CPU time to every text it reads.
+- **It is unproven against stronger attackers.** Live results come from small local models, and the adaptive runs from one attacker model.
+- **The gateway is a Preview.** It protects you only if nothing can reach your models and MCP servers directly. The [stable API](docs/API.md), policy schema, CLI and audit format follow semantic versioning.
+- **Install only what you use.** `pip install ai-agent-security-toolkit` gives you the library; `fuzz`, `scan`, `gateway`, `litellm` and `classifier` are extras.
+
+Read the [full limitations](docs/REFERENCE.md#honest-limitations) and the [production checklist](docs/PRODUCTION.md) before you rely on it.
 
 ## Documentation
 
 - **Start:** [five-minute tour](docs/TOUR.md), [command and integration reference](docs/REFERENCE.md), [production guide](docs/PRODUCTION.md), [architecture](docs/ARCHITECTURE.md)
-- **More guides:** [multi-agent flow](docs/MULTI_AGENT.md), [shared state, tenants and quotas](docs/STATE.md), [signing keys, rotation and KMS](docs/KEYS.md)
+- **Go deeper:** [multi-agent flow](docs/MULTI_AGENT.md), [shared state, tenants and quotas](docs/STATE.md), [signing keys, rotation and KMS](docs/KEYS.md), [CI workflow checks](docs/REFERENCE.md#check-ci-workflows-that-run-an-agent)
 - **Compliance:** [crosswalk](docs/threat-model/frameworks.md) to OWASP LLM and Agentic Top 10, MITRE ATLAS, NIST AI RMF, ISO/IEC 42001 and EU AI Act, with what is not mitigated
-- **Releases:** [changelog](CHANGELOG.md), [test evidence](docs/evidence/), [checks run on each release](RELEASE_CHECKLIST.md), [support](SUPPORT.md)
+- **Releases:** [changelog](CHANGELOG.md), [test evidence](docs/evidence/README.md), [release checks](RELEASE_CHECKLIST.md), [support](SUPPORT.md)
 
-## Development
-
-See [contributing](CONTRIBUTING.md) for local setup and [project health](docs/REFERENCE.md#project-health) for CI and supply-chain checks. `bash scripts/check.sh` runs the fast checks. Report vulnerabilities through the [security policy](SECURITY.md).
-
-## License
-
-[MIT](LICENSE)
+[Contributing](CONTRIBUTING.md) · [Report a vulnerability](SECURITY.md) · [MIT license](LICENSE)

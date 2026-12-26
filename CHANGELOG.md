@@ -18,6 +18,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - **SIEM searches see more decisions.** OCSF `action` and CEF `act` are now set on gateway and LiteLLM records that had none, such as `gateway_input_blocked`, and `audit summary` counts them as `deny` or `allow`. CEF `act` is also set on the PDP's `pdp_decision` records. One refused request can write several `Denied` records: count requests by `data.request_id` where a record has it, else by `session_id`. A `gateway_rejected` record that only repeats an audited block (`input_blocked`, `outbound_blocked`, ...) has no action. The severities of agentsec's own records do not change, and the same ones force an immediate anchor as before. A record your own code logs with `action: block` under a `gateway_*` or `litellm_*` name, or as `validation`, `tool_decision`, `injection_signal` or `policy_hook` with `allowed`, `blocked` or `verdict` in its data, is now ranked by that data: it no longer forces an anchor or raises the severity. Use another event name to keep that.
 - `S3ObjectLockAnchor(retain_days=...)` refuses more than 36500 days.
 - The Splunk and Sentinel examples read the reason code from OCSF `policy.uid`, where every record has it.
+- The README is shorter, and its measured results are now the 1.0.0 live runs ([docs/evidence/v1.0.0](docs/evidence/v1.0.0/README.md)). The 0.26.0 sample is in [docs/evidence/v0.26.0](docs/evidence/v0.26.0/README.md).
 
 ### Fixed
 

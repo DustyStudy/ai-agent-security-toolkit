@@ -12,6 +12,8 @@ from pathlib import Path
 import pytest
 import yaml
 
+from agentsec import configscan
+from agentsec.cli import main
 from agentsec.middleware import AuditLogger, MemorySink
 from agentsec.policy import load_policy
 from agentsec.sandbox import Decision, Policy, PolicyError, ToolDenied, ToolGuard, Verdict
@@ -207,3 +209,20 @@ def test_every_shipped_policy_loads(raw):
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", DeprecationWarning)  # version 1 fixtures
         load_policy(raw)
+
+
+# ------------------------------------------------------------- the image is the release's wheel
+@pytest.mark.parametrize("name", ["Dockerfile", "examples/deploy/envoy-istio/Dockerfile.pdp"])
+def test_the_images_build_the_wheel_with_setup_py(name):
+    """Without it the agentsec-scan and agentsec-litellm modules land in the image."""
+    text = (ROOT / name).read_text(encoding="utf-8")
+    copied = re.findall(r"(?m)^COPY (?!--from)(.*) \S+$", text.split("-m build")[0])
+    assert "setup.py" in " ".join(copied).split()
+    assert "!setup.py" in (ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
+
+
+def test_inventory_refuses_when_only_some_scan_modules_are_there(tmp_path, monkeypatch, capsys):
+    """It printed "0 finding(s)" for a config with a model server open to the network."""
+    monkeypatch.setattr(configscan, "INFRA", False)
+    assert main(["inventory", str(tmp_path)]) == 1
+    assert 'pip install "ai-agent-security-toolkit[scan]"' in capsys.readouterr().err

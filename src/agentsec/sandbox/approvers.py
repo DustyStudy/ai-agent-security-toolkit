@@ -8,7 +8,8 @@ reads the arguments nor answers. No answer within ``timeout_s`` is a
 refusal, as is any error posting the message (the guard fails closed).
 
 The arguments are shown only on that page, never in the chat message: they may hold data the
-channel should not keep. Put ``public_url`` behind your SSO proxy if the channel is wide.
+channel should not keep. The guard's reasons quote them (a host, an argument name), so the
+message carries each reason's code and fixed text, and the page the full reasons. Put ``public_url`` behind your SSO proxy if the channel is wide.
 
 Other approvers come from ``agentsec.approvers`` entry points, loaded only when named in
 ``plugins.allow`` as ``agentsec.approvers:<name>`` (see :func:`load_approver`).
@@ -40,6 +41,7 @@ from agentsec._httpserve import (
     conflicting_framing,
     drain_unread,
 )
+from agentsec.sandbox.guard import REMEDIATION, reason_code
 from agentsec.sandbox.policy_hook import NoRedirect as _NoRedirect
 from agentsec.sandbox.policy_hook import check_headers as _check_headers
 from agentsec.sandbox.policy_hook import opener as _opener
@@ -142,10 +144,11 @@ class WebhookApprover:
                 self._pending.pop(token, None)
 
     def _post(self, call: ToolCall, reasons: list[str], link: str) -> None:
-        who = f" by agent {self.agent}" if self.agent else ""
+        who = f" by agent `{_chat_name(self.agent)}`" if self.agent else ""
+        codes = list(dict.fromkeys(reason_code(r) for r in reasons))[:5]
         text = (
-            f"Approval needed{who}: tool `{call.name}`\n"
-            + "".join(f"- {r[:300]}\n" for r in reasons[:5])
+            f"Approval needed{who}: tool `{_chat_name(call.name)}`\n"
+            + "".join(f"- {c}: {REMEDIATION.get(c, 'see the reasons')}\n" for c in codes)
             + f"Review the arguments and answer within {self.timeout_s:g}s: {link}"
         )
         body: dict[str, Any] = {"text": text}
@@ -247,6 +250,12 @@ class WebhookApprover:
 
 
 _PROXY_SECRET_HEADER = "X-Agentsec-Proxy-Secret"  # noqa: S105 - a header name, as the gateway uses
+
+
+def _chat_name(name: object) -> str:
+    """``name`` without the characters Slack or Teams read as a link, a mention or the end of
+    the code span it is put in. The page shows it in full."""
+    return re.sub(r"[^\w .:/@+-]", "?", str(name))[:200]
 
 
 def _same_user(a: str, b: str) -> bool:

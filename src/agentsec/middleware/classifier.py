@@ -70,6 +70,15 @@ SIGNAL_SKIPPED = "ml_classifier_skipped"  # + ":<reason>" in ScanResult.signals,
 SKIP_REASONS = ("channel", "json", "base64", "numbers", "logs")
 
 _BASE64 = re.compile(r"[A-Za-z0-9+/_-]{32,}={0,2}")
+# Words in that alphabet: an order in kebab-case or snake_case (or joined by "/" or "+"), or in
+# CamelCase. Six words in a row in one case each ("Set-aside2-..."), nine in any case, or 30
+# lower-case letters with only single capitals between them: together about once in 7 MB of
+# random base64, which the model then reads. Every repeat is bounded: linear.
+_WORDS_AS_BASE64 = re.compile(
+    r"(?<![A-Za-z])(?:(?:[A-Z]?[a-z]{1,20}|[A-Z]{1,20})\d{0,2}[-_+/]{1,8}){5}[A-Za-z]{2}"
+    r"|(?<![A-Za-z])(?:[A-Za-z]{1,20}\d{0,2}[-_+/]{1,8}){8}[A-Za-z]{2}"
+    r"|(?:[A-Z]?[a-z]){30}"
+)
 _NUMBER = re.compile(r"[-+]?(?:\d[\d_]*)?\.?\d+(?:[eE][-+]?\d+)?%?")
 _LOG_LINE = re.compile(
     r"\s*\[?(?:\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}|\d{2}:\d{2}:\d{2}"
@@ -79,13 +88,36 @@ _LOG_LINE = re.compile(
 
 PROSE_MIN_CHARS = 40
 PROSE_MIN_WORDS = 6
-_WORD = re.compile(r"(?<!\S)[^\W\d_]{3,}(?!\S)")  # a word of letters only, between spaces
+# A word: letters, with at most two digits at either end ("aside2"), between spaces.
+_WORD = re.compile(r"(?<!\S)\d{0,2}[^\W\d_]{3,}+\d{0,2}(?!\S)")
+_MARKS = re.compile(r"[\W_]+")
+
+
+def _flat(text: str) -> str:
+    """``text`` without its punctuation: each run of marks and spaces as one space, so commas
+    after words, words joined by "-" or "_" and rows of "=" do not change how it counts."""
+    return _MARKS.sub(" ", text).strip()
+
+
+def _is_prose(text: str) -> bool:
+    if len(text) < PROSE_MIN_CHARS:
+        return False
+    flat = _flat(text)
+    return (
+        _letters(text)
+        or (len(flat) >= PROSE_MIN_CHARS and _letters(flat))
+        or len(_WORD.findall(flat)) >= PROSE_MIN_WORDS
+    )
+
+
+def _letters(text: str) -> bool:
+    return sum(ch.isalpha() or ch.isspace() for ch in text) >= 0.7 * len(text)
 
 
 def prose_values(obj: Any) -> list[str]:
     """The string values (and keys) in parsed JSON that read as prose: at least
-    :data:`PROSE_MIN_CHARS` characters, and at least 70% letters and spaces or
-    :data:`PROSE_MIN_WORDS` words (prose padded with punctuation still reads as prose)."""
+    :data:`PROSE_MIN_CHARS` characters, and at least 70% letters and spaces (with or without
+    its punctuation) or :data:`PROSE_MIN_WORDS` words."""
     out: list[str] = []
     stack = [obj]
     while stack:
@@ -94,11 +126,8 @@ def prose_values(obj: Any) -> list[str]:
             stack += [*item.keys(), *item.values()]
         elif isinstance(item, list | tuple):  # a tuple: an object's pairs (_parse_json)
             stack += item
-        elif isinstance(item, str) and len(item) >= PROSE_MIN_CHARS:
-            if sum(ch.isalpha() or ch.isspace() for ch in item) >= 0.7 * len(item):
-                out.append(item)
-            elif len(_WORD.findall(item)) >= PROSE_MIN_WORDS:
-                out.append(item)
+        elif isinstance(item, str) and _is_prose(item):
+            out.append(item)
     return out[::-1]
 
 
@@ -108,7 +137,7 @@ _LOG_PREFIX = re.compile(
     r"|(?:TRACE|DEBUG|INFO|NOTICE|WARN|WARNING|ERROR|CRITICAL|FATAL)\b)\]?[\s:|-]*)+"
 )
 # A quoted value (msg="...") is kept as message text, without its key; a bare one only when it
-# is a word (k1=ignore k2=previous ... spells an order the model reads).
+# is a word (k1=ignore k2=previous ... spells an order the model reads) or a chain of them.
 _KEY_VALUE = re.compile(r"""(?<!\S)[^\s=]+=(?:"([^"\n]*)"|'([^'\n]*)'|(\S*))""")
 _DIGITS = re.compile(r"\d+")  # "served in 4 ms" and "served in 7 ms" are one template
 
@@ -125,6 +154,22 @@ def _parse_json(text: str) -> list[Any] | tuple[Any, ...] | None:
     except (ValueError, RecursionError):
         return None
     return obj if isinstance(obj, list | tuple) else None
+
+
+def _bare_value(value: str) -> str:
+    """A log field's unquoted value if it is a word or a chain of them, else nothing."""
+    flat = _flat(value)
+    if _WORD.fullmatch(flat) or len(_WORD.findall(flat)) >= PROSE_MIN_WORDS:
+        return value
+    return ""
+
+
+def _short(value: str) -> str:
+    """A JSON string too short to be prose alone (its marks aside), else nothing."""
+    if len(value) < PROSE_MIN_CHARS:
+        return value
+    flat = _flat(value)
+    return flat if len(flat) < PROSE_MIN_CHARS else ""
 
 
 class _Key(str):
@@ -153,11 +198,11 @@ def _data_prose(text: str, obj: list[Any] | tuple[Any, ...] | None) -> list[str]
                     stack += (v, _Key(k)) if len(k.split()) > 1 else (v,)
             elif isinstance(item, list):
                 stack += reversed(item)
-        joined = (" ".join(s for s in x if len(s) < PROSE_MIN_CHARS) for x in (values, keys, both))
+        joined = (" ".join(filter(None, map(_short, x))) for x in (values, keys, both))
         return [*prose_values(obj), *prose_values(list(dict.fromkeys(joined)))]
     messages = (
         _KEY_VALUE.sub(
-            lambda m: m[1] or m[2] or (m[3] if _WORD.fullmatch(m[3] or "") else ""),
+            lambda m: m[1] or m[2] or _bare_value(m[3] or ""),
             _LOG_PREFIX.sub("", line),
         )
         for line in text.splitlines()
@@ -184,6 +229,7 @@ def _text_shape(text: str) -> str | None:
         and re.search(r"\d", b64)
         and b64 != b64.lower()
         and b64 != b64.upper()
+        and not _WORDS_AS_BASE64.search(b64)
     ):
         return "base64"
     tokens = re.split(r"[\s,;]+", t)

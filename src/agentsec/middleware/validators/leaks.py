@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import unicodedata
 from collections.abc import Iterable, Iterator
 
@@ -168,13 +169,17 @@ def _find(haystack: str, needle: str) -> Iterator[int]:
         at = haystack.find(needle, at + 1)
 
 
+# A character that folding with ``controls=True`` may drop: without one there is one reading.
+_CONTROLS = re.compile(r"[\x00-\x08\x0e-\x1f\x7f-\x9f]")
+
+
 class ProtectedStringValidator:
     """Blocks output containing strings that must never leave the system.
 
     Register system-prompt fragments, internal hostnames, canary tokens. The match ignores
-    case, whitespace, invisible characters and Unicode normalization form (NFC or NFD,
-    fullwidth or plain). It will not catch a model that re-encodes the secret (base64,
-    ROT13, etc.); treat it as a tripwire, not a guarantee.
+    case, whitespace, invisible characters, terminal escapes and Unicode normalization form
+    (NFC or NFD, fullwidth or plain). It will not catch a model that re-encodes the secret
+    (base64, ROT13, etc.); treat it as a tripwire, not a guarantee.
     """
 
     name = "protected_string"
@@ -184,13 +189,14 @@ class ProtectedStringValidator:
         self.action = action
 
     @staticmethod
-    def _norm(text: str) -> tuple[str, list[int]]:
+    def _norm(text: str, controls: bool = False) -> tuple[str, list[int]]:
         """``text`` folded (invisible characters dropped, fullwidth and other compatibility
         forms made plain), without whitespace, case-folded and canonically decomposed (NFD,
         combining marks in canonical order), plus, for each character, the index in ``text``
         it came from. A zero-width space, a fullwidth letter or "e" + U+0301 for U+00E9 inside
-        a canary hid it from a plain comparison but not from whoever reads the output."""
-        folded, origin = _folded(text)
+        a canary hid it from a plain comparison but not from whoever reads the output.
+        ``controls``: terminal escapes and control characters dropped too."""
+        folded, origin = _folded(text, controls=controls)
         chars: list[str] = []
         index: list[int] = []
         gap = False
@@ -223,11 +229,23 @@ class ProtectedStringValidator:
         or more letters and digits (see ``_random``) is also looked for as ``_bare`` reads it,
         on both sides: "s.k-h.t", '"sk-h" + "t..."' or a Cyrillic "а" for "a" hides it from a
         plain comparison but not from a reader. Other strings (an operator's words or names)
-        only plainly: stripped, they would match across word breaks."""
-        haystack, index = self._norm(text)
+        only plainly: stripped, they would match across word breaks.
+
+        Text with control characters is read twice: as written, since an escape can hold the
+        string ("ESC ]8;;http://x/<canary> BEL") or swallow its first letter, and as a terminal
+        shows it, since a colour code can split it."""
+        protected = list(protected)
+        yield from self._read(text, protected, False)
+        if any(map(_CONTROLS.search, (text, *protected))):
+            yield from self._read(text, protected, True)
+
+    def _read(
+        self, text: str, protected: list[str], controls: bool
+    ) -> Iterator[tuple[str, int, int]]:
+        haystack, index = self._norm(text, controls)
         bare: tuple[str, list[int]] | None = None
         for p in protected:
-            needle = self._norm(p)[0]
+            needle = self._norm(p, controls)[0]
             if not needle:
                 continue
             for at in _find(haystack, needle):

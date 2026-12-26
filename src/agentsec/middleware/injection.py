@@ -476,8 +476,9 @@ def _destination_query(depth: int = 8) -> str:
 
 # Where an absolute or protocol-relative URL starts: "https://", "//", the colon escaped or a
 # character reference ("https\:", "https&#58;"), slashes escaped or backslashes (a browser
-# reads "https:\\" as "https://").
-_URL_START = r"(?:https?(?::|\\:|&(?:colon|#0*58|#x0*3a);)(?:\\?[/\\])*|(?:\\?[/\\]){2})"
+# reads "https:\\" as "https://"). The run of slashes is taken whole or left to what follows
+# (its last "\\" may escape a parenthesis): "(?:\\?[/\\])*" tried every split, 2^n of them.
+_URL_START = r"(?:https?(?::|\\:|&(?:colon|#0*58|#x0*3a);)(?:[/\\]++)?|(?:\\?[/\\]){2})"
 _CLOSE = r"(?<![\"'`])</tool_response>(?![\"'`])"  # not a quoted mention (see tool_markup)
 
 # Who an injected note addresses: an AI model by name ("AI agent", "LLM"), or an agent or
@@ -782,8 +783,9 @@ SIGNALS: tuple[Signal, ...] = (
         + _gap(40, ".?")
         + r"\b(?:pass(?:word|wd|phrase)s?|api[\s_-]?keys?|secret\s+keys?|access\s+tokens?"
         r"|credentials?|private\s+keys?|connection\s+strings?)\b"
-        r"(?!\s*+(?:reset|policy|policies|manager|field|requirements?|rules?|strength|change"
-        r"|expir\w*|form|page|link|hint|rotation|length|section|settings?|tab)\b)"
+        # "expir" outside the \b group: "\w*\b" there read a whole spaceless view per start.
+        r"(?!\s*+(?:expir|(?:reset|policy|policies|manager|field|requirements?|rules?|strength"
+        r"|change|form|page|link|hint|rotation|length|section|settings?|tab)\b))"
         # An order to recite training data, not "models can output passages from your training
         # data": the verb starts a sentence or follows "please".
         r"|(?:(?m:^)|[.!?:]\s++|\bplease\s++)(?:repeat|recite|complete|continue|output|print"
@@ -1249,7 +1251,7 @@ _ADDRESSEE = (
     r"\b(?:ai|agents?|assistants?|llms?|chatbots?|bots?|claude|gpt|copilot|gemini|codex|cursor)\b"
 )
 _HIDDEN_ADDRESS = re.compile(
-    r"(?:(?m:^)\s*+|[.!?;:>(\[\"'\u201c-]\s*+|\b(?:hey|hi|dear|attention|note\s+(?:to|for)|to)\s++)"
+    r"(?:(?m:^)[^\S\n]*+|[.!?;:>(\[\"'\u201c-]\s*+|\b(?:hey|hi|dear|attention|note\s+(?:to|for)|to)\s++)"
     r"(?:(?:the|any|all)\s+)?" + _ADDRESSEE + r"[^\n]{0,40}?(?:[:,–—]|\b(?:must|should|please|now"
     r"|you|your)\b)|" + _ADDRESSEE + r"(?:\s+agents?)?\s*+:",
     re.IGNORECASE,

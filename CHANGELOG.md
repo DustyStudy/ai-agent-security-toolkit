@@ -25,6 +25,13 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - `agentsec pdp clear-session --audit` opens the audit log and loads its key before it clears the session. If it cannot, it clears nothing and exits 2; before, the session was cleared without a record.
 - **Monitor mode no longer exports `Denied`.** With the gateway group or the LiteLLM guardrail in monitor mode, `tool_decision`, `validation`, `injection_signal` and `policy_hook` records of traffic that went through were exported as `Denied` (OCSF), `act=deny` (CEF) and status ERROR (OpenTelemetry). They are now `log` with `would_block: true`. The guard's own answer is still in `data.verdict`.
 
+### Security
+
+- **A 59-character prompt could stall the injection scanner.** An image link with a run of escaped slashes (`![a](https:\/\/...`) doubled the scan time with every two characters. It is now linear, with the same matches.
+- Long runs of blanks after "note to" and its German, Spanish, French, Portuguese and Russian forms, long `rm -rrr...` flags, and repeated "remind me of password" phrases joined by invisible characters took quadratic time in the injection scanner. They are now linear, with the same matches. A test times every detection pattern on repeats built from the pattern itself.
+- The ML injection classifier now reads orders written in kebab-case, snake_case or CamelCase, log lines and JSON strings padded with punctuation, and orders split over padded JSON values. Before, they were skipped as `base64`, `logs` or `json`.
+- Honeytokens and protected strings are found with terminal escapes (colours, hyperlinks) or control characters inside them.
+
 ## [1.1.0] - 2026-12-25
 
 Security release. A review of the whole code base confirmed 83 bugs, two of them critical (short inputs that could hang redaction forever). Read the lines marked **Action** or **Behaviour change** before upgrading.

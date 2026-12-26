@@ -114,6 +114,7 @@ _NAME_KEY = re.compile(rf"""\bname\b["']?\s*:\s*["']?({_NAME})""")
 _ARGS_KEY = re.compile(r"""\b(?:parameters|arguments)\b["']?\s*:""")
 _WINDOW = 65536
 _NAMESPACE = re.compile(r"[.:/]")
+_CALL_INDEX = re.compile(r":\d+$")
 _PLAIN = re.compile(r"[a-z0-9_-]+")
 # JSON5 strings (kept) and comments (blanked, so a comment next to the name key hides nothing).
 # Linear: a string stops at its newline, an unclosed comment runs to the end once. A BOM is
@@ -877,7 +878,14 @@ def _known_near(text: str, at: int, known: frozenset[str]) -> bool:
     window = text[at : at + _WINDOW]
     if "\\" in window or len(text) > at + _WINDOW:
         return True
-    return any(_listed(w, known) for w in _WORD.findall(window))
+    return any(
+        _listed(w, known)
+        # Kimi's call id (functions.NAME:0): _norm keeps the index, and clients cut the name
+        # at different separators, so each piece but the namespace is tested.
+        or _CALL_INDEX.search(w) is not None
+        and any(_listed(p, known) for p in _NAMESPACE.split(w) if p not in {"", *_CODE_NS})
+        for w in _WORD.findall(window)
+    )
 
 
 def _malformed(text: str, i: int, stop: str, deep: bool = False) -> list[tuple[str, Any]]:

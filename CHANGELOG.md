@@ -25,6 +25,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - `agentsec pdp clear-session --audit` opens the audit log and loads its key before it clears the session. If it cannot, it clears nothing and exits 2; before, the session was cleared without a record.
 - **Monitor mode no longer exports `Denied`.** With the gateway group or the LiteLLM guardrail in monitor mode, `tool_decision`, `validation`, `injection_signal` and `policy_hook` records of traffic that went through were exported as `Denied` (OCSF), `act=deny` (CEF) and status ERROR (OpenTelemetry). They are now `log` with `would_block: true`. The guard's own answer is still in `data.verdict`.
 
+### Security
+
+- **LiteLLM plugin: a Kimi K2 call in a code block or code span is withheld when it names a known tool.** The call index in `functions.NAME:0` hid the name, so in an answer with other text the call was delivered as an example.
+
 ## [1.1.0] - 2026-12-25
 
 Security release. A review of the whole code base confirmed 83 bugs, two of them critical (short inputs that could hang redaction forever). Read the lines marked **Action** or **Behaviour change** before upgrading.

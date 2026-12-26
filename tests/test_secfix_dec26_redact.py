@@ -87,3 +87,52 @@ def test_a_quote_that_closes_the_string_still_ends_the_cookie(text: str, out: st
 )
 def test_cookies_stay_linear(unit: str) -> None:
     _slow(unit, "Cookie: ")
+
+
+# --- Authorization values with a separator inside -------------------------------------------------
+
+AUTH = "[REDACTED:authorization_header]"
+
+
+@pytest.mark.parametrize(
+    ("text", "out"),
+    [
+        (f"Authorization: Bearer 7|{S}", f"Authorization: Bearer {AUTH}"),
+        (f"Authorization: Custom {S}!{T}, next", f"Authorization: Custom {AUTH}, next"),
+        *(
+            (f"Authorization: Bearer {S}{c}{T}{c}", f"Authorization: Bearer {AUTH}{c}")
+            for c in "|!$*@#,;()&^?%"
+        ),
+        (
+            f'{{"Authorization": "Bearer 7|{S}", "Host": "x"}}',
+            f'{{"Authorization": "Bearer {AUTH}", "Host": "x"}}',
+        ),
+        (
+            f"map[Authorization:[Bearer 7|{S}] Accept:[*/*]]",
+            f"map[Authorization:[Bearer {AUTH}] Accept:[*/*]]",
+        ),
+        (f"Bearer 7|{S}{T} x", "[REDACTED:bearer_token] x"),
+    ],
+)
+def test_a_token_with_a_separator_is_cut_whole(text: str, out: str) -> None:
+    assert _hidden(text) == out
+
+
+@pytest.mark.parametrize(
+    "after",
+    ["&user=bob", ",host: x", ", x", ";", ").", "</code>", "&quot;,&quot;Host&quot;: x", "** x"],
+)
+def test_text_after_a_token_stays(after: str) -> None:
+    out = f"Authorization: Bearer {AUTH}{after}"
+    assert redact_text(f"Authorization: Bearer {S1}{after}")[0] == out
+
+
+@pytest.mark.parametrize("value", ["$NAME", "${NAME}", "{name}", "<name>"])
+def test_a_token_reference_stays(value: str) -> None:
+    text = f"Authorization: Bearer {value}"
+    assert redact_text(text)[0] == text
+
+
+@pytest.mark.parametrize("unit", ["a|", "|", ",aaaaaaaa=", "authorization:bearer a|", "bearer 7|"])
+def test_tokens_stay_linear(unit: str) -> None:
+    _slow(unit, "Authorization: Bearer ")

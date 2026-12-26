@@ -48,7 +48,7 @@ from collections.abc import (
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import IO, Any, Protocol, TypeVar
+from typing import IO, Any, Protocol, TextIO, TypeVar
 
 from agentsec import _files, metrics
 from agentsec.middleware.redact import (
@@ -2773,15 +2773,9 @@ def read_records(path: str | Path, bad: list[str], *, exact: bool = True) -> Ite
     # Opened before the segments are listed: if the logger closes this file meanwhile, it is
     # still read here as the last one, and it and the newer ones in the list are left out.
     with _open_active(path) as active:
-        me = os.fstat(active.fileno())
-        closed = []
+        closed: list[Path] = []
         with contextlib.suppress(OSError):  # a folder that cannot be listed: a gap if any is there
-            for segment, info in _segments(path):
-                # Unless the name still leads to it too: a hard link put there, not a rotation. Read
-                # with the newer ones, it breaks the chain.
-                if os.path.samestat(info, me) and not os.path.samestat(os.stat(path), me):
-                    break
-                closed.append(segment)
+            closed = _older_segments(path, os.fstat(active.fileno()))
         for segment in closed:
             with segment.open(encoding="utf-8", newline="") as fh:
                 yield from _read_lines(fh, bad, exact, f"{segment.name} ")
@@ -2790,7 +2784,52 @@ def read_records(path: str | Path, bad: list[str], *, exact: bool = True) -> Ite
         yield from _read_lines(active, bad, exact, f"{Path(path).name} " if closed else "")
 
 
-def _open_active(path: str | Path) -> IO[str]:
+def _older_segments(path: str | Path, active: os.stat_result) -> list[Path]:
+    """The closed segments that come before the open file ``active``, which was at ``path``.
+
+    A list taken during a rotation can miss a segment and hold a newer one. So it counts only if
+    ``active`` is either still at ``path`` and not in the list (nothing was closed meanwhile), or
+    gone from ``path`` and in it. If not, it is taken again: once ``path`` leads elsewhere the
+    rename is done, and the next list has it."""
+    for _ in range(5):
+        listed = _segments(path)
+        try:  # after the list: what is still at ``path`` now was not closed while it was taken
+            moved = not os.path.samestat(os.stat(path), active)
+        except OSError:  # renamed, and the next file is not made yet
+            moved = True
+        at = next((i for i, (_, info) in enumerate(listed) if os.path.samestat(info, active)), None)
+        if moved == (at is not None):
+            listed = listed[:at]
+            break
+        time.sleep(0.01)
+    # Else a hard link (both names lead to one file) or another tool moved it: all are read, so
+    # what is wrong breaks the chain. An empty one is left out, not opened later: it may be the
+    # name _rotate took, which leads to ``active`` itself after the rename.
+    return [segment for segment, info in listed if info.st_size]
+
+
+def _whole_lines(fh: TextIO) -> Iterator[str]:
+    """The lines of ``fh``. One with no newline is the last: it is read again until it has one,
+    as the logger may be writing it (empty if the logger took a failed append back).
+
+    What is added after it is not read: a writer could otherwise make every line a last one to
+    wait for, and hold off the verdict for ever."""
+    for line in fh:
+        if line.endswith(("\n", "\r")):
+            yield line
+            continue
+        start = fh.buffer.tell() - len(line.encode())
+        for _ in range(5):
+            time.sleep(0.01)
+            fh.seek(start)
+            line = fh.readline()  # noqa: PLW2901
+            if not line or line.endswith("\n"):
+                break
+        yield line
+        return
+
+
+def _open_active(path: str | Path) -> TextIO:
     # newline="": a lone CR still ends a line here but stays on it, so the exact check sees it.
     # Readers that split on LF would see the records it joins as one line.
     for _ in range(5):  # a busy logger may be rotating again at the next try
@@ -2805,11 +2844,11 @@ def _open_active(path: str | Path) -> IO[str]:
     return Path(path).open(encoding="utf-8", newline="")
 
 
-def _read_lines(fh: IO[str], bad: list[str], exact: bool, where: str) -> Iterator[Any]:
+def _read_lines(fh: TextIO, bad: list[str], exact: bool, where: str) -> Iterator[Any]:
     # One record in memory at a time: a production log can be larger than RAM.
     lineno = 0
     try:
-        for lineno, line in enumerate(fh, start=1):  # noqa: B007 - read in the except
+        for lineno, line in enumerate(_whole_lines(fh), start=1):  # noqa: B007 - read in the except
             if not line.strip():
                 continue
             try:

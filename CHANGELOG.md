@@ -29,6 +29,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 ### Fixed
 
 - AWS errors at start-up (no region, no boto3, access denied, KMS unreachable) stop the gateway, the PDP, the LiteLLM plugin and the key commands with a one-line message, not a traceback. `agentsec pdp serve` also does so for a signing key, audit key, anchor or audit log it cannot use.
+- `audit verify` and the other log readers no longer report a record that is still being written as `not valid JSON`: they read an unfinished last line again for up to 50 ms. One that stays cut is still reported.
 - **Monitor mode no longer exports `Denied`.** With the gateway group or the LiteLLM guardrail in monitor mode, `tool_decision`, `validation`, `injection_signal` and `policy_hook` records of traffic that went through were exported as `Denied` (OCSF), `act=deny` (CEF) and status ERROR (OpenTelemetry). They are now `log` with `would_block: true`. The guard's own answer is still in `data.verdict`.
 
 ## [1.1.0] - 2026-12-25

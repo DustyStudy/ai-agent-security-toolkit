@@ -840,6 +840,151 @@ def test_a_rotation_while_a_verifier_starts_is_not_tampering(path, monkeypatch, 
     assert result.ok and result.records_checked >= want
 
 
+# What a verifier can see of a rotation, by when it looks. The file it opened as the active one
+# is closed as segment 2 meanwhile. Opening that by its new name gives the same open file, so
+# these run on Windows too, which would not rename it while it is open.
+#   listed: how its first list shows segment 2 (as the empty name _rotate took, not at all, or
+#   as it is) and up to which segment it goes; at_path: what its first look at the path finds.
+VIEWS = {
+    "name taken, renamed after the list": ("empty", 2, "it"),
+    "name taken, renamed and rotated again during the list": ("empty", 4, "newer"),
+    "name taken, the next file not made yet": ("empty", 2, "nothing"),
+    "missed by the list, which has newer ones": ("missed", 4, "newer"),
+    "missed by the list, renamed after it": ("missed", 1, "it"),
+    "renamed, the next file not made yet": ("closed", 2, "nothing"),
+    "renamed and rotated again before the list": ("closed", 4, "newer"),
+    "both names lead to it for a moment": ("closed", 2, "it"),
+}
+
+
+@pytest.mark.parametrize("removed", [False, True])
+@pytest.mark.parametrize("view", VIEWS)
+def test_a_rotation_at_any_moment_of_a_verify_is_not_tampering(path, monkeypatch, view, removed):
+    how, last, at_path = VIEWS[view]
+    fill(logger(path), 40)
+    files = segments(path)
+    assert len(files) > 5
+    end = seqs(files[2])[-1]
+    if removed:
+        files[1].unlink()  # what is really missing is still reported
+    empty = path.with_name("empty")
+    empty.touch()
+    real_list, real_stat, lists, looks = audit._segments, os.stat, [], []
+
+    def first_list(p):
+        lists.append(p)
+        if len(lists) > 1:
+            return real_list(p)
+        found = [(f, info) for f, info in real_list(p) if f.name <= files[last].name]
+        if how == "missed":
+            return [(f, info) for f, info in found if f.name != files[2].name]
+        if how == "empty":
+            return [(f, empty.stat() if f.name == files[2].name else i) for f, i in found]
+        return found
+
+    def first_stat(p, *args, **kwargs):
+        if p == path and lists and not looks:
+            looks.append(p)
+            if at_path == "nothing":
+                raise FileNotFoundError(errno.ENOENT, "No such file", str(p))
+            return real_stat(files[2] if at_path == "it" else p)
+        return real_stat(p, *args, **kwargs)
+
+    monkeypatch.setattr(
+        audit, "_open_active", lambda p: files[2].open(encoding="utf-8", newline="")
+    )
+    monkeypatch.setattr(audit, "_segments", first_list)
+    monkeypatch.setattr(audit.os, "stat", first_stat)
+    result = verify_file(path, keys=KEY)
+    if removed:
+        assert not result.ok and "sequence gap" in result.reason
+    else:
+        assert result.ok and result.records_checked == end + 1, result.reason
+    assert looks and len(lists) <= 2
+
+
+@posix_only  # the same, with a real rename: Windows refuses it while a verifier has the file open
+def test_a_verify_started_just_before_the_rename_reads_nothing_twice(path, monkeypatch):
+    log = logger(path)
+    fill(log, 20)
+    real, readers = os.rename, []
+
+    def rename(src, dst):
+        assert os.path.getsize(dst) == 0
+        bad = []
+        reader = read_records(path, bad)
+        readers.append((next(reader)["seq"], reader, bad))  # open, and its list is taken
+        real(src, dst)
+
+    monkeypatch.setattr(audit.os, "rename", rename)
+    fill(log, 20)
+    assert len(readers) > 1
+    for first, reader, bad in readers:
+        read = [first, *(r["seq"] for r in reader)]
+        assert not bad and read == list(range(len(read)))
+
+
+def test_a_name_taken_for_a_rename_that_was_then_refused_is_not_opened(path, monkeypatch):
+    fill(logger(path), 20)
+    real, gone = audit._segments, path.with_name("audit.jsonl.seg-000000000099")
+    gone.touch()
+    taken = (gone, gone.stat())
+    gone.unlink()
+    monkeypatch.setattr(audit, "_segments", lambda p: [*real(p), taken])
+    assert verify_file(path, keys=KEY).records_checked == 20
+
+
+@pytest.mark.parametrize("then", ["finished", "finished and one more", "undone", "left"])
+def test_a_record_read_while_it_is_written_is_not_tampering(path, monkeypatch, then):
+    fill(logger(path), 20)
+    whole = path.read_bytes()
+    lines = whole.splitlines(keepends=True)
+    more = lines[-2:] if then == "finished and one more" else lines[-1:]
+    kept = whole[: -sum(map(len, more))]
+    path.write_bytes(kept + more[0][:50])
+    waits = []
+
+    def sleep(s):
+        waits.append(s)
+        if len(waits) == 2 and then != "left":
+            path.write_bytes(kept if then == "undone" else whole)
+
+    monkeypatch.setattr(audit.time, "sleep", sleep)
+    result = verify_file(path, keys=KEY)
+    if then == "left":  # a crash, or someone cut it
+        assert not result.ok and "is not valid JSON" in result.reason
+        assert sum(waits) <= 0.05
+    else:
+        # What came after the unfinished record is left for the next verify.
+        want = 20 if then == "finished" else 19
+        assert result.ok and result.records_checked == want
+
+
+def test_a_writer_cannot_hold_off_the_verdict_with_unfinished_lines(path, monkeypatch):
+    log = logger(path)
+    fill(log, 20)
+    checkpoint = log.checkpoint()
+    lines = path.read_bytes().splitlines(keepends=True)
+    path.write_bytes(b"".join(lines[:-1]) + b" ")  # the last record is cut off
+    waits = []
+
+    def sleep(s):
+        waits.append(s)
+        assert len(waits) <= 5, "still waiting"
+        with path.open("ab") as f:
+            f.write(b"\n ")
+
+    monkeypatch.setattr(audit.time, "sleep", sleep)
+    result = verify_file(path, checkpoint=checkpoint, keys=KEY)
+    assert waits and result.status == "truncated"
+
+
+def test_a_verify_with_no_rotation_going_on_does_not_wait(path, monkeypatch):
+    fill(logger(path), 20)
+    monkeypatch.setattr(audit.time, "sleep", lambda s: pytest.fail("waited"))
+    assert verify_file(path, keys=KEY).ok
+
+
 def test_verifying_a_log_that_is_being_written_and_rotated(path):
     log = logger(path)
     log.log("first")
@@ -860,7 +1005,7 @@ def test_verifying_a_log_that_is_being_written_and_rotated(path):
     finally:
         stop.set()
         writer.join()
-    assert not failed and all(r.ok for r in results), [r.reason for r in results if not r.ok]
+    assert not failed and all(r.ok for r in results), [r for r in results if not r.ok]
     fill(log, 10)  # with no reader left: on Windows they can hold off every rotation before
     assert verify_file(path, keys=KEY).ok and segments(path)
 

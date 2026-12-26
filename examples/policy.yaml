@@ -9,8 +9,9 @@ profile: balanced
 # Per-session budget: at most 20 tool calls in any 60 seconds.
 rate_limit: {max_calls: 20, window_s: 60}
 
-# Once the session has read untrusted content (a retrieved doc, a web page, another
-# tool's output), tools marked side_effects are denied for the rest of the session.
+# Once the session has called a tool marked returns_untrusted (here: a retrieved doc or a
+# file), tools marked side_effects are denied for the rest of the session. http_get is not
+# marked: its internal APIs count as trusted. Mark it if they can return third-party text.
 # Use `action: approve` to send them to a human instead.
 taint:
   enabled: true

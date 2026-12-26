@@ -133,7 +133,7 @@ agentsec fuzz-adaptive --seeds-per-category 1 --variants 3 --rounds 3 \
 
 ## 2. Constrain tool calls
 
-Policies are data, so they can be reviewed and diffed. Unknown keys are load-time errors and anything unlisted is denied. See [`examples/policy.yaml`](../examples/policy.yaml).
+Policies are data, so they can be reviewed and diffed. Unknown keys are load-time errors and anything unlisted is denied. So is an argument key its `type` does not read (the default type is `string`): `roots` needs `type: path`; `hosts`, `schemes`, `block_private` and `resolve_dns` need `url`; `minimum` and `maximum` need `integer`, `number` or `any`; `pattern`, `deny_patterns` and `max_length` need `string`, `path`, `url` or `any`. See [`examples/policy.yaml`](../examples/policy.yaml).
 
 ```bash
 agentsec policy validate --strict policy.yaml   # load errors, plus warnings such as an unbounded string (exit 1)

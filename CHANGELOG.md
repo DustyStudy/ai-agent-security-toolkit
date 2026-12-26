@@ -29,6 +29,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 - **A policy hook, policy check or approver no longer says yes to one path while the tool opens another.** They saw a `type: path` argument as the model wrote it and the tool got the resolved path, so `public/../private/x`, or a link below a root, passed a rule or a person that allowed only `public/`. When one of them is asked, a path with a symlink, `.`, `..` or a trailing slash below its root is now refused (`arg.invalid`), also if a folder becomes a link while they decide. What they receive is unchanged. **Action:** if you use one of them, have tools pass real paths, not paths through links below a root.
 - A capability manifest entry of `false`, `no`, `0`, `''` or `[]` granted the tool with no limits. It is now an error. **Action:** leave out a tool the agent must not call.
+- **Behaviour change:** a tool policy no longer loads with a rule that would do nothing: an argument key its `type` does not read (`roots` without `type: path`, `hosts` without `type: url`, `maximum` on a string, `pattern` on an integer), an argument set to `false`, or a blank `files:`. Before, the rule was silently ignored and the call allowed. `agentsec policy validate` also notes `files` roots that no `type: path` argument uses. **Action:** run `agentsec policy validate` on every policy before you upgrade a gateway, PDP or hook; the error names the key and the type it needs.
 
 ## [1.1.0] - 2026-12-25
 

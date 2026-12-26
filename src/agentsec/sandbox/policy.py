@@ -263,7 +263,8 @@ class Policy:
         if not all(isinstance(name, str) for name in tools_raw):
             raise PolicyError("tool names must be strings")
         tools = {name: _build_tool(name, raw) for name, raw in tools_raw.items()}
-        files = _build(FilesPolicy, data.get("files") or {}, "files")
+        # A blank `files:` (every entry commented out) is an error: it would drop the folder rules.
+        files = _build(FilesPolicy, data.get("files", {}), "files")
         _apply_files(files, tools)
         taint = _build(TaintPolicy, data.get("taint") or {}, "taint")
         if taint.action not in ("deny", "approve"):
@@ -331,6 +332,10 @@ class Policy:
             notes.append("returns_sensitive tools but no public_sink tool: data flow is unchecked")
         if sinks and not sources and not self.dataflow.dlp_results:
             notes.append("public_sink tools but no returns_sensitive tool: data flow is unchecked")
+        if (self.files.read_roots or self.files.write_roots) and not any(
+            arg.type == "path" for r in self.tools.values() if r.allow for arg in r.args.values()
+        ):
+            notes.append("files has roots but no allowed tool has a type: path argument")
         for name, rule in self.tools.items():
             if not rule.allow:
                 continue
@@ -492,6 +497,22 @@ _FIELD_KINDS: dict[str, dict[str, str]] = {
 }
 
 
+# The argument types whose check reads the key (validators.check_arg); other keys fit every type.
+_TEXT_TYPES = ("string", "path", "url", "any")
+_KEY_TYPES: dict[str, tuple[str, ...]] = {
+    "roots": ("path",),
+    "schemes": ("url",),
+    "hosts": ("url",),
+    "block_private": ("url",),
+    "resolve_dns": ("url",),
+    "minimum": ("integer", "number", "any"),
+    "maximum": ("integer", "number", "any"),
+    "pattern": _TEXT_TYPES,
+    "deny_patterns": _TEXT_TYPES,
+    "max_length": _TEXT_TYPES,
+}
+
+
 # Set by the loader, never read from a policy file.
 _INTERNAL_FIELDS = frozenset({"files_roots"})
 
@@ -580,9 +601,18 @@ def _build_tool(name: str, raw: Any) -> ToolRule:
             raise PolicyError(
                 f"tools.{name}.args: argument names must be strings, got {arg_name!r}; quote it"
             )
-        arg: ArgRule = _build(ArgRule, arg_raw or {}, f"tools.{name}.args.{arg_name}")
+        where = f"tools.{name}.args.{arg_name}"
+        arg_raw = {} if arg_raw is None else arg_raw  # `path: false` is a mistake, not a rule
+        arg: ArgRule = _build(ArgRule, arg_raw, where)
         if arg.type not in ARG_TYPES:
-            raise PolicyError(f"tools.{name}.args.{arg_name}: unknown type {arg.type!r}")
+            raise PolicyError(f"{where}: unknown type {arg.type!r}")
+        for key, value in arg_raw.items():
+            types = _KEY_TYPES.get(key)
+            if types and arg.type not in types and value is not None:
+                raise PolicyError(
+                    f"{where}: {key} needs type: {' or '.join(types)}; it does nothing on "
+                    f"type: {arg.type}"
+                )
         for pat in [arg.pattern, *arg.deny_patterns]:
             if pat is not None:
                 try:

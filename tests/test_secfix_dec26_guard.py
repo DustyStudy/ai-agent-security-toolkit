@@ -4,13 +4,20 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import sys
+import warnings
+from pathlib import Path
 
 import pytest
+import yaml
 
 from agentsec.middleware import AuditLogger, MemorySink
-from agentsec.sandbox import Decision, Policy, ToolDenied, ToolGuard, Verdict
+from agentsec.policy import load_policy
+from agentsec.sandbox import Decision, Policy, PolicyError, ToolDenied, ToolGuard, Verdict
 from agentsec.types import ToolCall
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 # ---------------------------------------- the path the policy hook, checks and approver judge
@@ -119,3 +126,84 @@ def test_monitor_mode_records_the_path_and_still_runs(root):
     assert _run(guard, root / "public" / "latest" / "f.txt", False) == "private"
     decisions = [r["data"] for r in sink.records if r["event"] == "tool_decision"]
     assert [d.get("would_block") for d in decisions] == [True]
+
+
+# --------------------------------------------------- argument rule keys the type does not read
+def _arg_policy(arg):
+    return Policy.from_dict({"version": 2, "tools": {"t": {"args": {"a": arg}}}})
+
+
+@pytest.mark.parametrize(
+    ("arg", "message"),
+    [
+        ({"roots": ["/srv"]}, "tools.t.args.a: roots needs type: path; .* on type: string"),
+        ({"type": "any", "roots": ["/srv"]}, "roots needs type: path"),
+        ({"hosts": ["api.example.com"]}, "hosts needs type: url"),
+        ({"type": "path", "schemes": ["https"]}, "schemes needs type: url"),
+        ({"block_private": True}, "block_private needs type: url"),
+        ({"resolve_dns": False}, "resolve_dns needs type: url"),
+        ({"maximum": 100}, "maximum needs type: integer or number or any"),
+        ({"type": "boolean", "minimum": 0}, "minimum needs"),
+        ({"type": "integer", "pattern": "[0-9]"}, "pattern needs"),
+        ({"type": "number", "max_length": 1}, "max_length needs"),
+        ({"type": "integer", "deny_patterns": ["x"]}, "deny_patterns needs"),
+        ({"root": ["/srv"]}, "unknown key.*'root'.*'roots'"),
+        (False, "tools.t.args.a must be a mapping"),
+        ([], "tools.t.args.a must be a mapping"),
+    ],
+)
+def test_an_argument_key_that_would_do_nothing_is_a_load_error(arg, message):
+    with pytest.raises(PolicyError, match=message):
+        _arg_policy(arg)
+
+
+@pytest.mark.parametrize(
+    "arg",
+    [
+        None,
+        {"type": "path", "roots": ["/srv"], "pattern": ".*", "max_length": 9, "enum": ["/srv/a"]},
+        {"type": "url", "hosts": ["a.example"], "schemes": ["https"], "deny_patterns": ["x"]},
+        {"type": "any", "minimum": 0, "maximum": 9, "pattern": ".*", "max_length": 9},
+        {"type": "integer", "minimum": 0, "pattern": None, "max_length": None},  # null: unset
+    ],
+)
+def test_keys_the_type_reads_still_load(arg):
+    assert "a" in _arg_policy(arg).tools["t"].args
+
+
+@pytest.mark.parametrize("files", [None, False, []])
+def test_a_blank_files_section_is_a_load_error(files):
+    with pytest.raises(PolicyError, match="files must be a mapping"):
+        Policy.from_dict({"version": 2, "files": files})
+
+
+def test_lint_notes_folder_rules_no_argument_uses(tmp_path):
+    raw = {"version": 2, "files": {"read_roots": [str(tmp_path)]}}
+    note = "files has roots but no allowed tool has a type: path argument"
+    assert note in Policy.from_dict({**raw, "tools": {"r": {"args": {"p": {}}}}}).lint()
+    path_tool = {"r": {"args": {"p": {"type": "path"}}}}
+    assert note not in Policy.from_dict({**raw, "tools": path_tool}).lint()
+
+
+def _shipped_policies():
+    """Every tool policy in the examples, fixtures and docs (fenced YAML blocks)."""
+    found = {}
+    for top in ("examples", "tests/fixtures", "tests/litellm_e2e/config", "scripts"):
+        for path in sorted((ROOT / top).rglob("*.yaml")):
+            found[path.relative_to(ROOT).as_posix()] = path.read_text(encoding="utf-8")
+    for path in sorted((ROOT / "docs").rglob("*.md")):
+        blocks = re.findall(r"(?ms)^```ya?ml\n(.*?)^```", path.read_text(encoding="utf-8"))
+        name = path.relative_to(ROOT).as_posix()
+        found.update({f"{name}#{i}": block for i, block in enumerate(blocks)})
+    for name, text in found.items():
+        if re.search(r"(?m)^tools:", text):
+            raw = yaml.safe_load(text)
+            if "agent" not in raw:  # a capability manifest
+                yield pytest.param(raw, id=name)
+
+
+@pytest.mark.parametrize("raw", list(_shipped_policies()))
+def test_every_shipped_policy_loads(raw):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)  # version 1 fixtures
+        load_policy(raw)

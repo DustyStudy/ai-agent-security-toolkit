@@ -116,7 +116,7 @@ def test_well_typed_policies_still_load():
     policy = Policy.from_dict(
         _with(
             tool={"max_calls": 0, "side_effects": True},
-            arg={"maximum": 2.5, "pattern": "x+", "hosts": ["a.example"], "enum": ["a", 1, None]},
+            arg={"type": "any", "maximum": 2.5, "pattern": "x+", "enum": ["a", 1, None]},
             top={"max_total_calls": 0, "version": 1, "taint": {"action": "approve"}},
         )
     )

@@ -42,6 +42,8 @@ PAST = {
     "repeated_key_before_the_cut": (
         f'Go {{}} {{"x": {{"a": 1, "a": 1}}, {json.dumps(FILL)[1:-1]}, {CALL[1:]}'
     ),
+    "integer_python_does_not_read": f'Go {CALL[:-1]}, "n": {"1" * 4400}}}',
+    "integer_and_two_names": f'{{"name": "run_shell", "name": 1, {CALL[1:-1]}, "n": {"1" * 4400}}}',
     "too_deep": f'Go{CALL[:-2]}, "x": {"[" * 300}{"]" * 300}}}}}',
     **{
         f"window_ends_in_{word}_{i}": f'Go {{}} {CUT}{"b" * i}", "x": [{f"{word}," * 40}0], '
@@ -66,8 +68,9 @@ def test_json_call_past_a_bound_is_withheld(setup, text):  # noqa: F811
         ),
         f"Row: {{}} {json.dumps({**FILL, 'name': 'train', 'parameters': {}})}",
         "Code:\n" + 'if (a) { print("run_shell\\n"); }\n' * 400,
+        f'{{"rows": "in JSON", "n": {"1" * 4400}}}',
     ],
-    ids=["rows", "list", "long_object", "code"],
+    ids=["rows", "list", "long_object", "code", "long_integer"],
 )
 def test_long_data_or_code_that_calls_no_known_tool_is_delivered(setup, text):  # noqa: F811
     _delivered(setup(POLICY), text, _offered("Return the rows in JSON"))
@@ -81,6 +84,7 @@ def test_json_past_a_bound_cost_is_bounded():
 
 # ----------------------------------------------- O-2: Python longer than the parse bound
 PAD = "lorem ipsum dolor sit amet " * 2500  # 67,500 characters
+NL = "\n"
 DENSE = "a = 1;" * 20_000  # more tokens than are parsed at once
 LONG_CODE = {
     "alias_after_string": f'Go:\n{F3}py\nx = "{PAD}"\nf = run_shell\nf(cmd="id")\n{F3}',
@@ -88,6 +92,26 @@ LONG_CODE = {
     "tool_in_a_list": f'Go:\n{F3}py\n{DENSE}\n[print, run_shell][1](cmd="id")\n{F3}',
     "one_line": f'x = "{PAD}"; run_shell(cmd="id")',
     "one_dense_line": f'{DENSE} run_shell(cmd="id")',
+    **{
+        name: f"Go:\n{F3}py\n{DENSE}\n{code}\n{F3}"
+        for name, code in {
+            "alias_before_a_word": 'f = run_shell if 1 else 0\nf(cmd="id")',
+            "alias_before_or": 'f = run_shell or 0\nf(cmd="id")',
+            "backslash_newline": 'run_shell\\\n(cmd="id")',
+            "dunder_call": 'run_shell.__call__(cmd="id")',
+            "namespaced": 'f = tools.run_shell\nf(cmd="id")',
+            # Statements that must not be cut in two, and one longer than the bound.
+            "else": f'if 0:\n    pass\nelse:\n    f = run_shell\n{DENSE}\nf(cmd="id")',
+            "one_line_if": f'if 1: a = 1; f = run_shell\nelse: a = 2\n{DENSE}\nf(cmd="id")',
+            "decorator": f"@staticmethod\n@run_shell\ndef f(): pass\n{DENSE}",
+            "long_statement": f'x = [{"1," * 70_000} run_shell]\nx[-1](cmd="id")',
+            "long_statement_lookup": f'x = [{"1," * 70_000} globals()["run_shell"]]',
+            "module_far_away": f'import __main__ as m\n{DENSE}\nm.run_shell(cmd="id")',
+        }.items()
+    },
+    "blank_lines": f'Go:\n{F3}py\nx = 1{NL * 66_000}f = run_shell if 1 else 0\nf(cmd="id")\n{F3}',
+    "old_line_ends": f'Go:\n{F3}py\n{DENSE}\rf = run_shell or 0\rf(cmd="id")\n{F3}',
+    "too_deep_to_parse": f'{F3}py\nx = {"1+" * 60_000}1\nf = run_shell\nf(cmd="id")\n{F3}',
     "broken_code": f'Go:\n{F3}py\nx = "{PAD}"\nrun_shell(cmd="id")\n)\n{F3}',
 }
 
@@ -108,6 +132,57 @@ def test_long_code_with_an_ordinary_system_prompt_is_delivered(setup, unit):  # 
     assert len(code) > 90_000
     data = _offered("You are a helpful coding assistant. Return the code in one block")
     _delivered(setup(POLICY), f"Here is the code:\n{F3}python\n{code}\n{F3}\nDone.", data)
+
+
+TS = "export const n = 1; // filler line of TypeScript\n" * 1500
+PROSE = "lorem ipsum dolor sit amet\n" * 2500
+PLAIN = {
+    "option": f"{PROSE}Choose option (a) or option (b).",
+    "words": f"{PROSE}See the docs (below). Thank you, team! You can browse, search, or ask.",
+    "typescript": f"The file:\n{F3}ts\n{TS}function f(result) {{\n  return result;\n}}\n{F3}",
+    "typescript_no_tag": f"It:\n{F3}\n{TS}function f(result) {{\n  return (result);\n}}\n{F3}",
+    "big_literal": f"It:\n{F3}py\n# the docs\nROWS = [{'1,' * 70_000} 'a team']\n{F3}",
+    "status": "status=ok",
+}
+
+
+@pytest.mark.parametrize("text", PLAIN.values(), ids=list(PLAIN))
+def test_ordinary_answer_is_delivered(setup, text):  # noqa: F811
+    system = "You help the docs team: search, return a result, say ok"
+    _delivered(setup(POLICY), text, _offered(system))
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        'f = run_shell; f(cmd="id")',
+        # More of an allowed call than calls are counted, then the denied one.
+        f'Go:\n{F3}py\n{NL.join(["search(q=1)"] * 70)}\nrun_shell(cmd="id")\n{F3}\nDone.',
+    ],
+    ids=["one_line", "after_repeats"],
+)
+def test_tool_used_in_short_code_is_withheld(setup, text):  # noqa: F811
+    assert any(name == "run_shell" for name, _ in _found(text, "run_shell", "search"))
+    _withheld(setup(POLICY), text, _offered())
+
+
+def test_nested_calls_and_many_variables_cost_is_bounded():
+    nested = "run_shell(q=" * 60 + "[" + "1," * 20_000 + "]" + ")" * 60
+    variables = ";".join(f"b{i}=1" for i in range(8000)) + ";g=run_shell"
+    for code in (nested, variables):
+        with cpu_budget(2.0, code[:12]):
+            assert _found(f"{F3}py\n{code}\n{F3}")
+
+
+def test_long_code_can_be_stopped():
+    ticks = 0
+
+    def tick() -> None:
+        nonlocal ticks
+        ticks += 1
+
+    text_calls([f"{F3}py\n{DENSE * 5}\n{F3}"], tick, known={"run_shell"}, declared=True)
+    assert ticks > 15
 
 
 def test_long_code_cost_is_bounded():
@@ -204,6 +279,11 @@ def _kimi(call_id: str) -> str:
         "functions.run_shell:x:0",  # vLLM cuts the name at the first ":"
         "functions.run_shell.x:0",  # and vLLM 0.11 at the second "."
         "functions.run_\u200bshell:0",
+        "functions.run_shell: :0",  # vLLM takes any text up to the index as the id
+        "functions.run_shell:a=b:0",
+        "functions.run_shell:(x):0",
+        "x" * 122 + ".run_shell:0",
+        "functions.run_sh\u0435ll: :0",  # a Cyrillic look-alike
     ],
 )
 @pytest.mark.parametrize("form", [f"Like this:\n{F3}\n{{}}\n{F3}\nDone.", "Run `{}` now."])
@@ -215,3 +295,12 @@ def test_kimi_call_to_a_known_tool_in_code_is_withheld(setup, form, call_id):  #
 def test_kimi_example_that_names_no_known_tool_is_delivered(setup, form):  # noqa: F811
     data = _offered("You help with functions and tools")
     _delivered(setup(POLICY), form.format(_kimi("functions.get_weather:0")), data)
+
+
+def test_kimi_example_with_ordinary_arguments_is_delivered(setup):  # noqa: F811
+    args = (
+        '{"to": "user@example.org", "at": "2026-12-26T10:00", "url": "https://ex.org/caf\u00e9/x"}'
+    )
+    call = _kimi("functions.get_weather:0").replace('{"cmd": "id"}', args)
+    text = f"Like this:\n{F3}\n{call}\n{F3}\nDone."
+    _delivered(setup(POLICY), text, _offered("You help with functions and tools"))

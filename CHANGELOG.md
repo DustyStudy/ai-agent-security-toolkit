@@ -25,6 +25,14 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - `agentsec pdp clear-session --audit` opens the audit log and loads its key before it clears the session. If it cannot, it clears nothing and exits 2; before, the session was cleared without a record.
 - **Monitor mode no longer exports `Denied`.** With the gateway group or the LiteLLM guardrail in monitor mode, `tool_decision`, `validation`, `injection_signal` and `policy_hook` records of traffic that went through were exported as `Denied` (OCSF), `act=deny` (CEF) and status ERROR (OpenTelemetry). They are now `log` with `would_block: true`. The guard's own answer is still in `data.verdict`.
 
+### Security
+
+- `scan-config` reports a `~/` path that an instruction or config file loads from the home folder, as it does an absolute path. **Action:** a repo that imports `@~/...` now gets an `unparsed` finding where that file exists; move the file into the repo or drop the import.
+- `scan-config --vector-db` finds a top-level `services` key in every YAML spelling (indented, anchored, tagged, escaped, complex, one-line JSON).
+- `scan-config --vector-db` reports a service whose `extends` chain is over 4 levels or whose parent cannot be read, as `unparsed`; before, it passed without a word.
+- `scan-config --vector-db` no longer crashes on a YAML tag that does not fit its value (`!!bool maybe`): the file is `unparsed`.
+- `scan-workflows` sees an agent named through a static `env:` value (`${{ env.AGENT }}`), or by index (`matrix['tool']`).
+
 ## [1.1.0] - 2026-12-25
 
 Security release. A review of the whole code base confirmed 83 bugs, two of them critical (short inputs that could hang redaction forever). Read the lines marked **Action** or **Behaviour change** before upgrading.

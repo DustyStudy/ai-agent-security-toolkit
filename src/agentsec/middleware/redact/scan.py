@@ -15,7 +15,9 @@ from agentsec.middleware.redact.fold import (
     _EACH_RUN,
     _FOLD_RUN,
     _JOIN_RUN,
+    _JOIN_RUNS_C1,
     ANY_CONTROL,
+    C1,
     DEFAULT_MAX_SCAN_CHARS,
     _folded,
     _scan_fold_char,
@@ -343,6 +345,10 @@ def _starts_at(low: str, lit: str) -> list[int] | None:
     return out
 
 
+# Rules for one unbroken value that its own shape gives away, whatever is around it.
+_SHAPED_RULES = _PREFIXED_RULES + tuple(
+    r for r in _RULES if r.kind in ("jwt", "bearer_token", "us_ssn", "payment_card")
+)
 # A control character other than the start of a CSI (what colours a terminal's output).
 _NOT_CSI = re.compile(r"[\x00-\x08\x0e-\x1a\x1c-\x1f\x7f-\x84\x86-\x9f]|\x1b(?!\[)")
 
@@ -389,11 +395,20 @@ def find_sensitive(
     scanned, origin = _folded(prefix, _scan_fold_char, _FOLD_RUN)
     folds = [(scanned, origin)]
     controls = ANY_CONTROL.search(prefix) is not None
+    joins: list[re.Pattern[str]] = []
     if controls:
-        # Also with \x1c-\x1f and sequences of any length dropped: \s reads \x1c-\x1f as
-        # blanks, but a client draws them as nothing.
-        joined = _folded(prefix, _scan_fold_char, _JOIN_RUN)
-        if joined[0] != scanned:
+        # Also with \x1c-\x1f and sequences of any length dropped (\s reads \x1c-\x1f as
+        # blanks, but a client draws them as nothing), as each kind of terminal reads them;
+        # and with each control character dropped alone, as a browser, which shows the text
+        # inside a sequence (not for colour codes only: that text splits what they colour).
+        joins.append(_JOIN_RUN)
+        if C1.search(prefix):
+            joins += _JOIN_RUNS_C1
+        if _NOT_CSI.search(prefix):
+            joins.append(_EACH_RUN)
+    for run in joins:
+        joined = _folded(prefix, _scan_fold_char, run)
+        if all(joined[0] != f[0] for f in folds):
             folds.append(joined)
     found: list[Finding] = []
     rules = (
@@ -430,15 +445,14 @@ def find_sensitive(
         if stripped[0] != prefix:  # nothing to strip (accents, emoji, CJK): the pass above
             passes.append((*stripped, None, _RAW_RULES))
     vendor = len(passes)
-    if builtin and controls and _NOT_CSI.search(prefix):
-        # Vendor tokens also with NUL dropped, and with each control character dropped alone (a
-        # browser shows the text inside a sequence). NUL separates fields (find -print0,
-        # git -z), so other rules would join two of them.
+    if builtin and "\x00" in prefix:
+        # Values with a shape of their own also with NUL dropped. NUL separates fields
+        # (find -print0, git -z), so other rules would join two of them.
         nul_free = prefix.replace("\x00", "\x01")
-        for run in (_JOIN_RUN, _EACH_RUN):
+        for run in joins:
             view = _folded(nul_free, _scan_fold_char, run)
             if all(view[0] != p[0] for p in passes):
-                passes.append((*view, None, _PREFIXED_RULES))
+                passes.append((*view, None, _SHAPED_RULES))
     for n, (scanned, origin, ends, rules) in enumerate(passes):
         # A token found whole above ends there: what follows a NUL is the next field.
         # shortcut: the tail of a token split by a NUL past its shortest valid form stays; it

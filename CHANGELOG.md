@@ -6,7 +6,6 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Security
 
-- **Holdback streaming no longer releases a secret padded with characters the checks ignore, or split by a backtick.** Only letters and digits now count toward `output.holdback_chars`, text after an unclosed backtick waits for its closer or the end of the paragraph, and an answer with a terminal escape sequence is buffered.
 - **Redaction and DLP find a token split by U+001C to U+001F, NUL, or a terminal escape sequence of any length.** NUL-separated output (`find -print0`, `git -z`) keeps its fields; a value followed directly by U+001C to U+001F is now redacted together with the text joined to it.
 - Output guard: a backtick glued to a bare URL (``https://host/a` ... ` ``) no longer opens a code span. GitHub-style clients make it part of the link, so an image, form or meta refresh after it was live but read as code. **Action:** inline code in such a paragraph is now checked like other text; put a space before the backtick.
 - Output guard, egress allow-list and link blocklist: a URL with a control character before its real host (`https://allowed.host<U+0000>@other.host/`) is now also read whole. Before, it was judged by the part up to the control character, while markdown clients go to `other.host`. Terminal colour codes after an allowed URL are still accepted; an answer that has a URL removed can get U+FFFD in place of a control character.
@@ -14,6 +13,9 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - Output guard: a tab or line end after a backslash in a link or image destination no longer ends it. markdown-it keeps reading, to the real host after an `@`.
 - Output guard: inline code is checked like other text in a paragraph with a `[` before it and an unpaired backtick after it. markdown-it shows no code there, so a form, meta refresh or image in it was live.
 - Output guard, egress allow-list and link blocklist: a bare URL is now also judged by the first host in it (`https://other.host<U+00A0>@allowed.host/`, `https://other.host(@allowed.host/`, `https://other.host&`), where GitHub-style and markdown-it autolinks end it. **Behaviour change:** under a wildcard, a template such as `https://a.b.{region}.allowed.host` is refused for `a.b`.
+- **Holdback streaming no longer releases a secret padded with characters the checks ignore, or split by a backtick.** Only letters and digits now count toward `output.holdback_chars`, text after an unclosed backtick waits for its closer or the end of the paragraph, a line with right-to-left letters is released only whole, and an answer with a terminal escape sequence, or a hidden element whose end tag readers may take differently, is buffered.
+- **Redaction and DLP find a secret split by U+001C to U+001F or a terminal escape sequence**, of any length, well formed or not, and however the terminal reads 8-bit (C1) controls. A NUL no longer splits a vendor token, JWT, bearer token, SSN or card. NUL-separated output (`find -print0`, `git -z`) keeps its fields; a value followed directly by U+001C to U+001F is now redacted together with the text joined to it. The limits are in [docs/design/DATA_LOSS_PREVENTION.md](docs/design/DATA_LOSS_PREVENTION.md#limits).
+- **A run of U+0090 or U+009D no longer costs seconds of redaction time** (200,000 characters: 19 s before, about 1 s now).
 
 ### Added
 

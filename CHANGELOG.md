@@ -30,6 +30,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 - LiteLLM: a secret split between `instructions` and a string `input` on `/v1/responses` is now refused by request DLP and the final-body gate, as it was with an `input` list. **Behaviour change:** `instructions` that end in a credential label (`password:`, `api_key=`), or in a whole secret that the input's first characters could continue, now refuse a string `input` (400 `[agentsec:dlp_input]`), as they already refused an `input` list. End such instructions with other text.
 - LiteLLM: an answer that is not an object or a list, or that holds an object agentsec cannot read, is refused (400 `[agentsec:output_blocked]`, reason `shape`). Before, it was delivered unread. No LiteLLM 1.113.7 path that returns one is known.
+- LiteLLM: provider response headers on an upstream error (`llm_provider-*`) now get the output check that answers get. A failing one (a secret, a `Set-Cookie`, a `Link` to a host not in `agentsec_allowed_hosts`) is removed; before, it reached the client on `/v1/chat/completions`, `/v1/responses` and `/v1/embeddings`. The error's status, text and clean headers stay.
 
 ## [1.1.0] - 2026-12-25
 

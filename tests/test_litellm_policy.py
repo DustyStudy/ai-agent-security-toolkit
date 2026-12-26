@@ -4164,6 +4164,27 @@ def test_provider_response_headers_are_kept_in_monitor_mode(setup):
     assert headers == {"llm_provider-set-cookie": "__cf_bm=abc; path=/"}
 
 
+def test_error_response_headers_get_the_answer_header_check(setup, tmp_path):
+    raw = {
+        "set-cookie": "__cf_bm=abc; path=/; domain=.api.openai.com; HttpOnly; Secure",
+        "link": "<https://docs.provider.example/rate-limits>; rel=help",
+        "x-debug": f"key {fake_github_token()}",
+        "retry-after": "7",
+        "x-ratelimit-remaining-requests": "0",
+    }
+    sent = {f"llm_provider-{k}": v for k, v in raw.items()}
+    failed = setup().check_error_headers([raw, sent], _data(), WHO)
+    assert failed == [list(raw)[:3], list(sent)[:3]]
+    (rec,) = _records(tmp_path, "litellm_response_headers_failed")
+    # One header held by two maps, prefixed or not, counts once.
+    assert rec["data"]["count"] == 3 and rec["data"]["removed"] is True
+    assert (rec["action"], rec["reason_code"]) == ("block", "output.header")
+    monitor = setup(agentsec_mode="monitor")
+    assert monitor.check_error_headers([raw], _data(), WHO) == [[]]
+    rec = _records(tmp_path, "litellm_response_headers_failed")[-1]
+    assert rec["data"]["removed"] is False and rec["would_block"] is True
+
+
 _WRAP = {"type": "tool_use", "name": "search", "input": {"q": "vpn"}, "id": "msg_1"}
 _DEL_FN = {"type": "function_call", "name": "delete_files", "arguments": '{"path": "/"}'}
 

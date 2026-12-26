@@ -473,14 +473,7 @@ class Checker(_RequestChecks):
             blocked |= not r.allowed or r.text != keys
         # Per header: a provider Set-Cookie or Link must not withhold a clean answer. A failing
         # header is removed when the map is the live one LiteLLM sends from; else it refuses.
-        failed = []
-        for k, v in (headers or {}).items():
-            text = f"{k}: {v}"
-            r = self.config.output_guard.process(text)
-            # A Link to another host fails too: links pass only in answer text, for its reader.
-            link = any(v.validator == "exfil_link" for v in r.violations)
-            if not r.allowed or r.text != text or link:
-                failed.append(k)
+        failed = self._failed_headers(headers or {})
         if failed:
             removed = self.enforce and isinstance(headers, MutableMapping)
             c.log.log(
@@ -540,6 +533,20 @@ class Checker(_RequestChecks):
             enforced=self.enforce,
         )
         return edits if self.enforce else []
+
+    def _failed_headers(self, headers: Mapping[str, Any]) -> list[str]:
+        """The names of the provider response headers that fail the output check, each read as
+        ``name: value``."""
+        failed = []
+        for k, v in headers.items():
+            _live()
+            text = f"{k}: {v}"
+            r = self.config.output_guard.process(text)
+            # A Link to another host fails too: links pass only in answer text, for its reader.
+            link = any(x.validator == "exfil_link" for x in r.violations)
+            if not r.allowed or r.text != text or link:
+                failed.append(k)
+        return failed
 
     def _escaped_fails(self, text: str) -> bool:
         """Whether answer text, once a client decodes its JSON escapes (a JSON-mode answer the
@@ -680,6 +687,24 @@ class Checker(_RequestChecks):
         if self.enforce:
             msg = "provider error withheld: it failed the output check"
             raise Blocked("error_withheld", msg, status=status)
+
+    def check_error_headers(
+        self, maps: Sequence[Mapping[str, Any]], data: Mapping[str, Any], who: Mapping[str, Any]
+    ) -> list[list[str]]:
+        """The provider response headers of an error, in every map LiteLLM may send them from:
+        the same check as an answer's. Returns the names to remove from each map (none in
+        monitor mode)."""
+        failed = [self._failed_headers(headers) for headers in maps]
+        # The maps are often copies of one another, with or without LiteLLM's name prefix.
+        names = {str(k).lower().removeprefix("llm_provider-") for keys in failed for k in keys}
+        if names:
+            self._logger(data, who).log(
+                "litellm_response_headers_failed",
+                decided("output.header", self.enforce),
+                count=len(names),
+                removed=self.enforce,
+            )
+        return failed if self.enforce else [[] for _ in maps]
 
     # ------------------------------------------------------------------ records
     def record(

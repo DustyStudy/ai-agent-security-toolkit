@@ -279,4 +279,6 @@ def screen_attachment(
     skipped: list[str] = []
     text = extract_text(data, mime, skipped)
     scan = (scanner or InjectionScanner()).scan(text) if text.strip() else None
+    if scan and scan.truncated:
+        skipped.append("text past the scanner's limit")
     return OcrResult(available=not skipped, text=text, scan=scan, skipped=skipped)

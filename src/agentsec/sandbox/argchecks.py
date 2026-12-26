@@ -258,7 +258,7 @@ _SLASHES = str.maketrans(
     dict.fromkeys("\\\u2215\u2216\u2044\u29f5\u29f8\u29f9\ufe68\uff3c\u00a5\u20a9", "/")
 )
 _BASE = (
-    lambda t: unicodedata.normalize("NFKC", t),
+    lambda t: _nfkc(t),
     html.unescape,
     lambda t: _UNICODE_ESCAPE.sub(lambda m: chr(int(m.group(1) or m.group(2), 16)), t),
     unquote,
@@ -708,7 +708,7 @@ _IGNORABLE = dict.fromkeys(
 def _plain(text: str) -> str:
     """NFKC, case-folded, without format or other default-ignorable characters (zero-width,
     variation selectors, NUL), other digits as ASCII."""
-    t = unicodedata.normalize("NFKC", text).casefold().translate(_IGNORABLE)
+    t = _nfkc(text).casefold().translate(_IGNORABLE)
     if t.isascii():
         return t
     return "".join(
@@ -1011,8 +1011,15 @@ def _nfkc_len(text: str) -> int:
     accent on a piece's edge may count one more."""
     if text.isascii():
         return len(text)
-    pieces = (text[i : i + 4096] for i in range(0, len(text), 4096))
-    return sum(len(unicodedata.normalize("NFKC", piece)) for piece in pieces)
+    return len(_nfkc(text))
+
+
+def _nfkc(text: str) -> str:
+    """NFKC in pieces: one CPython build normalises a long expanding text in quadratic time.
+    A sequence that composes across a piece's edge stays uncomposed."""
+    return "".join(
+        unicodedata.normalize("NFKC", text[i : i + 4096]) for i in range(0, len(text), 4096)
+    )
 
 
 def value_fingerprints(

@@ -209,7 +209,9 @@ _NOT_A_FLAG_WORD = r"(?!(?i:required|optional|yes|no|none|n/a)[ \t]*(?:<|\r?\n|\
 # {name, value} objects: the field that names the entry and the one that holds its value
 # (HAR, k8s/ECS env, SSM Name/Value, CloudFormation ParameterKey/ParameterValue, 1Password
 # label/value, Beanstalk OptionName/Value).
-_NV_LABEL = r"(?i:name|key|label|parameter_?(?:key|name)|option_?name|variable)"
+_NV_LABEL = (
+    r"(?i:name|key|label|parameter_?(?:key|name)|option_?name|variable|field(?:_?(?:name|id))?)"
+)
 _NV_VALUE = r"(?i:value|parameter_?value)"
 # Other fields of the same object between the two, field by field (so the scan never leaves
 # the object): a string, number or literal, or an object or array ("tags": {}) nested up to 3

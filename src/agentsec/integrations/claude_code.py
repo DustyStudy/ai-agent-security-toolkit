@@ -407,13 +407,14 @@ def _scan_result(
     # The first scan reads a prefix only: the rest is read in overlapping pieces, up to _MAX_PIECES
     # more, and always the end, where an order appended after padding sits.
     # shortcut: past _MAX_PIECES pieces the middle of a result is not read (a hook has a time
-    # limit); raise it if tool results that large are common.
-    starts = list(range(limit - _OVERLAP, len(text) - limit, limit - _OVERLAP))[:_MAX_PIECES]
-    for start in [*starts, max(0, len(text) - limit)] if len(text) > limit else []:
+    # limit), so such a result counts as a hit; raise it if tool results that large are common.
+    starts = range(limit - _OVERLAP, len(text) - limit, limit - _OVERLAP)
+    for start in [*starts[:_MAX_PIECES], max(0, len(text) - limit)] if len(text) > limit else []:
         if result.flagged or cut:
             break
         result, cut = scan(text[start : start + limit])
-    # A span still cut after that (it cannot be, at 18-fold) counts as a hit.
+    cut = cut or (len(text) > limit and len(starts) > _MAX_PIECES)
+    # A span that was not read whole counts as a hit.
     if not result.flagged and not cut:
         return HookResult()
     name, session_id = event.get("tool_name"), event.get("session_id")

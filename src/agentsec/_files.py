@@ -47,11 +47,18 @@ def make_dirs(path: str | os.PathLike[str], mode: int = PRIVATE_DIR) -> None:
 
 
 def open_fd(
-    path: str | os.PathLike[str], mode: int, *, append: bool = False, exclusive: bool = False
+    path: str | os.PathLike[str],
+    mode: int,
+    *,
+    append: bool = False,
+    exclusive: bool = False,
+    nofollow: bool = False,
 ) -> int:
     """A write descriptor, the file created with ``mode`` if it is new. Truncates unless
-    ``append``; ``exclusive`` fails if the file exists."""
+    ``append``; ``exclusive`` fails if the file exists; ``nofollow`` fails on a link."""
     flags = os.O_WRONLY | os.O_CREAT | _BINARY
+    if nofollow:
+        flags |= getattr(os, "O_NOFOLLOW", 0)  # Windows: making a link needs a privilege
     if append:
         flags |= os.O_APPEND
     elif exclusive:
@@ -69,9 +76,10 @@ def open_write(
     exclusive: bool = False,
     binary: bool = False,
     newline: str | None = None,
+    nofollow: bool = False,
 ) -> IO[Any]:
     """:func:`open_fd` as a file object (text in UTF-8 unless ``binary``)."""
-    fd = open_fd(path, mode, append=append, exclusive=exclusive)
+    fd = open_fd(path, mode, append=append, exclusive=exclusive, nofollow=nofollow)
     how = ("a" if append else "w") + ("b" if binary else "")
     try:
         if binary:
@@ -90,11 +98,19 @@ def write_file(
     A link at ``path`` is replaced, not followed: a scanned repository can commit
     ``config.sarif`` as a link to a file outside it. A link to an open file of the process
     (/dev/stdout) is followed, and so is a linked folder on the way to ``path``."""
-    link = os.path.islink(path) and not _DESCRIPTOR.fullmatch(os.path.abspath(path))
+    descriptor = _DESCRIPTOR.fullmatch(os.path.abspath(path)) is not None
+    link = not descriptor and os.path.islink(path)
     if link:
         os.unlink(path)
-    binary = isinstance(data, bytes)
-    with open_write(path, mode, exclusive=link, binary=binary, newline=newline) as fh:
+    # nofollow: a link put there after the check above fails the write instead of taking it.
+    with open_write(
+        path,
+        mode,
+        exclusive=link,
+        nofollow=not descriptor,
+        binary=isinstance(data, bytes),
+        newline=newline,
+    ) as fh:
         fh.write(data)
 
 

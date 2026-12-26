@@ -197,3 +197,48 @@ def test_the_gateway_holds_a_multi_line_row() -> None:
 @pytest.mark.parametrize("unit", ['"\n', '"a\n', '",', 'x,"y\nz"\n', ',"\n"', 'x,"' + "y" * 60])
 def test_csv_rows_stay_linear(unit: str) -> None:
     _slow(unit, f"x,{PW},y\n")
+
+
+# --- A key and its value in one CSV or sqlite3 row ------------------------------------------------
+
+
+@pytest.mark.parametrize("sep", [",", ";", "|"])
+def test_a_key_value_row_loses_its_value_only(sep: str) -> None:
+    text = f"name,value\ndb_host,h1\ndb_{PW},{S}\napi_url,app01x\njwt_secret,{T}!\nregion,useast1\n"
+    text = text.replace(",", sep)
+    out = _hidden(text)
+    assert out == text.replace(S, MARK).replace(f"{T}!", "[REDACTED:secret_assignment]")
+
+
+def test_a_quoted_key_value_row() -> None:
+    assert _hidden(f'"db_{PW}","{S},{T}"\n') == f'"db_{PW}","{MARK}"\n'
+
+
+def test_a_value_that_reads_as_a_column_name_is_cut_and_the_rows_below_too() -> None:
+    assert _hidden(f"{PW},hunter22\n{S},x\n") == f"{PW},{MARK}\n{MARK},x\n"
+
+
+@pytest.mark.parametrize("second", ["sha256", "SHA-256", "base64", "address1", "username"])
+def test_a_two_column_header_still_opens_a_table(second: str) -> None:
+    assert _hidden(f"{PW},{second}\n{S},x\n") == f"{PW},{second}\n{MARK},x\n"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "token,count\nthe,523\ntoken,152340\n",
+        "api_key,description\n",
+        "secret,field1\n",
+        f"{PW},{PW}2\n",
+        f"grep {PW}|base64\n",
+        f"the {PW}, user1234\n",
+        "db_host,dbhost01\n",
+    ],
+)
+def test_rows_that_hold_no_secret_stay(text: str) -> None:
+    assert redact_text(text)[0] == text
+
+
+@pytest.mark.parametrize("unit", [f"{PW},a1b2c3D\n", f"{PW}|abc1\n", PW * 8 + ",", "a.b-c_,x\n"])
+def test_key_value_rows_stay_linear(unit: str) -> None:
+    _slow(unit)

@@ -174,6 +174,37 @@ def _label_value(line: str, label: tuple[int, int], cell: tuple[int, int]) -> st
     return "password_assignment" if m.group(1) else "secret_assignment"
 
 
+# A line that may be a key and its value (db_password,x or sqlite3's db_password|x): one word
+# before the separator, and no blank after it (prose has one).
+_PAIR_ROW = re.compile(r"[ \t]*+\"?[\w.-]{1,64}+\"?([,;|])(?=\S)")
+# A second cell that names a column (password,sha256), and one that may (password,field1).
+_COLUMN_NAME = re.compile(r"(?i:sha|md|aes|rsa|base|oauth|address|line|email|phone|user)[_-]?\d{1,3}")
+_NUMBERED_WORD = re.compile(r"[A-Za-z][A-Za-z_-]*\d{1,3}")
+
+
+def _pair_value(line: str) -> tuple[int, int, str, bool] | None:
+    """The secret-shaped value of a key/value row, its kind, and whether the line may be a
+    table's header all the same."""
+    m = _PAIR_ROW.match(line)
+    if m is None:
+        return None
+    cells = _table_cells(line, "psv" if m[1] == "|" else m[1])
+    if len(cells) != 2 or (kind := _label_value(line, *cells)) is None:
+        return None
+    a, b = cells[1]
+    value = line[a:b]
+    header = _NUMBERED_WORD.fullmatch(value) is not None
+    if (
+        not _SECRET_SHAPED.search(value)
+        or _COLUMN_NAME.fullmatch(value)
+        or _TABLE_LABEL.fullmatch(value)
+        # Under a word-list name (token, secret) a count or a column name is no secret.
+        or ((header or value.isdigit()) and not _HEADER_LABEL.fullmatch(line, *cells[0]))
+    ):
+        return None
+    return a, b, kind, header
+
+
 # A reference that may run over a separator: $(cat a,b), and {{ a,b }}, which DLP skips.
 _WIDE_REFERENCE = re.compile(_REFERENCE.pattern + r"|\{\{[^{}]*\}\}")
 
@@ -268,6 +299,11 @@ def _table_findings(text: str) -> _Findings:
             # Two columns at least: "api_key," alone is a line of a Python list or import.
             if len(parts) > 1 and all(_CSV_HEADER_CELL.fullmatch(c) for c in parts):
                 kind = "tsv" if sep == "\t" else sep
+        if kind not in ("md", "tsv") and (pair := _pair_value(line)) is not None:
+            a, b, name, may_head = pair
+            yield starts[i] + a, starts[i] + b, name
+            if not may_head:  # not a header: the cells below it are labels
+                kind = None
         if kind is None:
             i += 1
             continue

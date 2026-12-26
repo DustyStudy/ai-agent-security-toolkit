@@ -12,6 +12,10 @@ from typing import Any
 from agentsec.middleware.cancel import checkpoint
 from agentsec.middleware.redact.fold import (
     _CONTROL,
+    _EACH_RUN,
+    _FOLD_RUN,
+    _JOIN_RUN,
+    ANY_CONTROL,
     DEFAULT_MAX_SCAN_CHARS,
     _folded,
     _scan_fold_char,
@@ -339,6 +343,10 @@ def _starts_at(low: str, lit: str) -> list[int] | None:
     return out
 
 
+# A control character other than the start of a CSI (what colours a terminal's output).
+_NOT_CSI = re.compile(r"[\x00-\x08\x0e-\x1a\x1c-\x1f\x7f-\x84\x86-\x9f]|\x1b(?!\[)")
+
+
 def _end_of(origin: list[int], ends: list[int] | None, end: int) -> int:
     return origin[end - 1] + 1 if ends is None else ends[end - 1]
 
@@ -378,7 +386,15 @@ def find_sensitive(
     (or ``math.inf``) to scan all of it regardless of size.
     """
     prefix = text if len(text) <= max_scan_chars else text[:max_scan_chars]
-    scanned, origin = _folded(prefix, _scan_fold_char, controls=True)
+    scanned, origin = _folded(prefix, _scan_fold_char, _FOLD_RUN)
+    folds = [(scanned, origin)]
+    controls = ANY_CONTROL.search(prefix) is not None
+    if controls:
+        # Also with \x1c-\x1f and sequences of any length dropped: \s reads \x1c-\x1f as
+        # blanks, but a client draws them as nothing.
+        joined = _folded(prefix, _scan_fold_char, _JOIN_RUN)
+        if joined[0] != scanned:
+            folds.append(joined)
     found: list[Finding] = []
     rules = (
         *(_RULES if builtin else ()),
@@ -388,19 +404,20 @@ def find_sensitive(
     # Each pass: text, each character's start in the caller's text, its end (None: start + 1),
     # rules.
     passes: list[tuple[str, list[int] | None, list[int] | None, tuple[_Rule, ...]]] = [
-        (scanned, origin, None, rules)
+        (*fold, None, rules) for fold in folds
     ]
-    if _CONTROL.search(prefix):
+    if controls and _CONTROL.search(prefix):
         # Also as written: an escape sequence takes the character after it ("ESC SP A" ends in
         # the A of AKIA...), which the stripped view then loses.
         passes.append((*_folded(prefix), None, rules))
-    if builtin and "%" in scanned:
-        # A token hidden by percent-escapes (gh%70_...): the secret rules on decoded windows.
-        passes.extend((*view, _SECRET_RULES) for view in _pct_windows(scanned, origin))
-    if builtin and ("&" in scanned or (escapes and "\\" in scanned)):
-        # A key or token behind JSON or HTML escapes ({"password": ...}, &quot;).
-        esc = _ESC if escapes else _HTML_REF
-        passes.extend((*view, _SECRET_RULES) for view in _esc_windows(scanned, origin, esc))
+    for shown, starts in folds if builtin else ():
+        if "%" in shown:
+            # A token hidden by percent-escapes (gh%70_...): the secret rules on decoded windows.
+            passes.extend((*view, _SECRET_RULES) for view in _pct_windows(shown, starts))
+        if "&" in shown or (escapes and "\\" in shown):
+            # A key or token behind JSON or HTML escapes ({"password": ...}, &quot;).
+            esc = _ESC if escapes else _HTML_REF
+            passes.extend((*view, _SECRET_RULES) for view in _esc_windows(shown, starts, esc))
     if builtin:
         # A vendor token base64-encoded, or spelled out with a space after every character.
         # shortcut: one decoding round at the run's own alignment; hex, base32 and nested
@@ -409,10 +426,24 @@ def find_sensitive(
         passes.extend((*view, _PREFIXED_RULES) for view in _b64_views(prefix))
     if raw and builtin and origin is not None:  # ASCII text folds to itself
         passes.append((prefix, None, None, _RAW_RULES))
-        stripped = _folded(prefix, _strip_char, controls=True)
+        stripped = _folded(prefix, _strip_char, _FOLD_RUN)
         if stripped[0] != prefix:  # nothing to strip (accents, emoji, CJK): the pass above
             passes.append((*stripped, None, _RAW_RULES))
-    for scanned, origin, ends, rules in passes:
+    vendor = len(passes)
+    if builtin and controls and _NOT_CSI.search(prefix):
+        # Vendor tokens also with NUL dropped, and with each control character dropped alone (a
+        # browser shows the text inside a sequence). NUL separates fields (find -print0,
+        # git -z), so other rules would join two of them.
+        nul_free = prefix.replace("\x00", "\x01")
+        for run in (_JOIN_RUN, _EACH_RUN):
+            view = _folded(nul_free, _scan_fold_char, run)
+            if all(view[0] != p[0] for p in passes):
+                passes.append((*view, None, _PREFIXED_RULES))
+    for n, (scanned, origin, ends, rules) in enumerate(passes):
+        # A token found whole above ends there: what follows a NUL is the next field.
+        # shortcut: the tail of a token split by a NUL past its shortest valid form stays; it
+        # reads the same as a next field.
+        whole = {(f.kind, f.start) for f in found} if n >= vendor else ()
         # A short text costs the rules little: there the prefilter's own work would dominate.
         filtered = _PREFILTER_ON and len(scanned) >= _PREFILTER_MIN
         low = scanned.translate(_LOWER).lower() if filtered else ""
@@ -451,10 +482,10 @@ def find_sensitive(
                 if origin is not None:  # back to positions in the caller's text
                     start, end = origin[start], _end_of(origin, ends, end)
                 f = Finding(rule.kind, start, end, rule.category)
-                if skip is None or not skip(f):
+                if (f.kind, f.start) not in whole and (skip is None or not skip(f)):
                     found.append(f)
                 pos = next_pos
-        if builtin:  # the built-in rules read tables too
+        if builtin and n < vendor:  # the built-in rules read tables too
             for start, end, kind in _table_findings(scanned):
                 if origin is not None:
                     start, end = origin[start], _end_of(origin, ends, end)

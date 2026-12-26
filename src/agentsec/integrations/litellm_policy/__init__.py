@@ -11,6 +11,7 @@ controls: ToolGuard, the injection scanner, DLP, OutputGuard and the audit log.
 # Re-exports: the package keeps every name the single module had, private ones included.
 
 from agentsec.integrations.litellm_policy.calls import (
+    _CALL_TYPES,
     _DEF_KEYS,
     _FN_TOOL_KEYS,
     _GATEWAY_MCP_PATH,
@@ -38,6 +39,7 @@ from agentsec.integrations.litellm_policy.calls import (
     _web_call,
     apply_edits,
     mark,
+    parse_call,
     remember,
     split_tools,
     tool_calls,
@@ -227,7 +229,7 @@ from agentsec.integrations.litellm_policy.streams import (
     assemble,
 )
 from agentsec.integrations.litellm_policy.walk import (
-    _BEDROCK_HEADER,
+    _AWS_SETTING_HEADER,
     _ESCAPED,
     _EVIDENCE,
     _HEADER_MAPS,
@@ -242,7 +244,7 @@ from agentsec.integrations.litellm_policy.walk import (
     _fixed_shown,
     _float32s,
     _fmt,
-    _header_names,
+    _header_maps,
     _hosted,
     _item,
     _items,

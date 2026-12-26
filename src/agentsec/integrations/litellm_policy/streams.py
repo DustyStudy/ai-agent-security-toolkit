@@ -237,7 +237,9 @@ def _sse_events(raw: bytes) -> list[dict[str, Any]]:
                 raise _Bad("SSE event without data")
             continue  # keepalive comments
         try:
-            event = json.loads("\n".join(data))
+            # The frame is replayed as sent: a repeated key would hide a value from this check
+            # that a raw log or a first-key parser still reads.
+            event = json.loads("\n".join(data), object_pairs_hook=_unique_keys)
         except (ValueError, RecursionError) as exc:
             raise _Bad("unreadable stream event") from exc
         if not isinstance(event, dict):

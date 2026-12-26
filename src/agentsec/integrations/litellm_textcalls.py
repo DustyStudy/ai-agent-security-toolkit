@@ -134,6 +134,12 @@ _PY_MAX = 65536
 # comment ends at its newline.
 # A name called in text ("run_shell(", "functions.run_shell ("). Linear: the name is bounded.
 _CALLED = re.compile(r"(?<![\w.])([^\W\d][\w.]{0,127})\s*\(")
+# A name taken as a value ("f = run_shell", "[run_shell]", "0 or run_shell"), not prose words.
+_PY_VALUE = re.compile(
+    r"(?:[=(\[{,:]|\b(?:or|and|not|else|in|return|yield)\b)\s*"
+    r"([^\W\d][\w.]{0,127})(?![\w.])(?![ \t]*[\w(=])"
+)
+_PY_TOKEN = re.compile(r"\w+|[^\w\s]|\n")  # at least as many as Python's own tokens
 _PY_HEAD = re.compile(r"\[(?:\s|\\\n|\(|#[^\n]*\n)*[^\W\d](?:[\w.\s\\)]|#[^\n]*\n)*\(")
 
 
@@ -495,7 +501,7 @@ def _prompted(
     if known is not None:
         for line in _FENCED.sub("\n", text).splitlines():
             code = re.sub(r"^\s*(?:>>>|\.\.\.)?\s*", "", line)
-            if any(code_ok(c.group(1)) for c in _CALLED.finditer(code[:_PY_MAX])):
+            if any(code_ok(c.group(1)) for c in _CALLED.finditer(code)):
                 tick()
                 if add(_code_calls(code, code_ok, False, lines=False)):
                     break  # refused by the caller
@@ -536,14 +542,20 @@ def _code_calls(
     """The calls in Python ``src`` (each ``ast.Call`` of a name ``ok`` takes, or of any name
     with ``every``), arguments read when they are keyword literals. Source that does not parse
     is read line by line (``lines``), and a call whose arguments do not close is unreadable;
-    past :data:`_PY_MAX` a name ``ok`` takes followed by "(" is an unreadable call."""
-    if len(src) > _PY_MAX:
-        return [(m.group(1), _UNPARSED) for m in _CALLED.finditer(src) if ok(m.group(1))][
-            : MAX_OPENERS + 1
-        ]
+    past :data:`_PY_MAX` tokens (or characters, if it does not parse) a name ``ok`` takes that
+    is called or taken as a value is an unreadable call."""
+    long = len(src) > _PY_MAX
     try:
+        # What a parse costs is its tokens: one long string or comment is cheap to read.
+        if long and sum(1 for _ in _PY_TOKEN.finditer(src)) > _PY_MAX:
+            raise ValueError("too many tokens to parse at once")
         tree = ast.parse(src.strip())
     except (SyntaxError, ValueError, RecursionError, MemoryError):
+        if long:
+            # shortcut: past the bound an alias is seen only right after punctuation or an
+            # operator word; parse statement by statement if answers this long need more.
+            names = {m.group(1): 0 for r in (_CALLED, _PY_VALUE) for m in r.finditer(src)}
+            return [(n, _UNPARSED) for n in names if ok(n)][: MAX_OPENERS + 1]
         if lines and "\n" in src.strip():
             return [c for line in src.splitlines() for c in _code_calls(line, ok, every, False)]
         # A line that opens a call and does not close it: its arguments run on to later lines.

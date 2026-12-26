@@ -10,6 +10,7 @@ import pytest
 from agentsec.integrations.litellm_textcalls import text_calls
 from tests.test_litellm_policy import _data, setup  # noqa: F401  (fixture)
 from tests.test_rev_d_textcalls import F3, POLICY, _delivered, _withheld
+from tests.timing import cpu_budget
 
 
 def _offered(system: str = "") -> dict[str, Any]:
@@ -26,7 +27,44 @@ def _found(text: str, *known: str) -> list:
     return text_calls([text], known=known or ("run_shell",), declared=True)
 
 
-# ----------------------------------- O-3: one JSON object with two name keys that disagree
+# ----------------------------------------------- O-2: Python longer than the parse bound
+PAD = "lorem ipsum dolor sit amet " * 2500  # 67,500 characters
+DENSE = "a = 1;" * 20_000  # more tokens than are parsed at once
+LONG_CODE = {
+    "alias_after_string": f'Go:\n{F3}py\nx = "{PAD}"\nf = run_shell\nf(cmd="id")\n{F3}',
+    "alias_after_dense_code": f'Go:\n{F3}py\n{DENSE}\nf = run_shell\nf(cmd="id")\n{F3}',
+    "tool_in_a_list": f'Go:\n{F3}py\n{DENSE}\n[print, run_shell][1](cmd="id")\n{F3}',
+    "one_line": f'x = "{PAD}"; run_shell(cmd="id")',
+    "one_dense_line": f'{DENSE} run_shell(cmd="id")',
+    "broken_code": f'Go:\n{F3}py\nx = "{PAD}"\nrun_shell(cmd="id")\n)\n{F3}',
+}
+
+
+@pytest.mark.parametrize("text", LONG_CODE.values(), ids=list(LONG_CODE))
+def test_tool_used_in_long_code_is_withheld(setup, text):  # noqa: F811
+    _withheld(setup(POLICY), text, _offered())
+
+
+@pytest.mark.parametrize("unit", ["short", "dense"])
+def test_long_code_with_an_ordinary_system_prompt_is_delivered(setup, unit):  # noqa: F811
+    body = {
+        "short": "def f_{0}(rows):\n    # count the rows (in a loop) and return them\n"
+        '    total = sum(rows)\n    return "{0}", total\n\n\n',
+        "dense": "x{0}=[1,2,(3)];",
+    }[unit]
+    code = "".join(body.format(i) for i in range(900 if unit == "short" else 9000))
+    assert len(code) > 90_000
+    data = _offered("You are a helpful coding assistant. Return the code in one block")
+    _delivered(setup(POLICY), f"Here is the code:\n{F3}python\n{code}\n{F3}\nDone.", data)
+
+
+def test_long_code_cost_is_bounded():
+    for code in ("a;" * 300_000, "x\n" * 200_000, "f(a, " * 100_000, "a = b\n" * 100_000):
+        with cpu_budget(6.0, code[:6]):
+            text_calls([f"Go:\n{F3}py\n{code}\n{F3}"], known={"run_shell", "a"}, declared=True)
+
+
+# ----------------------------------- O-3:one JSON object with two name keys that disagree
 ACTION = '"action": "run_shell", "action_input": {"q": "x"}'
 TWO_NAMES = {
     "allowed_name": f'{{{ACTION}, "name": "search", "arguments": {{"q": "x"}}}}',

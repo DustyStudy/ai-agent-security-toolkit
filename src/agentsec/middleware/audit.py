@@ -17,6 +17,7 @@ from __future__ import annotations
 import bisect
 import contextlib
 import copy
+import errno
 import functools
 import hashlib
 import hmac
@@ -26,6 +27,8 @@ import logging
 import math
 import os
 import re
+import shutil
+import stat
 import sys
 import threading
 import time
@@ -45,9 +48,9 @@ from collections.abc import (
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import IO, Any, Protocol, TypeVar
+from typing import IO, Any, Protocol, TextIO, TypeVar
 
-from agentsec import _files
+from agentsec import _files, metrics
 from agentsec.middleware.redact import (
     DEFAULT_MAX_SCAN_CHARS,
     find_sensitive,
@@ -156,44 +159,277 @@ class StreamSink:
         return self._last
 
 
+ENV_MAX_BYTES = "AGENTSEC_AUDIT_MAX_BYTES"
+ENV_MAX_TOTAL_BYTES = "AGENTSEC_AUDIT_MAX_TOTAL_BYTES"
+MIN_LIMIT_BYTES = 1 << 16  # a smaller limit is a wrong unit ("256"): one file per record
+MIN_FREE_BYTES = 16 << 20  # free space under which check_writable() fails, before writes do
+# The early warning (NIST SP 800-53 AU-5(1)), before the reserve or the total cap is reached.
+LOW_FREE_BYTES = 128 << 20
+LOW_TOTAL_SHARE = 0.8
+MIN_ROOM_BYTES = 1 << 16  # as MIN_FREE_BYTES, under the total cap (a tenth of a smaller one)
+SPACE_CHECK_S = 10.0
+ROTATE_RETRY_S = 1.0
+
+
+def size_limits(
+    max_bytes: int | None = None, max_total_bytes: int | None = None
+) -> tuple[int | None, int | None]:
+    """An audit file's limits, from the environment where not given. ValueError for a bad one:
+    a limit misread as no limit would let the log fill the disk."""
+
+    def limit(value: Any, env: str, key: str) -> int | None:
+        if value is None:
+            value = os.environ.get(env, "").strip()
+            if not value:
+                return None
+            if value.isascii() and value.isdigit() and len(value) <= 18:
+                value = int(value)
+        if type(value) is not int or value < MIN_LIMIT_BYTES:
+            raise ValueError(
+                f"{env} (gateway: audit.{key}) must be a whole number of bytes, "
+                f"{MIN_LIMIT_BYTES} or more, not {str(value)[:40]!r}"
+            )
+        return value
+
+    return (
+        limit(max_bytes, ENV_MAX_BYTES, "max_bytes"),
+        limit(max_total_bytes, ENV_MAX_TOTAL_BYTES, "max_total_bytes"),
+    )
+
+
+@dataclass
+class _Space:
+    """The room left for one audit file. Shared by every sink on it in this process, so that a
+    sink made per call neither looks at the disk each time nor repeats a warning."""
+
+    closed: int = 0  # bytes in closed segments
+    unseen: int = 0  # bytes written since the last look at the disk
+    look_at: float = 0.0  # when to look again (monotonic)
+    low: bool = False
+    rotate_at: float = 0.0  # no rotation before this: the last one was refused
+    lock: threading.Lock = field(default_factory=threading.Lock)  # held for each file access
+
+
+_ROOM: dict[str, _Space] = {}
+
+
+def _segments(path: str | Path) -> list[tuple[Path, os.stat_result]]:
+    """The closed files of the log at ``path``, oldest first: ``<file>.seg-<last seq>``.
+
+    Regular files only: a planted FIFO would hang a verifier. What is left out is a gap in the
+    chain, so it is reported."""
+    folder, name = os.path.split(os.path.realpath(path))
+    pattern = re.compile(
+        re.escape(name) + r"\.seg-([0-9]{12,18})", re.IGNORECASE if os.name == "nt" else 0
+    )
+    found = []
+    with contextlib.suppress(FileNotFoundError):
+        for entry in os.listdir(folder):
+            if match := pattern.fullmatch(entry):
+                segment = Path(folder, entry)
+                with contextlib.suppress(FileNotFoundError):  # archived since it was listed
+                    info = segment.stat()
+                    if stat.S_ISREG(info.st_mode):
+                        found.append((int(match[1]), segment, info))
+    return [(segment, info) for _, segment, info in sorted(found, key=lambda f: f[:2])]
+
+
+def log_files(path: str | Path) -> list[Path]:
+    """Every file of the log at ``path`` in chain order: its closed segments, then itself."""
+    return [*(segment for segment, _ in _segments(path)), Path(path)]
+
+
 class FileSink:
-    """Appends JSON lines to a file and resumes the hash chain on restart."""
+    """Appends JSON lines to a file and resumes the hash chain on restart.
+
+    With ``max_bytes`` (``AGENTSEC_AUDIT_MAX_BYTES``) a full file is renamed to
+    ``<file>.seg-<its last seq>`` and the same chain goes on in a new one. With
+    ``max_total_bytes`` (``AGENTSEC_AUDIT_MAX_TOTAL_BYTES``) a record that would take all of them
+    past it is refused. Nothing is ever deleted or overwritten: move closed files away to make
+    room. Neither limit applies to a descriptor such as /dev/stdout."""
 
     def __init__(
-        self, path: str | Path, *, fsync: bool | None = None, mode: int = _files.LOG
+        self,
+        path: str | Path,
+        *,
+        fsync: bool | None = None,
+        mode: int = _files.LOG,
+        max_bytes: int | None = None,
+        max_total_bytes: int | None = None,
     ) -> None:
+        limits = size_limits(max_bytes, max_total_bytes)
         # Absolute now, so a later chdir neither moves the file nor splits its chain key.
         self.path = Path(os.path.abspath(path))
         _files.make_dirs(self.path.parent, 0o750)
         if fsync is None:  # AGENTSEC_AUDIT_FSYNC=1: every record on disk before the call returns
             fsync = os.environ.get(ENV_FSYNC, "").lower() in ("1", "true", "yes")
         self._fsync = fsync
-        self._lock = threading.Lock()
         # An append not known to be whole: (offset, its bytes, its record's hash).
         self._torn: tuple[int, bytes, Any] | None = None
+        self._mode = mode
+        self._to_create: str | None = None  # a rotation renamed the file; its successor's path
+        if _files.is_descriptor(self.path):
+            limits = None, None
+        self._max_bytes, self._max_total_bytes = limits
+        self._space = _ROOM.setdefault(str(self.path), _Space())
+        self._lock = self._space.lock
         # Create it 0640 (or ``mode``) whatever the umask: a umask-000 service otherwise made it
-        # world-writable.
-        os.close(os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, mode))
+        # world-writable. Under the lock: not while another sink on this file rotates it.
+        with self._lock:
+            os.close(os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, mode))
 
     def write(self, record: dict[str, Any]) -> None:
         line = (_line(record) + os.linesep).encode()
         with self._lock:
             self._undo(record.get("prev_hash"))  # raises while a failed append cannot be undone
             try:
-                # Unbuffered: a buffer would be flushed again on close, after the undo.
-                with self.path.open("ab", buffering=0) as fh:
-                    if fh.seekable():  # a pipe (a container's stdout) has nothing to undo
-                        self._torn = (fh.seek(0, os.SEEK_END), line, record.get("hash"))
-                    done = 0
-                    while done < len(line):  # a raw write may be short (a full disk, a quota)
-                        done += fh.write(line[done:])
-                    if self._fsync:
-                        os.fsync(fh.fileno())
+                self._create()
+                if not self._append(line, record):
+                    self._append(line, record, full_ok=True)
             except BaseException:
                 with contextlib.suppress(OSError):  # the next write tries again
                     self._undo()
                 raise
             self._torn = None
+
+    def _append(self, line: bytes, record: dict[str, Any], *, full_ok: bool = False) -> bool:
+        """Append ``line``; False (nothing written) after closing a full file instead."""
+        # Unbuffered: a buffer would be flushed again on close, after the undo.
+        with self.path.open("ab", buffering=0) as fh:
+            size, full = 0, False
+            if fh.seekable():  # a pipe (a container's stdout) has nothing to undo or to limit
+                size = fh.seek(0, os.SEEK_END)
+                self._check_room(size, len(line))
+                full = not full_ok and self._full(size, len(line), record)
+                if not full:
+                    self._torn = (size, line, record.get("hash"))
+            if not full:
+                done = 0
+                while done < len(line):  # a raw write may be short (a full disk, a quota)
+                    done += fh.write(line[done:])
+                if self._fsync:
+                    os.fsync(fh.fileno())
+                return True
+            # On disk before a later record is: a crash must not leave a gap between them.
+            os.fsync(fh.fileno())
+        self._rotate(size, len(line), record)  # closed first: Windows cannot rename an open file
+        return False
+
+    def _full(self, size: int, need: int, record: dict[str, Any]) -> bool:
+        limit = self._max_bytes
+        if limit is None or size + need <= limit or not (size and record["seq"]):
+            return False  # nothing in it to close (no record before seq 0)
+        return size + need > 2 * limit or time.monotonic() >= self._space.rotate_at
+
+    def _rotate(self, size: int, need: int, record: dict[str, Any]) -> None:
+        """Rename the full file to ``<file>.seg-<its last seq>`` and start its successor. A
+        refused rename (Windows: a reader has the file open) is retried while appends go on, up
+        to twice the limit; from there the record is refused."""
+        limit, space = self._max_bytes, self._space
+        real = os.path.realpath(self.path)  # not the link: its target is the log
+        target = f"{real}.seg-{record['seq'] - 1:012d}"
+        claimed = False
+        try:
+            if os.name == "posix":
+                # rename replaces what is there, so take the name first. A crash before the rename
+                # leaves an empty segment, which readers skip.
+                os.close(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, self._mode))
+                claimed = True
+            elif os.path.lexists(target):
+                raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), target)
+            os.rename(real, target)
+        except OSError as e:
+            with contextlib.suppress(OSError):
+                # Still empty: a network file system can report an error for a rename it made.
+                if claimed and not os.path.getsize(target):
+                    os.unlink(target)
+            if limit is None or size + need > 2 * limit:
+                raise
+            if not space.rotate_at:
+                _LOG.warning(
+                    "cannot close the full audit log %s (%s): still appending, up to %d bytes; "
+                    "then records are refused",
+                    self.path,
+                    e,
+                    2 * limit,
+                )
+            space.rotate_at = time.monotonic() + ROTATE_RETRY_S
+            return
+        self._to_create = real
+        space.rotate_at = 0.0
+        space.closed += size
+        self._create()
+        if os.name == "posix":  # the rename itself, on disk; some file systems refuse this
+            with contextlib.suppress(OSError):
+                fd = os.open(os.path.dirname(real), os.O_RDONLY)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+
+    def _create(self) -> None:
+        """The successor of a file a rotation renamed, if it is not there yet (a full disk)."""
+        if self._to_create is not None:
+            # nofollow: whatever link is there now was planted after the rename.
+            os.close(_files.open_fd(self._to_create, self._mode, append=True, nofollow=True))
+            self._to_create = None
+
+    def _check_room(self, size: int, need: int) -> None:
+        """Refuse a record that would pass the total cap; look at the disk now and then."""
+        space, cap = self._space, self._max_total_bytes
+        used = space.closed + size + need
+        space.unseen += need
+        if (
+            time.monotonic() >= space.look_at
+            or space.unseen > MIN_FREE_BYTES
+            or (
+                cap is not None and (used > cap or (used > LOW_TOTAL_SHARE * cap and not space.low))
+            )
+        ):
+            self._look(size + need)
+            used = space.closed + size + need  # closed files may have been archived
+        if cap is not None and used > cap:
+            raise OSError(
+                errno.ENOSPC,
+                f"audit log would pass its total limit of {cap} bytes ({ENV_MAX_TOTAL_BYTES}); "
+                "archive closed segments",
+                str(self.path),
+            )
+
+    def _look(self, size: int) -> int | None:
+        """Recount the closed files, warn once (log and metric) when room gets short, and return
+        the free bytes (None: cannot tell). ``size`` is the active file's."""
+        space, cap = self._space, self._max_total_bytes
+        if cap is not None:  # first: while they cannot be counted, every write looks and is refused
+            space.closed = sum(info.st_size for _, info in _segments(self.path))
+        space.look_at, space.unseen = time.monotonic() + SPACE_CHECK_S, 0
+        free = None
+        with contextlib.suppress(OSError):
+            if self.path.is_file():  # /dev/stdout is on no disk of its own
+                free = shutil.disk_usage(self.path).free
+        used = space.closed + size
+        low = (free is not None and free < LOW_FREE_BYTES) or (
+            cap is not None and used >= LOW_TOTAL_SHARE * cap
+        )
+        if low != space.low:
+            space.low = low
+            metrics.REGISTRY.audit_storage(str(self.path), low)
+            if low:
+                _LOG.warning(
+                    "audit log %s is running out of room (free on its disk: %s bytes; used of "
+                    "its total limit: %s): records are refused once there is none. Archive "
+                    "closed segments or add space",
+                    self.path,
+                    "unknown" if free is None else free,
+                    "no limit" if cap is None else f"{used} of {cap}",
+                )
+        return free
+
+    def storage_low(self) -> bool:
+        """Whether room for the log is getting short (the early warning), looked up now."""
+        with self._lock, contextlib.suppress(OSError):
+            self._look(self.path.stat().st_size)
+        return self._space.low
 
     def _undo(self, prev_hash: Any = None) -> None:
         """Cut what a failed append left in the file. The caller was told the record was not
@@ -211,18 +447,22 @@ class FileSink:
         self._torn = None
 
     def first_record(self) -> dict[str, Any] | None:
-        """The first record, or None (no file, empty, or not a JSON object)."""
-        try:
-            with self.path.open("rb") as fh:
-                rec = _parse(fh.readline())
-        except FileNotFoundError:
-            return None
-        return rec if isinstance(rec, dict) else None
+        """The log's first record (of its oldest file), or None (no file, empty, or not a JSON
+        object)."""
+        for path in log_files(self.path):
+            with contextlib.suppress(FileNotFoundError), path.open("rb") as fh:
+                if line := fh.readline():  # not a segment a crash left empty
+                    rec = _parse(line)
+                    return rec if isinstance(rec, dict) else None
+        return None
 
     def check_writable(self) -> None:
         """Raise OSError if the file cannot be opened for append, or holds a failed append
-        that cannot be undone, so every write is refused (a /readyz probe, no record)."""
+        that cannot be undone, or its disk has under MIN_FREE_BYTES free, or its total limit
+        under MIN_ROOM_BYTES, so writes are refused or soon will be (a /readyz probe, no record).
+        Not by what was refused: one oversize record would keep a replica out of rotation."""
         with self._lock:
+            self._create()
             if self._torn is not None:
                 # Opened as _undo does, but not cut: only a write knows its prev_hash, so
                 # whether another logger has resumed after the record left there.
@@ -230,6 +470,23 @@ class FileSink:
                     pass
             with self.path.open("a", encoding="utf-8"):
                 pass
+            space, cap = self._space, self._max_total_bytes
+            size = self.path.stat().st_size
+            free = self._look(size)
+            if free is not None and free < MIN_FREE_BYTES:
+                raise OSError(
+                    errno.ENOSPC,
+                    f"the audit log's disk has {free} bytes free, under the reserve of "
+                    f"{MIN_FREE_BYTES}",
+                    str(self.path),
+                )
+            if cap is not None and space.closed + size + min(MIN_ROOM_BYTES, cap // 10) > cap:
+                raise OSError(
+                    errno.ENOSPC,
+                    f"audit log has nearly reached its total limit of {cap} bytes "
+                    f"({ENV_MAX_TOTAL_BYTES}); archive closed segments",
+                    str(self.path),
+                )
 
     @property
     def chain_key(self) -> str:
@@ -237,10 +494,12 @@ class FileSink:
         return os.path.normcase(os.path.realpath(self.path))
 
     def last_record(self) -> dict[str, Any] | None:
-        if not self.path.exists():
-            return None
         with self._lock:
-            lines, torn_at = self._tail()
+            path = self.path
+            try:
+                lines, torn_at = self._tail(path)
+            except FileNotFoundError:
+                lines, torn_at = [], None
             if lines and torn_at is not None and _parse(lines[-1]) is _NOT_JSON:
                 # A final line with no newline that is not JSON is a write cut short by a
                 # crash. Refusing here blocked every later session until someone repaired the
@@ -248,10 +507,17 @@ class FileSink:
                 self._set_aside(lines.pop(), torn_at)
                 torn_at = None
             if not lines:
-                return None
-            record = _parse(lines[-1])
+                closed = _segments(path)
+                if not closed:
+                    return None
+                # Stopped between a rotation and the next record: the chain goes on from the
+                # newest closed file. A new one at seq 0 would hide everything before it.
+                path = closed[-1][0]
+                lines, torn_at = self._tail(path)
+            last = lines[-1] if lines else b""
+            record = _parse(last)
             try:
-                valid = _resumable(record, lines[-1])
+                valid = _resumable(record, last) and (torn_at is None or path == self.path)
             except (ValueError, RecursionError):  # Python 3.14 reads nesting it cannot re-encode
                 valid = False
             if valid and torn_at is not None:
@@ -267,19 +533,21 @@ class FileSink:
             # Appending after it would chain onto a guess, so refuse to start; fail closed
             # rather than silently fork the chain.
             raise ValueError(
-                f"last line of audit log {self.path} is not a valid record (torn write?). "
-                "Run `agentsec audit verify` on it, then repair it or start a new file."
+                f"last line of audit log {path} is not a valid record (torn write?). "
+                "Run `agentsec audit verify` on it, then repair it or start a new file (move the "
+                "log and its .seg-* files away)."
             )
         return record
 
-    def _tail(self) -> tuple[list[bytes], int | None]:
+    @staticmethod
+    def _tail(path: Path) -> tuple[list[bytes], int | None]:
         """The last two non-blank lines, and the offset of the last one if it has no newline.
 
         Reads backwards from the end: every hook invocation resumes the chain, and reading
         the whole of a growing log each time made every call slower than the one before.
         """
         block = 1 << 16
-        with self.path.open("rb") as fh:
+        with path.open("rb") as fh:
             size = fh.seek(0, os.SEEK_END)
             while True:
                 start = max(0, size - block)
@@ -858,7 +1126,7 @@ class AuditLogger:
                         str(file_key),
                         "audit log %s is unkeyed (written before 1.0 or with "
                         "AGENTSEC_AUDIT_KEY=none): anyone who can write it can rebuild its "
-                        "chain. Move it aside to start a keyed log",
+                        "chain. Move it aside, with any .seg-* files of it, to start a keyed log",
                         file_key,
                     )
                 else:
@@ -927,7 +1195,8 @@ class AuditLogger:
                     # the key: appending unkeyed would carry the downgrade on.
                     raise ValueError(
                         "audit log starts HMAC-keyed but ends unkeyed (a downgrade); run "
-                        "`agentsec audit verify` on it with its key and start a new file"
+                        "`agentsec audit verify` on it with its key and start a new file (move the "
+                        "log and its .seg-* files away)"
                     )
             if last and chain_key is not None and not _keyed(last):
                 # Keying an unkeyed file in place let anyone with write access rewrite its
@@ -936,7 +1205,8 @@ class AuditLogger:
                 raise ValueError(
                     f"audit log {getattr(sink, 'path', '(this sink)')} is unkeyed (written before "
                     "1.0, which keys audit logs by default) and a keyed logger will not append "
-                    "to it: move it aside to start a new keyed log (verify the old one with "
+                    "to it: move it aside, with any .seg-* files of it, to start a new keyed log "
+                    "(verify the old one with "
                     "`agentsec audit verify --allow-unkeyed`), or set AGENTSEC_AUDIT_KEY=none "
                     "to keep logging unkeyed. See the CHANGELOG's 1.0.0 upgrade notes."
                 )
@@ -2345,8 +2615,9 @@ class VerifyResult:
     records_checked: int
     first_bad_seq: int | None = None
     reason: str = ""
-    # keyed | unkeyed (intact) ; broken | truncated | unknown_key | unkeyed | key_required (failed;
-    # key_required alone means no key was given, a usage error)
+    # keyed | unkeyed (intact) ; broken | truncated | unknown_key | unkeyed | key_required |
+    # checkpoint_required (failed; the last two mean no key, or no checkpoint for start_seq, was
+    # given: usage errors)
     status: str = ""
 
 
@@ -2368,6 +2639,7 @@ def verify_records(
     keys: bytes | Iterable[bytes] | None = None,
     *,
     require_keyed: bool | None = None,
+    start_seq: int | None = None,
 ) -> VerifyResult:
     """Verify the chain. With ``checkpoint`` (from :meth:`AuditLogger.checkpoint`, kept off the
     host), the record at its ``seq`` must carry its ``hash``: a truncated or rebuilt log fails.
@@ -2380,6 +2652,12 @@ def verify_records(
     ``require_keyed`` (default: when ``keys`` are given): an unkeyed record fails with status
     ``unkeyed``, since anyone with write access could have written it. Otherwise ``status`` says
     ``keyed`` when the log ends in keyed records, ``unkeyed`` when anyone could have rebuilt it.
+
+    ``start_seq``: the log's earlier records were archived and it must begin exactly at this seq.
+    Nothing in it proves what came before, so a checkpoint at or after ``start_seq`` is needed
+    (verify its signature first, :func:`agentsec.middleware.anchor.verify_checkpoint`): every
+    record's hash commits to the ones before it, so that one proves the records up to it.
+    Checkpoints of the records left out are not checked.
     """
     ring = _keyring(keys)
     if require_keyed is None:
@@ -2408,13 +2686,25 @@ def verify_records(
             continue
         if wants.setdefault(want_seq, want_hash) != want_hash:
             return fail(want_seq, "two checkpoints disagree on this seq")
+    before: str | None = None  # the checkpoint of the record just before start_seq, if any
+    if start_seq is not None:
+        before = wants.get(start_seq - 1)
+        wants = {seq: digest for seq, digest in wants.items() if seq >= start_seq}
+        if not wants:
+            return fail(None, "no checkpoint at or after the start seq", "checkpoint_required")
     for rec in records:
         if not isinstance(rec, dict):
             return fail(None, "record is not a JSON object")
         seq = rec.get("seq")
         if expected_seq is not None and seq != expected_seq:
             return fail(seq, f"sequence gap: expected {expected_seq}")
+        if not checked and start_seq is not None:
+            if seq != start_seq or isinstance(seq, bool):
+                return fail(seq, f"the log does not begin at the start seq {start_seq}")
+            prev = str(rec.get("prev_hash")) if before is None else before
         if rec.get("prev_hash") != prev:
+            if not checked and start_seq is None and isinstance(seq, int) and seq > 0:
+                return fail(seq, f"the log begins at seq {seq}: an earlier segment is missing")
             return fail(seq, "prev_hash does not match previous record")
         claimed = rec.get("hash")
         body = {k: v for k, v in rec.items() if k != "hash"}
@@ -2431,6 +2721,8 @@ def verify_records(
                 # TAMPERED (exit 1), not a usage error, so alerting on exit 1 sees it.
                 return fail(seq, "no given chain key has this record's key_id", "unknown_key")
             rotated = rec.get("rotation")
+            if not checked and start_seq and isinstance(rotated, dict):
+                cur_kid = str(rotated.get("from"))  # archived with its record; sig checked below
             if (cur_kid is not None and kid != cur_kid) or rotated is not None:
                 # The key changes only by a rotation record the previous key signed.
                 old = ring.get(str(cur_kid))
@@ -2475,34 +2767,108 @@ def read_records(path: str | Path, bad: list[str], *, exact: bool = True) -> Ite
     ``exact``: also stop at a line that is not byte for byte what FileSink writes. The hash
     covers the parsed record, so a repeated key, an escaped character or extra whitespace would
     otherwise verify while grep and first-match readers saw something else.
+
+    The log's closed segments (``<path>.seg-*``) are read first, oldest first.
     """
+    # Opened before the segments are listed: if the logger closes this file meanwhile, it is
+    # still read here as the last one, and it and the newer ones in the list are left out.
+    with _open_active(path) as active:
+        closed: list[Path] = []
+        with contextlib.suppress(OSError):  # a folder that cannot be listed: a gap if any is there
+            closed = _older_segments(path, os.fstat(active.fileno()))
+        for segment in closed:
+            with segment.open(encoding="utf-8", newline="") as fh:
+                yield from _read_lines(fh, bad, exact, f"{segment.name} ")
+            if bad:
+                return
+        yield from _read_lines(active, bad, exact, f"{Path(path).name} " if closed else "")
+
+
+def _older_segments(path: str | Path, active: os.stat_result) -> list[Path]:
+    """The closed segments that come before the open file ``active``, which was at ``path``.
+
+    A list taken during a rotation can miss a segment and hold a newer one. So it counts only if
+    ``active`` is either still at ``path`` and not in the list (nothing was closed meanwhile), or
+    gone from ``path`` and in it. If not, it is taken again: once ``path`` leads elsewhere the
+    rename is done, and the next list has it."""
+    for _ in range(5):
+        listed = _segments(path)
+        try:  # after the list: what is still at ``path`` now was not closed while it was taken
+            moved = not os.path.samestat(os.stat(path), active)
+        except OSError:  # renamed, and the next file is not made yet
+            moved = True
+        at = next((i for i, (_, info) in enumerate(listed) if os.path.samestat(info, active)), None)
+        if moved == (at is not None):
+            listed = listed[:at]
+            break
+        time.sleep(0.01)
+    # Else a hard link (both names lead to one file) or another tool moved it: all are read, so
+    # what is wrong breaks the chain. An empty one is left out, not opened later: it may be the
+    # name _rotate took, which leads to ``active`` itself after the rename.
+    return [segment for segment, info in listed if info.st_size]
+
+
+def _whole_lines(fh: TextIO) -> Iterator[str]:
+    """The lines of ``fh``. One with no newline is the last: it is read again until it has one,
+    as the logger may be writing it (empty if the logger took a failed append back).
+
+    What is added after it is not read: a writer could otherwise make every line a last one to
+    wait for, and hold off the verdict for ever."""
+    for line in fh:
+        if line.endswith(("\n", "\r")):
+            yield line
+            continue
+        start = fh.buffer.tell() - len(line.encode())
+        for _ in range(5):
+            time.sleep(0.01)
+            fh.seek(start)
+            line = fh.readline()  # noqa: PLW2901
+            if not line or line.endswith("\n"):
+                break
+        yield line
+        return
+
+
+def _open_active(path: str | Path) -> TextIO:
+    # newline="": a lone CR still ends a line here but stays on it, so the exact check sees it.
+    # Readers that split on LF would see the records it joins as one line.
+    for _ in range(5):  # a busy logger may be rotating again at the next try
+        try:
+            return Path(path).open(encoding="utf-8", newline="")
+        except (FileNotFoundError, PermissionError) as e:
+            if isinstance(e, FileNotFoundError) and not _segments(path):
+                raise
+            # The logger may be between closing one file and making the next. Windows denies the
+            # open while the file is being renamed.
+            time.sleep(0.01)
+    return Path(path).open(encoding="utf-8", newline="")
+
+
+def _read_lines(fh: TextIO, bad: list[str], exact: bool, where: str) -> Iterator[Any]:
     # One record in memory at a time: a production log can be larger than RAM.
     lineno = 0
     try:
-        # newline="": a lone CR still ends a line here but stays on it, so the exact check sees
-        # it. Readers that split on LF would see the records it joins as one line.
-        with Path(path).open(encoding="utf-8", newline="") as fh:
-            for lineno, line in enumerate(fh, start=1):  # noqa: B007 - read in the except
-                if not line.strip():
-                    continue
-                try:
-                    record = json.loads(line)
-                except (ValueError, RecursionError):  # bad JSON, a huge int, deep nesting
-                    bad.append(f"line {lineno} is not valid JSON")
-                    return
-                text = line[:-2] if line.endswith("\r\n") else line.removesuffix("\n")
-                try:
-                    canonical = _line(record) if exact else text
-                except (ValueError, RecursionError):  # Python 3.14 reads nesting it cannot write
-                    bad.append(f"line {lineno} is not valid JSON")
-                    return
-                if text != canonical:
-                    bad.append(f"line {lineno} is not in the form the audit logger writes")
-                    return
-                yield record
+        for lineno, line in enumerate(_whole_lines(fh), start=1):  # noqa: B007 - read in the except
+            if not line.strip():
+                continue
+            try:
+                record = json.loads(line)
+            except (ValueError, RecursionError):  # bad JSON, a huge int, deep nesting
+                bad.append(f"{where}line {lineno} is not valid JSON")
+                return
+            text = line[:-2] if line.endswith("\r\n") else line.removesuffix("\n")
+            try:
+                canonical = _line(record) if exact else text
+            except (ValueError, RecursionError):  # Python 3.14 reads nesting it cannot write
+                bad.append(f"{where}line {lineno} is not valid JSON")
+                return
+            if text != canonical:
+                bad.append(f"{where}line {lineno} is not in the form the audit logger writes")
+                return
+            yield record
     except UnicodeDecodeError:
         # The logger only writes ASCII-escaped JSON, so invalid UTF-8 was put there by hand.
-        bad.append(f"line {lineno + 1} is not valid UTF-8")
+        bad.append(f"{where}line {lineno + 1} is not valid UTF-8")
 
 
 def verify_file(
@@ -2512,16 +2878,22 @@ def verify_file(
     keys: bytes | Iterable[bytes] | None = None,
     *,
     require_keyed: bool | None = None,
+    start_seq: int | None = None,
 ) -> VerifyResult:
-    """Verify a JSONL audit file. Malformed lines are reported as tampering.
+    """Verify a JSONL audit file and its closed segments (``<path>.seg-*``) as one chain.
+    Malformed lines are reported as tampering.
 
     ``records`` wraps the record stream, so a caller can read the records in the same pass.
-    ``checkpoint``, ``keys``, ``require_keyed``: see :func:`verify_records`.
+    ``checkpoint``, ``keys``, ``require_keyed``, ``start_seq``: see :func:`verify_records`.
     """
     bad: list[str] = []
     stream = read_records(path, bad)
     result = verify_records(
-        records(stream) if records else stream, checkpoint, keys, require_keyed=require_keyed
+        records(stream) if records else stream,
+        checkpoint,
+        keys,
+        require_keyed=require_keyed,
+        start_seq=start_seq,
     )
     if bad:  # the reader stopped there, so name it rather than a checkpoint "truncated"
         return VerifyResult(False, result.records_checked, None, bad[0], "broken")

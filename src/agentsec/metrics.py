@@ -6,6 +6,7 @@ never from a request, so a client cannot mint series.
 
 * ``agentsec_decisions_total{surface,action,reason_code}``
 * ``agentsec_decision_seconds{surface}``: histogram of decision latency
+* ``agentsec_audit_storage_low``: audit files running out of room (disk or total limit)
 
 ``surface`` is one of :data:`SURFACES`, ``action`` one of :data:`ACTIONS`. A ``reason_code``
 is kept only if it looks like a dotted code (``tool.undeclared``) and fewer than
@@ -45,6 +46,12 @@ class Registry:
         self._codes: set[str] = set()
         self._hist: dict[str, list[int]] = {}
         self._sum: dict[str, float] = {}
+        self._audit_low: set[str] = set()
+
+    def audit_storage(self, path: str, low: bool) -> None:
+        """Whether room for the audit file at ``path`` is getting short (set by ``FileSink``)."""
+        with self._lock:
+            (self._audit_low.add if low else self._audit_low.discard)(path)
 
     def record_decision(
         self, surface: str, action: str, reason_code: str | None, seconds: float
@@ -74,10 +81,11 @@ class Registry:
 
     def render(self) -> str:
         with self._lock:
-            counts, hist, sums = (
+            counts, hist, sums, low = (
                 dict(self._count),
                 {k: list(v) for k, v in self._hist.items()},
                 dict(self._sum),
+                len(self._audit_low),
             )
         lines = [
             "# HELP agentsec_decisions_total Decisions taken, by surface, action and reason code.",
@@ -101,6 +109,11 @@ class Registry:
                 f'agentsec_decision_seconds_sum{{surface="{surface}"}} {sums[surface]:.6f}'
             )
             lines.append(f'agentsec_decision_seconds_count{{surface="{surface}"}} {row[-1]}')
+        lines += [
+            "# HELP agentsec_audit_storage_low Audit files whose disk or total limit is nearly full.",
+            "# TYPE agentsec_audit_storage_low gauge",
+            f"agentsec_audit_storage_low {low}",
+        ]
         return "\n".join(lines) + "\n"
 
 

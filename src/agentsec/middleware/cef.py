@@ -90,6 +90,7 @@ _EVENTS: dict[str, str] = {
     "mcp_tool_blocked": "MCP tool call blocked",
     "dlp_match": "Sensitive data detected",
     "audit_key_rotation": "Audit chain key rotated",
+    "pdp_session_clear_started": "PDP session reset started by operator",
     "pdp_session_cleared": "PDP session reset by operator",
 }
 
@@ -162,6 +163,7 @@ _SEVERITY: dict[str, int] = {
     "mcp_request": 1,
     "mcp_list": 1,
     "audit_key_rotation": 3,
+    "pdp_session_clear_started": 3,
     "pdp_session_cleared": 3,  # an operator wiped taint: worth seeing, not an attack
 }
 

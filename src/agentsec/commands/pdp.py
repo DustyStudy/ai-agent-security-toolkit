@@ -93,7 +93,7 @@ def cmd_pdp_serve(args: argparse.Namespace) -> int:
             audit=log,
             component="pdp",
         )
-    except (OSError, ValueError) as e:  # MonitorNotAllowed, or an audit key, anchor or log file
+    except (OSError, ValueError) as e:  # MonitorNotAllowed, or a bad audit setting, key or file
         print(f"agentsec pdp: {e}", file=sys.stderr)
         return 2
     from agentsec.middleware.classifier import ClassifierStartupError
@@ -192,8 +192,9 @@ def cmd_pdp_clear_session(args: argparse.Namespace) -> int:
     from agentsec.middleware.audit import AuditLogger, FileSink
     from agentsec.pdp.engine import state_url
     from agentsec.pdp.sessions import StoreSessions
-    from agentsec.state import StateError, open_store
+    from agentsec.state import open_store
 
+    store = None
     try:
         # Before the reset: one that cannot be recorded must not happen.
         log = AuditLogger(FileSink(args.audit), actor="operator") if args.audit else None
@@ -201,20 +202,34 @@ def cmd_pdp_clear_session(args: argparse.Namespace) -> int:
             args.state_dir, url=args.state_url, allow_plaintext_redis=args.allow_plaintext_redis
         )
         store = open_store(url, "pdp")
-    except (OSError, ValueError, StateError) as exc:
-        print(f"agentsec pdp clear-session: {exc}", file=sys.stderr)
+        if log is not None:
+            log.log("pdp_session_clear_started", caller=args.caller, session=args.session)
+    # RuntimeError: StateError, or (as ImportError) a key whose package is not installed.
+    except (OSError, ValueError, ImportError, RuntimeError) as exc:
+        if store is not None:
+            store.close()
+        print(f"agentsec pdp clear-session: {exc}; nothing was cleared", file=sys.stderr)
         return 2
     try:
         cleared = StoreSessions(store).clear(args.caller, session=args.session)
     finally:
         store.close()
-    if log is not None:
-        log.log("pdp_session_cleared", caller=args.caller, session=args.session, cleared=cleared)
     print(
         f"agentsec pdp: {'cleared' if cleared else 'no session for'} {args.caller}"
         + (f" session {args.session}" if args.session else ""),
         file=sys.stderr,
     )
+    if log is not None:
+        try:
+            log.log(
+                "pdp_session_cleared", caller=args.caller, session=args.session, cleared=cleared
+            )
+        except (OSError, ValueError) as exc:
+            print(
+                f"agentsec pdp clear-session: the result is not on the record: {exc}",
+                file=sys.stderr,
+            )
+            return 2
     return 0 if cleared else 1
 
 

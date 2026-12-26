@@ -58,6 +58,10 @@ config:
       model: llama3.1:8b
   audit:
     file: /var/lib/agentsec/audit-{replica_id}.jsonl
+    # Rotate the file and cap the log below persistence.size (docs/AUDIT.md, 3b). At the cap
+    # requests are refused until closed segments are archived. For the 5Gi default:
+    # max_bytes: 268435456         # 256 MiB a file
+    # max_total_bytes: 4294967296  # 4 GiB in all
   admin:
     host: 127.0.0.1
     port: 9090

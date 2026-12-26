@@ -152,6 +152,16 @@ def _verify(
                 if not all(verify_checkpoint(cp, public) for cp in checkpoints):
                     print("FAIL: checkpoint signature is missing or invalid", file=sys.stderr)
                     return 1, checkpoints
+            elif getattr(args, "start_seq", None) is not None:
+                print(
+                    "error: --start-seq needs --pubkey: an unsigned checkpoint proves nothing "
+                    "about the records left out",
+                    file=sys.stderr,
+                )
+                return 2, checkpoints
+        elif getattr(args, "start_seq", None) is not None:
+            print("error: --start-seq needs --checkpoint and --pubkey", file=sys.stderr)
+            return 2, checkpoints
         elif getattr(args, "pubkey", None):
             print("error: --pubkey needs --checkpoint", file=sys.stderr)
             return 2, checkpoints
@@ -165,6 +175,7 @@ def _verify(
             checkpoint=checkpoints,
             keys=keys,
             require_keyed=bool(getattr(args, "require_keyed", False) or keyed_cp or explicit_key),
+            start_seq=getattr(args, "start_seq", None),
         )
         if (
             fallback_only
@@ -193,10 +204,13 @@ verify = _verify
 
 
 def failed(result: VerifyResult) -> int | None:
-    """The exit code for a failed verification (2: keyed log and no key given; 1: tampered),
+    """The exit code for a failed verification (2: no key, or no checkpoint it needs; 1: tampered),
     after printing why; None when it passed. Shared by verify, summary and export."""
     if result.status == "key_required":
         print(f"error: {clean(result.reason)}; pass --key", file=sys.stderr)
+        return 2
+    if result.status == "checkpoint_required":
+        print(f"error: {clean(result.reason)}: give --start-seq a later anchor", file=sys.stderr)
         return 2
     if not result.ok:
         _tampered(result)
@@ -224,13 +238,17 @@ def run_verify(args: argparse.Namespace) -> int:
         print("FAIL: no records to verify; pass --allow-empty if expected", file=sys.stderr)
         return 2
     print(f"OK: {result.records_checked} record(s), chain intact ({result.status})")
+    start = getattr(args, "start_seq", None) or 0
+    if start:
+        print(f"NOT CHECKED: records 0 to {start - 1} (before --start-seq)")
     if result.status == "unkeyed":
         warn_unkeyed(args.file)
+    checkpoints = [cp for cp in checkpoints if int(cp["seq"]) >= start - 1]  # those checked
     if checkpoints:
         # A signature proves who made a checkpoint, not that it is the newest: an older one
         # replayed hides a cut tail. Pass the whole anchor directory, so every anchor is checked.
         newest = max(checkpoints, key=lambda cp: int(cp["seq"]))
-        tail = result.records_checked - 1 - int(newest["seq"])
+        tail = start + result.records_checked - 1 - int(newest["seq"])
         print(
             f"anchored through seq {newest['seq']} ({clean(str(newest.get('ts', '?')))}); "
             f"{tail} record(s) after it are not anchored ({len(checkpoints)} anchor(s) checked)."

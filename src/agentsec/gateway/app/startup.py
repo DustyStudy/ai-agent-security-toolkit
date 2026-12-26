@@ -24,7 +24,8 @@ def monitor_modes(policies: PolicySet) -> list[str]:
 def check_startup(config: GatewayConfig) -> None:
     """The start-up checks :class:`Gateway` makes, without opening the audit file or connecting
     to Redis, for ``agentsec serve --check``: the header secret, the Redis URL, the audit chain
-    key (``AGENTSEC_AUDIT_KEY``; a ``kms:`` key is fetched) and the anchoring variables.
+    key (``AGENTSEC_AUDIT_KEY``; a ``kms:`` key is fetched), the audit file's size limits and the
+    anchoring variables.
     ConfigError for any that ``serve`` would refuse."""
     from agentsec.middleware.anchor import anchoring_from_env, load_chain_key
 
@@ -42,6 +43,7 @@ def check_startup(config: GatewayConfig) -> None:
         key = None if spec.lower() == "none" else load_chain_key(spec)  # "": the default key
         if key is not None and len(key) < _ev.MIN_CHAIN_KEY_BYTES:
             raise ValueError(f"chain_key must be at least {_ev.MIN_CHAIN_KEY_BYTES} bytes")
+        _ev.size_limits(config.audit_max_bytes, config.audit_max_total_bytes)
         anchoring_from_env()
     except (ValueError, OSError, ImportError) as e:
         raise ConfigError(f"audit ({config.audit_file}): {e}") from None

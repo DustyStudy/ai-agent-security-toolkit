@@ -288,7 +288,7 @@ def test_tool_call_arguments_grow_the_budget_of_a_held_back_stream(tmp_path, mon
     app, _ = app_for(tmp_path, FakeStream(words(20), tool_calls=CALLS))
     seen = []
     real = app._check_response
-    monkeypatch.setattr(app, "_check_response", lambda *a: seen.append(a[-1].chars) or real(*a))
+    monkeypatch.setattr(app, "_check_response", lambda *a: seen.append(a[6].chars) or real(*a))
     big = dict(CALLS[0], function={"name": "search", "arguments": json.dumps({"q": "a" * 50_000})})
     for calls in ([], [big]):
         app._stream_transport = FakeStream(words(20), tool_calls=calls)

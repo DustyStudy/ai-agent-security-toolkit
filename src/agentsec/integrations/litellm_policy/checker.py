@@ -95,6 +95,7 @@ from agentsec.middleware.validators import (
     GuardResult,
     argument_text,
 )
+from agentsec.types import decided, redaction
 
 
 class Checker(_RequestChecks):
@@ -269,7 +270,12 @@ class Checker(_RequestChecks):
         if not notice:
             vectors = _vectors(view, data.get("encoding_format") == "base64")
             if vectors is None:
-                c.log.log("litellm_output_blocked", enforced=self.enforce, reasons=["shape"])
+                c.log.log(
+                    "litellm_output_blocked",
+                    decided("output.shape", self.enforce),
+                    enforced=self.enforce,
+                    reasons=["shape"],
+                )
                 if self.enforce:
                     raise Blocked("output_blocked", "embedding answer of unknown shape")
                 return []
@@ -356,6 +362,7 @@ class Checker(_RequestChecks):
         if withheld:
             c.log.log(
                 "litellm_tool_calls_withheld",
+                decided("tool.denied", self.enforce),
                 count=len(withheld),
                 tools=withheld,
                 enforced=self.enforce,
@@ -367,7 +374,12 @@ class Checker(_RequestChecks):
         media += ["(stream event)" for t in extra_strings if isinstance(t, _Media)]
         if media and self.config.dlp.strictest("output") != "monitor":
             # Audio and image bytes cannot be scanned: withheld while output DLP acts.
-            c.log.log("litellm_output_withheld", paths=media, enforced=self.enforce)
+            c.log.log(
+                "litellm_output_withheld",
+                decided("output.unscannable", self.enforce),
+                paths=media,
+                enforced=self.enforce,
+            )
             if self.enforce:
                 raise Blocked("unscannable_output", UNSCANNABLE_NOTICE, passthrough=notice)
         edits: list[Edit] = []
@@ -471,7 +483,13 @@ class Checker(_RequestChecks):
                 failed.append(k)
         if failed:
             removed = self.enforce and isinstance(headers, MutableMapping)
-            c.log.log("litellm_response_headers_failed", count=len(failed), removed=removed)
+            c.log.log(
+                "litellm_response_headers_failed",
+                # Enforced either way: the header is removed, or the whole answer refused below.
+                decided("output.header", self.enforce),
+                count=len(failed),
+                removed=removed,
+            )
             if not isinstance(headers, MutableMapping):
                 blocked = True
             elif self.enforce:
@@ -486,20 +504,34 @@ class Checker(_RequestChecks):
             blocked |= not r.allowed or self._escaped_fails(r.text)
             changed_elsewhere |= r.text != text
         if blocked:
-            c.log.log("litellm_output_blocked", enforced=self.enforce, streamed=streamed)
+            c.log.log(
+                "litellm_output_blocked",
+                decided("output.blocked", self.enforce),
+                enforced=self.enforce,
+                streamed=streamed,
+            )
             if self.enforce and streamed:
                 raise Blocked("stream_blocked", "streamed answer withheld by output policy")
             if self.enforce:
                 msg = self.config.output_guard.blocked_message
                 raise Blocked("output_blocked", msg, passthrough=notice)
         if edits or changed_elsewhere:
-            c.log.log("litellm_output_changed", enforced=self.enforce, streamed=streamed)
+            c.log.log(
+                "litellm_output_changed",
+                decided("output.blocked", self.enforce)
+                if streamed
+                else redaction("output.redacted", self.enforce),
+                enforced=self.enforce,
+                streamed=streamed,
+            )
             if self.enforce and streamed:
                 # Buffered streams replay the original chunks: a rewrite cannot be delivered.
                 raise Blocked("stream_blocked", "streamed answer withheld by output policy")
             edits += _side_channels(view)
         c.log.log(
             "litellm_response",
+            {"action": "allow"},
+            policy_rev=self.config.policy_revs.get(c.policy_name),
             delivered=not (blocked and self.enforce),
             changed=bool(edits),
             tool_calls=len(calls) + len(written),
@@ -541,8 +573,10 @@ class Checker(_RequestChecks):
         for detail in matches[:MAX_MATCH_RECORDS]:
             c.log.log(_ev.DLP_MATCH, **detail)
         if found:
+            allowed = all(r.allowed for r in results)
             c.log.log(
                 _ev.VALIDATION,
+                {"action": "allow"} if allowed else decided("output.blocked", self.enforce),
                 count=len(found),
                 violations=[
                     {
@@ -554,7 +588,7 @@ class Checker(_RequestChecks):
                     }
                     for v in found[:_MAX_LISTED]
                 ],
-                allowed=all(r.allowed for r in results),
+                allowed=allowed,
             )
         return results
 
@@ -562,7 +596,12 @@ class Checker(_RequestChecks):
         """Whether the call may go out: ToolGuard (policy, taint, argument DLP) and secrets."""
         raw, parsed, refusal = parse_call(call)
         if refusal is not None:
-            c.log.log("litellm_tool_call_malformed", tool=call.name, reason=refusal)
+            c.log.log(
+                "litellm_tool_call_malformed",
+                decided("tool.malformed", self.enforce),
+                tool=call.name,
+                reason=refusal,
+            )
             c.guard.authorize(parsed, c.session)  # denied; called so the attempt is audited
             return False
         # Before the guard, whose URL rule may resolve the host: a lookup of
@@ -571,7 +610,12 @@ class Checker(_RequestChecks):
         refuse = None
         if result.violations:
             validators = sorted({v.validator for v in result.violations})
-            c.log.log("litellm_tool_call_output_violation", tool=call.name, validators=validators)
+            c.log.log(
+                "litellm_tool_call_output_violation",
+                decided("dlp.secret", self.enforce),
+                tool=call.name,
+                validators=validators,
+            )
             refuse = f"argument check: {', '.join(validators)}"
         return c.mw.authorize_tool(parsed, c.session, refuse).allowed
 
@@ -586,7 +630,12 @@ class Checker(_RequestChecks):
             answer, extra_strings, extra_calls = assemble(views, data)
         except _Bad as exc:
             c = self._ctx(data, who)
-            c.log.log("litellm_stream_blocked", reason=str(exc), enforced=self.enforce)
+            c.log.log(
+                "litellm_stream_blocked",
+                decided("output.unscannable", self.enforce),
+                reason=str(exc),
+                enforced=self.enforce,
+            )
             if self.enforce:
                 raise Blocked("stream_blocked", "streamed answer could not be checked") from None
             return
@@ -596,7 +645,13 @@ class Checker(_RequestChecks):
 
     def stream_too_large(self, data: Mapping[str, Any], who: Mapping[str, Any], size: int) -> None:
         c = self._ctx(data, who)
-        c.log.log("litellm_stream_blocked", reason="too large", bytes=size, enforced=self.enforce)
+        c.log.log(
+            "litellm_stream_blocked",
+            decided("output.too_large", self.enforce),
+            reason="too large",
+            bytes=size,
+            enforced=self.enforce,
+        )
         if self.enforce:
             raise Blocked("stream_too_large", "streamed answer is larger than the check allows")
 
@@ -615,6 +670,8 @@ class Checker(_RequestChecks):
             return
         self._logger(data, who).log(
             "litellm_error_withheld",
+            decided("dlp.secret", self.enforce),
+            policy_rev=self._policy_rev(who),
             kinds=sorted({m.kind for m in found}),
             status=status,
             litellm_call_id=_text(data.get("litellm_call_id")),
@@ -626,9 +683,16 @@ class Checker(_RequestChecks):
 
     # ------------------------------------------------------------------ records
     def record(
-        self, event: str, data: Mapping[str, Any], who: Mapping[str, Any], **fields: Any
+        self,
+        event: str,
+        data: Mapping[str, Any],
+        who: Mapping[str, Any],
+        top: Mapping[str, Any] | None = None,
+        **fields: Any,
     ) -> None:
-        self._logger(data, who).log(event, **fields)
+        """``top``: the record's top-level fields (:func:`~agentsec.types.decided`). The policy's
+        revision is on it too: without a call id no ``litellm_request`` can be joined to it."""
+        self._logger(data, who).log(event, top, policy_rev=self._policy_rev(who), **fields)
 
     def record_error(
         self,
@@ -641,6 +705,8 @@ class Checker(_RequestChecks):
         try:
             self._logger(data, who or {}).log(
                 "litellm_error",
+                decided("litellm.internal_error", self.enforce),
+                policy_rev=self._policy_rev(who or {}),
                 stage=stage,
                 error=type(exc).__name__,
                 litellm_call_id=_text(data.get("litellm_call_id")),

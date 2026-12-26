@@ -39,7 +39,8 @@ Every number below comes from the audit log. One JSON record per line:
 - `team` and `key_hash` are only in `litellm_request` (`data.team`, `data.key_hash`). Other records carry the `actor`. To put a team on a block, take the actor from the block and look it up in `litellm_request` (query 6).
 - `data.enforced` is `false` for "would have" in monitor mode, `true` when enforced. The queries group by it rather than filter on it, so they do not depend on how Logs Insights types a JSON boolean (the AWS docs I read do not say).
 - `litellm_final_body_unchecked` has `data.withheld` instead of `data.enforced`.
-- With `agentsec_log_content: false` (the default), a string up to 64 characters is stored as written after DLP redaction, so short prompts and tool names appear in the log. A longer string is stored as a hash (LITELLM.md, Configuration). Reasons, paths and codes stay readable. The audit records are not content-free: classify the CloudWatch group `/agentsec/litellm/audit` and the S3 archive for prompt fragments, and decide their access and retention on that basis. Object Lock retention cannot be shortened later.
+- Records that decide something also have top-level `action`, `reason_code` and, in monitor mode, `would_block: true` ([AUDIT.md](../AUDIT.md#5b-decisions-in-gateway-and-litellm-records)). `litellm_response_headers_failed` and `litellm_final_body_unchecked` have them too, so `action` splits every event the same way.
+- With `agentsec_log_content: false` (the default), a string up to 64 characters is stored as written after DLP redaction, so short prompts and tool names appear in the log. A longer string is stored as a hash (LITELLM.md, Configuration). Reasons, paths and codes stay readable. The audit records are not content-free: classify the CloudWatch group `/agentsec/litellm/audit` and the S3 archive for prompt fragments, and decide their access and retention on that basis. Keeping them is your job, not the plugin's; `AGENTSEC_AUDIT_ANCHOR_S3_RETAIN_DAYS` covers checkpoints only. Object Lock retention cannot be shortened later.
 
 The queries run on log group `/agentsec/litellm/audit` (one stream per audit file, each record shipped as its raw line). Set the time range in the console or with `--start-time` and `--end-time` (epoch seconds); `aws logs start-query` takes a query string of up to 10,000 characters. In GovCloud use the `aws-us-gov` partition and set `AWS_USE_FIPS_ENDPOINT=true` for the CLI. Syntax checked against the AWS Logs Insights docs (dot notation for nested JSON, `stats ... by`, `countDistinct`, `parse` with a regex and named groups, `pct`, `bin`); the queries were not run against a live log group.
 
@@ -241,7 +242,7 @@ filter event = "litellm_request" and data.litellm_call_id = "<call id>"
 
 ### Local equivalents
 
-On a workstation with the same agentsec version, on files copied out of the container, or rebuilt from the S3 archive (see below). `agentsec audit summary` verifies the chain first and takes one file (LITELLM.md, Audit events); it counts events and `verdict` decisions, so use `jq` to split by code:
+On a workstation with the same agentsec version, on files copied out of the container, or rebuilt from the S3 archive (see below). `agentsec audit summary` verifies the chain first and takes one file (LITELLM.md, Audit events); it counts events and decisions (`allow`, `deny`), so use `jq` to split by code:
 
 ```bash
 for f in audit/litellm-*.jsonl; do agentsec audit verify "$f" || echo "FAIL $f"; done       # 0 intact, 1 tampered, 2 error or empty

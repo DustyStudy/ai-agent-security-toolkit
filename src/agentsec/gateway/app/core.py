@@ -79,6 +79,22 @@ from agentsec.middleware.siem import BackgroundSink
 from agentsec.sandbox.blocklist import Blocklist
 from agentsec.sandbox.policy_hook import HttpPolicyHook
 from agentsec.state import StateStore, open_store
+from agentsec.types import decided
+
+# gateway_rejected codes that carry no decision: capacity and upstream failures, and refusals
+# whose own record (gateway_input_blocked, gateway_outbound_blocked) already says block.
+_UNDECIDED = frozenset(
+    {
+        "busy",
+        "upstream_error",
+        "upstream_rate_limited",
+        "upstream_timeout",
+        "assistant_prefill",
+        "input_blocked",
+        "outbound_blocked",
+        "too_many_parts",
+    }
+)
 
 
 class _LeasedSink:
@@ -512,7 +528,7 @@ class _GatewayCore:
 
     def _log_request(
         self, event: str, user: str, groups: tuple[str, ...], policies: PolicySet,
-        gp: GroupPolicy, request_id: str, **data: Any,
+        gp: GroupPolicy, request_id: str, top: dict[str, Any] | None = None, /, **data: Any,
     ) -> None:  # fmt: skip
         """The record of a request that is not a chat completion, shaped like gateway_request."""
         key = gp.dlp.fingerprint_key
@@ -520,6 +536,7 @@ class _GatewayCore:
             actor=user, session_id=request_id, email_key=key, detectors=gp.dlp.detectors
         ).log(
             event,
+            top,
             groups=list(groups),
             policy_group=gp.group,
             policy_rev=policies.revision,
@@ -540,9 +557,15 @@ class _GatewayCore:
             and not self._limited_audit.allow(user)
         ):
             return
+        top = None if e.code in _UNDECIDED else decided(f"gateway.{e.code}", True)
         try:
             self._audit.bind(actor=user).log(
-                "gateway_rejected", request_id=request_id, status=e.status, code=e.code, peer=peer
+                "gateway_rejected",
+                top,
+                request_id=request_id,
+                status=e.status,
+                code=e.code,
+                peer=peer,
             )
         except Exception:  # noqa: BLE001 - the client gets its error either way
             _LOG.warning("could not audit a rejected request", exc_info=True)
@@ -556,7 +579,11 @@ class _GatewayCore:
         try:
             # Only the type: an exception message can carry secret material.
             self._audit.bind(actor=user).log(
-                "gateway_error", request_id=request_id, error=type(e).__name__, peer=peer
+                "gateway_error",
+                decided("gateway.internal_error", True),
+                request_id=request_id,
+                error=type(e).__name__,
+                peer=peer,
             )
         except Exception:  # noqa: BLE001 - best effort; the audit file may be what failed
             _LOG.warning("could not audit a failed request", exc_info=True)

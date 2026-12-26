@@ -231,6 +231,9 @@ def test_taint_from_one_upstream_blocks_side_effects_on_another(gateway):
         r for r in sink.records if r["event"] == "gateway_mcp_call" and not r["data"]["allowed"]
     )
     assert denial["actor"] == "alice"
+    assert (denial["action"], denial["reason_code"]) == ("block", "taint.side_effects")
+    actions = [r["action"] for r in sink.records if r["event"] == "gateway_mcp_call"]
+    assert actions == ["allow", "block"]
 
 
 def test_arguments_are_checked_against_the_policy(gateway):

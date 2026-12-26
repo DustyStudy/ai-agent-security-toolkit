@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import contextvars
 import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 CANCEL: contextvars.ContextVar[threading.Event | None] = contextvars.ContextVar(
     "agentsec_cancel", default=None
@@ -25,3 +27,14 @@ def checkpoint() -> None:
     stop = CANCEL.get()
     if stop is not None and stop.is_set():
         raise Cancelled
+
+
+@contextmanager
+def uncancelled() -> Iterator[None]:
+    """For the record of a decision already made: written even when the check's time is up.
+    Only around a short write, never around a scan."""
+    token = CANCEL.set(None)
+    try:
+        yield
+    finally:
+        CANCEL.reset(token)

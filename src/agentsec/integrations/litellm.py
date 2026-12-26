@@ -55,6 +55,7 @@ from agentsec.integrations.litellm_policy import (
 )
 from agentsec.integrations.litellm_rag import fence_retrieved, retrieval_taint
 from agentsec.middleware import redact as redact_rules
+from agentsec.types import decided
 
 try:  # core metrics (agentsec >= 1.0); an older core runs without them
     from agentsec import metrics
@@ -372,8 +373,10 @@ class AgentsecGuardrail(CustomGuardrail):
                     split = bool(found) and await self._thread(uncovered, size=2 * len(joined))
                     if split:
                         code = "retrieved_split_finding"
-                        rec = functools.partial(record, code=code, enforced=True)
-                        await self._thread(rec, "litellm_input_blocked")
+                        top = decided("retrieval.split_finding", True)
+                        event = "litellm_input_blocked"
+                        rec = functools.partial(record, event, top=top, code=code, enforced=True)
+                        await self._thread(rec)
                         msg = "retrieved context holds a value split across chunks"
                         raise Blocked(code, msg)
             check = functools.partial(self._checker.check_request, source="retrieved")
@@ -544,6 +547,7 @@ class AgentsecGuardrail(CustomGuardrail):
                 "litellm_final_body_blocked",
                 {"litellm_call_id": call_id},
                 who,
+                decided(f"final_body.{reason}", enforced),  # reason: a fixed set of names
                 reason=reason,
                 paths=[where] if where else [],
                 litellm_call_id=call_id,
@@ -568,6 +572,9 @@ class AgentsecGuardrail(CustomGuardrail):
             "litellm_final_body_unchecked",
             data,
             who,
+            decided("final_body.unchecked", withheld)
+            if reason == "unchecked"
+            else {"action": "log", "reason_code": f"final_body.{reason}"},
             reason=reason,
             litellm_call_id=call_id if isinstance(call_id, str) else None,
             withheld=withheld,

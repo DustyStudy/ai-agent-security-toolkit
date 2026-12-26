@@ -5,7 +5,7 @@ from __future__ import annotations
 import inspect
 import math
 import re
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
@@ -116,6 +116,37 @@ def strictest(outcomes: Iterable[Outcome]) -> Outcome:
     return max(
         outcomes, key=lambda o: (order.index(o.action), o.risk), default=Outcome(Action.ALLOW)
     )
+
+
+def decided(reason_code: str, enforced: bool) -> dict[str, Any]:
+    """Top-level audit fields (``AuditLogger.log``'s second argument) of a check that failed:
+    ``block``, or ``log`` with ``would_block`` where the caller let it through (monitor mode).
+    ``reason_code`` is a fixed string, never content or a name from the request."""
+    if enforced:
+        return {"action": "block", "reason_code": reason_code}
+    return {"action": "log", "reason_code": reason_code, "would_block": True}
+
+
+def redaction(reason_code: str, enforced: bool) -> dict[str, Any]:
+    """As :func:`decided`, for text passed on with the finding cut out: a plain ``log``. Where
+    nothing was cut (monitor mode) it is ``would_block`` too: the finding went out."""
+    return (
+        {"action": "log", "reason_code": reason_code} if enforced else decided(reason_code, False)
+    )
+
+
+def ranked_by_data(event: str, data: Mapping[str, Any]) -> bool:
+    """Whether a record's severity and anchoring come from its event name and data alone, not
+    its top-level ``action``: the gateway's and the LiteLLM plugin's records, and those of the
+    guard and the middleware, whose data already holds the decision. They got ``action`` for
+    reporting. A refusal is written on the event loop and an unauthenticated caller can cause
+    one, so it must neither wait for S3 or Rekor nor outrank what it did before. A library
+    user's own record with one of these names is read the same way: nothing in it tells the two
+    apart."""
+    if event.startswith(("gateway_", "litellm_")):
+        return True
+    guard = event in ("tool_decision", "validation", "injection_signal", "policy_hook")
+    return guard and not data.keys().isdisjoint(("verdict", "allowed", "blocked"))
 
 
 @dataclass(frozen=True)

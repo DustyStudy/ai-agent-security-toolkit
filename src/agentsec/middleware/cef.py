@@ -29,6 +29,7 @@ from datetime import datetime
 from typing import IO, Any
 
 from agentsec import __version__
+from agentsec.types import ranked_by_data
 
 CEF_VERSION = 0
 MAX_VALUE_CHARS = 1023  # the CEF-recommended cap for free-text extension values
@@ -222,15 +223,29 @@ def outcome(record: dict[str, Any]) -> dict[str, Any]:
 
 def _record_severity(record: dict[str, Any], event: str, data: dict[str, Any]) -> int:
     """``severity``, raised to 6 for a record whose ``action`` is block or that a stricter
-    profile would have blocked (monitor mode), as the OCSF export ranks it."""
+    profile would have blocked (monitor mode), as the OCSF export ranks it. The records of
+    :func:`~agentsec.types.ranked_by_data` are ranked by their event and data alone."""
     sev = severity(event, data)
-    found = outcome(record)
+    found = outcome({"event": event, "data": data} if ranked_by_data(event, data) else record)
     if found.get("action") == "block" or found.get("would_block"):
         sev = max(sev, 6)
     return sev
 
 
 record_severity = _record_severity
+
+
+_ACT = {"allow": "allow", "ask": "needs_approval", "block": "deny"}
+
+
+def act(record: dict[str, Any]) -> str | None:
+    """A record's ``action`` (see :func:`outcome`) in the guard's verdict words. ``log`` with
+    ``would_block`` (monitor mode) is ``allow``, since nothing was stopped; any other ``log`` is
+    no decision."""
+    found = outcome(record)
+    if found.get("action") == "log":
+        return "allow" if found.get("would_block") else None
+    return _ACT.get(found.get("action", ""))
 
 
 def _epoch_ms(timestamp: Any) -> int | None:
@@ -267,7 +282,9 @@ def format_cef(
         fields.append(("suser", record["actor"]))
     if record.get("session_id"):
         fields.append(("deviceExternalId", record["session_id"]))
-    if "verdict" in data:
+    if (word := act(record)) is not None:
+        fields.append(("act", word))
+    elif "verdict" in data:  # a tool_decision from before 0.26, without an action
         fields.append(("act", data["verdict"]))
     if "tool" in data:
         fields += [("cs1", data["tool"]), ("cs1Label", "tool")]

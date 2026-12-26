@@ -246,6 +246,9 @@ class WormDirAnchor:
         path.chmod(stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
 
 
+MAX_RETAIN_DAYS = 36500  # S3 Object Lock's own limit, 100 years
+
+
 class S3ObjectLockAnchor:
     """Puts each checkpoint in an S3 bucket with Object Lock, retained ``retain_days``.
 
@@ -266,8 +269,8 @@ class S3ObjectLockAnchor:
     ) -> None:
         if mode not in ("COMPLIANCE", "GOVERNANCE"):
             raise ValueError("mode must be COMPLIANCE or GOVERNANCE")
-        if retain_days < 1:
-            raise ValueError("retain_days must be at least 1")
+        if not 1 <= retain_days <= MAX_RETAIN_DAYS:
+            raise ValueError(f"retain_days must be 1 to {MAX_RETAIN_DAYS}")
         if client is None:
             import boto3  # optional: pip install boto3
 
@@ -607,10 +610,21 @@ class Anchoring:
 ENV_SIGNING_KEY = "AGENTSEC_AUDIT_SIGNING_KEY"
 ENV_ANCHOR_DIR = "AGENTSEC_AUDIT_ANCHOR_DIR"
 ENV_ANCHOR_S3 = "AGENTSEC_AUDIT_ANCHOR_S3"  # bucket or bucket/prefix/
+# Days each S3 checkpoint is locked (default 400). Checkpoints only, not the log itself.
+ENV_ANCHOR_S3_RETAIN_DAYS = "AGENTSEC_AUDIT_ANCHOR_S3_RETAIN_DAYS"
 ENV_ANCHOR_REKOR = "AGENTSEC_AUDIT_ANCHOR_REKOR"  # Rekor base URL
 ENV_ANCHOR_REKOR_PUBKEY = "AGENTSEC_AUDIT_ANCHOR_REKOR_PUBKEY"  # path to its pinned public PEM
 ENV_ANCHOR_EVERY = "AGENTSEC_AUDIT_ANCHOR_EVERY"
 ENV_ANCHOR_INTERVAL = "AGENTSEC_AUDIT_ANCHOR_INTERVAL_S"
+
+
+def _s3_retention(value: str) -> int:
+    if not re.fullmatch(r"[0-9]{1,5}", value) or not 1 <= int(value) <= MAX_RETAIN_DAYS:
+        raise ValueError(
+            f"{ENV_ANCHOR_S3_RETAIN_DAYS} must be a whole number of days from 1 to "
+            f"{MAX_RETAIN_DAYS}, got {value[:40]!r}"
+        )
+    return int(value)
 
 
 def anchoring_from_env(env: Mapping[str, str] | None = None) -> Anchoring | None:
@@ -638,7 +652,9 @@ def anchoring_from_env(env: Mapping[str, str] | None = None) -> Anchoring | None
         anchors.append(WormDirAnchor(env[ENV_ANCHOR_DIR]))
     if env.get(ENV_ANCHOR_S3):
         bucket, _, prefix = env[ENV_ANCHOR_S3].partition("/")
-        anchors.append(S3ObjectLockAnchor(bucket, prefix=prefix or "agentsec-anchors/"))
+        days = _s3_retention(env.get(ENV_ANCHOR_S3_RETAIN_DAYS, "400"))
+        prefix = prefix or "agentsec-anchors/"
+        anchors.append(S3ObjectLockAnchor(bucket, prefix=prefix, retain_days=days))
     if env.get(ENV_ANCHOR_REKOR):
         if public is None:
             raise ValueError(f"{ENV_ANCHOR_REKOR} needs {ENV_SIGNING_KEY}")

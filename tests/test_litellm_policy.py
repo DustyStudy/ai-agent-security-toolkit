@@ -2569,7 +2569,12 @@ def test_record_error_never_raises(setup, tmp_path, monkeypatch):
     checker = setup()
     checker.record_error(_chat("hi"), "request", RuntimeError("detail"))
     (rec,) = _records(tmp_path, "litellm_error")
-    assert rec["data"] == {"stage": "request", "error": "RuntimeError", "litellm_call_id": "call-1"}
+    assert rec["data"] == {
+        "stage": "request",
+        "error": "RuntimeError",
+        "litellm_call_id": "call-1",
+        "policy_rev": checker.config.policy_revs["default"],
+    }
 
     def broken(*_: Any, **__: Any) -> Any:
         raise OSError("disk full")

@@ -37,7 +37,8 @@ _DECISIONS: dict[str, tuple[int, str, int, str]] = {
 def decision(record: dict[str, Any]) -> str | None:
     """allow | log | ask | block for a record: its ``action`` (see
     :func:`~agentsec.middleware.cef.outcome`), else the guard's ``verdict`` or the gateway's
-    ``allowed`` in ``data`` (records from before 0.26)."""
+    ``allowed`` or ``blocked`` in ``data`` (records from 1.1.0 and earlier, which carry no
+    top-level ``action``)."""
     action = outcome(record).get("action")
     if action is not None:
         return str(action)

@@ -152,7 +152,8 @@ def _pipelined(data: Any, name: Any) -> bool:
 
 
 def _plain(value: Any) -> Any:
-    """A JSON-like copy of an answer (LiteLLM's pydantic objects, or dicts holding them)."""
+    """A JSON-like copy of an answer (LiteLLM's pydantic objects, or dicts holding them).
+    TypeError for any other object: its repr() can hide what the client would be sent."""
     if isinstance(value, BaseModel):
         return value.model_dump(mode="json")
     if isinstance(value, dict):
@@ -161,7 +162,7 @@ def _plain(value: Any) -> Any:
         return [_plain(v) for v in value]
     if value is None or isinstance(value, str | int | float | bool):
         return value
-    return repr(value)
+    raise TypeError(f"unreadable {type(value).__name__} in an answer")
 
 
 def _view(item: Any) -> Any:
@@ -414,7 +415,10 @@ class AgentsecGuardrail(CustomGuardrail):
                 headers=headers if isinstance(headers, Mapping) else None,
                 hidden_params=hidden if isinstance(hidden, Mapping) else None,
             )
-            view = _plain(response)
+            try:
+                view = _plain(response)
+            except TypeError:
+                view = None  # refused as an answer of unknown shape
             edits = await self._thread(check, view, data, who, size=_chars(view))
             apply_edits(response, edits)
 

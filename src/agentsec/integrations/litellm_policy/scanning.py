@@ -173,14 +173,20 @@ _SCHEMA_VALUES = frozenset({"default", "const", "enum", "examples", "input_examp
 _FIELD_MAPS = frozenset({"properties", "patternProperties", "$defs", "definitions"})
 
 
-def _keyed(dlp: DlpPolicy, node: Any) -> list[str] | None:
+# Top-level keys whose list holds an embeddings request's documents (OpenAI; Hugging Face,
+# SageMaker, watsonx; Cohere).
+_DOCS = ("input", "inputs", "texts")
+
+
+def _keyed(dlp: DlpPolicy, node: Any, docs: bool = False) -> list[str] | None:
     """:meth:`DlpPolicy.keyed_texts` of ``node`` (a whole body) without the scalars under
     :data:`_UNKEYED` in its tool and response schemas, so a schema with a ``password``
     property is no credential; its ``default``, ``const``, ``enum`` and ``examples`` still
     are. A top-level ``prompt_cache_key`` is an id despite its name. A JSON string (OpenAI
     ``function.arguments``) is read decoded, its keys labelling its values. Only texts a key
-    labelled: a plain string scanned in place may still be redacted there. None: too deep
-    (fail closed)."""
+    labelled: a plain string scanned in place may still be redacted there. ``docs``: an
+    embeddings body, whose :data:`_DOCS` strings are separate texts: each is read alone, so
+    one ending in "password:" does not label the next. None: too deep (fail closed)."""
     plain: set[str] = set()
 
     def drop(v: Any, depth: int, schema: bool, names: bool = False, json_depth: int = 0) -> Any:
@@ -215,8 +221,19 @@ def _keyed(dlp: DlpPolicy, node: Any) -> list[str] | None:
             plain.add(json.dumps(v))
         return v
 
-    texts = dlp.keyed_texts(drop(node, 0, False))
-    return None if texts is None else [t for t in texts if t not in plain]
+    parts = [node]
+    if docs and isinstance(node, Mapping):
+        lists = {k: v for k in _DOCS if isinstance(v := node.get(k), list)}
+        rest = {k: [d for d in v if not isinstance(d, str)] for k, v in lists.items()}
+        alone = ({k: [d]} for k, v in lists.items() for d in v if isinstance(d, str))
+        parts = [{**node, **rest}, *alone]
+    found: list[str] = []
+    for part in parts:
+        texts = dlp.keyed_texts(drop(part, 0, False))
+        if texts is None:
+            return None
+        found += texts
+    return [t for t in found if t not in plain]
 
 
 keyed = _keyed

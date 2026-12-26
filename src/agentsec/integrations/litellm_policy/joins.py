@@ -319,6 +319,8 @@ def _upstream_joins(body: Mapping[str, Any], turns: bool = False) -> list[Any]:
         joins.append((("prompt",), [p for p in prompt if isinstance(p, str)]))
     for key in ("messages", "input"):
         items = body.get(key)
+        if key == "input" and isinstance(items, str):  # Responses: one user message
+            items = [{"role": "user", "content": items}]
         if not isinstance(items, list):
             continue
         group: list[str] = []

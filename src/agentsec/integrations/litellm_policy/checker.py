@@ -207,7 +207,7 @@ class Checker(_RequestChecks):
             # extra message keys): the whole body is also scanned with a credential key's name,
             # as tool_args is.
             seen = {t for _, t, _ in w.texts} | set(w.fixed)  # scanned above
-            keyed = _keyed(dlp, body)
+            keyed = _keyed(dlp, body, docs=call_type in _EMBEDDINGS)
             if keyed is None:
                 return "dlp", "(nesting)"
             for text in keyed:
@@ -267,19 +267,19 @@ class Checker(_RequestChecks):
         # Embeddings: the vectors alone are exempt, once their shape is valid; every other field
         # is output-checked. Refusals are errors there, not a chat-shaped notice.
         notice = mark is None or mark.call_type not in _EMBEDDINGS
-        if not notice:
-            vectors = _vectors(view, data.get("encoding_format") == "base64")
-            if vectors is None:
-                c.log.log(
-                    "litellm_output_blocked",
-                    decided("output.shape", self.enforce),
-                    enforced=self.enforce,
-                    reasons=["shape"],
-                )
-                if self.enforce:
-                    raise Blocked("output_blocked", "embedding answer of unknown shape")
-                return []
-            skip += vectors
+        vectors = [] if notice else _vectors(view, data.get("encoding_format") == "base64")
+        # The walkers below read nothing but a dict or a list: any other answer is refused too.
+        if vectors is None or not isinstance(view, dict | list):
+            c.log.log(
+                "litellm_output_blocked",
+                decided("output.shape", self.enforce),
+                enforced=self.enforce,
+                reasons=["shape"],
+            )
+            if self.enforce:
+                raise Blocked("output_blocked", "answer of unknown shape")
+            return []
+        skip += vectors
         # Fail closed: without the request side's record, assume the history held tool results.
         for source in mark.sources if mark is not None else ("unknown",):
             c.session.mark_untrusted(source)

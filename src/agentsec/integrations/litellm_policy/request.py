@@ -329,7 +329,7 @@ class _RequestChecks(_CheckerBase):
         scanned = {s.text for s in texts}
         meta = [sent_ctl[k]["req"] for k in owned if k in sent_ctl]
         for path, obj in [((), body), (("(tool settings)",), sent), (("metadata",), meta)]:
-            keyed = _keyed(dlp, obj)
+            keyed = _keyed(dlp, obj, docs=obj is body and call_type in _EMBEDDINGS)
             if keyed is None:
                 if dlp.strictest("upstream") != "monitor":
                     msg = "request blocked by outbound policy"

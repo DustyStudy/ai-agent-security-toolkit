@@ -19,6 +19,12 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - `S3ObjectLockAnchor(retain_days=...)` refuses more than 36500 days.
 - The Splunk and Sentinel examples read the reason code from OCSF `policy.uid`, where every record has it.
 
+### Security
+
+- `PdpClient` (Python) blocks on any answer but a 200 in strict UTF-8, as documented. Before, it took an `allow` from any 2xx.
+- The PDP answers its own faults (a damaged audit log or session record) with the generic 500 block. Before, a 400 quoted the error, with the server's file path, to the caller.
+- `scan-config` reports a config file with more than 1000 entries as `oversized`. Before, a crafted file of a few MB kept it busy for tens of minutes.
+
 ### Fixed
 
 - AWS errors at start-up (no region, no boto3, access denied, KMS unreachable) stop the gateway, the PDP, the LiteLLM plugin and the key commands with a one-line message, not a traceback. `agentsec pdp serve` also does so for a signing key, audit key, anchor or audit log it cannot use.

@@ -66,6 +66,14 @@ _VDB_TOP_KEY = re.compile(
     r"""^(?:\{[ \t]*)?["']?(?:common|services?)["']?[ \t]*:|^[ \t]+"(?:common|services?)"[ \t]*:""",
     re.MULTILINE,
 )
+# What may stand before the first key: blank lines, comments, directives and "---".
+_VDB_HEAD = re.compile(r"(?:[ \t]*(?:#[^\n]*)?\n|%[^\n]*\n|---[ \t]+|---(?=\n))*+")
+# The other spellings of such a key (anchored, tagged, escaped in double quotes), and what may
+# bring one in from elsewhere: a complex key, an alias, a merge.
+_VDB_KEY = (
+    r"(?:[?*]|(?:[&!]\S*[ \t]+)*"
+    r"(?:[\"']?(?:common|services?)[\"']?[ \t]*:|\"[^\"\n]*\\|<<[ \t]*:))"
+)
 _VDB_TRUE = frozenset({"true", "1", "yes", "on"})
 # For "is it open" checks: Weaviate's entcfg.Enabled (on, enabled, 1, true) and pydantic's bool
 # (t, y, yes, on, 1, true) for Chroma. Wider reads as open more often, never less.
@@ -117,7 +125,32 @@ _VdbLoader.add_multi_constructor("!", _plain_tag)
 
 def _vdb_yaml(text: str) -> Any:
     """The first YAML document (a Compose file has one; later ones are not read)."""
-    return next(yaml.load_all(text, Loader=_VdbLoader), None)  # noqa: S506 - a SafeLoader
+    try:
+        return next(yaml.load_all(text, Loader=_VdbLoader), None)  # noqa: S506 - a SafeLoader
+    except (LookupError, AttributeError, TypeError, OverflowError) as exc:
+        # PyYAML's constructors leak these for a tag on a value it does not fit: !!bool maybe
+        raise ValueError("tag does not fit its value") from exc
+
+
+def _may_hold(text: str) -> bool:
+    """Whether the YAML may have a top-level ``services``, ``service`` or ``common`` key. Read
+    from the text, since parsing every manifest in a repo is slow; wide, never narrow."""
+    if "service" not in text and "common" not in text and "\\" not in text:
+        return False
+    for end in ("\r", "\x85", "\u2028", "\u2029"):  # YAML 1.1's other line breaks
+        text = text.replace(end, "\n")
+    if _VDB_TOP_KEY.search(text):
+        return True
+    head = _VDB_HEAD.match(text)
+    body = text[head.end() if head else 0 :]
+    first = body.lstrip(" \t")
+    if first.startswith(("{{", "{%")):
+        return False  # a Helm or Jinja template, never a mapping Compose reads
+    if first.startswith(("{", "&", "!")):
+        return True
+    # Every top-level key stands in the first one's column.
+    column = len(body) - len(body.lstrip(" "))
+    return re.search(rf"^ {{{column}}}{_VDB_KEY}", body, re.MULTILINE) is not None
 
 
 def _truthy(value: Any, true: frozenset[str] = _VDB_TRUE) -> bool:
@@ -394,7 +427,8 @@ def _extended(
     cache: dict[Path, Any],
     depth: int = 0,
 ) -> Any:
-    """A service with its ``extends:`` (same file, or ``file:`` inside ``root``) merged in."""
+    """A service with its ``extends:`` (same file, or ``file:`` inside ``root``) merged in. It
+    keeps an ``extends`` key when a parent could not be read or is too many levels away."""
     service = services.get(name)
     if not isinstance(service, Mapping):
         return service
@@ -419,6 +453,8 @@ def _extended(
             return service
         services = found
     parent = _extended(services, parent_name, base, root, cache, depth + 1)
+    if not isinstance(parent, Mapping):
+        return service
     return _merged_service(parent, {k: v for k, v in service.items() if k != "extends"})
 
 
@@ -646,7 +682,7 @@ def _vdb_file(path: Path, rel: str, root: Path | None = None) -> list[ConfigFind
             if _truthy(env.get("AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED", "false"), _VDB_OPEN_TRUE):
                 details.append("AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED true: Weaviate is open")
             return [ConfigFinding(rel, "vectordb", d) for d in details]
-        if not compose and not _VDB_TOP_KEY.search(text):
+        if not compose and not _may_hold(text):
             return []  # most YAML in a repo is none of these: not parsed at all
         # Compose files use anchors and aliases, which the pinning loader refuses: read only.
         data = _vdb_yaml(text)
@@ -698,6 +734,11 @@ def _vdb_findings(
         if project is None and "$" in written and not known:
             detail = f"image {show(written, 60)} may be set by a .env outside the scanned folder"
             detail += ": it could not be read here"
+            found.append(ConfigFinding(f"{rel}#services.{sname}", "unparsed", detail))
+        extends = service.get("extends") if isinstance(service, Mapping) else None
+        if extends is not None and (known or not written):  # another image is no vector DB
+            detail = f"extends a service that could not be read here or is over {_EXTENDS_DEPTH} "
+            detail += "levels away: not checked"
             found.append(ConfigFinding(f"{rel}#services.{sname}", "unparsed", detail))
         for kind, pattern in _VDB_IMAGES.items():
             if pattern.search(image):

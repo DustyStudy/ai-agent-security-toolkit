@@ -178,7 +178,9 @@ def _label_value(line: str, label: tuple[int, int], cell: tuple[int, int]) -> st
 # before the separator, and no blank after it (prose has one).
 _PAIR_ROW = re.compile(r"[ \t]*+\"?[\w.-]{1,64}+\"?([,;|])(?=\S)")
 # A second cell that names a column (password,sha256), and one that may (password,field1).
-_COLUMN_NAME = re.compile(r"(?i:sha|md|aes|rsa|base|oauth|address|line|email|phone|user)[_-]?\d{1,3}")
+_COLUMN_NAME = re.compile(
+    r"(?i:sha|md|aes|rsa|base|oauth|address|line|email|phone|user)[_-]?\d{1,3}"
+)
 _NUMBERED_WORD = re.compile(r"[A-Za-z][A-Za-z_-]*\d{1,3}")
 
 
@@ -278,8 +280,17 @@ def _table_findings(text: str) -> _Findings:
     text = box_ascii(text)
     lines = text.split("\n")
     starts = list(itertools.accumulate((len(x) + 1 for x in lines), initial=0))
-    i = 0
-    while i < len(lines):
+    yield from _line_tables(text, lines, starts, 0, len(lines))
+    if "<" in text:
+        yield from _html_table_findings(text)
+
+
+def _line_tables(
+    text: str, lines: list[str], starts: list[int], i: int, stop: int, join: bool = True
+) -> _Findings:
+    """The credentials in the tables of lines ``i`` to ``stop``. ``join``: read a CSV row whose
+    quoted cell holds line breaks as one row."""
+    while i < stop:
         checkpoint()
         line = lines[i]
         if "[ RECORD " in line and _RECORD_ROW.fullmatch(line.strip()):
@@ -313,13 +324,13 @@ def _table_findings(text: str) -> _Findings:
             i += 1
             continue
         j = i + (2 if kind == "md" else 1)
-        while j < len(lines) and lines[j].strip():
+        while j < stop and lines[j].strip():
             checkpoint()
-            base = starts[j]
+            first, base = j, starts[j]
             row = lines[j]
             if kind == "md" and "|" not in row:
                 break
-            if kind in _CSV_ROW and '"' in row:
+            if join and kind in _CSV_ROW and '"' in row:
                 end = _CSV_ROW[kind].match(text, base).end()  # type: ignore[union-attr]
                 if end > base + len(row):
                     row = text[base:end]
@@ -329,7 +340,10 @@ def _table_findings(text: str) -> _Findings:
             # every cell it may have moved to (fail closed). Fewer cells end the table.
             extra = len(cells) - len(header)
             if kind != "md" and (extra < -1 or (extra == -1 and header[-1][0] < header[-1][1])):
+                j = first  # each line of a joined row may head a table of its own
                 break
+            if j > first:  # as may one inside its quoted cell
+                yield from _line_tables(text, lines, starts, first + 1, j + 1, join=False)
             extra = max(extra, 0) if kind != "md" else 0
             for a, b, name in _windows(row, cells, columns, extra):
                 if a < b and _value_cell(row, a, b) and (held := _held_kind(row[a:b], name)):
@@ -340,8 +354,6 @@ def _table_findings(text: str) -> _Findings:
                     yield base + cell[0], base + cell[1], kind_
             j += 1
         i = j
-    if "<" in text:
-        yield from _html_table_findings(text)
 
 
 def _html_cell(text: str, a: int, b: int) -> tuple[int, int]:

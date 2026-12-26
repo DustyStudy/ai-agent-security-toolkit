@@ -46,11 +46,6 @@ def cmd_pdp_serve(args: argparse.Namespace) -> int:
     if not (args.tokens_file or args.session_key):
         print("agentsec pdp: give --tokens-file, --session-key, or both", file=sys.stderr)
         return 2
-    try:
-        tenants = load_tenants(args.tenants) if args.tenants else {}
-    except ValueError as e:
-        print(f"agentsec pdp: {e}", file=sys.stderr)
-        return 2
     # A path, file:, env: or kms: spec; an encrypted PEM reads AGENTSEC_KEY_PASSPHRASE[_FILE].
     key = load_private_key(args.signing_key) if args.signing_key else None
     tokens = TokenFile(
@@ -67,6 +62,15 @@ def cmd_pdp_serve(args: argparse.Namespace) -> int:
     policy = (
         load_policy(data, profile=profile) if isinstance(data, dict) else Policy.from_dict(data)
     )
+    try:
+        tenants = (
+            load_tenants(args.tenants, server_policy=data, server_profile=policy.profile)
+            if args.tenants
+            else {}
+        )
+    except ValueError as e:
+        print(f"agentsec pdp: {e}", file=sys.stderr)
+        return 2
     try:
         from agentsec.middleware.audit import AuditLogger, FileSink, log_unkeyed_start
 

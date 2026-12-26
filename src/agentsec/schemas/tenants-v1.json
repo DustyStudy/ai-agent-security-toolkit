@@ -14,7 +14,7 @@
         "additionalProperties": false,
         "properties": {
           "policy": {"type": "string", "description": "Tool policy file, relative to the tenants file."},
-          "profile": {"enum": ["strict", "balanced", "monitor"]},
+          "profile": {"enum": ["strict", "balanced", "monitor"], "description": "Default: the server's. A policy file that names another profile is refused."},
           "max_concurrent": {"type": "integer", "minimum": 1},
           "requests_per_minute": {"type": "integer", "minimum": 1}
         }

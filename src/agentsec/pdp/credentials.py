@@ -363,7 +363,7 @@ def verify_credential(
         if isinstance(arguments, bytes | bytearray):
             arguments = parse_args(arguments)
         digest = args_digest(arguments)
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         raise CredentialError(f"arguments cannot be canonicalised: {exc}") from exc
     if claims.get("args_sha256") != digest:
         raise CredentialError("credential is for other arguments")

@@ -43,6 +43,16 @@ def session_key(caller: str, session: str | None = None) -> str:
 
 
 _FLOW_LISTS = ("sensitive", "dlp_sensitive", "sources")
+# Sources are for the reasons people read, but callers choose them (``source``, an undeclared
+# tool's name) and nothing expires them.
+MAX_SOURCE_CHARS = 200
+MAX_SOURCES = 64
+
+
+def _sources(names: list[str]) -> list[str]:
+    """``names`` cut, without repeats, and capped. Never empty when ``names`` is not: a session
+    is tainted when its list holds anything."""
+    return list(dict.fromkeys(n[:MAX_SOURCE_CHARS] for n in names))[:MAX_SOURCES]
 
 
 def _str_list(value: Any) -> bool:
@@ -137,6 +147,10 @@ class StoreSessions:
             and type(flow.get("windows", 0)) is int
         ):
             raise ValueError("PDP session record is malformed")
+        # Also a record written before the caps: it shrinks at its next write.
+        record["taint"] = _sources(taint)
+        if "sources" in flow:
+            flow["sources"] = _sources(flow["sources"])
         return record
 
     def _write(self, session_id: str, record: dict[str, Any]) -> None:
@@ -176,7 +190,7 @@ class StoreSessions:
         record["flow"] = {
             "sensitive": sorted(x.hex() for x in session.sensitive),
             "dlp_sensitive": sorted(x.hex() for x in session.dlp_sensitive),
-            "sources": list(session.sensitive_sources),
+            "sources": _sources(session.sensitive_sources),
             "overflow": session.sensitive_overflow,
             "windows": session.sensitive_windows,
         }
@@ -196,14 +210,15 @@ class StoreSessions:
         else:
             now = time.time()
             record["times"] = [t for t in record["times"] if t > now - window_s] + [now]
-        if untrusted and call not in record["taint"]:
-            record["taint"].append(call)
+        if untrusted:
+            record["taint"] = _sources([*record["taint"], call])
         self._write(session_id, record)
 
     def taint(self, session_id: str, source: str) -> None:
         record = self._read(session_id)
-        if source not in record["taint"]:
-            record["taint"].append(source)
+        taint = _sources([*record["taint"], source])
+        if taint != record["taint"]:
+            record["taint"] = taint
             self._write(session_id, record)
 
     def clear(self, caller: str, session: str | None = None) -> bool:

@@ -302,10 +302,11 @@ def _scan_result(
     state_dir: str | Path,
     audit: str | Path | None,
     sessions: SessionBackend | None = None,
+    profile: str | None = None,
 ) -> HookResult:
     """Scan a PostToolUse event's ``tool_response``; on a hit, taint the session and tell the
     model. The result is already in the model's context, so this only warns and taints."""
-    scanner = build_scanner(service_only=True)
+    scanner = build_scanner(profile=profile, service_only=True)
     # A failed call's error text ("error") can carry an order as well (an MCP error body).
     text = "\n".join(_strings([event.get("tool_response"), event.get("error")]))
     limit = scanner.max_scan_chars
@@ -574,6 +575,7 @@ def handle(
     own_remote: bool = False,
     local_checks: bool = True,
     sessions: SessionBackend | None = None,
+    profile: str | None = None,
 ) -> HookResult:
     """Decide one hook event. Raises on malformed input; the caller must turn that into BLOCK.
 
@@ -587,6 +589,8 @@ def handle(
 
     ``sessions``: keep session state there instead of ``state_dir`` files (the PDP's shared
     store); not with ``own_remote``, whose starting git state is file-only.
+
+    ``profile``: picks the classifier setting for a tool-result scan (default: the policy's).
     """
     if sessions is not None and own_remote:
         raise ValueError("own_remote needs file sessions")
@@ -595,7 +599,7 @@ def handle(
     if event_name == "UserPromptSubmit" and "tool_name" not in event:
         return _prompt(event)
     if event_name in NOT_GATED and "tool_name" in event:
-        return _scan_result(event, state_dir, audit, sessions)
+        return _scan_result(event, state_dir, audit, sessions, profile or policy.profile)
     # Fail closed: an input that names a tool is a call to gate unless its event is known not
     # to be one. A missing or misspelt event name must not wave a tool call through unaudited.
     if event_name != "PreToolUse" and (event_name in NOT_GATED or "tool_name" not in event):

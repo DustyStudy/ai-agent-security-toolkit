@@ -71,6 +71,9 @@ per agent run, use per-session credentials**: start the PDP with `--session-key`
 orchestrator run `agentsec pdp mint-session --caller <caller> --session <run id>` for each run
 (see [KEYS.md](KEYS.md)). Each run then starts clean, and its taint ends with it.
 
+The record keeps the names of at most 64 taint sources, each cut to 200 characters. Past that the
+session stays tainted; only the names are dropped.
+
 ### Clearing a session
 
 Only an operator can clear a session; no request to the PDP can. Clearing drops the whole
@@ -152,6 +155,11 @@ Every setting is optional. **A caller not listed gets the server's policy, profi
 (`--policy`, `--profile`, `--caller-concurrent`, `--requests-per-minute`). An unknown key, a
 bad number, an unknown profile or a `version` newer than this agentsec reads stops the server
 at startup with a message naming the problem.
+
+A tenant's tool policy gets its limits and argument checks from the tenant's `profile`, else from a
+`profile:` in its policy file, else from the server's profile. A setting written in the policy file
+still wins over a profile's default. If the tenant's `profile` and its policy file name different
+profiles, the server does not start.
 
 ## Limits
 

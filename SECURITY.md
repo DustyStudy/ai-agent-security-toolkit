@@ -9,7 +9,7 @@ Things worth reporting: a way to bypass `ToolGuard` (path, URL/SSRF, argument va
 ## What this toolkit is and is not
 
 - It is a set of **defense-in-depth controls and measurement tools** for LLM agents.
-- It is **not** an OS sandbox, a complete prompt-injection defense, or a substitute for IAM/network controls around the agent host. The README's "Honest limitations" section lists known gaps. Please flag any place where code or docs imply more than that.
+- It is **not** an OS sandbox, a complete prompt-injection defense, or a substitute for IAM/network controls around the agent host. The reference's ["Honest limitations"](docs/REFERENCE.md#honest-limitations) section lists known gaps. Please flag any place where code or docs imply more than that.
 - The injection scanner and output validators are pattern-based and have known, tested bypasses.
 
 ## Handling of adversarial content

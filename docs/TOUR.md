@@ -1,6 +1,6 @@
 # A five-minute tour
 
-Everything below is real output from the commands shown, run from a clone with `pip install -e .` (which includes the fuzzer; from PyPI, use `pip install 'ai-agent-security-toolkit[fuzz]'`). No API key or network is needed: the fuzzer's built-in targets are simulators (see [Honest limitations](../README.md#honest-limitations)).
+Everything below is real output from the commands shown, run from a clone with `pip install -e .` (which includes the fuzzer; from PyPI, use `pip install 'ai-agent-security-toolkit[fuzz]'`). No API key or network is needed: the fuzzer's built-in targets are simulators (see [Honest limitations](REFERENCE.md#honest-limitations)).
 
 ## 1. See what "the model obeys any injection" looks like
 

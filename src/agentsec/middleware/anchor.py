@@ -32,7 +32,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol
 
-from agentsec import _files
+from agentsec import _aws, _files
 from agentsec.middleware.audit import MIN_CHAIN_KEY_BYTES
 from agentsec.middleware.audit import canonical as _canonical
 
@@ -272,9 +272,7 @@ class S3ObjectLockAnchor:
         if not 1 <= retain_days <= MAX_RETAIN_DAYS:
             raise ValueError(f"retain_days must be 1 to {MAX_RETAIN_DAYS}")
         if client is None:
-            import boto3  # optional: pip install boto3
-
-            client = boto3.client("s3")
+            client = _aws.client("s3")
         self.bucket, self.prefix, self.retain_days, self.mode = bucket, prefix, retain_days, mode
         self._client = client
         self._clock = clock or (lambda: datetime.now(UTC))

@@ -12,7 +12,7 @@ import pytest
 pytest.importorskip("cryptography")
 
 from agentsec.pdp.client import PdpClient  # noqa: E402
-from agentsec.pdp.engine import Engine # noqa: E402
+from agentsec.pdp.engine import Engine  # noqa: E402
 from agentsec.pdp.server import PdpServer  # noqa: E402
 from agentsec.sandbox import Policy  # noqa: E402
 from tests.test_l5_pdp import AUTH, ENVOY, LIVE_S, POLICY, TOKEN, req, rpc  # noqa: E402

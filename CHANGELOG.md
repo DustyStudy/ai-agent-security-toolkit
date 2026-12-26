@@ -6,7 +6,6 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Security
 
-- **Redaction and DLP find a token split by U+001C to U+001F, NUL, or a terminal escape sequence of any length.** NUL-separated output (`find -print0`, `git -z`) keeps its fields; a value followed directly by U+001C to U+001F is now redacted together with the text joined to it.
 - Output guard: a backtick glued to a bare URL (``https://host/a` ... ` ``) no longer opens a code span. GitHub-style clients make it part of the link, so an image, form or meta refresh after it was live but read as code. **Action:** inline code in such a paragraph is now checked like other text; put a space before the backtick.
 - Output guard, egress allow-list and link blocklist: a URL with a control character before its real host (`https://allowed.host<U+0000>@other.host/`) is now also read whole. Before, it was judged by the part up to the control character, while markdown clients go to `other.host`. Terminal colour codes after an allowed URL are still accepted; an answer that has a URL removed can get U+FFFD in place of a control character.
 - Output guard: a markdown link or image with parentheses in it is now read to its end. With a bracket after a pair (`//allowed.host:()([@other.host)`), or pairs nested more than 32 deep (commonmark.js, older marked), the guard judged it by the host before the parentheses.

@@ -9,7 +9,6 @@ from agentsec.middleware.redact.formats import (
     _CLOSE_TAGS,
     _CONN_PASSWORD,
     _EXPR_VALUE,
-    _HEREDOC,
     _KEY_PATH,
     _LINE_START,
     _LINE_VALUE,
@@ -30,7 +29,7 @@ from agentsec.middleware.redact.formats import (
     _YAML_INLINE,
     _YAML_NV_BLOCK,
     _assignment_rules,
-    _heredoc_of,
+    _heredoc,
     _line_rest,
     _not_scheme_reference,
     _nvu_name,
@@ -209,11 +208,7 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
             ),
             *(
                 (
-                    start
-                    + name
-                    + "="
-                    + _REDACTED
-                    + _capped(_json_unit(r"\1"), r"\1"),
+                    start + name + "=" + _REDACTED + _capped(_json_unit(r"\1"), r"\1"),
                     _split_argument,
                     2,
                     _rest_to(_json_unit, 1),
@@ -485,7 +480,9 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
                     + _XML_BREAK
                     + r"(?:(?i:<description>)[^<]{0,1024}(?i:</description>)"
                     + _XML_BREAK
-                    + r")?(?i:<name>)[ \t]*[^<\s]{0,128}?" + name + r"[ \t]*(?i:</name>))"
+                    + r")?(?i:<name>)[ \t]*[^<\s]{0,128}?"
+                    + name
+                    + r"[ \t]*(?i:</name>))"
                 ),
                 1,
                 _TAG_REST,
@@ -555,7 +552,13 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
         )
         for rule in (
             _Rule(kind, "secret", re.compile(name + _ESC_QUOTE + _YAML_BLOCK), group=2),
-            _Rule(kind, "secret", _HEREDOC, check=_heredoc_of(name), group=3),
+            _Rule(
+                kind,
+                "secret",
+                _heredoc(name),
+                check=lambda m: not _REFERENCE.fullmatch(m.group(3).strip()),
+                group=3,
+            ),
         )
     ),
     # Plain on-disk credential formats with no "=" or ":" after the key: a YAML list under the

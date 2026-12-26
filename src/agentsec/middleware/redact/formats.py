@@ -20,8 +20,12 @@ from agentsec.middleware.redact.values import (
     _not_a_closer,
 )
 
-# A doubled quote inside a single-quoted value (YAML, PowerShell, SQL), if a quote still closes it.
-_DOUBLED = r"''(?=[^'\n]*+')"
+# A quote written inside a value in the same quotes, if one still closes it: doubled (YAML, SQL,
+# PowerShell, C#), or in the shell's '\'' and '"'"'.
+_DOUBLED = r"'(?:\\'|\"'\")?'(?=[^'\n]*+')"
+_DOUBLED_DQ = r"\"\"(?=[^\"\n]*+\")"
+# What may follow the quote that closes a value of more than one line.
+_AFTER_QUOTE = r"[ \t]*+[,;)}\]]*+[ \t]*+(?:(?:#|//)[^\n]*+)?(?:\r?\n|\Z)"
 # Before a key that starts its line.
 _KEY_HEAD = re.compile(
     r"(?m:^)[ \t]*+(?:-[ \t]+)?(?:export[ \t]+)?[\"']?[\w.-]{0,64}\Z",
@@ -33,7 +37,7 @@ def _quoted_rest(quote: str, unit: str) -> Callable[[re.Match[str]], re.Pattern[
     more, if a quote at a line end closes it (an unclosed one does not withhold what follows)."""
     line = "(?:" + unit + ")*+"
     one = re.compile(line)
-    more = re.compile(line + r"(?:(?:\n" + line + "){1,16}+(?=" + quote + r"[ \t]*+(?:\r?\n|\Z)))?")
+    more = re.compile(line + r"(?:(?:\n" + line + "){1,16}+(?=" + quote + _AFTER_QUOTE + "))?")
     return lambda m: more if _KEY_HEAD.search(m.string, max(0, m.start() - 128), m.start()) else one
 
 
@@ -68,13 +72,15 @@ def _assignment_rules(
             re.compile(
                 key
                 + _LITERAL_PREFIX
-                + r"\"(?!\[REDACTED:[a-z_]+\]\")((?:[^\"\\\n]|"
+                + r"\"(?!\"\"|\[REDACTED:[a-z_]+\]\")((?:[^\"\\\n]|"
                 + _ESCAPE
+                + "|"
+                + _DOUBLED_DQ
                 + r"){1,4096})\"?"
             ),
             check=_not_a_closer,
             group=1,
-            rest=_quoted_rest('"', r"[^\"\\\n]|" + _ESCAPE),
+            rest=_quoted_rest('"', r"[^\"\\\n]|" + _ESCAPE + "|" + _DOUBLED_DQ),
         ),
         _Rule(
             kind,
@@ -292,24 +298,26 @@ def _yaml_block(indicator: str, indent: str = "") -> str:
 
 _YAML_BLOCK = _yaml_block(r"[|>][1-9+-]{0,2}")
 
-# A heredoc (HCL, Ruby, PHP): <<EOT, <<-EOT, <<~EOT, <<<'EOT', then up to 256 lines (group 3) to
-# the one that starts with the word. It starts at the "<<", so text without one costs nothing;
-# the key before it is checked in code.
-_HEREDOC = re.compile(
-    r"<<<?[-~]?([\"']?)([A-Za-z_]\w{0,63})\1(?:[ \t]*+\r?\n)++[ \t]*+"
-    + _REDACTED
-    + r"((?=\S)(?!\2(?!\w))[^\r\n]*+(?:\r?\n(?![ \t]*+\2(?!\w))[^\r\n]*+){0,255}+)"
-    r"(?=\r?\n[ \t]*+\2(?!\w))"
-)
+# A heredoc (HCL, Ruby, PHP, Perl, the shell's $(cat <<'EOF'): <<EOT, <<-EOT, <<~EOT.chomp,
+# <<<'EOT', then up to 256 lines (group 3) to the one that is the word alone. With no such line
+# (a text cut short) the value is the next 16.
+_HEREDOC_END = r"[ \t]*+\2[;,)\"\]]*+[ \t]*+(?:\r?\n|\Z)"
 
 
-def _heredoc_of(name: str) -> Callable[[re.Match[str]], bool]:
-    """A check: the heredoc is the value of a ``name`` key, and not only a reference."""
-    key = re.compile(name + _ESC_QUOTE + r"[ \t]*(?:[:?]?=>?|:)[ \t]*\Z")
-    return lambda m: (
-        m.string[max(0, m.start() - 8) : m.start()].rstrip(" \t")[-1:] in ("=", ">", ":")
-        and key.search(m.string, max(0, m.start() - 128), m.start()) is not None
-        and not _REFERENCE.fullmatch(m.group(3).strip())
+def _heredoc(name: str) -> re.Pattern[str]:
+    return re.compile(
+        name
+        + _ESC_QUOTE
+        + r"[ \t]*+(?:[:?]?=>?|:)[ \t]*+(?:\\{0,7}[\"']?\$\([ \t]*+cat[ \t]++)?"
+        + r"<<<?[-~]?([\"']?)([A-Za-z_]\w{0,63}+)\1[^\r\n]*+\r?\n(?:[ \t]*+\r?\n)*+[ \t]*+"
+        + _REDACTED
+        + "((?=\\S)(?!"
+        + _HEREDOC_END
+        + r")[^\r\n]*+(?:(?:\r?\n(?!"
+        + _HEREDOC_END
+        + r")[^\r\n]*+){0,255}+(?=\r?\n"
+        + _HEREDOC_END
+        + r")|(?:(?:\r?\n)++[^\r\n]++){0,15}+))"
     )
 
 

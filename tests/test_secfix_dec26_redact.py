@@ -102,7 +102,17 @@ def test_a_quote_that_closes_the_string_still_ends_the_cookie(text: str, out: st
 
 
 @pytest.mark.parametrize(
-    "unit", ['cookie:a="', 'cookie:a="b\\"', 'a="b"', "a'", "cookie:a='b'c", "[REDACTED:x];", "\\", ";\n a="]
+    "unit",
+    [
+        'cookie:a="',
+        'cookie:a="b\\"',
+        'a="b"',
+        "a'",
+        "cookie:a='b'c",
+        "[REDACTED:x];",
+        "\\",
+        ";\n a=",
+    ],
 )
 def test_cookies_stay_linear(unit: str) -> None:
     _slow(unit, "Cookie: ")
@@ -222,9 +232,7 @@ def test_a_multi_line_cell_in_any_dialect_keeps_the_table(
     note: str, sep: str, doubled: bool
 ) -> None:
     rows = [["user", "note", PW, "more"], ["bob", note, S, note], ["al", "x", T, "y"]]
-    text = _written(
-        rows, delimiter=sep, doublequote=doubled, escapechar=None if doubled else "\\"
-    )
+    text = _written(rows, delimiter=sep, doublequote=doubled, escapechar=None if doubled else "\\")
     assert _hidden(text) == text.replace(S, MARK).replace(T, MARK)
 
 
@@ -352,7 +360,9 @@ def test_rows_that_hold_no_secret_stay(text: str) -> None:
     assert redact_text(text)[0] == text
 
 
-@pytest.mark.parametrize("unit", [f"{PW},a1b2c3D\n", f"{PW}|abc1\n", PW * 8 + ",", "a.b-c_,x\n", f"{PW},"])
+@pytest.mark.parametrize(
+    "unit", [f"{PW},a1b2c3D\n", f"{PW}|abc1\n", PW * 8 + ",", "a.b-c_,x\n", f"{PW},"]
+)
 def test_key_value_rows_stay_linear(unit: str) -> None:
     _slow(unit)
 
@@ -529,6 +539,23 @@ def test_connection_strings_stay_linear(unit: str) -> None:
             )
             for op in ("<<EOT", "<<-EOT", "<<~EOT", "<<'EOT'", "<<<EOT")
         ),
+        (f"export DB_PASSWORD='{S1}'\\''{S2}'\n", f"export DB_PASSWORD='{MARK}'\n"),
+        (f"export DB_PASSWORD='{S1}'\"'\"'{S2}'\n", f"export DB_PASSWORD='{MARK}'\n"),
+        (f"t --{PW} '{S1}'\\''{S2}' run", f"t --{PW} '[REDACTED:cli_credential]' run"),
+        (f'$Password = "{S1}""{S2}"\n', f'$Password = "{MARK}"\n'),
+        (f'string {PW} = @"{S1}""{S2}";\n', f'string {PW} = @"{MARK}";\n'),
+        (f'{PW}: "{S1}\n  {S2}" # prod\n', f'{PW}: "{MARK}" # prod\n'),
+        (f'  "{PW}": "{S1}\n{S2}",\n', f'  "{PW}": "{MARK}",\n'),
+        (f"DB_PASSWORD='{S}\n{T}' # x\n", f"DB_PASSWORD='{MARK}' # x\n"),
+        # A heredoc with more after its word, in $(cat ...), or cut short.
+        (f'my ${PW} = <<"EOT";\n{S}\nEOT\n', f'my ${PW} = <<"EOT";\n{MARK}\nEOT\n'),
+        (f"{PW} = <<~EOT.chomp\n  {S}\nEOT\n", f"{PW} = {MARK}\n  {MARK}\nEOT\n"),
+        (
+            f"export DB_PASSWORD=\"$(cat <<'EOF'\n{S}\nEOF\n)\"\n",
+            f"export DB_PASSWORD=\"$(cat <<'EOF'\n{MARK}\nEOF\n)\"\n",
+        ),
+        (f"{PW} = <<EOT\n{S}\n\n{T}\n", f"{PW} = {MARK}\n{MARK}\n"),
+        (f"{PW} = <<EOT\n{S}\nEOT is not it\n{T}\nEOT\n", f"{PW} = {MARK}\n{MARK}\nEOT\n"),
     ],
 )
 def test_a_value_that_goes_on_is_cut_whole(text: str, out: str) -> None:
@@ -542,12 +569,15 @@ def test_a_value_that_goes_on_is_cut_whole(text: str, out: str) -> None:
         (f"{PW} = '' if a else 'b'\n", f"{PW} = '' if a else 'b'\n"),
         (f"{PW} = '''{S}'''\n", f"{PW} = '''{MARK}'''\n"),
         (f'{PW} <<- "{S}"\n', f'{PW} <<- "{MARK}"\n'),
-        # A quote or heredoc nothing closes does not withhold what follows.
+        (f'{PW} = "" if a else "b"\n', f'{PW} = "" if a else "b"\n'),
+        (f'{PW} = """{S}"""\n', f'{PW} = """{MARK}"""\n'),
+        (f'f({PW}="{S}", x="", y="z")', f'f({PW}="{MARK}", x="", y="z")'),
+        # A quote nothing closes does not withhold what follows.
         (f"{PW}: '{S}'' and more\n", f"{PW}: '{MARK}'' and more\n"),
         (f'{PW}: "{S}\nuser: bob\nx: "y"\n', f'{PW}: "{MARK}\nuser: bob\nx: "y"\n'),
         (f'{PW}: "{S}\n' + "y\n" * 20 + '"\n', f'{PW}: "{MARK}\n' + "y\n" * 20 + '"\n'),
         (f'say {PW}: "{S}\nthe "end"\n', f'say {PW}: "{MARK}\nthe "end"\n'),
-        (f"{PW} = <<EOT\nline\n", f"{PW} = {MARK}\nline\n"),
+        (f"{PW} = <<EOT\n${{var.pw}}\nEOT\n", f"{PW} = {MARK}\n${{var.pw}}\nEOT\n"),
         ("cat <<EOF\nline\nEOF\n", "cat <<EOF\nline\nEOF\n"),
         (f"name = <<EOF\n{PW}\nEOF\n", f"name = <<EOF\n{PW}\nEOF\n"),
     ],
@@ -558,7 +588,8 @@ def test_text_after_a_quoted_value_stays(text: str, out: str) -> None:
 
 @pytest.mark.parametrize(
     "unit",
-    ["''", f"{PW}='a''", f'{PW}="a\n', "a\n", f"{PW}=<<A\nb\n", "=<<A\nb\nA\n", "=<<A\n\n"],
+    ["<<A\n", '""', "'\\''", "'\"'\"'", f'{PW}="a""', f"{PW}=<<A\n"]
+    + ["''", f"{PW}='a''", f'{PW}="a\n', "a\n", f"{PW}=<<A\nb\n", "=<<A\nb\nA\n", "=<<A\n\n"],
 )
 @pytest.mark.parametrize("head", ["", f"{PW}: '", f'{PW}: "', f"{PW} = <<EOT\n"])
 def test_long_values_stay_linear(unit: str, head: str) -> None:

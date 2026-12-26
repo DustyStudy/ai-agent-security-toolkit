@@ -237,7 +237,9 @@ def _pair_values(line: str) -> list[tuple[int, int, int, str]]:
     return out
 
 
-def _heads_table(lines: list[str], i: int, kind: str, pairs: list[tuple[int, int, int, str]]) -> bool:
+def _heads_table(
+    lines: list[str], i: int, kind: str, pairs: list[tuple[int, int, int, str]]
+) -> bool:
     """A line that reads as a header and as key/value pairs is a header if a value may be a
     column's name, or if the row below has a secret where the pair has its name."""
     below = _table_cells(lines[i + 1], kind) if i + 1 < len(lines) else []

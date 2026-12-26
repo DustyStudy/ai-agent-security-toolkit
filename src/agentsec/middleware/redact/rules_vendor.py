@@ -49,7 +49,9 @@ def _cookie_to(escapes: int, quote: str) -> re.Pattern[str]:
         return re.compile(r"(?:[^\r\n]|" + fold + ")*+")
     closer = r"\\" * escapes + quote
     char = (
-        r"[^\r\n\\" + quote + "]|"
+        r"[^\r\n\\"
+        + quote
+        + "]|"
         # A quote behind more backslashes is one level deeper: content.
         + (rf"\\{{{escapes + 1},}}+{quote}|\\++(?!{quote})" if escapes else r"\\[^\r\n]?")
     )

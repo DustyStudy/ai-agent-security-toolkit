@@ -7,6 +7,7 @@ from collections.abc import Callable
 
 from agentsec.middleware.redact.formats import (
     _CLOSE_TAGS,
+    _CONN_PASSWORD,
     _EXPR_VALUE,
     _KEY_PATH,
     _LINE_START,
@@ -31,6 +32,8 @@ from agentsec.middleware.redact.formats import (
     _line_rest,
     _not_scheme_reference,
     _nvu_name,
+    _split_argument,
+    _split_password,
     _yaml_name_first,
     _yaml_rest,
     _yaml_value_first,
@@ -47,6 +50,7 @@ from agentsec.middleware.redact.fragments import (
     _EDGE_START,
     _ESC_QUOTE,
     _FETCH_MODE,
+    _FLAG_GAP,
     _KEY_START,
     _LINE_OP,
     _LINE_REST,
@@ -169,6 +173,46 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
     # strings). A lookbehind, not \b: "_" before PASSWORD is a word character.
     *_assignment_rules("password_assignment", _PW_KEY, _holds_value),
     *_assignment_rules("secret_assignment", _CREDENTIAL_FIELD, _holds_value),
+    _Rule(
+        "password_assignment",
+        "secret",
+        re.compile(_CONN_PASSWORD),
+        check=_split_password,
+        group=1,
+    ),
+    # A NAME=value argument is one word: kubectl's --from-literal=password=a,b runs to a blank,
+    # a quoted one (-var 'db_password=a b') to its closing quote.
+    *(
+        _Rule(kind, "secret", re.compile(pattern), check=check, group=group, rest=rest)
+        for kind, name in (
+            ("password_assignment", _PW_NAME),
+            ("secret_assignment", _CREDENTIAL_NAME),
+        )
+        for pattern, check, group, rest in (
+            (
+                r"--from-literal(?:=|[ \t]+)[\w.-]{0,64}?"
+                + name
+                + "="
+                + _REDACTED
+                + r"([^\s\"'\\]{4,}+)",
+                _holds_value,
+                1,
+                None,
+            ),
+            (
+                r"(?<![\w-])--?[A-Za-z][\w-]{0,32}"
+                + _FLAG_GAP
+                + r"(\\{0,7}[\"'])[\w.-]{0,64}?"
+                + name
+                + "="
+                + _REDACTED
+                + _capped(_json_unit(r"\1"), r"\1"),
+                _split_argument,
+                2,
+                _rest_to(_json_unit, 1),
+            ),
+        )
+    ),
     # credentials: include, S / include<TAB>S: the rule above takes the mode word only; what
     # follows a blank or a comma is the rest of the value when it is secret-shaped (a digit, a
     # capital after a small letter, or 12+ characters) and not another mode word, so prose

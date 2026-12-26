@@ -12,8 +12,10 @@ from agentsec.middleware.redact.values import (
     _ESCAPE,
     _LITERAL_PREFIX,
     _NAME_LITERAL,
+    _REFERENCE,
     _SCHEME_REFERENCE,
     _fstring_literal,
+    _holds_value,
     _list_rule,
     _not_a_closer,
 )
@@ -118,6 +120,55 @@ _SPLIT_VALUE = (
     r"(?![^\s\"'`]{0,64}?[&,;][\w.-]{1,64}[=:])"
     r"((?=[^\s\"'`]{0,64}?[^\s\"'`&,;=:]{4})[^\s\"'`]{4,})"
 )
+# The password of a connection string (Server=h;Password=a,b c;Database=x) runs to the next ";":
+# ODBC braces ({a;b}) whole, or up to a ";" that a field or the end follows, or up to the closing
+# quote; else one word, since prose may follow.
+_CONN_CHAR = r"(?:[^;\"'\r\n\\]|\\(?!\\{0,6}[\"']))"
+_CONN_PASSWORD = (
+    r"(?m)(?<![\w.-])(?i:password|pwd)="
+    + _REDACTED
+    + r"(\{(?:[^}\"\r\n]|\}\}){1,256}+\}|"
+    + _CONN_CHAR
+    + r"{1,256}+(?=;[ \t]*(?:[A-Za-z][\w. -]{0,31}=|[\r\"'\\]|$)|(?<!\s)\\{0,7}[\"'])|(?:(?!\s)"
+    + _CONN_CHAR
+    + r"){1,256}+)"
+)
+_CONN_KEY = (
+    r"(?i:server|data source|host|uid|user id|database|initial catalog|driver)[ \t]*="
+)
+_CONN_BEFORE = re.compile(r"(?<![\w-])" + _CONN_KEY + r"[^\"'\r\n]*;[ \t]*\Z")
+_CONN_AFTER = re.compile(r"[^\"'\r\n]*?;[ \t]*" + _CONN_KEY)
+_HTML_REF_END = re.compile(r"&(?:amp|lt|gt|quot|apos|#\w{2,7})\Z")
+_SEPARATOR = re.compile(r"[\s,&;]")
+_NEXT_FIELD = re.compile(r"[\s,&;][\w.-]{1,64}[ \t]*[=:]")
+
+
+def _split_password(m: re.Match[str]) -> bool:
+    """A connection string's password with a separator inside (the assignment rules stop there):
+    another field of the same ";" list names a server, user or database."""
+    value, s, end = m.group(1), m.string, m.end(1)
+    if not _SEPARATOR.search(value.rstrip(" \t,&")):
+        return False
+    # password=x, user=y, and "&amp;" in HTML, whose decoded view has its own match.
+    if value[0] != "{" and _NEXT_FIELD.search(value) or _HTML_REF_END.search(value):
+        return False
+    listed = _CONN_BEFORE.search(s, max(0, m.start() - 256), m.start()) or _CONN_AFTER.match(
+        s, end, end + 256
+    )
+    return listed is not None and _holds_value(m)
+
+
+def _split_argument(m: re.Match[str]) -> bool:
+    """A quoted NAME=value argument whose value holds a separator, and is not a list of fields."""
+    value = m.group(2)
+    return (
+        _SEPARATOR.search(value) is not None
+        and not re.match(r"\\{0,7}[\"']", value)
+        and not _REFERENCE.match(value)
+        and not _NEXT_FIELD.search(value)
+    )
+
+
 # A value that is a call or a fallback expression carries its literal later on the line:
 # os.environ.get("X", "lit"), getenv("X") or "lit", process.env.X || "lit", new String("lit"),
 # ConvertTo-SecureString "lit". The value runs to the last literal or closing bracket before ";"

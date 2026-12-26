@@ -281,3 +281,80 @@ def test_xml_without_a_secret_stays(text: str) -> None:
 )
 def test_xml_stays_linear(unit: str) -> None:
     _slow(unit)
+
+
+# --- Connection strings and command arguments: a separator inside the password --------------------
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        *(f"Server=h;Password={S1}{c}{S2};Database=x" for c in (",", " ", "&", ", ")),
+        f"Password=ab,{S2};Server=h",  # the separator in the first 4 characters
+        f"Server=h;Password={S1},{S2}",
+        f"Server=h;Password={S1},{S2} is the string",
+        f"Driver={{ODBC Driver 18 for SQL Server}};Server=x;UID=sa;PWD={{{S1};{S2}}}}}x}};",
+        f'{{"cs": "Server=h;User Id=sa;Password={S1} {S2};"}}',
+        f'{{"cs": "Server=h;User Id=sa;Password={S1} {S2}"}}',
+        json.dumps({"m": json.dumps({"cs": f"Server=h;Password={S1},{S2}", "b": "c"})}),
+        f"<add connectionString='Data Source=h;Password={S1}&amp;{S2};Initial Catalog=x'/>",
+        f"kubectl create secret generic db --from-literal={PW}={S1},{S2} -n x",
+        f"kubectl create secret generic db --from-literal='{PW}={S1} {S2}' -n x",
+        f"terraform apply -var 'db_{PW}={S1} {S2}' -auto",
+        f'docker run -e "API_TOKEN={S1};{S2}" img',
+        json.dumps(["terraform", "-var", f"db_{PW}={S1} {S2}", "x"]),
+    ],
+)
+def test_a_separator_in_a_password_does_not_end_it(text: str) -> None:
+    _hidden(text)
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ("Server=h;Password=", ";Database=app"),
+        ("Server=h;Password=", " to db; retry"),
+        ("set Password=", ", user=x"),
+        ("set Password=", ", user=x; host=1"),
+        ("Password=", " and then"),
+        (f"DB_{PW.upper()}=", " ./run; HOST=1"),
+        ("f(password=", ",timeout=3)"),
+        ("?password=", "&next=/x"),
+        ("?user=x&amp;password=", "&amp;host=b"),
+        ("psql -d 'password=", " user=x host=h'"),
+        ("curl -d 'password=", "&next=/x' https://x"),
+        ('msg = "password=', ' was reset"'),
+        ("Server=h;Password=", ","),
+    ],
+)
+def test_text_after_a_password_stays(before: str, after: str) -> None:
+    assert redact_text(before + S + after)[0] == before + MARK + after
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Server=h;Password=${DB_PASSWORD};Database=x",
+        "Server=h;Password=$(cat a b);Database=x",
+        "Server={0};Password={1};Database={2}",
+        "terraform apply -var 'db_password=$PW x'",
+        "kubectl create secret generic db --from-literal=password=$PW",
+    ],
+)
+def test_a_reference_in_a_connection_string_stays(text: str) -> None:
+    assert redact_text(text)[0] == text
+
+
+@pytest.mark.parametrize(
+    "unit",
+    [
+        f"{PW}=a b",
+        f"{PW}=a,b;",
+        f"{PW}={{a;",
+        f"server=h;{PW}=a b;x ",
+        f"-v '{PW}=a ",
+        f"--from-literal={PW}=a,",
+    ],
+)
+def test_connection_strings_stay_linear(unit: str) -> None:
+    _slow(unit, f"server=h;{PW}=")

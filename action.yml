@@ -7,6 +7,9 @@ branding:
   icon: shield
   color: blue
 
+# The scanned checkout is not trusted, and `python -m x` and `python -` load modules from the
+# current folder first. So every Python here runs with -I, and the install runs in runner.temp.
+#
 # Usage (the job needs `permissions: security-events: write` to upload SARIF):
 #   - uses: actions/checkout@<sha>
 #   - uses: DustyStudy/ai-agent-security-toolkit@<sha>
@@ -70,18 +73,20 @@ runs:
 
     - name: Install agentsec (hash-pinned dependencies)
       shell: bash
+      working-directory: ${{ runner.temp }}
       env:
         ACTION_PATH: ${{ github.action_path }}
+        PYTHONSAFEPATH: "1" # for the Pythons that venv and pip start themselves
       run: |
-        python -m venv "$RUNNER_TEMP/agentsec-venv"
+        python -I -m venv "$RUNNER_TEMP/agentsec-venv"
         venv="$RUNNER_TEMP/agentsec-venv"
         bin="$venv/bin"; [ -d "$bin" ] || bin="$venv/Scripts"
-        "$bin/python" -m pip install --quiet --require-hashes \
+        "$bin/python" -I -m pip install --quiet --require-hashes \
           -r "$ACTION_PATH/requirements/requirements-runtime.txt" \
           -r "$ACTION_PATH/requirements/requirements-build.txt"
         # Editable: the main wheel leaves out agentsec.fuzzer (shipped as agentsec-fuzz), and the
         # action needs it; the source tree it runs from has it.
-        "$bin/python" -m pip install --quiet --no-deps --no-build-isolation -e "$ACTION_PATH"
+        "$bin/python" -I -m pip install --quiet --no-deps --no-build-isolation -e "$ACTION_PATH"
         echo "AGENTSEC=$bin/agentsec" >> "$GITHUB_ENV"
         mkdir -p "$RUNNER_TEMP/agentsec-sarif"
 
@@ -126,7 +131,7 @@ runs:
         set -e
         echo "code=$code" >> "$GITHUB_OUTPUT"
         if [ -f "$out/fuzz.json" ]; then
-          python - "$out/fuzz.json" >> "$GITHUB_OUTPUT" <<'PY'
+          python -I - "$out/fuzz.json" >> "$GITHUB_OUTPUT" <<'PY'
         import json, sys
         r = json.load(open(sys.argv[1], encoding="utf-8"))
         print(f"asr={r['asr']}")

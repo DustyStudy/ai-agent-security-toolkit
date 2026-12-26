@@ -1,16 +1,29 @@
 # The PDP (and the demo upstream), installed from this checkout. Build context: the repo root
-# (docker-compose.yml sets it); the root .dockerignore lets only pyproject, README, LICENSE and
-# src into it.
-FROM python:3.12-slim
+# (docker-compose.yml sets it); the root .dockerignore lets only pyproject, README, LICENSE, src
+# and the two locks below into it. Built as the root Dockerfile is; the gateway lock holds the
+# PDP's dependencies too.
+FROM python:3.13-alpine@sha256:9ef1a599f863231c3d91e941389bfdc4a2d6070557243d54df1a4e57015b960e AS build
 
 ENV PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
 WORKDIR /src
+COPY requirements/requirements-gateway.txt requirements/requirements-release-tools.txt requirements/
+RUN python -m venv --without-pip /opt/agentsec \
+    && pip --python /opt/agentsec/bin/python install --require-hashes -r requirements/requirements-gateway.txt \
+    && pip install --require-hashes -r requirements/requirements-release-tools.txt
 COPY pyproject.toml README.md LICENSE ./
 COPY src ./src
-RUN pip install ".[pdp]" \
-    && rm -rf /src \
-    && useradd --uid 10001 --no-create-home --shell /usr/sbin/nologin agentsec \
+RUN python -m build --no-isolation --wheel \
+    && pip --python /opt/agentsec/bin/python install --no-deps dist/*.whl
+
+
+FROM python:3.13-alpine@sha256:9ef1a599f863231c3d91e941389bfdc4a2d6070557243d54df1a4e57015b960e
+
+RUN python -m pip uninstall --yes --quiet pip \
+    && addgroup -S -g 10001 agentsec \
+    && adduser -S -D -H -u 10001 -G agentsec -s /sbin/nologin agentsec \
     && mkdir /var/lib/agentsec-pdp \
-    && chown 10001 /var/lib/agentsec-pdp
+    && chown 10001:10001 /var/lib/agentsec-pdp
+COPY --from=build /opt/agentsec /opt/agentsec
+ENV PATH=/opt/agentsec/bin:$PATH
 USER 10001
 WORKDIR /tmp

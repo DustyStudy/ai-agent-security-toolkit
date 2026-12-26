@@ -141,7 +141,8 @@ def _scan_file(scan: ConfigScan, path: Path, rel: str, kind: str, scanner: Injec
         for item_id, _, raw in _entries(rel, data):
             for check in ENTRY_CHECKS:
                 check(scan, item_id, raw, file_env)
-        pinned = data if dotenv else _withhold_secrets(data, scan._digests)
+        aider = path.name.casefold() == ".aider.conf.yml"
+        pinned = data if dotenv else _withhold_secrets(data, scan._digests, aider=aider)
         for item_id, item_kind, keyed in _entries(rel, pinned):
             # repr, not str, for TOML dates: the date 1979-05-27 and the string "1979-05-27"
             # must not share a fingerprint.

@@ -4,6 +4,8 @@
 umask: under a service's umask 000 that is world-writable. These pass the intended mode
 instead. The umask still applies, and it only ever narrows the mode. A file that already
 exists keeps its mode (only :func:`write_atomic` replaces it with a new file).
+
+:func:`read_regular` is the read side: a file in an untrusted tree may be a FIFO or a device.
 """
 
 from __future__ import annotations
@@ -11,6 +13,8 @@ from __future__ import annotations
 import contextlib
 import errno
 import os
+import re
+import stat
 import uuid
 from pathlib import Path
 from typing import IO, Any
@@ -22,6 +26,9 @@ PRIVATE_DIR = 0o700
 PUBLIC_DIR = 0o755
 
 _BINARY = getattr(os, "O_BINARY", 0)  # Windows: no CRLF translation below Python's own
+
+# Not all of /dev: /dev/shm is an ordinary writable folder, and a build may check out there.
+_DESCRIPTOR = re.compile(r"/dev/(?:stdout|stderr|fd/\d+)|/proc/(?:self|thread-self|\d+)/fd/\d+")
 
 
 def make_dirs(path: str | os.PathLike[str], mode: int = PRIVATE_DIR) -> None:
@@ -78,9 +85,26 @@ def open_write(
 def write_file(
     path: str | os.PathLike[str], data: str | bytes, mode: int, *, newline: str | None = None
 ) -> None:
-    """``Path.write_text``/``write_bytes``, a new file created with ``mode``."""
-    with open_write(path, mode, binary=isinstance(data, bytes), newline=newline) as fh:
+    """``Path.write_text``/``write_bytes``, a new file created with ``mode``.
+
+    A link at ``path`` is replaced, not followed: a scanned repository can commit
+    ``config.sarif`` as a link to a file outside it. A link to an open file of the process
+    (/dev/stdout) is followed, and so is a linked folder on the way to ``path``."""
+    link = os.path.islink(path) and not _DESCRIPTOR.fullmatch(os.path.abspath(path))
+    if link:
+        os.unlink(path)
+    binary = isinstance(data, bytes)
+    with open_write(path, mode, exclusive=link, binary=binary, newline=newline) as fh:
         fh.write(data)
+
+
+def read_regular(path: str | os.PathLike[str], limit: int) -> bytes | None:
+    """The first ``limit`` + 1 bytes of a regular file (more than ``limit``: it is too large), or
+    None when it is not one: a FIFO or /dev/zero would block or never end. Checked on the
+    descriptor that is read, so the file cannot be swapped in between."""
+    flags = os.O_RDONLY | _BINARY | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(path, flags), "rb") as fh:
+        return fh.read(limit + 1) if stat.S_ISREG(os.fstat(fh.fileno()).st_mode) else None
 
 
 def write_atomic(path: str | os.PathLike[str], data: str, mode: int) -> None:

@@ -43,6 +43,26 @@ updates:
       - dependency-name: "python"
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
 
+  # The Envoy example's image digests, under the same rule.
+  - package-ecosystem: "docker"
+    cooldown:
+      default-days: 7
+    directory: "/examples/deploy/envoy-istio"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    ignore:
+      - dependency-name: "python"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+
+  - package-ecosystem: "docker-compose"
+    cooldown:
+      default-days: 7
+    directory: "/examples/deploy/envoy-istio"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+
   # The Claude Code release the live hook test runs in (.github/workflows/claude-code-hook.yml).
   # Each bump PR runs `agentsec hook` inside the new release, so a hook contract change fails
   # before merge. The platform packages are claude-code's exact-pinned optional deps, so npm

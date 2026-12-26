@@ -7,7 +7,7 @@
 # See docs/GATEWAY.md, "Container image".
 
 # Pinned by digest; Dependabot moves it (.github/dependabot.yml).
-FROM python:3.13-alpine@sha256:9ef1a599f863231c3d91e941389bfdc4a2d6070557243d54df1a4e57015b960e AS build
+FROM python:3.13-alpine@sha256:2dafa4c95926379dcc636436837cce19e084c7c42cf65f141e011529febca06e AS build
 
 ENV PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
 WORKDIR /src
@@ -26,7 +26,7 @@ RUN python -m build --no-isolation --wheel \
     && pip --python /opt/agentsec/bin/python install --no-deps dist/*.whl
 
 
-FROM python:3.13-alpine@sha256:9ef1a599f863231c3d91e941389bfdc4a2d6070557243d54df1a4e57015b960e
+FROM python:3.13-alpine@sha256:2dafa4c95926379dcc636436837cce19e084c7c42cf65f141e011529febca06e
 
 # A fixed numeric id, so `runAsNonRoot` and volume ownership can name it.
 # The base image's own pip goes too: nothing is installed at runtime.

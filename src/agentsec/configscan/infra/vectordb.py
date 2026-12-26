@@ -66,6 +66,16 @@ _VDB_TOP_KEY = re.compile(
     r"""^(?:\{[ \t]*)?["']?(?:common|services?)["']?[ \t]*:|^[ \t]+"(?:common|services?)"[ \t]*:""",
     re.MULTILINE,
 )
+# What may stand before the first key: blank lines, comments, directives and "---".
+_VDB_HEAD = re.compile(r"(?:[ \t]*(?:#[^\n]*)?\n|%[^\n]*\n|---[ \t]+|---(?=\n))*+")
+# The other spellings of such a key (anchored, tagged, escaped in double quotes), and what may
+# bring one in from elsewhere: a complex key, an alias, a merge. A tag may encode it (!!binary).
+_VDB_KEY = (
+    r"(?:&\S*[ \t]+)*"
+    r"(?:[?*!]|[\"']?(?:common|services?)[\"']?[ \t]*:|\"[^\"\n]*\\|<<[ \t]*:)"
+)
+# Jinja comments of one line each. As YAML, "{#" opens a mapping and a comment to the line's end.
+_JINJA_COMMENTS = re.compile(r"(?:\{#[^\n]*#\}[ \t]*\n\s*)+")
 _VDB_TRUE = frozenset({"true", "1", "yes", "on"})
 # For "is it open" checks: Weaviate's entcfg.Enabled (on, enabled, 1, true) and pydantic's bool
 # (t, y, yes, on, 1, true) for Chroma. Wider reads as open more often, never less.
@@ -112,12 +122,52 @@ def _plain_tag(loader: yaml.SafeLoader, suffix: str, node: yaml.Node) -> Any:
     return loader.construct_scalar(node)  # type: ignore[arg-type]
 
 
+def _binary(loader: yaml.SafeLoader, node: Any) -> str:
+    """``!!binary`` as the text it encodes, as Compose reads it (PyYAML builds bytes)."""
+    text: str = loader.construct_yaml_binary(node).decode("utf-8")
+    return text
+
+
 _VdbLoader.add_multi_constructor("!", _plain_tag)
+_VdbLoader.add_constructor("tag:yaml.org,2002:binary", _binary)
 
 
 def _vdb_yaml(text: str) -> Any:
     """The first YAML document (a Compose file has one; later ones are not read)."""
-    return next(yaml.load_all(text, Loader=_VdbLoader), None)  # noqa: S506 - a SafeLoader
+    text = text.lstrip("\ufeff")  # PyYAML skips one byte order mark, wherever others stand
+    try:
+        return next(yaml.load_all(text, Loader=_VdbLoader), None)  # noqa: S506 - a SafeLoader
+    except (LookupError, AttributeError, TypeError, OverflowError) as exc:
+        # PyYAML's constructors leak these for a tag on a value it does not fit: !!bool maybe
+        raise ValueError("tag does not fit its value") from exc
+
+
+def _may_hold(text: str) -> bool:
+    """Whether the YAML may have a top-level ``services``, ``service`` or ``common`` key. Read
+    from the text, since parsing every manifest in a repo is slow; wide, never narrow."""
+    text = text.lstrip("\ufeff")
+    named = "service" in text or "common" in text or "\\" in text
+    if not named and "!" not in text:
+        return False
+    for end in ("\r", "\x85", "\u2028", "\u2029"):  # YAML 1.1's other line breaks
+        text = text.replace(end, "\n")
+    if _VDB_TOP_KEY.search(text):
+        return True
+    head = _VDB_HEAD.match(text)
+    body = text[head.end() if head else 0 :]
+    first = body.lstrip(" \t")
+    if _JINJA_COMMENTS.sub("", first, count=1).startswith(("{{", "{%")):
+        return False  # a Helm or Jinja template, never a mapping Compose reads
+    if first.startswith("{"):
+        return True
+    if first.startswith(("&", "!")):
+        # With no name in the file: a tagged key or root mapping, but not "!include x".
+        line = first.partition("\n")[0] + "\n"
+        rest = next((w for w in line.split() if w[0] not in "&!"), "#")
+        return named or rest[0] in "#{?" or re.search(r":\s", line) is not None
+    # Every top-level key stands in the first one's column.
+    column = len(body) - len(body.lstrip(" "))
+    return re.search(rf"^ {{{column}}}{_VDB_KEY}", body, re.MULTILINE) is not None
 
 
 def _truthy(value: Any, true: frozenset[str] = _VDB_TRUE) -> bool:
@@ -159,7 +209,7 @@ def _local(base: Path, ref: str, root: Path) -> Path | None:
 
 
 def _bind_mounts(
-    service: Mapping[str, Any], base: Path, root: Path
+    service: Mapping[str, Any], base: Path, root: Path, project: Mapping[str, str]
 ) -> list[tuple[str, Path | None]]:
     """Each bind mount's container path, with its host path when that exists inside ``root``
     (relative paths from the compose file's folder). Top-level entries only: never walked. A
@@ -168,12 +218,15 @@ def _bind_mounts(
     volumes = service.get("volumes")
     for v in volumes if isinstance(volumes, list) else []:
         if isinstance(v, str):
-            parts = v.split(":")
+            parts = _interpolated(v, project).split(":")
             if len(parts) >= 3 and len(parts[0]) == 1:  # a Windows drive letter: C:\x:/target
                 parts = [f"{parts[0]}:{parts[1]}", *parts[2:]]
             source, target = (parts[0], parts[1]) if len(parts) >= 2 else (None, None)
         elif isinstance(v, Mapping):
-            source, target = v.get("source"), v.get("target")
+            source, target = (
+                _interpolated(x, project) if isinstance(x, str) else None
+                for x in (v.get("source"), v.get("target"))
+            )
         else:
             continue
         if not isinstance(target, str):
@@ -289,12 +342,13 @@ def _compose_env(
             problems[-1] += ": it could not be read here"
         return found or {}
 
+    known = read_env(".env") or {}
     refs = service.get("env_file", [])
     refs = [refs] if isinstance(refs, str | Mapping) else refs if isinstance(refs, list) else []
     for ref in refs:
         name = ref.get("path") if isinstance(ref, Mapping) else ref
         if isinstance(name, str):
-            env.update(read(name))
+            env.update(read(_interpolated(name, known)))
     env.update({k: "" if v is None else str(v) for k, v in _env_map(service).items()})
     project = read(".env")
     return {k: _interpolated(v, project) for k, v in env.items()}, list(dict.fromkeys(problems))
@@ -392,9 +446,13 @@ def _extended(
     base: Path,
     root: Path,
     cache: dict[Path, Any],
+    project: Mapping[str, str] | None,
     depth: int = 0,
 ) -> Any:
-    """A service with its ``extends:`` (same file, or ``file:`` inside ``root``) merged in."""
+    """A service with its ``extends:`` (same file, or ``file:`` inside ``root``, from the folder
+    ``base`` of the file that names it) merged in. It keeps an ``extends`` key when a parent
+    could not be read or is too many levels away. ``project`` is the project's ``.env``, None
+    when that could not be read."""
     service = services.get(name)
     if not isinstance(service, Mapping):
         return service
@@ -409,17 +467,76 @@ def _extended(
         parent_name, file = ext.get("service"), ext.get("file")
     else:
         return service
-    if not isinstance(parent_name, str):
+    if not isinstance(parent_name, str) or not isinstance(file, str | None):
         return service
-    if isinstance(file, str):
-        # shortcut: the parent's relative volume and env_file paths are read from this file's
-        # folder, not its own; upgrade if extends across folders turns up in practice.
-        found = _compose_services(base, file, root, cache)
-        if found is None:
+    if project is None and "$" in parent_name + (file or ""):
+        return service
+    parent_name = _interpolated(parent_name, project or {})
+    if file is not None:
+        # shortcut: the parent's relative volume and env_file paths are read from the first
+        # file's folder, not its own; upgrade if extends across folders turns up in practice.
+        path = _local(base, _interpolated(file, project or {}), root)
+        found = _compose_services(path.parent, path.name, root, cache) if path else None
+        if path is None or found is None:
             return service
-        services = found
-    parent = _extended(services, parent_name, base, root, cache, depth + 1)
+        services, base = found, path.parent
+    parent = _extended(services, parent_name, base, root, cache, project, depth + 1)
+    if not isinstance(parent, Mapping):
+        return service
     return _merged_service(parent, {k: v for k, v in service.items() if k != "extends"})
+
+
+def _unread_parent(service: Any) -> bool:
+    return isinstance(service, Mapping) and service.get("extends") not in (None, _RESET)
+
+
+def _overridden(service: Any, over: Any, extended: Any) -> Any:
+    """``service`` with ``over``, the override file's own entry, merged in as Compose does: with
+    its parents (``extended``) first, so a ``!reset`` in it still removes what the base sets."""
+    if isinstance(over, Mapping):
+        over = {k: v for k, v in over.items() if k != "extends"}
+    return _merged_service(_merged_service(service, extended), over)
+
+
+def _is_walked(file: Path, root: Path) -> bool:
+    """Whether the walk of ``root`` reads ``file`` (inside it) as YAML."""
+    top = folder = Path(os.path.abspath(root))
+    *folders, name = file.relative_to(top).parts or ("",)
+    for part in folders:
+        if _linked(folder / part) or _vdb_skip(top, str(folder), part):
+            return False
+        folder /= part
+    return name.casefold().endswith(_YAML_SUFFIXES) and not _linked(file) and file.is_file()
+
+
+def _include_problems(
+    include: Any, base: Path, root: Path, walked: bool, project: Mapping[str, str] | None
+) -> list[str]:
+    """What a Compose ``include:`` brings in that the scan of the included file on its own does
+    not cover: a file the walk does not read, or one that gets other variables or paths there."""
+    problems: dict[str, None] = {}
+    refs: dict[str, None] = {}
+    for entry in _as_list(include):
+        spec = entry if isinstance(entry, Mapping) else {"path": entry}
+        paths = _as_list(spec.get("path"))
+        ref = paths[0] if paths and isinstance(paths[0], str) else ""
+        if len(paths) == 1 and ref and not (spec.get("env_file") or spec.get("project_directory")):
+            refs[ref] = None
+        else:
+            detail = "is merged, or given an env_file or project_directory, by include"
+            problems[f"{show(ref, 60) or 'a file'} {detail}: not checked"] = None
+    for ref in refs:
+        unknown = project is None and "$" in ref
+        file = None if unknown else _local(base, _interpolated(ref, project or {}), root)
+        if file is None or not walked or not _is_walked(file, root):
+            problems[f"includes {show(ref, 60)}, which this scan does not read: not checked"] = None
+        elif "$" in (_read_small(file) or ""):
+            # The including project's variables win over the .env next to the included file.
+            for key, value in _dotenv(_env_text(file.parent, ".env", root) or "").items():
+                if project is None or project.get(key, value) != value:
+                    detail = "whose variables this project's .env changes: not checked"
+                    problems[f"includes {show(ref, 60)}, {detail}"] = None
+    return list(problems)
 
 
 _VAR_NAME = re.compile(r"\w+")
@@ -520,9 +637,10 @@ def _vdb_service(
     env: Mapping[str, str],
     base: Path,
     root: Path,
+    project: Mapping[str, str],
 ) -> list[str]:
     found: list[str] = []
-    mounts = _bind_mounts(service, base, root)
+    mounts = _bind_mounts(service, base, root, project)
     if kind == "qdrant" and not env.get("QDRANT__SERVICE__API_KEY", "").strip():
         # A config mounted over Qdrant's own may set service.api_key: it is read and checked.
         qdrant = _config_mounts(mounts, "qdrant", env, root)
@@ -646,20 +764,31 @@ def _vdb_file(path: Path, rel: str, root: Path | None = None) -> list[ConfigFind
             if _truthy(env.get("AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED", "false"), _VDB_OPEN_TRUE):
                 details.append("AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED true: Weaviate is open")
             return [ConfigFinding(rel, "vectordb", d) for d in details]
-        if not compose and not _VDB_TOP_KEY.search(text):
+        if not compose and not _may_hold(text):
             return []  # most YAML in a repo is none of these: not parsed at all
         # Compose files use anchors and aliases, which the pinning loader refuses: read only.
-        data = _vdb_yaml(text)
+        try:
+            data = _vdb_yaml(text)
+        except yaml.parser.ParserError:
+            if compose or not text.lstrip("\ufeff \t\r\n").startswith("{#"):
+                raise
+            return []  # a Jinja template: "{#" opened no YAML mapping after all
         if not isinstance(data, dict):
             raise ValueError("top level is not a mapping")
         # Any YAML with a services mapping is read as Compose: docker-compose-dev.yml, a
         # stack file, qdrant-compose.yml. Valid YAML can still be a recursive alias.
         compose = compose or isinstance(data.get("services"), Mapping)
-        root = root or path.parent
+        walked, root = root is not None, root or path.parent
+        found = []
+        if compose and data.get("include") is not None:
+            env_text = _env_text(path.parent, ".env", root)
+            project = None if env_text is None else _dotenv(env_text)
+            problems = _include_problems(data["include"], path.parent, root, walked, project)
+            found = [ConfigFinding(f"{rel}#include", "unparsed", p) for p in problems]
         pair = _compose_pair(path.parent, root, {}) if name in _COMPOSE_OVERRIDES else None
         if pair is not None and pair[1] == path.name:
             compose = False  # read as merged into its base file
-        return _vdb_findings(data, rel, path, compose, root)
+        return found + _vdb_findings(data, rel, path, compose, root)
     except (OSError, UnicodeDecodeError, ValueError, RecursionError, yaml.YAMLError) as exc:
         return [ConfigFinding(rel, "unparsed", f"not valid: {type(exc).__name__}")]
 
@@ -682,14 +811,20 @@ def _vdb_findings(
     project = read_env(".env")
     cache: dict[Path, Any] = {}
     pair = _compose_pair(path.parent, root, cache) if isinstance(services, Mapping) else None
+    over: Mapping[str, Any] = {}
     if isinstance(services, Mapping) and pair is not None and pair[0] == path.name:
         over = _compose_services(path.parent, pair[1], root, cache)
-        services = {**services, **{k: _merged_service(services.get(k), v) for k, v in over.items()}}
         rel = f"{rel}+{pair[1]}"
     if not isinstance(services, Mapping):
         services = {}
-    for sname in services:
-        service = _extended(services, sname, path.parent, root, cache)
+    for sname in {**services, **over}:
+        # As Compose does, each file's own extends first, then the two merged.
+        service = _extended(services, sname, path.parent, root, cache, project)
+        unread = _unread_parent(service)
+        if sname in over:
+            extended = _extended(over, sname, path.parent, root, cache, project)
+            unread = unread or _unread_parent(extended)
+            service = _overridden(service, over[sname], extended)
         image = service.get("image") if isinstance(service, Mapping) else None
         # image: ${QDRANT_IMAGE:-qdrant/qdrant:v1.12.0} names its image through Compose.
         written = image if isinstance(image, str) else ""
@@ -699,10 +834,20 @@ def _vdb_findings(
             detail = f"image {show(written, 60)} may be set by a .env outside the scanned folder"
             detail += ": it could not be read here"
             found.append(ConfigFinding(f"{rel}#services.{sname}", "unparsed", detail))
+        if unread and (known or not written):  # another image is no vector DB
+            detail = f"extends a service that could not be read here or is over {_EXTENDS_DEPTH} "
+            detail += "levels away: not checked"
+            found.append(ConfigFinding(f"{rel}#services.{sname}", "unparsed", detail))
+        elif data.get("include") and isinstance(service, Mapping) and not written:
+            if "build" not in service:
+                detail = "sets no image: it may change a service from include: not checked"
+                found.append(ConfigFinding(f"{rel}#services.{sname}", "unparsed", detail))
         for kind, pattern in _VDB_IMAGES.items():
             if pattern.search(image):
                 env, problems = _compose_env(service, read_env)
-                problems += _vdb_service(kind, image, service, env, path.parent, root)
+                problems += _vdb_service(
+                    kind, image, service, env, path.parent, root, project or {}
+                )
                 item = f"{rel}#services.{sname}"
                 found += [ConfigFinding(item, "vectordb", d) for d in problems]
     return found

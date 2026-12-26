@@ -438,12 +438,12 @@ def test_v3_extends_blanks_key(tmp_path: Path) -> None:
 
 
 def test_v3_extends_file_outside_root_not_read(tmp_path: Path) -> None:
-    # The same extends inside the root is followed; outside the scan root it is not read.
+    # The same extends inside the root is followed; outside it is not read, which is reported.
     open_qdrant = "services:\n  qdrant:\n    image: qdrant/qdrant:v1.12.0\n"
     child = "services:\n  q:\n    extends: {file: ../../outside.yml, service: qdrant}\n"
     _tree(tmp_path, {"outside.yml": open_qdrant, "root/app/docker-compose.yml": child})
     found = scan_vector_dbs(tmp_path / "root")
-    assert [f.item for f in found] == []
+    assert [(f.item, f.kind) for f in found] == [("app/docker-compose.yml#services.q", "unparsed")]
     found = scan_vector_dbs(tmp_path)  # now inside: the extended service is reported
     assert "root/app/docker-compose.yml#services.q" in [f.item for f in found]
 

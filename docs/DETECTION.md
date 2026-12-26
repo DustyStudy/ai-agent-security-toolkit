@@ -115,7 +115,8 @@ unavailable reader means the attachment was **not** screened. Limits: 20 MiB, 40
 20 pages, 20 frames of an animated or multi-page image, 10 s per OCR call, 20 s per attachment
 and 200,000 characters. `available` is also `False` when a limit left part of the file unread,
 so a GIF of more than 20 frames counts as not screened (`skipped` says why). So does a GIF whose
-own block structure is damaged or holds more frames than Pillow read.
+own block structure is damaged or holds more frames than Pillow read, and a TIFF whose tile size
+is over the pixel limit, repeated or malformed.
 
 An image with transparency is read three times: its colours alone, over white and over black.
 Only PNG, JPEG, GIF, WebP, BMP, TIFF and JPEG 2000 data is opened, whatever type the caller

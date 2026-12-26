@@ -21,6 +21,7 @@ from __future__ import annotations
 import io
 import itertools
 import shutil
+import struct
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -118,6 +119,28 @@ def _gif_frames(data: bytes) -> int | None:
     return None
 
 
+def _tile_too_big(data: bytes, offset: int) -> bool:
+    """Whether the TIFF directory at ``offset`` declares a tile over the pixel cap: libtiff
+    decodes a whole tile whatever the image's size. Read from the bytes, as Pillow and libtiff
+    can take different values (a repeated tag, an odd type): anything but one plain width and
+    one plain length counts as too big."""
+    order = "<" if data.startswith(b"II") else ">"
+    big = struct.unpack_from(f"{order}H", data, 2)[0] == 43
+    head, entry = (f"{order}Q", f"{order}HHQ8s") if big else (f"{order}H", f"{order}HHL4s")
+    start = offset + struct.calcsize(head)
+    end = start + struct.unpack_from(head, data, offset)[0] * struct.calcsize(entry)
+    sides: dict[int, list[int]] = {322: [], 323: []}  # TileWidth, TileLength
+    for tag, kind, count, value in struct.iter_unpack(entry, data[start:end]):
+        if tag in sides:
+            if kind not in (3, 4) or count != 1:  # SHORT, LONG
+                return True
+            sides[tag] += struct.unpack_from(order + ("H" if kind == 3 else "L"), value)
+    widths, lengths = sides.values()
+    if not widths and not lengths:  # strips
+        return False
+    return len(widths) != 1 or len(lengths) != 1 or _too_big(widths[0], lengths[0])
+
+
 def _views(img: Any, skipped: list[str]) -> Iterator[Any]:
     """The frame as each picture a viewer could see. With transparency: the colours alone (a
     model that drops alpha), then over white and over black, since text drawn only in the alpha
@@ -171,6 +194,12 @@ def _image_text(data: bytes, skipped: list[str], deadline: float | None = None) 
                 # check the cap here, before load() decodes a single pixel.
                 if _too_big(*img.size):
                     skipped.append(f"image: more than {MAX_PIXELS} pixels")
+                    break
+                tags = getattr(img, "tag_v2", None)  # TIFF only
+                if tags is not None and _tile_too_big(data, tags.offset):
+                    skipped.append(
+                        f"image: a TIFF tile size unreadable or over {MAX_PIXELS} pixels"
+                    )
                     break
                 img.load()
                 for view in _views(img, skipped):

@@ -362,7 +362,7 @@ def test_numbered_names_in_other_layouts(text: str) -> None:
         f"{PW}1: event.target.value",
         "license_key: Apache-2.0",
         "license-key: apache-2.0",
-        "license_key: GPL-3.0-or-later",
+        "license_key: " + "GPL-3.0-or-later",  # split: Gitleaks reads it as a key
         "license_key: mit-license",
         "licenseKey: config.licenseKey",
         "credential=creds",

@@ -200,9 +200,11 @@ _BRACE = re.compile(r"[$@]\{[^{}\n]*\}|[{}]")
 
 def _posix_text(text: str) -> str:
     """PowerShell ``text`` as the POSIX word splitter below can read it: a backslash is a
-    plain character, and a script block ``{...}`` groups commands with no blank needed."""
+    plain character, and a script block ``{...}`` groups commands with no blank needed.
+    Off Windows it is a path separator (pwsh takes ``cd .\\sub``), so it becomes ``/``."""
     group = {"{": "(", "}": ")"}
-    return _BRACE.sub(lambda m: group.get(m[0], m[0]), text.replace("\\", "\\\\"))
+    text = text.replace("\\", "\\\\" if os.sep == "\\" else "/")
+    return _BRACE.sub(lambda m: group.get(m[0], m[0]), text)
 
 
 def _parsed_text(text: str, tool: str) -> str:

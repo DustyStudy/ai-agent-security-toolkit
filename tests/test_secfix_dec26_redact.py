@@ -352,6 +352,7 @@ def test_a_two_column_header_still_opens_a_table(second: str) -> None:
                 "token|truncate(12)",
                 "Reset the token, Python3.12",
                 "login(token,User1Name)",
+                "names (DB_PASSWORD_1, apiKey2), as read",
             )
         ),
     ],

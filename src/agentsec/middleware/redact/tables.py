@@ -203,7 +203,7 @@ def _secret_cell(value: str) -> bool:
     return (
         _SECRET_SHAPED.search(value) is not None
         and _PLAIN_CELL.fullmatch(value) is None
-        and _TABLE_LABEL.fullmatch(value) is None
+        and _TABLE_LABEL.fullmatch(value.rstrip(")]")) is None
     )
 
 

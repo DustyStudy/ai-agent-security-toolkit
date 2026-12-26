@@ -10,7 +10,7 @@ from agentsec.gateway.policyset import group_policy
 from agentsec.middleware.dlp import DEFAULT_DLP
 from agentsec.middleware.redact import find_sensitive, redact_text
 from agentsec.sandbox.policy import Policy
-from tests.conftest import fake_anthropic_key, fake_aws_key, fake_github_token
+from tests.conftest import fake_anthropic_key, fake_aws_key, fake_github_token, fake_jwt
 from tests.timing import cpu_budget, per_call_cpu
 
 ESC = "\x1b"
@@ -37,6 +37,19 @@ SPLITTERS = {
     "long-8bit-osc": "\x9d0;" + "t" * 5000 + "\x9c",
     "long-osc-cut-by-c1": "\x9d0;" + "t" * 5000 + "\x90q\x9c",
     "long-dcs": ESC + "P" + "q" * 5000 + ESC + "\\",
+    # Not well formed, but a terminal draws none of it (checked on conhost).
+    "csi-parameter-after-intermediate": ESC + "[3 1m",
+    "csi-cut-by-can": ESC + "[;\x18",
+    "csi-cut-by-sub": ESC + "[;\x1a",
+    "csi-cut-by-st": ESC + "[;" + ESC + "\\",
+    "many-intermediates": ESC + "!!!!!0",
+    "control-before-csi": ESC + "\x01[31m",
+    "del-before-csi": ESC + "\x7f[31m",
+    "control-before-osc": ESC + "\x01]0;t\x07",
+    "8bit-csi-without-parameter": "\x9bm",
+    "8bit-csi-cut-by-can": "\x9b;\x18",
+    "c1-in-an-escape": ESC + "\x90\x07![",
+    "c1-ends-an-osc": ESC + "]0;" + "t" * 5000 + "\x81",
 }
 
 
@@ -58,6 +71,29 @@ def test_a_split_token_inside_a_sequence_is_found(lead, split):
     token = fake_aws_key()
     text = "x " + lead + token[:9] + split + token[9:] + "\x07 y"
     assert token[9:] not in redact_text(text)[0]
+
+
+@pytest.mark.parametrize("token", TOKENS, ids=["aws", "github", "anthropic"])
+def test_a_string_opener_a_terminal_ignores_does_not_hide_a_token(token):
+    # conhost ignores C1 controls: the title ends at BEL, and U+0090 opens nothing.
+    split = ESC + "]0;" + "t" * 5000 + "\x90\x07"
+    text = "key: " + token[:9] + split + token[9:] + " end\x9c"
+    assert token[9:] not in redact_text(text)[0]
+    assert DEFAULT_DLP.scan_args({"body": text}, "http_post").blocked
+
+
+@pytest.mark.parametrize(
+    ("split", "after"), [("\x00", ""), ("\x90", "\x9c"), ("\x9d", "\x07"), (ESC + "[3 1m", "")]
+)
+@pytest.mark.parametrize(
+    "value",
+    [fake_jwt(), "536-90-4399", "4111 1111 1111 1111", "Bearer Zx9Qw3Er5Ty7Ui1Op2As4Df6Gh8Jk"],
+    ids=["jwt", "ssn", "card", "bearer"],
+)
+def test_a_control_does_not_split_a_value_without_a_vendor_prefix(value, split, after):
+    at = len(value) // 2
+    text = "v " + value[:at] + split + value[at:] + " end" + after
+    assert value[at:] not in redact_text(text)[0]
 
 
 def test_nul_separated_output_keeps_its_fields():
@@ -102,6 +138,12 @@ def test_control_folds_are_linear(unit):
     base = per_call_cpu(lambda: find_sensitive(small), rounds=2)
     with cpu_budget(max(12 * base, 0.5)):  # 8x the text
         find_sensitive(large)
+
+
+@pytest.mark.parametrize("unit", ["\x90", "\x9d"])
+def test_a_run_of_string_openers_is_cheap(unit):
+    with cpu_budget(4.0):  # was 19 s: each opener read up to 4,096 characters ahead
+        find_sensitive(unit * 200_000)
 
 
 # ------------------------------------------------ A-1, A-2: holdback streaming

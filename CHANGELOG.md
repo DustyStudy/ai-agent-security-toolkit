@@ -7,7 +7,8 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 ### Security
 
 - **Holdback streaming no longer releases a secret padded with characters the checks ignore, or split by a backtick.** Only letters and digits now count toward `output.holdback_chars`, text after an unclosed backtick waits for its closer or the end of the paragraph, and an answer with a terminal escape sequence is buffered.
-- **Redaction and DLP find a token split by U+001C to U+001F, NUL, or a terminal escape sequence of any length.** NUL-separated output (`find -print0`, `git -z`) keeps its fields; a value followed directly by U+001C to U+001F is now redacted together with the text joined to it.
+- **Redaction and DLP find a secret split by U+001C to U+001F or a terminal escape sequence**, of any length, well formed or not, and however the terminal reads 8-bit (C1) controls. A NUL no longer splits a vendor token, JWT, bearer token, SSN or card. NUL-separated output (`find -print0`, `git -z`) keeps its fields; a value followed directly by U+001C to U+001F is now redacted together with the text joined to it. The limits are in [docs/design/DATA_LOSS_PREVENTION.md](docs/design/DATA_LOSS_PREVENTION.md#limits).
+- **A run of U+0090 or U+009D no longer costs seconds of redaction time** (200,000 characters: 19 s before, about 1 s now).
 
 ### Added
 

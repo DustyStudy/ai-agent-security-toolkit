@@ -56,6 +56,56 @@ aws kms encrypt --key-id alias/agentsec-audit --plaintext fileb://chain.key \
 A ciphertext from before 1.0, made without the context, still unwraps, with a
 `DeprecationWarning`. Re-wrap it before 2.0.
 
+## FIPS endpoints
+
+agentsec makes two kinds of AWS client: KMS, for `kms:` keys, and S3, for the
+[checkpoint anchors](AUDIT.md#3-signed-checkpoints-and-automatic-anchoring). Region,
+credentials and endpoint are boto3's own settings, and boto3 does not use FIPS endpoints
+unless told to, in GovCloud either. To require them, set AWS's own variable; agentsec has none
+of its own:
+
+```bash
+export AWS_USE_FIPS_ENDPOINT=true
+export AWS_DEFAULT_REGION=us-gov-west-1   # or the profile's region; boto3 does not read AWS_REGION
+```
+
+boto3 can ignore that variable without an error, so agentsec checks the client it gets:
+
+| `AWS_USE_FIPS_ENDPOINT` | What agentsec does when it makes an S3 or KMS client |
+|---|---|
+| `true` (any case) | Refuses to start unless a region is set, boto3 has FIPS on, and the endpoint is the service's FIPS endpoint in that region, over HTTPS |
+| any other value, such as `1` or `yes` | Refuses to start: boto3 reads only `true` as on |
+| unset or empty | Starts. In a `us-gov-*` region it logs a warning, unless the AWS config file turns FIPS endpoints on (`use_fips_endpoint = true`) |
+| `false` | Starts, with no warning |
+
+- An override (`AWS_ENDPOINT_URL`, `AWS_ENDPOINT_URL_S3`, `endpoint_url` in the config file)
+  wins over the FIPS setting in boto3, so with `true` it must name a FIPS host: a dual-stack one,
+  or a FIPS interface endpoint such as `vpce-....s3-fips.us-gov-west-1.vpce.amazonaws.com`.
+- The FIPS regions are the ones the installed boto3 lists. For S3 those are US, Canada and
+  GovCloud regions, and some isolated ones. If AWS has added one since, upgrade boto3.
+- The check reads the client's configuration. It does not connect.
+- Not checked: a client you pass in yourself (`client=`, `kms_client=`), the calls boto3 makes to
+  get credentials (STS, SSO), and everything that is not S3 or KMS, such as model upstreams,
+  SIEM feeds and Rekor.
+- The gateway image has no boto3, so `kms:` keys and S3 anchors do not work in it.
+
+### What is and is not FIPS 140 validated
+
+agentsec claims no FIPS 140 validation. NIST SP 800-53 SC-13 and AU-9(3) ask for cryptography
+that meets your requirements; which module that is, is the deployer's choice.
+
+- agentsec has no FIPS 140 certificate, and does not set or check a FIPS mode.
+- `hashlib`, `hmac` and `ssl` (the audit chain's SHA-256 and HMAC-SHA256, and TLS) use the
+  OpenSSL that Python links. They are validated only if you supply a validated module running in
+  its approved mode.
+- PyPI `cryptography` wheels bundle their own OpenSSL, separate from the system's. An operating
+  system in FIPS mode therefore does not cover Ed25519 signing (checkpoints, bundles, credentials).
+- The gateway image is built on `python:3.13-alpine`. No validation is claimed for it.
+- An AWS FIPS endpoint covers AWS's end of the TLS connection, not the client's.
+- An approved algorithm is not a validated module.
+- BLAKE2b, which is not a FIPS-approved hash, makes cache and fingerprint keys only. The audit
+  log's integrity does not depend on it.
+
 ## Rotation runbooks
 
 ### Scoped credentials (PDP signing key)

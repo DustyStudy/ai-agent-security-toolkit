@@ -119,6 +119,25 @@ def test_clear_session_clears_nothing_it_cannot_record(
     assert main(base) == 0  # it was still there
 
 
+@pytest.mark.parametrize("error", [OSError, ValueError, ImportError, RuntimeError])
+def test_clear_session_clears_nothing_without_the_audit_key(
+    tmp_path, monkeypatch, capsys, error
+) -> None:
+    from agentsec.middleware import anchor
+
+    def load(_spec):
+        raise error("no key")
+
+    monkeypatch.delenv("AGENTSEC_STATE_URL", raising=False)
+    _taint(tmp_path, "ci")
+    base = ["pdp", "clear-session", "--state-dir", str(tmp_path), "--caller", "ci"]
+    monkeypatch.setenv("AGENTSEC_AUDIT_KEY", f"file:{tmp_path / 'absent'}")
+    monkeypatch.setattr(anchor, "load_chain_key", load)
+    assert main([*base, "--audit", str(tmp_path / "audit.jsonl")]) == 2
+    assert "no key; nothing was cleared" in capsys.readouterr().err
+    assert main(base) == 0  # it was still there
+
+
 def test_clear_session_says_so_when_only_the_result_is_not_recorded(
     tmp_path, monkeypatch, capsys
 ) -> None:

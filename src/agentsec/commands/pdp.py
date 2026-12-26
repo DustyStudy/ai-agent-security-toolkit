@@ -47,7 +47,11 @@ def cmd_pdp_serve(args: argparse.Namespace) -> int:
         print("agentsec pdp: give --tokens-file, --session-key, or both", file=sys.stderr)
         return 2
     # A path, file:, env: or kms: spec; an encrypted PEM reads AGENTSEC_KEY_PASSPHRASE[_FILE].
-    key = load_private_key(args.signing_key) if args.signing_key else None
+    try:
+        key = load_private_key(args.signing_key) if args.signing_key else None
+    except (OSError, ValueError) as e:
+        print(f"agentsec pdp: --signing-key: {e}", file=sys.stderr)
+        return 2
     tokens = TokenFile(
         args.tokens_file,
         session_keys=Path(args.session_key).read_bytes() if args.session_key else None,
@@ -89,7 +93,7 @@ def cmd_pdp_serve(args: argparse.Namespace) -> int:
             audit=log,
             component="pdp",
         )
-    except ValueError as e:  # monitor without consent, or a bad audit setting
+    except (OSError, ValueError) as e:  # MonitorNotAllowed, or a bad audit setting, key or file
         print(f"agentsec pdp: {e}", file=sys.stderr)
         return 2
     from agentsec.middleware.classifier import ClassifierStartupError
@@ -149,7 +153,11 @@ def cmd_pdp_keygen(args: argparse.Namespace) -> int:
         from agentsec.keys.kms import wrap
 
         raw = keys.raw_private(key)
-        private = (wrap(args.kms_key_id, raw, keys.KMS_PURPOSE) + "\n").encode("ascii")
+        try:
+            private = (wrap(args.kms_key_id, raw, keys.KMS_PURPOSE) + "\n").encode("ascii")
+        except ValueError as e:
+            print(f"agentsec pdp keygen: {e}", file=sys.stderr)
+            return 2
     else:
         passphrase = keys.passphrase() if args.encrypt else None
         if args.encrypt and not passphrase:
@@ -184,28 +192,25 @@ def cmd_pdp_clear_session(args: argparse.Namespace) -> int:
     from agentsec.middleware.audit import AuditLogger, FileSink
     from agentsec.pdp.engine import state_url
     from agentsec.pdp.sessions import StoreSessions
-    from agentsec.state import StateError, open_store
+    from agentsec.state import open_store
 
+    store = None
     try:
+        # Before the reset: one that cannot be recorded must not happen.
+        log = AuditLogger(FileSink(args.audit), actor="operator") if args.audit else None
         url = state_url(
             args.state_dir, url=args.state_url, allow_plaintext_redis=args.allow_plaintext_redis
         )
         store = open_store(url, "pdp")
-    except StateError as exc:
-        print(f"agentsec pdp clear-session: {exc}", file=sys.stderr)
+        if log is not None:
+            log.log("pdp_session_clear_started", caller=args.caller, session=args.session)
+    # RuntimeError: StateError, or (as ImportError) a key whose package is not installed.
+    except (OSError, ValueError, ImportError, RuntimeError) as exc:
+        if store is not None:
+            store.close()
+        print(f"agentsec pdp clear-session: {exc}; nothing was cleared", file=sys.stderr)
         return 2
-    log = None
     try:
-        if args.audit:  # on the record first: a full disk or a bad limit must not hide a reset
-            try:
-                log = AuditLogger(FileSink(args.audit), actor="operator")
-                log.log("pdp_session_clear_started", caller=args.caller, session=args.session)
-            except (OSError, ValueError) as exc:
-                print(
-                    f"agentsec pdp clear-session: {exc}; nothing was cleared",
-                    file=sys.stderr,
-                )
-                return 2
         cleared = StoreSessions(store).clear(args.caller, session=args.session)
     finally:
         store.close()

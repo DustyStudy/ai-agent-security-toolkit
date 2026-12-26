@@ -41,7 +41,7 @@ Key sources (`AGENTSEC_AUDIT_KEY` or `load_chain_key(spec)`):
 - `env:NAME`: hex key in environment variable `NAME`.
 - `kms:PATH`: base64 AWS KMS ciphertext (`aws kms generate-data-key --key-id ... --number-of-bytes 32
   --query CiphertextBlob --output text > chain.key.kms`), decrypted with KMS at startup. The host role
-  needs only `kms:Decrypt` on that key. Needs `boto3`.
+  needs only `kms:Decrypt` on that key. Needs `boto3`, which the gateway image does not have.
 
 Keyed records add `alg: "hmac-sha256"` and `key_id` (a one-way id of the key, so verifiers pick the
 right key after a rotation). The logger refuses to append to a keyed log without its key, or with a
@@ -121,7 +121,7 @@ logger = AuditLogger(sink, chain_key=load_chain_key(), anchoring=anchoring_from_
 | Variable | Effect |
 |---|---|
 | `AGENTSEC_AUDIT_SIGNING_KEY` | Ed25519 private key PEM; checkpoints are signed (`sig_alg`, `pub_id`, `sig`) |
-| `AGENTSEC_AUDIT_ANCHOR_S3` | `bucket` or `bucket/prefix/`: S3 Object Lock, `COMPLIANCE` mode |
+| `AGENTSEC_AUDIT_ANCHOR_S3` | `bucket` or `bucket/prefix/`: S3 Object Lock, `COMPLIANCE` mode. Needs `boto3`, which the gateway image does not have |
 | `AGENTSEC_AUDIT_ANCHOR_S3_RETAIN_DAYS` | days each S3 checkpoint is locked: 1 to 36500, default 400. With a bucket set, anything else stops the start; without one it is not read. [Checkpoints only](#3a-retention-who-keeps-what), not the log |
 | `AGENTSEC_AUDIT_ANCHOR_DIR` | local WORM directory: each checkpoint written once (`O_EXCL`), read-only |
 | `AGENTSEC_AUDIT_ANCHOR_REKOR` | Sigstore Rekor URL (e.g. `https://rekor.sigstore.dev`); needs the signing key and `AGENTSEC_AUDIT_ANCHOR_REKOR_PUBKEY` |
@@ -145,6 +145,9 @@ otherwise): `audit verify --checkpoint` reads the checkpoints those keep.
 
 **S3:** create the bucket with Object Lock enabled. Give the agent role only `s3:PutObject` and
 `s3:PutObjectRetention` on the prefix: no delete, no `s3:BypassGovernanceRetention`.
+Set `AWS_USE_FIPS_ENDPOINT=true` to require FIPS endpoints for S3 and KMS, also in GovCloud: the
+start is refused if boto3 would call another one. What that does and does not cover is in
+[KEYS.md](KEYS.md#fips-endpoints).
 **WORM dir:** point it at storage the agent's own account cannot change: a SnapLock/WORM mount, or
 a directory synced off-host as soon as a file appears. The anchor files are owned by the agent's
 account, so file permissions, a read-only mode or another user's sticky directory do not stop it

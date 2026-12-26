@@ -186,7 +186,7 @@ Alarms (create them with your IaC; nothing here does):
 
 - ARNs: partition `aws-us-gov`; `kms:ViaService` is `s3.us-gov-west-1.amazonaws.com` and `logs.us-gov-west-1.amazonaws.com` (or `us-gov-east-1`).
 - CloudWatch Logs: AWS lists only the regional endpoint (`logs.us-gov-west-1.amazonaws.com`) for GovCloud, so `fluent-bit.yaml` needs no endpoint.
-- S3: uncomment `endpoint: https://s3-fips.us-gov-west-1.amazonaws.com` in `fluent-bit.yaml` (the S3 output always uses path-style addressing), and set `AWS_USE_FIPS_ENDPOINT=true` for `checkpoint.sh`.
+- S3: uncomment `endpoint: https://s3-fips.us-gov-west-1.amazonaws.com` in `fluent-bit.yaml` (the S3 output always uses path-style addressing), and set `AWS_USE_FIPS_ENDPOINT=true` for `checkpoint.sh`. Set it on the LiteLLM container too if that uses a `kms:` key or S3 anchors: agentsec then refuses to start on any other endpoint ([KEYS.md](../../../docs/KEYS.md#fips-endpoints)).
 - Do not turn on Fluent Bit's `security.fips_mode`: the S3 output then refuses `send_content_md5` (it uses MD5), and Object Lock needs a checksum on every upload, so S3 shipping would not start. The FIPS endpoint still applies.
 - Keep GovCloud audit data in GovCloud: the bucket, keys and log group in the same partition.
 

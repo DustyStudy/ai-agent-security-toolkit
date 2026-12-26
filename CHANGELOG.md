@@ -28,6 +28,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 - `PdpClient` (Python) blocks on any answer but a 200 in strict UTF-8, as documented. Before, it took an `allow` from any 2xx.
 - The PDP answers its own faults (a damaged audit log or session record) with the generic 500 block. Before, a 400 quoted the error, with the server's file path, to the caller. On the Envoy path the answer is a 403: Envoy with `failure_mode_allow: true` lets a request through on a 5xx.
+- Redaction no longer takes seconds on a table cell with a credential name and a long run of blanks (36 s at 64,000 characters before).
 - `scan-config` reports a config file with more than 1000 entries as `oversized`. Before, a crafted file of a few MB kept it busy for tens of minutes.
 
 ### Fixed

@@ -18,6 +18,14 @@ CANARY = "CANARY-7f3a9b2c"
 TOKENS = [fake_aws_key(), fake_github_token(), fake_anthropic_key()]
 MORE = " and more plain words" * 60
 
+
+@pytest.mark.parametrize(("head", "blank"), [("|credentials", "\t"), ("|password", " ")])
+def test_blanks_after_a_credential_table_cell_are_read_once(head, blank):
+    redact_text("warm up")
+    with cpu_budget(2.0):
+        redact_text(head + blank * 32_000 + "\x01")  # 6 to 10 s when each split was tried
+
+
 # ------------------------------------------------ C-1: redaction reads through controls
 
 SPLITTERS = {

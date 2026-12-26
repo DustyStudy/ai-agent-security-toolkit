@@ -284,7 +284,7 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
                 + _MARKUP
                 + r"?"
                 + _QUALIFIER
-                + r"[ \t]*:?[ \t]*\|[ \t]*"
+                + r"[ \t]*+:?[ \t]*+\|[ \t]*"
                 r"(?:[*_`]{1,3})?"
                 + _REDACTED
                 + r"(?!(?i:required|optional|yes|no|none|n/a)(?:[*_`]{1,3})?[ \t]*(?:\||$))"

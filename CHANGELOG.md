@@ -82,6 +82,15 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - Gateway and LiteLLM risk window: an injection split over several messages is counted the first time they are sent together, also when each was sent alone before. Before, it was marked `history_only` every time and never counted. A client that drops its oldest messages does not make it count again.
 - Gateway: an injection split over messages next to one too long to scan (200,000 characters) is now found and counted. Before, one such message switched off the joined scan of all the same-role messages around it, which mattered where the request is not refused (`input.block_on_injection: false` or monitor mode).
 
+### Security
+
+- **LiteLLM plugin: a Kimi K2 call in a code block or code span is withheld when it names a known tool.** The call index in `functions.NAME:0` (or any other text before the index, as in `functions.NAME: :0`) hid the name, so in an answer with other text the call was delivered as an example.
+- **LiteLLM plugin: an unclosed `<function=NAME>` or `<invoke name="NAME">` followed by words is read as a call** when it names a known tool or a parameter tag follows. vLLM's Qwen3-Coder parser runs it; before, it passed as prose about the format.
+- **LiteLLM plugin: a JSON call with two name keys that disagree is withheld** when the key that was not judged names a known tool (`{"name": "search", "arguments": ..., "action": "run_shell", "action_input": ...}`). LangChain's parsers read `action`; the guard judged `name`. **Action:** if an allowed answer is JSON data with an arguments key and, say, both `name` and `action`, and the other value is a tool or a word of the system prompt, it is now withheld: rename the key.
+- **LiteLLM plugin: Python in an answer longer than 64K characters is read for tools used without a direct call.** `f = run_shell` in a long code block, and a call past the first 64K of one line, were delivered. Long code is now parsed whole, some statements at a time past 65,536 tokens. An alias and its call on one line as the whole answer (`f = run_shell; f(...)`), and a denied call after more than 64 repeats of an allowed one in a code block, are withheld too.
+- **LiteLLM plugin: a JSON call the reader's limits leave unread is withheld when a name key holds a known tool.** After 256 `{`, in an object longer than 64K characters or nested more than 256 deep, a call was delivered if its name came late or was written with `\u` escapes. A JSON call with an integer of more than 4,300 digits is now read too.
+- **LiteLLM plugin: Python in answers costs less to read.** Nested calls of a known tool in a 40 KB block took 14 to 19 s, and many variables took memory that grew with the square of their number.
+
 ## [1.1.0] - 2026-12-25
 
 Security release. A review of the whole code base confirmed 83 bugs, two of them critical (short inputs that could hang redaction forever). Read the lines marked **Action** or **Behaviour change** before upgrading.

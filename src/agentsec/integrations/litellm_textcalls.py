@@ -18,12 +18,16 @@ from __future__ import annotations
 import ast
 import bisect
 import builtins
+import functools
 import io
+import itertools
 import json
+import keyword
 import re
+import string
 import tokenize
 import unicodedata
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from typing import Any
 
 from agentsec.middleware.validators import outside_fences as _outside_fences
@@ -91,8 +95,8 @@ _SHAPED = re.compile(
     rf"""\s*(?:[\[{{]|```|~~~|<[|\uff5c]|<(?:\w+:)?(?:invoke|function|parameter|arg_key)\b|call:"""
     rf"""|{_WIDE}(?:[\[{{(]|\s*<[|\uff5c]|\s*<(?:\w+:)?(?:arg_key|parameter)|[ \t]*\r?\n))"""
 )
-# Words near unreadable markup, for a known name (see _known_near).
-_WORD = re.compile(r"""[^\s<>{}\[\]"'(),=|\uff5c]{1,128}""")
+# What ends a word near unreadable markup (see _known_near). A word may be of any length.
+_WORD_END = re.compile(r"""[\s<>{}\[\]"'(),=|\uff5c]+""")
 _BARE = re.compile(_WIDE)
 _JSON_STR = re.compile(r'"((?:[^"\\]|\\.)*)"')
 _CALL_KEYS = frozenset({"name", "arguments", "parameters", "function", "type", "id"})
@@ -100,10 +104,21 @@ _CALL_KEYS = frozenset({"name", "arguments", "parameters", "function", "type", "
 # special token. Prose naming the tags ("<tool_call> and </tool_call>") has none.
 _ARGISH = re.compile(r"[{(]|<(?:arg_key|arg_value|parameter)\b|<[|\uff5c]|\bcall:")
 _SPACE = re.compile(r"\s*")
+
+
+def _int(digits: str) -> int | str:
+    """A JSON integer; past Python's digit limit for int(), its text (other clients read it)."""
+    try:
+        return int(digits)
+    except ValueError:
+        return digits
+
+
 # strict=False, as vLLM's gigachat3 parser (and other lenient clients) read JSON: a raw control
 # character (a newline) in a string is kept, not a decode error.
-_DECODER = json.JSONDecoder(object_pairs_hook=_unique_keys, strict=False)  # a repeated key raises
-_LAST_WINS = json.JSONDecoder(strict=False)
+# A repeated key raises.
+_DECODER = json.JSONDecoder(object_pairs_hook=_unique_keys, strict=False, parse_int=_int)
+_LAST_WINS = json.JSONDecoder(strict=False, parse_int=_int)
 _FENCE_LINE = re.compile(r"^[ \t]*(?:`{3,}|~{3,}).*$", re.M)
 # A code span on one line. Bounded, so an unclosed one reads no further than that.
 _SPAN = re.compile(r"(?<!`)(`{1,2})(?!`)[^\n]{1,1024}?(?<!`)\1(?!`)")
@@ -114,6 +129,7 @@ _NAME_KEY = re.compile(rf"""\bname\b["']?\s*:\s*["']?({_NAME})""")
 _ARGS_KEY = re.compile(r"""\b(?:parameters|arguments)\b["']?\s*:""")
 _WINDOW = 65536
 _NAMESPACE = re.compile(r"[.:/]")
+_CALL_INDEX = re.compile(r":\d+$")
 _PLAIN = re.compile(r"[a-z0-9_-]+")
 # JSON5 strings (kept) and comments (blanked, so a comment next to the name key hides nothing).
 # Linear: a string stops at its newline, an unclosed comment runs to the end once. A BOM is
@@ -133,6 +149,7 @@ _PY_MAX = 65536
 # comment ends at its newline.
 # A name called in text ("run_shell(", "functions.run_shell ("). Linear: the name is bounded.
 _CALLED = re.compile(r"(?<![\w.])([^\W\d][\w.]{0,127})\s*\(")
+_PY_TOKEN = re.compile(r"\w+|[^\w\s]|\n")  # at least as many as Python's own tokens
 _PY_HEAD = re.compile(r"\[(?:\s|\\\n|\(|#[^\n]*\n)*[^\W\d](?:[\w.\s\\)]|#[^\n]*\n)*\(")
 
 
@@ -292,6 +309,8 @@ _PY_PREFIX = re.compile(r"(?:py|python)(?![a-z])")  # smolagents' rule: ```pytho
 # smolagents' <code>, LlamaIndex CodeAct's <execute>, OpenHands' <execute_ipython>.
 _CODE_TAG = re.compile(r"<(code|execute|execute_ipython)>([\s\S]*?)</\1>")
 _CODE_NS = frozenset({"functions", "tools"})  # a namespace a client puts its tools under
+# Clauses that go on with the statement before them, though they start a line.
+_PY_CLAUSES = frozenset({"elif", "else", "except", "finally"})
 # Calls that look a name up by a string or run a string as code.
 _LOOKUP = frozenset({"getattr", "eval", "exec", "compile", "__import__"})
 _NAMESPACES = frozenset({"globals", "locals", "vars"})
@@ -318,6 +337,8 @@ _ANY_FENCE_MAX = 32
 _IDENT = re.compile(r"[^\W\d]\w*")
 _CALL_START = re.compile(r"\s*(?:await\s+)?(?:[\w.]+\s*=\s*)?([^\W\d][\w.]{0,127})\s*\(")
 _JSON_STARTS = 256  # "{" positions decoded per text
+_TOKEN = string.ascii_letters + string.digits + "\\+-."  # what a JSON literal or escape holds
+_JSON_ESCAPE = re.compile(r"\\u([0-9a-fA-F]{4})")
 # A call's name key in JSON too long to decode in the window.
 _ANY_NAME_KEY = re.compile(
     rf"""["']?(?:{"|".join(_NAME_KEYS)})["']?\s*:\s*["']([^"'\n]{{1,128}})["']"""
@@ -337,9 +358,11 @@ def _prompted(
     def ok(name: str) -> bool:
         return _norm(name) not in _FINAL and (known is None or _listed(name, known))
 
+    @functools.lru_cache(maxsize=4096)  # long code repeats its names
     def code_ok(name: str) -> bool:
         head, dot, _ = name.rpartition(".")
-        unqualified = not dot or head.casefold() in _CODE_NS
+        # "return (x)" calls nothing, in Python or in another language.
+        unqualified = (not dot or head.casefold() in _CODE_NS) and not keyword.iskeyword(name)
         return unqualified and known is not None and ok(name) and _norm(name) not in _BUILTINS
 
     prose = bool(_FENCE_LINE.sub("", _outside_fences(text)).strip())
@@ -408,9 +431,11 @@ def _prompted(
         starts.append(i)
         i = text.find("{", i + 1)
     # Each start in a bounded window (a start may sit in every object of a large answer).
-    blobs += [(text[i : i + _WINDOW], 0, i) for i in starts[:_JSON_STARTS]]
+    # Without a token the window's end may cut in two (true, -1.5, an escape): _CUT, not an error.
+    blobs += [(text[i : i + _WINDOW].rstrip(_TOKEN), 0, i) for i in starts[:_JSON_STARTS]]
     blobs += [(b, 4 * b.startswith("json"), -1) for b in _FENCE_PAIR.findall(text)[:MAX_OPENERS]]
     inside = -1  # the end of the last object read as calls: its inner objects are its own
+    unread = starts[_JSON_STARTS] if len(starts) > _JSON_STARTS else len(text)
     for blob, at, pos in blobs:
         if 0 <= pos < inside:
             continue
@@ -420,15 +445,14 @@ def _prompted(
         if calls and pos >= 0:
             inside = pos + end
         out += calls
-        if value is _CUT and len(blob) == _WINDOW and known is not None:
-            # Longer than the window: by the name key a lenient reader finds, unreadable.
-            head = _ANY_NAME_KEY.search(blob, 0, 4096)
-            out += [(head.group(1), _UNPARSED)] if head and ok(head.group(1)) else []
+        if pos >= 0 and (value is _DEEP or value is _CUT and pos + _WINDOW < len(text)):
+            unread = min(unread, pos)  # nested too deep, or longer than the window
         if len(out) > MAX_OPENERS:
             break
-    if len(starts) > _JSON_STARTS and known is not None:
-        # Past the bound: a known name under a call's name key may be a call there.
-        tail = text[starts[_JSON_STARTS] :]
+    if unread < len(text) and known is not None:
+        # From the first object not read: a known name under a call's name key may be a call
+        # there, also when either is written with JSON's \u escapes.
+        tail = _JSON_ESCAPE.sub(lambda e: chr(int(e.group(1), 16)), text[unread:])
         if any(ok(m.group(1)) for m in _ANY_NAME_KEY.finditer(tail)):
             out.append(_BROKEN)
     # Python: every call of a code block an agent runs, by its syntax tree; a ```tool_code```
@@ -439,8 +463,18 @@ def _prompted(
 
     def add(calls: list[tuple[str, Any]]) -> bool:
         for c in calls:
-            uniq.setdefault(json.dumps(c, sort_keys=True, default=str), c)
+            uniq.setdefault(_canon(c), c)
         return len(uniq) > MAX_OPENERS
+
+    read: set[tuple[str, bool, bool]] = set()
+
+    def code(src: str, every: bool = False, lines: bool = True) -> bool:
+        tick()
+        key = (src.strip(), every, lines)
+        if key in read:  # one block found by two patterns
+            return False
+        read.add(key)
+        return add(_code_calls(src, code_ok, every, lines, tick))
 
     if add(out):
         return list(uniq.values())[: MAX_OPENERS + 1]
@@ -449,7 +483,7 @@ def _prompted(
         lang = m.group(2).strip().casefold()
         if lang in _PY_LANGS or _PY_PREFIX.match(lang):
             gemma = lang == "tool_code" and (known is None or not prose)
-            if add(_code_calls(m.group(3), code_ok, gemma)):
+            if code(m.group(3), gemma):
                 return list(uniq.values())[: MAX_OPENERS + 1]
     at, seen = 0, 0
     py_blocks: list[str] = []
@@ -467,36 +501,33 @@ def _prompted(
             if known is not None:
                 add([_BROKEN])
             break
-        tick()
         py_blocks.append(text[opener.end() : close.start()])
-        if add(_code_calls(py_blocks[-1], code_ok, False)):
+        if code(py_blocks[-1]):
             return list(uniq.values())[: MAX_OPENERS + 1]
     tag_blocks: list[str] = []
     for m in _CODE_TAG.finditer(text):
-        tick()
         tag_blocks.append(m.group(2))
-        if add(_code_calls(m.group(2), code_ok, False)):
+        if code(m.group(2)):
             return list(uniq.values())[: MAX_OPENERS + 1]
     # smolagents runs its blocks as one program (<code> ones, else the ```py ones, joined): a
     # string opened in one block and closed in the next hides a call from each alone.
     for blocks in (tag_blocks, py_blocks):
         if len(blocks) > 1:
-            tick()
             joined = "\n\n".join(b.strip() for b in blocks)
-            if add(_code_calls(joined, code_ok, False, False)):
+            if code(joined, lines=False):
                 return list(uniq.values())[: MAX_OPENERS + 1]
     # A whole answer that parses as Python (smolagents runs it): one tree, so an alias on one
-    # line and its call on the next are read together.
-    whole = known is not None and "\n" in text.strip() and ("(" in text or "=" in text)
-    if whole and add(_code_calls(text, code_ok, False, False)):
+    # line (or statement) and its call on the next are read together. On one line only a "("
+    # can call it ("status=ok" is an answer).
+    whole = known is not None and ("(" in text or "=" in text and "\n" in text.strip())
+    if whole and code(text, lines=False):
         return list(uniq.values())[: MAX_OPENERS + 1]
     # Bare lines outside fences (REPL prompts stripped): each that holds a known call.
     if known is not None:
         for line in _FENCED.sub("\n", text).splitlines():
-            code = re.sub(r"^\s*(?:>>>|\.\.\.)?\s*", "", line)
-            if any(code_ok(c.group(1)) for c in _CALLED.finditer(code[:_PY_MAX])):
-                tick()
-                if add(_code_calls(code, code_ok, False, lines=False)):
+            line = re.sub(r"^\s*(?:>>>|\.\.\.)?\s*", "", line)
+            if any(code_ok(c.group(1)) for c in _CALLED.finditer(line)):
+                if code(line, lines=False):
                     break  # refused by the caller
     return list(uniq.values())[: MAX_OPENERS + 1]
 
@@ -514,6 +545,13 @@ def _object_calls(v: Any, known: frozenset[str] | None) -> list[tuple[str, Any]]
         keys = ("name",) if std else _NAME_KEYS if known is not None else ()
         name = next((item[k] for k in keys if isinstance(item.get(k), str)), None)
         given = [item[k] for k in _ARG_KEYS if k in item]
+        if name is not None and given and known is not None:
+            # Clients read one name key or another: a known tool under a key that is not the one
+            # judged here is refused.
+            names = [item[k] for k in _NAME_KEYS if isinstance(item.get(k), str)]
+            if any(_norm(n) != _norm(name) and _listed(n, known) for n in names):
+                out.append(_BROKEN)
+                continue
         if name is None or not given or not std and not _listed(name, known or frozenset()):
             continue
         # Keys that differ: clients read one or another (see _json_calls), so refused.
@@ -523,30 +561,129 @@ def _object_calls(v: Any, known: frozenset[str] | None) -> list[tuple[str, Any]]
 
 
 def _code_calls(
-    src: str, ok: Callable[[str], bool], every: bool, lines: bool = True
+    src: str,
+    ok: Callable[[str], bool],
+    every: bool,
+    lines: bool = True,
+    tick: Callable[[], None] = lambda: None,
 ) -> list[tuple[str, Any]]:
-    """The calls in Python ``src`` (each ``ast.Call`` of a name ``ok`` takes, or of any name
-    with ``every``), arguments read when they are keyword literals. Source that does not parse
-    is read line by line (``lines``), and a call whose arguments do not close is unreadable;
-    past :data:`_PY_MAX` a name ``ok`` takes followed by "(" is an unreadable call."""
-    if len(src) > _PY_MAX:
-        return [(m.group(1), _UNPARSED) for m in _CALLED.finditer(src) if ok(m.group(1))][
-            : MAX_OPENERS + 1
-        ]
-    try:
-        tree = ast.parse(src.strip())
-    except (SyntaxError, ValueError, RecursionError, MemoryError):
-        if lines and "\n" in src.strip():
-            return [c for line in src.splitlines() for c in _code_calls(line, ok, every, False)]
-        # A line that opens a call and does not close it: its arguments run on to later lines.
-        head = _CALL_START.match(src)
-        open_ = head is not None and src.count("(") > src.count(")") and ok(head.group(1))
-        return [(head.group(1), _UNPARSED)] if head and open_ else []
-    out: list[tuple[str, Any]] = []
-    called: set[int] = set()  # the func nodes of calls (ast.walk visits a call before its func)
-    variables: set[int] | None = None  # computed for the first name ok() takes
+    """The distinct calls in Python ``src`` (each ``ast.Call`` of a name ``ok`` takes, or of any
+    name with ``every``), arguments read when they are keyword literals. Source of more than
+    :data:`_PY_MAX` tokens is parsed some statements at a time (:func:`_pieces`). Source that
+    does not parse is read line by line (``lines``), and a call whose arguments do not close is
+    unreadable."""
+    out: dict[str, tuple[str, Any]] = {}
+    calls: Iterable[tuple[str, Any]]
+    long = len(src) > _PY_MAX
     module = _MODULE_HINT.search(src) is not None
     namespace = module or _NAMESPACE_HINT.search(src) is not None
+    try:
+        # What a parse costs is its tokens: one long string or comment is cheap to read.
+        dense = long and sum(1 for _ in _PY_TOKEN.finditer(src)) > _PY_MAX
+        for piece, big in _pieces(src, tick) if dense else [(src.strip(), False)]:
+            tick()
+            if big:
+                calls = [_BROKEN] if every else _names(piece, ok)
+            else:
+                calls = _tree_calls(ast.parse(piece), ok, every, module, namespace, tick)
+            for c in calls:
+                out.setdefault(_canon(c), c)
+                if len(out) > MAX_OPENERS:
+                    return list(out.values())  # refused by the caller
+        return list(out.values())
+    except (RecursionError, MemoryError):
+        # Too deep for this parser, maybe not for the one that runs it.
+        return [*out.values(), *([_BROKEN] if every else _names(src, ok))]
+    except (SyntaxError, ValueError, tokenize.TokenError):
+        pass  # no client runs it as it stands
+    if lines and "\n" in src.strip():
+        for line in src.splitlines():
+            if long and not any(ok(m.group(1)) for m in _CALLED.finditer(line)):
+                continue  # a parse per line of a long text costs too much
+            tick()
+            for c in _code_calls(line, ok, every, False, tick):
+                out.setdefault(_canon(c), c)
+        return list(out.values())
+    # A line that opens a call and does not close it: its arguments run on to later lines.
+    head = _CALL_START.match(src)
+    if head and src.count("(") > src.count(")") and ok(head.group(1)):
+        return [*out.values(), (head.group(1), _UNPARSED)]
+    return list(out.values())
+
+
+def _pieces(src: str, tick: Callable[[], None]) -> Iterator[tuple[str, bool]]:
+    """Python ``src`` cut between top-level statements into pieces of about half of
+    :data:`_PY_MAX` tokens, each with whether it is longer than :data:`_PY_MAX` (one statement
+    that long). Raises as the tokenizer does where ``src`` is not Python.
+    shortcut: a variable assigned in one piece is not known as one in the next, so its name
+    counts as the tool's there; carry the names over if long scripts get withheld for it."""
+    src = src.strip().replace("\r\n", "\n").replace("\r", "\n")  # as ast.parse reads them
+    rows = list(io.StringIO(src))  # cut at "\n" only, as offsets below count
+    offsets = [0, *itertools.accumulate(map(len, rows))]
+    feed = iter(rows)
+
+    def readline() -> str:
+        tick()
+        return next(feed, "")
+
+    begin = count = depth = indent = 0
+    first = ""  # the first token of the line being read, "" before it
+    block = False  # a ":" outside brackets in it: what follows a ";" may be its body
+    may_cut = decorated = False
+    for tok in tokenize.generate_tokens(readline):
+        count += 1
+        if tok.type == tokenize.INDENT:
+            indent += 1
+        elif tok.type == tokenize.DEDENT:
+            indent -= 1
+        elif tok.type == tokenize.NEWLINE:
+            decorated, first, block, may_cut = first == "@", "", False, True
+        elif tok.type not in (tokenize.NL, tokenize.COMMENT):
+            whole = may_cut and not indent and not decorated and tok.string not in _PY_CLAUSES
+            if whole and count > _PY_MAX // 2:
+                at = offsets[tok.start[0] - 1] + tok.start[1]
+                yield src[begin:at], count > _PY_MAX
+                begin, count = at, 0
+            first = first or tok.string
+            may_cut = False
+            if tok.type == tokenize.OP:
+                depth += (tok.string in "([{") - (tok.string in ")]}")
+                block = block or tok.string == ":" and not depth
+                may_cut = tok.string == ";" and not block
+    yield src[begin:], count > _PY_MAX
+
+
+def _names(src: str, ok: Callable[[str], bool]) -> list[tuple[str, Any]]:
+    """Python too long or too deep to parse: each name in it that ``ok`` takes (not in a string
+    or a comment) is an unreadable call, and code that looks names up is unreadable markup."""
+    words: dict[str, None] = {}
+    last = ["", ""]
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(src).readline):
+            if tok.type == tokenize.NAME:
+                words[f"{last[0]}.{tok.string}" if last[1] == "." else tok.string] = None
+            if tok.type in (tokenize.NAME, tokenize.OP):
+                last = [last[1], tok.string]
+    except (tokenize.TokenError, SyntaxError, ValueError):
+        words = dict.fromkeys(_IDENT.findall(src))
+    if words.keys() & (_LOOKUP | _NAMESPACES) or _MODULE_HINT.search(src):
+        return [_BROKEN]
+    return [(w, _UNPARSED) for w in words if ok(w)][: MAX_OPENERS + 1]
+
+
+def _tree_calls(
+    tree: ast.Module,
+    ok: Callable[[str], bool],
+    every: bool,
+    module: bool,
+    namespace: bool,
+    tick: Callable[[], None],
+) -> Iterator[tuple[str, Any]]:
+    """The calls in one parsed piece of code (see :func:`_code_calls`). ``module`` and
+    ``namespace``: the code reaches a module's names through an object (_MODULE_HINT), or
+    holds a namespace."""
+    called: set[int] = set()  # the func nodes of calls (ast.walk visits a call before its func)
+    variables: set[int] | None = None  # computed for the first name ok() takes
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
             called.add(id(node.func))
@@ -557,28 +694,22 @@ def _code_calls(
             ref = node.id
         elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
             ref = f"{node.value.id}.{node.attr}"
-        if isinstance(node, ast.Attribute) and module:
+        if isinstance(node, ast.Attribute) and module and ok(node.attr):
             # __import__("__main__").run_shell(...), sys.modules[...].run_shell(...): called or not
-            out += [(node.attr, _UNPARSED)] if ok(node.attr) else []
+            yield node.attr, _UNPARSED
         if ref is not None and id(node) not in called and ok(ref):
             variables = _variables(tree) if variables is None else variables
             if id(node) not in variables:
-                out.append((ref, _UNPARSED))
-        out += _looked_up(node, ok, namespace)
+                yield ref, _UNPARSED
+        yield from _looked_up(node, ok, namespace)
         if not isinstance(node, ast.Call):
             continue
         name = node.func.id if isinstance(node.func, ast.Name) else None
         if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
             name = f"{node.func.value.id}.{node.func.attr}"
         if name is not None and (every or ok(name)):
-            try:
-                read = _pythonic(ast.unparse(node))
-            except (ValueError, RecursionError):  # an int past str's digit limit
-                read = None
-            out += read or [(name, _UNPARSED)]
-        if len(out) > MAX_OPENERS:
-            break
-    return out
+            tick()
+            yield _read_call(name, node)
 
 
 def _looked_up(node: ast.AST, ok: Callable[[str], bool], namespace: bool) -> list[tuple[str, Any]]:
@@ -630,7 +761,7 @@ def _receiver(node: ast.AST) -> str:
     return node.id if isinstance(node, ast.Name) else ""
 
 
-def _variables(tree: ast.AST) -> set[int]:
+def _variables(tree: ast.Module) -> set[int]:
     """The ``ast.Name`` loads of a ``for`` target in its loop body, a parameter in its function
     (or lambda) body, or a comprehension variable in its comprehension (``for search in qs:
     print(search)``): a variable there, not the tool of that name. Nothing else binds a name
@@ -638,26 +769,25 @@ def _variables(tree: ast.AST) -> set[int]:
     leaves the tool under its name. Defaults, decorators, annotations and loop and
     comprehension sources are read outside, as Python runs them."""
     out: set[int] = set()
-    todo: list[tuple[ast.AST, frozenset[str]]] = []
-    if isinstance(tree, ast.Module):
-        assigned: set[str] = set()
-        # del takes a top-level variable back: the name may reach the tool again.
-        deleted = {
-            t.id
-            for x in ast.walk(tree)
-            if isinstance(x, ast.Delete)
-            for t in x.targets
-            if isinstance(t, ast.Name)
-        }
-        for stmt in tree.body:
-            todo.append((stmt, frozenset(assigned)))
-            if isinstance(stmt, ast.Assign | ast.AnnAssign) and stmt.value is not None:
-                targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
-                assigned |= {t.id for t in targets if isinstance(t, ast.Name)} - deleted
-    else:
-        todo.append((tree, frozenset()))
+    # del takes a top-level variable back: the name may reach the tool again.
+    deleted = {
+        t.id
+        for x in ast.walk(tree)
+        if isinstance(x, ast.Delete)
+        for t in x.targets
+        if isinstance(t, ast.Name)
+    }
+    # The top-level statement that first assigns a name: a variable in the ones after it.
+    assigned: dict[str, int] = {}
+    todo: list[tuple[ast.AST, frozenset[str], int]] = []
+    for n, stmt in enumerate(tree.body):
+        todo.append((stmt, frozenset(), n))
+        if isinstance(stmt, ast.Assign | ast.AnnAssign) and stmt.value is not None:
+            for t in stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]:
+                if isinstance(t, ast.Name) and t.id not in deleted:
+                    assigned.setdefault(t.id, n)
     while todo:
-        node, bound = todo.pop()
+        node, bound, at = todo.pop()
         inner: list[ast.AST] = []
         names: set[str] = set()
         outer: list[ast.AST] = []
@@ -680,12 +810,13 @@ def _variables(tree: ast.AST) -> set[int]:
             inner = [*elts, *(c for g in gens for c in g.ifs)]
             outer = [g.iter for g in gens]
         else:
-            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id in bound:
-                out.add(id(node))
-            todo += [(c, bound) for c in ast.iter_child_nodes(node)]
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                if node.id in bound or assigned.get(node.id, at) < at:
+                    out.add(id(node))
+            todo += [(c, bound, at) for c in ast.iter_child_nodes(node)]
             continue
-        todo += [(c, bound) for c in outer]
-        todo += [(c, bound | names) for c in inner]
+        todo += [(c, bound, at) for c in outer]
+        todo += [(c, bound | names, at) for c in inner]
     # A name a function declares global or nonlocal is the module's (or outer) binding.
     if not out:
         return out
@@ -782,7 +913,7 @@ def _at(
         head = _GEMMA4.match(text, i)
         return [(head.group(1), _UNPARSED) if head else _BROKEN]
     if opener.startswith(("<function=", "<invoke name=", "<steptml:invoke name=")):
-        return _xml(text, opener, i)
+        return _xml(text, opener, i, names)
     j = _ws(text, i)
     if _OPENERS.match(text, j):
         return []  # a wrapper (<tool_call><function=...>): the opener inside is read on its own
@@ -828,7 +959,9 @@ def _at(
     return [_BROKEN] if bare or _ARGISH.search(body) else []
 
 
-def _xml(text: str, opener: str, i: int) -> list[tuple[str, Any]]:
+def _xml(
+    text: str, opener: str, i: int, names: frozenset[str] | None = None
+) -> list[tuple[str, Any]]:
     """``<function=NAME>`` (Qwen3-Coder; ``{json}`` after it for Llama 3.1) or ``<invoke
     name="NAME">`` (MiniMax, Step3) with ``<parameter=K>`` / ``<parameter name="K">`` values
     to the closer. Read strictly: anything else in the body, or no closer, is unreadable."""
@@ -843,7 +976,14 @@ def _xml(text: str, opener: str, i: int) -> list[tuple[str, Any]]:
     # Nothing after the name (the end of a view) is a call, as 0.25.0 read it.
     tail = _ws(text, m.end()) < len(text)
     if k < 0 and tail and not wrapped and not _SHAPED.match(text, m.end()):
-        return []  # prose naming the format ("write <function=NAME> then the arguments")
+        # Prose naming the format ("write <function=NAME> then the arguments"), unless it names a
+        # known tool or a parameter follows: vLLM reads an unclosed call to the end of the text.
+        listed = names is not None and _listed(name, names)
+        given = "<parameter=" if opener == "<function=" else f"<{ns}parameter name="
+        if name == "NAME" or not listed and text.find(given, m.end()) < 0:
+            return []
+        if names is not None and not listed:
+            return [(name, {})]  # as the closed form: denied by its name, an example in code
     if text.startswith("{", m.end()):  # <function=NAME>{json}</function>
         args, end = _json(text, m.end())
         ok = isinstance(args, dict) and not isinstance(args, _Dup) and _ws(text, end) == k
@@ -877,7 +1017,18 @@ def _known_near(text: str, at: int, known: frozenset[str]) -> bool:
     window = text[at : at + _WINDOW]
     if "\\" in window or len(text) > at + _WINDOW:
         return True
-    return any(_listed(w, known) for w in _WORD.findall(window))
+    for w in set(_WORD_END.split(window)):
+        if _listed(w, known):
+            return True
+        # Kimi's call id (functions.NAME:0, or any text with ":0" at its end): _norm keeps what
+        # follows the name, and clients cut the name at different separators, so each piece but
+        # the namespace is tested. A look-alike counts in what may be an id, not in a link; an
+        # ASCII piece that is no plain name ("user@example" of an address) only next to an index.
+        alike = _CALL_INDEX.search(w) is not None or not w.isascii() and "://" not in w
+        for p in {*_NAMESPACE.split(w)} - {"", *_CODE_NS}:
+            if _listed(p, known) if alike else _norm(p) in known:
+                return True
+    return False
 
 
 def _malformed(text: str, i: int, stop: str, deep: bool = False) -> list[tuple[str, Any]]:
@@ -966,6 +1117,11 @@ def _too_deep(value: Any) -> bool:
     return False
 
 
+def _is_cut(e: json.JSONDecodeError, text: str) -> bool:
+    """Cut off by the end of the text (one view of a split answer): no client runs it."""
+    return e.msg.startswith("Unterminated string") or e.pos >= len(text.rstrip())
+
+
 def _json(text: str, i: int) -> tuple[Any, int]:
     """The JSON value at ``i`` (after whitespace) and its end, or ``(None, i)``. A value with a
     repeated key comes back as :class:`_Dup` (each object of a list), which a call keeps."""
@@ -989,9 +1145,7 @@ def _json(text: str, i: int) -> tuple[Any, int]:
         value, end = _DECODER.raw_decode(text, j)
         return (_DEEP, i) if _too_deep(value) else (value, end)
     except json.JSONDecodeError as e:
-        # Cut off by the end of the text (one view of a split answer): no client runs it.
-        cut = e.msg.startswith("Unterminated string") or e.pos >= len(text.rstrip())
-        return (_CUT if cut else None), i
+        return (_CUT if _is_cut(e, text) else None), i
     except ValueError:  # a repeated key (_unique_keys)
         pass
     except RecursionError:
@@ -1000,6 +1154,8 @@ def _json(text: str, i: int) -> tuple[Any, int]:
         value, end = _LAST_WINS.raw_decode(text, j)
     except RecursionError:
         return _DEEP, i
+    except json.JSONDecodeError as e:
+        return (_CUT if _is_cut(e, text) else None), i
     except ValueError:
         return None, i
     if _too_deep(value):
@@ -1093,7 +1249,12 @@ def _canon(value: Any) -> str:
 def _first_name_is_str(raw: str) -> bool:
     """Whether a client keeping a repeated key's first value reads a string ``name``."""
     try:
-        first = json.loads(raw, object_pairs_hook=lambda pairs: dict(reversed(pairs)), strict=False)
+        first = json.loads(
+            raw,
+            object_pairs_hook=lambda pairs: dict(reversed(pairs)),
+            strict=False,
+            parse_int=_int,
+        )
     except (ValueError, RecursionError):
         return False
     return isinstance(first, dict) and isinstance(first.get("name"), str)
@@ -1120,26 +1281,26 @@ def _pythonic(src: str, listed: bool = False) -> list[tuple[str, Any]] | None:
     for call in calls:
         if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name | ast.Attribute):
             return None
-        if call.args or any(k.arg is None for k in call.keywords):
-            # vLLM's parser runs it by its keywords alone: positional, *a or **k is unreadable.
-            out.append((ast.unparse(call.func), _UNPARSED))
-            continue
-        try:
-            values = {k.arg: _py_value(k.value) for k in call.keywords}
-        except (ValueError, TypeError, SyntaxError, RecursionError):
-            # A value no literal reading takes (a variable, an f-string with a placeholder): a
-            # lenient client may still run the call, so its arguments are unreadable (denied).
-            out.append((ast.unparse(call.func), _UNPARSED))
-            continue
-        try:
-            args: Any = {k: _jsonable(v) for k, v in values.items()}
-            _canon(args)
-        except ValueError:  # an int past Python's digit limit for str (0x + 5000 digits)
-            args = _UNPARSED
-        out.append((ast.unparse(call.func), args))
+        out.append(_read_call(ast.unparse(call.func), call))
         if len(out) > MAX_OPENERS:
             break  # refused by the caller
     return out or None
+
+
+def _read_call(name: str, call: ast.Call) -> tuple[str, Any]:
+    """A Python call by its keyword literals, else as unreadable."""
+    if call.args or any(k.arg is None for k in call.keywords):
+        # vLLM's parser runs it by its keywords alone: positional, *a or **k is unreadable.
+        return name, _UNPARSED
+    try:
+        # A value no literal reading takes (a variable, an f-string with a placeholder), or an int
+        # past Python's digit limit for str (0x + 5000 digits): a lenient client may still run the
+        # call, so its arguments are unreadable (denied).
+        args = {k.arg: _jsonable(_py_value(k.value)) for k in call.keywords}
+        _canon(args)
+    except (ValueError, TypeError, SyntaxError, RecursionError):
+        return name, _UNPARSED
+    return name, args
 
 
 _PY_NAMES = {"null": None, "true": True, "false": False}

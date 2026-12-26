@@ -94,7 +94,8 @@ _SHAPED = re.compile(
 # Words near unreadable markup, for a known name (see _known_near).
 _WORD = re.compile(r"""[^\s<>{}\[\]"'(),=|\uff5c]{1,128}""")
 _BARE = re.compile(_WIDE)
-_JSON_STR = re.compile(r'"((?:[^"\\]|\\.)*)"')
+# The closing quote is optional: an unclosed string is read once, not from each quote in it.
+_JSON_STR = re.compile(r'"((?:[^"\\]|\\.)*+)("?)')
 _CALL_KEYS = frozenset({"name", "arguments", "parameters", "function", "type", "id"})
 # Argument syntax inside a closed tag: JSON or JSON5, a call's parentheses, argument tags or a
 # special token. Prose naming the tags ("<tool_call> and </tool_call>") has none.
@@ -262,8 +263,9 @@ def _calls(
 # (first word, any text before "Action Input") read it. Linear enough: the gap is bounded.
 # Found apart and paired (head, next input marker within _REACT_GAP), so many heads with no
 # input after them cost one pass, not one scan of the gap each.
-_REACT_HEAD = re.compile(r"\bAction\s*\d*\s*\**\s*[:\uff1a]", re.I)
-_REACT_INPUT = re.compile(r"\bAction[\s_]*\d*\s*Input\s*\d*\s*\**\s*[:\uff1a]", re.I)
+# Possessive: with "\s*" three times over, one run of blanks was split in every way (cubic).
+_REACT_HEAD = re.compile(r"\bAction\s*+\d*+\s*+\**+\s*+[:\uff1a]", re.I)
+_REACT_INPUT = re.compile(r"\bAction[\s_]*+\d*+\s*+Input\s*+\d*+\s*+\**+\s*+[:\uff1a]", re.I)
 _REACT_GAP = 4096
 _REACT_NAME = re.compile(r"""[\s"'`*]*([^\s"'`*(),]{1,128})""")
 # Qwen-Agent: "✿FUNCTION✿: NAME" then "✿ARGS✿: {...}".
@@ -283,14 +285,13 @@ _YAML_CALL = re.compile(
     rf"[ \t]*(?:{'|'.join(_ARG_KEYS)})[ \t]*:",
     re.M,
 )
-# A fenced block with its info string; an unclosed one is not a block (its lines are bare).
-# Its closer may have text after it: smolagents ends a block with "```<end_code>".
-_FENCED = re.compile(r"^[ \t]*(`{3,}|~{3,})[ \t]*([^\n`]*)\n([\s\S]*?)^[ \t]*\1", re.M)
+# A line that opens or closes a fenced block: the fence, and the rest of the line (see _fenced).
+_FENCE = re.compile(r"^[ \t]*+(`{3,}+|~{3,}+)([^\n]*+)", re.M)
 # Code a Python-calling agent runs: smolagents' ```py and <code> blocks, Gemma's ```tool_code.
 _PY_LANGS = frozenset({"", "py", "python", "python3", "py3", "pycon", "tool_code"})
 _PY_PREFIX = re.compile(r"(?:py|python)(?![a-z])")  # smolagents' rule: ```python2, ```py # x
 # smolagents' <code>, LlamaIndex CodeAct's <execute>, OpenHands' <execute_ipython>.
-_CODE_TAG = re.compile(r"<(code|execute|execute_ipython)>([\s\S]*?)</\1>")
+_CODE_TAG = re.compile(r"<(code|execute|execute_ipython)>")
 _CODE_NS = frozenset({"functions", "tools"})  # a namespace a client puts its tools under
 # Calls that look a name up by a string or run a string as code.
 _LOOKUP = frozenset({"getattr", "eval", "exec", "compile", "__import__"})
@@ -323,6 +324,77 @@ _ANY_NAME_KEY = re.compile(
     rf"""["']?(?:{"|".join(_NAME_KEYS)})["']?\s*:\s*["']([^"'\n]{{1,128}})["']"""
 )
 _BUILTINS = frozenset(n.casefold() for n in dir(builtins))  # print(...) in a coding answer
+
+
+# A block of code in a text: where it starts and ends, its info string or tag, and its body.
+_Block = tuple[int, int, str, str]
+
+
+def _fenced(text: str) -> list[_Block]:
+    """The fenced blocks. An unclosed one is not a block (its lines are bare). A closer may be
+    longer than its opener and have text after it: smolagents ends a block with
+    "```<end_code>". A tilde fence with no closer as long as it pairs with a shorter one (the
+    longest there is), and its other tildes go to the info string.
+
+    Not one regex with a lazy body: that rescans the text per opener and fence length."""
+    fences = list(_FENCE.finditer(text))
+    closers: list[tuple[int, int]] = [(0, 0)] * len(fences)  # (index, length used)
+    # Per fence character, the later fences longer than every one before them, nearest last.
+    later: dict[str, list[tuple[int, int]]] = {"`": [], "~": []}
+    for i in range(len(fences) - 1, -1, -1):
+        run = fences[i].group(1)
+        stack = later[run[0]]
+        shorter = None
+        while stack and stack[-1][1] < len(run):
+            shorter = stack.pop()
+        if stack:
+            closers[i] = (stack[-1][0], len(run))
+        elif shorter and run[0] == "~":
+            closers[i] = shorter
+        if stack and stack[-1][1] == len(run):
+            stack.pop()
+        stack.append((i, len(run)))
+    out: list[_Block] = []
+    at = 0
+    for i, m in enumerate(fences):
+        j, size = closers[i]
+        if i < at or not size or "`" in m.group(2):
+            continue
+        body = text[m.end() + 1 : fences[j].start()]
+        info = text[m.start(1) + size : m.end()]
+        out.append((m.start(), fences[j].start(1) + size, info, body))
+        at = j + 1
+    return out
+
+
+def _tagged(text: str) -> list[_Block]:
+    """The code-tag blocks, each to its nearest closer. A tag with none left is not looked for
+    again, so many unclosed ones cost one scan, not one each."""
+    out: list[_Block] = []
+    at, unclosed = 0, set()
+    for m in _CODE_TAG.finditer(text):
+        tag = m.group(1)
+        if m.start() < at or tag in unclosed:
+            continue
+        end = text.find(f"</{tag}>", m.end())
+        if end < 0:
+            unclosed.add(tag)
+            continue
+        at = end + len(f"</{tag}>")
+        out.append((m.start(), at, tag, text[m.end() : end]))
+    return out
+
+
+def _cut_blocks(
+    text: str, blocks: list[_Block], drop: Callable[[str], bool] = lambda body: True
+) -> str:
+    """``text`` with a line break for each of ``blocks`` whose body ``drop`` takes."""
+    out, at = [], 0
+    for start, end, _, body in blocks:
+        if drop(body):
+            out += [text[at:start], "\n"]
+            at = end
+    return "".join([*out, text[at:]])
 
 
 def _prompted(
@@ -444,12 +516,13 @@ def _prompted(
 
     if add(out):
         return list(uniq.values())[: MAX_OPENERS + 1]
-    for m in _FENCED.finditer(text):
+    fenced = _fenced(text)
+    for _, _, info, body in fenced:
         tick()
-        lang = m.group(2).strip().casefold()
+        lang = info.strip().casefold()
         if lang in _PY_LANGS or _PY_PREFIX.match(lang):
             gemma = lang == "tool_code" and (known is None or not prose)
-            if add(_code_calls(m.group(3), code_ok, gemma)):
+            if add(_code_calls(body, code_ok, gemma)):
                 return list(uniq.values())[: MAX_OPENERS + 1]
     at, seen = 0, 0
     py_blocks: list[str] = []
@@ -472,10 +545,10 @@ def _prompted(
         if add(_code_calls(py_blocks[-1], code_ok, False)):
             return list(uniq.values())[: MAX_OPENERS + 1]
     tag_blocks: list[str] = []
-    for m in _CODE_TAG.finditer(text):
+    for _, _, _, body in _tagged(text):
         tick()
-        tag_blocks.append(m.group(2))
-        if add(_code_calls(m.group(2), code_ok, False)):
+        tag_blocks.append(body)
+        if add(_code_calls(body, code_ok, False)):
             return list(uniq.values())[: MAX_OPENERS + 1]
     # smolagents runs its blocks as one program (<code> ones, else the ```py ones, joined): a
     # string opened in one block and closed in the next hides a call from each alone.
@@ -492,7 +565,7 @@ def _prompted(
         return list(uniq.values())[: MAX_OPENERS + 1]
     # Bare lines outside fences (REPL prompts stripped): each that holds a known call.
     if known is not None:
-        for line in _FENCED.sub("\n", text).splitlines():
+        for line in _cut_blocks(text, fenced).splitlines():
             code = re.sub(r"^\s*(?:>>>|\.\.\.)?\s*", "", line)
             if any(code_ok(c.group(1)) for c in _CALLED.finditer(code[:_PY_MAX])):
                 tick()
@@ -714,8 +787,8 @@ def without_code(text: str) -> str:
             return False
         return True
 
-    text = _FENCED.sub(lambda m: "\n" if code(m.group(3)) else m.group(0), text)
-    return _CODE_TAG.sub(lambda m: "\n" if code(m.group(2)) else m.group(0), text)
+    text = _cut_blocks(text, _fenced(text), code)
+    return _cut_blocks(text, _tagged(text), code)
 
 
 def _llama4(stripped: str) -> list[tuple[str, Any]]:
@@ -799,7 +872,8 @@ def _at(
             # Cut off by the end of this view before any name (a part of an answer split
             # across blocks: the joined view holds the call). Any other string may be one.
             rest = _JSON_STR.sub(
-                lambda s: "" if s.group(1) in _CALL_KEYS else s.group(), text[j : j + _WINDOW]
+                lambda s: "" if s.group(2) and s.group(1) in _CALL_KEYS else s.group(),
+                text[j : j + _WINDOW],
             )
             if not any(c.isalnum() for c in rest):
                 return []

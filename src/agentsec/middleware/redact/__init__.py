@@ -42,10 +42,12 @@ from agentsec.middleware.redact.scan import (
 from agentsec.middleware.redact.scan import find_sensitive as find_sensitive
 from agentsec.middleware.redact.scan import redact_text as redact_text
 from agentsec.middleware.redact.scan import warm as warm
+from agentsec.middleware.redact.tables import CREDENTIAL_LABEL as CREDENTIAL_LABEL
 from agentsec.middleware.redact.tables import CSV_HEADER_CELL as CSV_HEADER_CELL
 from agentsec.middleware.redact.tables import DELIM_ROW as DELIM_ROW
 from agentsec.middleware.redact.tables import HEADER_LABEL as HEADER_LABEL
 from agentsec.middleware.redact.tables import PSV_HEADER_CELL as PSV_HEADER_CELL
 from agentsec.middleware.redact.tables import RECORD_ROW as RECORD_ROW
+from agentsec.middleware.redact.tables import box_ascii as box_ascii
 from agentsec.middleware.redact.tables import table_cells as table_cells
 from agentsec.middleware.redact.values import REFERENCE as REFERENCE

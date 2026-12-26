@@ -110,11 +110,14 @@ extra or the binary it returns `available=False` instead of raising, so check th
 unavailable reader means the attachment was **not** screened. Limits: 20 MiB, 40 megapixels,
 20 pages, 20 frames of an animated or multi-page image, 10 s per OCR call, 20 s per attachment
 and 200,000 characters. `available` is also `False` when a limit left part of the file unread,
-so a GIF of more than 20 frames counts as not screened (`skipped` says why).
+so a GIF of more than 20 frames counts as not screened (`skipped` says why). So does a GIF whose
+own block structure is damaged or holds more frames than Pillow read.
 
 An image with transparency is read three times: its colours alone, over white and over black.
 Only PNG, JPEG, GIF, WebP, BMP, TIFF and JPEG 2000 data is opened, whatever type the caller
 names; any other data (EPS, for one, which Pillow hands to Ghostscript) counts as not screened.
+A 16-bit grey image is read as Pillow converts it and again scaled to 8 bits; grey outside 0-65535,
+floating point grey and a 16-bit grey with a transparent colour count as not screened.
 
 ## Honeytokens
 

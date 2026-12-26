@@ -21,6 +21,9 @@ from bisect import bisect_left
 from urllib.parse import unquote
 
 from agentsec.middleware.redact import (
+    CREDENTIAL_LABEL as _CREDENTIAL_LABEL,
+)
+from agentsec.middleware.redact import (
     CSV_HEADER_CELL as _CSV_HEADER_CELL,
 )
 from agentsec.middleware.redact import (
@@ -36,6 +39,7 @@ from agentsec.middleware.redact import (
     RECORD_ROW as _RECORD_ROW,
 )
 from agentsec.middleware.redact import (
+    box_ascii,
     fold,
 )
 from agentsec.middleware.redact import (
@@ -118,7 +122,9 @@ _OPEN_VALUE = re.compile(
     r"(['\"])(?:(?!\1)[^\\\n]|\\.|\1\1)*+\Z"
     # (An element named for a credential, still open: _open_element.)
     # An HTML row whose label cell names a credential, the value cell still open.
-    r"|(?i:pass\w*|pwd|secret\w*|token|api[_ -]?key)\W{0,8}(?i:</t[dh]>\s*<td|</dt>\s*<dd)"
+    r"|(?:(?i:pass\w*|pwd|secret\w*|token)|"
+    + _CREDENTIAL_LABEL
+    + r")\W{0,8}(?i:</t[dh]>\s*<td|</dt>\s*<dd)"
     r"(?:\s[^<>]{0,256})?>(?:\s|<[^<>]{0,256}>)*+[^\s<]*+\Z"
     # A JWK private member (d p q dp dq qi k): its "kty" may come after the window.
     # (also escaped inside a JSON string: {\"d\": \"...\"}).
@@ -167,7 +173,7 @@ def _readings(text: str) -> list[str]:
     if "\\" in readings[0]:
         escaped = readings[0].replace("\\r", "").replace("\\n", "\n")
         readings.append(escaped.replace("\\t", "\t"))
-    return readings
+    return [box_ascii(r) for r in readings]
 
 
 def _table_header(text: str) -> bool:
@@ -656,25 +662,25 @@ class Holdback:
         ):
             self.buffering = True  # something to redact or block: the final check decides
             return ""
-        out, self._pending = self._pending[:limit], self._pending[limit:]
+        # A credential column's header names the values in every row below it, however far (the
+        # window soon drops it, and its spaces are collapsed): from the text that completes one,
+        # the answer waits for the final check. Before that text is released: a header wider
+        # than the window (psql's record rule) may end in the same step as its first rows. A "|"
+        # line is read with the next one (a Markdown delimiter row), so the last complete one
+        # is kept a line longer. Of a line too long to carry only the last 8192 characters are
+        # kept; one that could head a table (a separator and a credential name) holds the rest.
+        out = self._pending[:limit]
+        lines = (self._line + out).split("\n")
+        done = len(lines) - (2 if len(lines) > 1 and "|" in box_ascii(lines[-2]) else 1)
+        line = "\n".join(lines[done:])
+        if _table_header(self._line + out) or (len(line) > 8192 and _loose_header(lines[-1])):
+            self.buffering = True
+            return ""
+        self._line = line[-8192:]
+        self._pending = self._pending[limit:]
         self._base += limit
         del self._seen[: bisect_left(self._seen, self._base)]
         self._sent.append(out)
-        # A credential column's header names the values in every row below it, however far:
-        # once one is released (the window soon drops it, and its spaces are collapsed), the
-        # rest of the answer waits for the final check. A "|" line is read with the next one
-        # (a Markdown delimiter row), so the last complete one waits a line. A line too long
-        # to carry is read with the line before it, then only its last 8192 characters are
-        # kept; one that could head a table (a separator and a credential name) holds the rest.
-        lines = (self._line + out).split("\n")
-        done = len(lines) - (2 if len(lines) > 1 and "|" in lines[-2] else 1)
-        self._line = "\n".join(lines[done:])
-        if _table_header("\n".join(lines[: done + 1])):
-            self.buffering = True
-        elif len(self._line) > 8192:
-            if _table_header(self._line) or _loose_header(self._line.rsplit("\n", 1)[-1]):
-                self.buffering = True
-            self._line = self._line[-8192:]
         # Invisible characters dropped and whitespace runs collapsed, then cut to start at the
         # 2 * hold-th character from the end that no reading drops: markup does not crowd the
         # context out, and the cut is never inside markup. Released text ends outside markup

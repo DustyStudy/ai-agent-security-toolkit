@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import re
 
 from agentsec.middleware.redact.rule import _PATTERNS
@@ -86,11 +87,13 @@ _ASSIGN_OP = (
 # At the start of a line, KEY=>value (no space before the "=") is a value that starts with ">".
 _LINE_OP = r"(?:=(?=>)|" + _ASSIGN_OP + ")"
 # A number may follow an unambiguous name (password2, DB_PASSWORD_1, apiKey2), as the audit
-# log's key rule reads it. Not pass, pw, token or sig: "pass1: ok" is test output.
-_NUM = r"(?:[_-]?\d{1,3})?"
+# log's key rule reads it. Not pass, pw, a bare token or sig: "pass1: ok" is test output.
+_NUM = r"(?:[_-]{0,2}\d{1,4})?"
+# A token with a word before it (session_token2, githubToken_2), not a bare token1.
+_TOKEN_NUM = r"(?:(?:(?<=[A-Za-z0-9][_-]token)|(?<=[A-Za-z0-9]token))[_-]{0,2}\d{1,4})?"  # noqa: S105
 # A lookbehind, not a second group of names: the parser would factor their "p" out, which
 # leaves the prefilter "p" to look for instead of "pass" and "pw".
-_PW_NUM = r"(?:(?<!pass)(?<!pw)[_-]?\d{1,3})?"
+_PW_NUM = r"(?:(?<!pass)(?<!pw)[_-]{0,2}\d{1,4})?"
 # PGPASSWORD / SSHPASS / MYSQL_PWD: the tool-specific prefix is part of the word, so the
 # lookbehind alone would skip them.
 _PW_NAME = (
@@ -109,16 +112,28 @@ _FETCH_MODE = r"(?i:same-origin|include|omit)"
 # name may be written as words (API Key, the AWS console's "Secret access key").
 # "credential" is not a SigV4 scope (Credential=AKIA.../20260101/us-east-1/...), whose key id
 # has its own rule, nor an annotation's type (credential: TokenCredential).
+_LICENSE_KEY = r"licen[sc]e[_.-]?key"
+_CREDENTIAL_ALT = (
+    r"|credential"
+    + _NUM
+    + r"(?!=[^\s/&,;]{1,128}?(?:/|%2f)\d{8}(?:/|%2f))(?!"
+    + _AUTH_SEP
+    + r"(?-i:[A-Z])[A-Za-z.]{0,64}credentials?(?![^\s\"',;)\]}|=]))"
+)
 _CREDENTIAL_NAME = (
-    _KEY_START + r"(?i:(?:api[ \t_.-]?key|(?:app|client)[_-]?secret|secret|license[_-]?key"
-    r"|(?:access|auth|refresh|identity)[_-]?token)"
+    _KEY_START
+    + r"(?i:(?:api[ \t_.-]?key|(?:app|client)[_-]?secret|secret|"
+    + _LICENSE_KEY
+    + ")"
     + _NUM
     + r"|(?:access|auth|refresh|identity)?[_-]?"
     + _NOT_PAGING
     + "token"
-    r"|credential(?!=[^\s/&,;]{1,128}?(?:/|%2f)\d{8}(?:/|%2f))"
-    r"(?!" + _AUTH_SEP + r"(?-i:[A-Z])[\w.]{0,64}credentials?(?!\w))"
-    r"|(?:account[ \t_.-]?key|shared[ \t_-]?access[ \t_-]?key)" + _NUM + r"|sig"  # sig=: Azure SAS
+    + _TOKEN_NUM
+    + _CREDENTIAL_ALT
+    + r"|(?:account[ \t_.-]?key|shared[ \t_-]?access[ \t_-]?key)"
+    + _NUM
+    + r"|sig"  # sig=: Azure SAS
     # Ocp-Apim-Subscription-Key, x-functions-key; X-Amz-/X-Goog-Signature and a query
     # string's Signature= (CloudFront) sign a URL that works until it expires.
     r"|ocp-apim-subscription-key|subscription[ \t-]key|x-functions-key"
@@ -128,7 +143,9 @@ _CREDENTIAL_NAME = (
     r"|pin(?=" + _PIN_VALUE + ")"
     # Quoted, the word is the whole string; unquoted, only closers follow it to the line end
     # (credentials: "include x" and include, x hold more than the mode).
-    r"|credentials(?!\\{0,7}[\"']?\]?[ \t]*[:=][ \t]*(?:\\{0,7}\""
+    r"|credentials"
+    + _NUM
+    + r"(?!\\{0,7}[\"']?\]?[ \t]*[:=][ \t]*(?:\\{0,7}\""
     + _FETCH_MODE
     + r"\\{0,7}\"|\\{0,7}'"
     + _FETCH_MODE
@@ -156,10 +173,22 @@ _CREDENTIAL_NAME = (
     r"[^\s\"',;]{8})"
     r")"
 )
-# The names without their number, for a value that names a credential: password = db_password
-# is code, but "password1" is a password people use.
+# The names for a value that names a credential (password = db_password is code). Fewer than the
+# key names, since each one here clears a value: "password1" is a password people use, and
+# "x9qLicenseKey" or "tr0ubl3Credential" may be one.
 _PW_WORD = _PW_NAME.replace(_PW_NUM, "")
-_CREDENTIAL_WORD = _CREDENTIAL_NAME.replace(_NUM, "")
+_CREDENTIAL_WORD = functools.reduce(
+    lambda name, new: name.replace(*new),
+    (
+        (_CREDENTIAL_ALT, ""),
+        ("|" + _LICENSE_KEY, ""),
+        (r"api[ \t_.-]?key", r"api[ \t_-]?key"),
+        (r"(?:app|client)[_-]?secret", r"client[_-]?secret"),
+        (_TOKEN_NUM, ""),
+        (_NUM, ""),
+    ),
+    _CREDENTIAL_NAME,
+)
 # A JSON number ({"maxToken": 1024}); a bare number ending a line (PIN=1234) still counts.
 _NOT_NUMBER = r"(?!-?\d+(?:\.\d+)?[,}\]])"
 # A PIN is a number in JSON too ({"pin": 4821}): its name takes only 4-12 digits.

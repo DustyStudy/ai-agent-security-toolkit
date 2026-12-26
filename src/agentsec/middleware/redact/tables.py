@@ -8,7 +8,12 @@ from collections.abc import Iterator
 
 from agentsec.middleware.cancel import checkpoint
 from agentsec.middleware.redact.formats import _QUALIFIER
-from agentsec.middleware.redact.fragments import _CREDENTIAL_NAME, _KEY_START, _NUM, _PW_NAME
+from agentsec.middleware.redact.fragments import (
+    _CREDENTIAL_NAME,
+    _KEY_START,
+    _NUM,
+    _PW_NAME,
+)
 from agentsec.middleware.redact.rule import _PATTERNS
 from agentsec.middleware.redact.values import _PLACEHOLDER, _REFERENCE
 
@@ -18,12 +23,14 @@ from agentsec.middleware.redact.values import _PLACEHOLDER, _REFERENCE
 _TABLE_LABEL = re.compile(
     r"[^|,\t]{0,64}?(?:(" + _PW_NAME + r")|" + _CREDENTIAL_NAME + r")" + _QUALIFIER
 )
+CREDENTIAL_LABEL = "(?:" + _PW_NAME + "|" + _CREDENTIAL_NAME + ")"
 # GFM's delimiter row, psql's (----+----) and a MySQL border (+----+----+). Matched on the
 # stripped line: blanks at both ends split quadratically.
 _DELIM_ROW = _PATTERNS.compile("named.delim_row")
 DELIM_ROW = _DELIM_ROW
 # A header column holds credentials only under an unambiguous name: a bare token, secret,
-# key or sig column is often a word list (| Token | ID |, CSV "token,count").
+# key or sig column is often a word list (| Token | ID |, CSV "token,count"). A credential
+# column (group 2) is one too, so it holds only what looks like a secret (_SECRET_SHAPED).
 _HEADER_LABEL = re.compile(
     r"[^|,\t]{0,64}?(?:("
     + _KEY_START
@@ -31,11 +38,28 @@ _HEADER_LABEL = re.compile(
     + _NUM
     + "))|"
     + _KEY_START
-    + r"(?i:(?:api[_ .-]?key|(?:app|client)[_ -]?secret|license[_ -]?key|(?:access|auth|refresh|id|identity|bearer)[_ -]?token"
+    + r"(?i:(?:api[_ .-]?key|(?:app|client)[_ -]?secret|licen[sc]e[ _.-]?key"
+    r"|(?:access|auth|refresh|session|id|identity|bearer)[_ -]?token"
     r"|(?:private|secret|signing|encryption|account|shared[_ -]?access|secret[_ -]?access)"
-    r"[_ -]?key)" + _NUM + "))" + _QUALIFIER
+    r"[_ -]?key)" + _NUM + ")|(" + _KEY_START + "(?i:credentials?)" + _NUM + "))" + _QUALIFIER
 )
 HEADER_LABEL = _HEADER_LABEL
+# In a credential column: 6 or more characters in a row with a digit, not "GitHub" or "see vault".
+_SECRET_SHAPED = re.compile(r"(?<!\S)(?=\S{6})[^\s\d]*\d")
+# psql's unicode borders and other box drawings (rich, tabulate) read as their ASCII forms,
+# one character each, so offsets hold.
+_BOX = re.compile("[\u2500-\u257f]")
+_BOX_ASCII = {
+    **{c: "+" for c in range(0x2500, 0x2580)},
+    **{ord(c): "-" for c in "\u2500\u2501\u2504\u2505\u2508\u2509\u254c\u254d\u2550"},
+    **{ord(c): "|" for c in "\u2502\u2503\u2506\u2507\u250a\u250b\u254e\u254f\u2551"},
+}
+
+
+def box_ascii(text: str) -> str:
+    return text if text.isascii() or not _BOX.search(text) else text.translate(_BOX_ASCII)
+
+
 # A header cell: one name, or up to 4 plain words right after the separator (the AWS console
 # CSV's "Secret access key"). Prose after a comma has a blank first ("a token, not a key").
 _HEADER_WORD = r"[A-Za-z][\w()/-]{0,63}+"
@@ -104,6 +128,25 @@ def _value_cell(text: str, a: int, b: int) -> bool:
     return not _NOT_A_CELL_VALUE.fullmatch(value) and not _REFERENCE.fullmatch(value)
 
 
+_VAGUE = "vague"  # the kind of a credential column: secret_assignment if _SECRET_SHAPED
+
+
+def _column_kind(label: re.Match[str]) -> str:
+    return "password_assignment" if label[1] else _VAGUE if label[2] else "secret_assignment"
+
+
+def _columns(text: str, header: list[tuple[int, int]]) -> dict[int, str]:
+    """The kind of each column of ``header`` that names a credential."""
+    found = ((col, _HEADER_LABEL.fullmatch(text, a, b)) for col, (a, b) in enumerate(header))
+    return {col: _column_kind(m) for col, m in found if m is not None}
+
+
+def _held_kind(value: str, kind: str) -> str | None:
+    if kind != _VAGUE:
+        return kind
+    return "secret_assignment" if _SECRET_SHAPED.search(value) else None
+
+
 def _label_value(line: str, label: tuple[int, int], cell: tuple[int, int]) -> str | None:
     """The kind of a value cell after its label cell: one token, as the row rule takes."""
     m = _TABLE_LABEL.fullmatch(line, *label)
@@ -113,22 +156,38 @@ def _label_value(line: str, label: tuple[int, int], cell: tuple[int, int]) -> st
     return "password_assignment" if m.group(1) else "secret_assignment"
 
 
+# A reference that may run over a separator: $(cat a,b), and {{ a,b }}, which DLP skips.
+_WIDE_REFERENCE = re.compile(_REFERENCE.pattern + r"|\{\{[^{}]*\}\}")
+
+
 def _windows(
-    cells: list[tuple[int, int]], columns: dict[int, str], extra: int
-) -> list[tuple[int, int, str]]:
+    row: str, cells: list[tuple[int, int]], columns: dict[int, str], extra: int
+) -> _Findings:
     """Where each credential column's value may be: its own cell and the ``extra`` after it.
     Overlapping windows of one kind are one span, so a row's cells are read once however many
-    credential columns it has."""
+    credential columns it has.
+
+    One reference may not clear a span of several columns ($(x,SECRET,y): its first column's
+    window and the cells after its first are then spans too. One reference holds at most two
+    others' openers, so that repeats at most three times."""
     spans: dict[str, list[list[int]]] = {}  # by kind: [first cell, last cell]
     for col, (a, b) in enumerate(cells):
-        if a < b and (kind := columns.get(col)) is not None:
+        # Beside extra cells an empty one counts too: the value may start with the separator.
+        if (a < b or extra) and (kind := columns.get(col)) is not None:
             end = min(col + extra, len(cells) - 1)
             seen = spans.setdefault(kind, [])
             if seen and col <= seen[-1][1]:
                 seen[-1][1] = end
             else:
                 seen.append([col, end])
-    return [(cells[i][0], cells[j][1], kind) for kind, seen in spans.items() for i, j in seen]
+    for kind, seen in spans.items():
+        for i, j in seen:
+            yield cells[i][0], cells[j][1], kind
+            several = j > i + extra
+            while several and j > i and _WIDE_REFERENCE.fullmatch(row, cells[i][0], cells[j][1]):
+                yield cells[i][0], cells[min(i + extra, j)][1], kind
+                i += 1
+                yield cells[i][0], cells[j][1], kind
 
 
 def _record_findings(lines: list[str], starts: list[int], i: int) -> _Findings:
@@ -149,13 +208,13 @@ def _record_findings(lines: list[str], starts: list[int], i: int) -> _Findings:
         held = va < vb and _value_cell(line, va, vb)
         if la < lb:
             if (m := _HEADER_LABEL.fullmatch(line, la, lb)) is not None:
-                kind = "password_assignment" if m.group(1) else "secret_assignment"
+                kind = _column_kind(m)
             else:
                 kind = _label_value(line, (la, lb), (va, vb))
         else:  # the value of the line above goes on (psql ends each broken line with a "+")
             held = va < vb
-        if kind is not None and held:
-            yield starts[j] + va, starts[j] + vb, kind
+        if kind is not None and held and (name := _held_kind(line[va:vb], kind)):
+            yield starts[j] + va, starts[j] + vb, name
 
 
 def _trimmed(line: str, a: int, b: int) -> tuple[int, int]:
@@ -167,6 +226,7 @@ def _trimmed(line: str, a: int, b: int) -> tuple[int, int]:
 
 
 def _table_findings(text: str) -> _Findings:
+    text = box_ascii(text)
     lines = text.split("\n")
     starts = list(itertools.accumulate((len(x) + 1 for x in lines), initial=0))
     i = 0
@@ -194,10 +254,7 @@ def _table_findings(text: str) -> _Findings:
             i += 1
             continue
         header = _table_cells(line, kind)
-        columns = {}
-        for col, (a, b) in enumerate(header):
-            if (m := _HEADER_LABEL.fullmatch(line, a, b)) is not None:
-                columns[col] = "password_assignment" if m.group(1) else "secret_assignment"
+        columns = _columns(line, header)
         if not columns and kind != "md":  # prose with commas: its next line may be a header
             i += 1
             continue
@@ -215,9 +272,9 @@ def _table_findings(text: str) -> _Findings:
                 break
             extra = max(extra, 0) if kind != "md" else 0
             base = starts[j]
-            for a, b, name in _windows(cells, columns, extra):
-                if _value_cell(row, a, b):
-                    yield base + a, base + b, name
+            for a, b, name in _windows(row, cells, columns, extra):
+                if a < b and _value_cell(row, a, b) and (held := _held_kind(row[a:b], name)):
+                    yield base + a, base + b, held
             # A label cell then its value (a pipe-less row the row rule cannot anchor).
             for label, cell in itertools.pairwise(cells) if kind == "md" else ():
                 if (kind_ := _label_value(row, label, cell)) is not None:
@@ -256,7 +313,8 @@ def _html_row(text: str, row: list[tuple[int, int]], columns: dict[int, str]) ->
     # By cell, not by column: a wide header over many short rows would cost columns x rows.
     for col, (a, b) in enumerate(row):
         if a < b and col in columns and _html_value_cell(text, a, b):
-            yield a, b, columns[col]
+            if kind := _held_kind(text[a:b], columns[col]):
+                yield a, b, kind
 
 
 def _html_table_findings(text: str) -> _Findings:
@@ -279,10 +337,7 @@ def _html_table_findings(text: str) -> _Findings:
             continue
         # A row ends at <tr>, </tr>, <table> or </table>.
         if row and header_row:
-            columns = {}
-            for col, (a, b) in enumerate(row):
-                if (label := _HEADER_LABEL.fullmatch(text, a, b)) is not None:
-                    columns[col] = "password_assignment" if label.group(1) else "secret_assignment"
+            columns = _columns(text, row)
         elif row:
             yield from _html_row(text, row, columns)
         row, header_row = [], True

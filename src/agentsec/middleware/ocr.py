@@ -84,13 +84,57 @@ def _out_of_time(deadline: float, skipped: list[str]) -> bool:
     return True
 
 
-def _views(img: Any) -> Iterator[Any]:
+_MAX_GIF_BLOCKS = 1 << 20
+
+
+def _gif_frames(data: bytes) -> int | None:
+    """How many images a GIF's own block structure holds; None if it does not parse. Pillow
+    stops at an empty extension block (21 99 00) as if the file ended; browsers read on."""
+
+    def table(flags: int) -> int:  # the size of a colour table
+        return 3 << ((flags & 7) + 1) if flags & 0x80 else 0
+
+    frames = 0
+    inside = False  # a block's sub-blocks: a size byte and that many bytes, until a size of 0
+    try:
+        pos = 13 + table(data[10])
+        for _ in range(_MAX_GIF_BLOCKS):  # a file of 1-byte sub-blocks would take seconds
+            if inside:
+                inside = data[pos] > 0
+                pos += 1 + data[pos]
+            elif pos == len(data) or data[pos] == 0x3B:  # no trailer, or the trailer
+                return frames
+            elif data[pos] == 0x2C:
+                frames += 1
+                pos += 11 + table(data[pos + 9])  # the descriptor, its table, the code size
+                inside = True
+            elif data[pos] == 0x21:
+                pos += 2
+                inside = True
+            else:
+                return None
+    except IndexError:  # cut off inside a block
+        pass
+    return None
+
+
+def _views(img: Any, skipped: list[str]) -> Iterator[Any]:
     """The frame as each picture a viewer could see. With transparency: the colours alone (a
     model that drops alpha), then over white and over black, since text drawn only in the alpha
     channel is one flat colour without a background."""
     from PIL import Image
 
     yield img.convert("RGB")
+    if (band := img.getbands()[0]) in ("I", "F"):
+        # Pillow's convert clips every value over 255 to white: scale 16-bit grey as viewers
+        # do. Other ranges (32-bit, float) and a transparent grey have no one picture.
+        low, high = img.getextrema()
+        if band == "F" or low < 0 or high > 0xFFFF or "transparency" in img.info:
+            skipped.append("image: a pixel range this module does not scale")
+            return
+        grey = img.convert("I").point(lambda v: v / 256)
+        yield grey.convert("L").convert("RGB")
+        return
     if "A" not in img.getbands() and "transparency" not in img.info:
         return
     rgba = img.convert("RGBA")
@@ -117,6 +161,8 @@ def _image_text(data: bytes, skipped: list[str], deadline: float | None = None) 
                     try:
                         img.seek(frame)
                     except EOFError:
+                        if data.startswith(b"GIF8") and _gif_frames(data) != frame:
+                            skipped.append("image: GIF frames not read")
                         break
                 if frame >= MAX_PAGES:
                     skipped.append(f"image: frames after {MAX_PAGES}")
@@ -127,7 +173,7 @@ def _image_text(data: bytes, skipped: list[str], deadline: float | None = None) 
                     skipped.append(f"image: more than {MAX_PIXELS} pixels")
                     break
                 img.load()
-                for view in _views(img):
+                for view in _views(img, skipped):
                     if _out_of_time(deadline, skipped):
                         return "\n".join(texts)
                     timeout = min(OCR_TIMEOUT_S, deadline - _now())

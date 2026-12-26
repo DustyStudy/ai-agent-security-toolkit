@@ -98,6 +98,51 @@ def test_a_later_frame_that_fails_keeps_the_text_before_it(monkeypatch) -> None:
     assert img.loaded == [0]  # the size is checked before the frame is decoded
 
 
+# --- GIF: Pillow stops at an empty extension block as if the file ended ---------------------------
+
+_HEAD = b"GIF89a\x01\x00\x01\x00\x80\x00\x00" + bytes(6)
+_FRAME = b"\x2c" + bytes(8) + b"\x00\x02\x02\x4c\x01\x00"
+_FRAME_TABLE = b"\x2c" + bytes(8) + b"\x81" + bytes(12) + b"\x02\x02\x4c\x01\x00"
+_CONTROL = b"\x21\xf9\x04" + bytes(4) + b"\x00"
+
+
+@pytest.mark.parametrize(
+    ("body", "frames"),
+    [
+        (_FRAME + b"\x3b", 1),
+        (_CONTROL + _FRAME + _CONTROL + _FRAME_TABLE + b"\x3b", 2),
+        (_FRAME + b"\x21\x99\x00" + _FRAME + b"\x3b", 2),
+        (_FRAME + b"\x21\x00\x00" + _FRAME + b"\x3b", 2),
+        (_FRAME + b"\x21\xfe\x01\x2c\x00" + b"\x3b", 1),  # a "," inside a comment
+        (_FRAME, 1),  # no trailer
+        (_FRAME + b"\x3b" + _FRAME, 1),  # nothing reads past the trailer
+        (_FRAME + b"\x07" + _FRAME + b"\x3b", None),
+        (_FRAME + _FRAME[:-3], None),
+        (_FRAME + _FRAME[:5], None),
+        (b"", 0),
+    ],
+)
+def test_gif_frames_are_counted_from_its_blocks(body: bytes, frames: int | None) -> None:
+    assert ocr._gif_frames(_HEAD + body) == frames
+
+
+def test_a_gif_of_tiny_blocks_is_not_read_forever() -> None:
+    body = b"\x21\xfe" + b"\x01A" * (ocr._MAX_GIF_BLOCKS + 1) + b"\x00\x3b"
+    assert ocr._gif_frames(_HEAD + body) is None
+    assert ocr._gif_frames(b"GIF89a") is None
+
+
+@pytest.mark.parametrize("junk", [b"\x21\x99\x00", b"\x21\x00\x00", b"\x21\x01\x00", b"\x07"])
+def test_a_gif_frame_pillow_does_not_reach_is_reported(monkeypatch, junk: bytes) -> None:
+    _libs(monkeypatch, _Img(["first"]))
+    assert _read(_HEAD + _FRAME + junk + _FRAME + b"\x3b") == (
+        "first",
+        ["image: GIF frames not read"],
+    )
+    _libs(monkeypatch, _Img(["first", "second"]))
+    assert _read(_HEAD + _FRAME + _FRAME + b"\x3b") == ("first\nsecond", [])
+
+
 def test_one_deadline_covers_all_the_frames(monkeypatch) -> None:
     clock = [0.0]
     monkeypatch.setattr(ocr, "_now", lambda: clock[0])
@@ -156,6 +201,39 @@ def test_a_second_frame_is_seen(image, fmt: str) -> None:
 @pytest.mark.parametrize("fmt", ["GIF", "PNG", "TIFF", "WEBP", "BMP", "JPEG"])
 def test_a_still_image_of_each_type_is_read(image, fmt: str) -> None:
     assert _read(_saved(image.new("RGB", (20, 20), "white"), fmt)) == ("flat", [])
+
+
+@pytest.mark.parametrize("junk", [b"\x21\x99\x00", b"\x21\x00\x00", b"\x21\x01\x00"])
+def test_a_gif_frame_after_an_empty_extension_is_not_called_screened(image, junk: bytes) -> None:
+    second = image.new("RGB", (20, 20), "white")
+    second.paste((0, 0, 0), (3, 3, 9, 9))
+    first = image.new("RGB", (20, 20), "white")
+    data = _saved(first, "GIF", save_all=True, append_images=[second], duration=100)
+    cut = data.rfind(b"\x21\xf9")
+    text, skipped = _read(data[:cut] + junk + data[cut:])
+    assert "two tones" in text or skipped == ["image: GIF frames not read"]
+
+
+@pytest.mark.parametrize("fmt", ["PNG", "TIFF"])
+def test_text_in_a_16_bit_grey_image_is_seen(image, fmt: str) -> None:
+    img = image.new("I;16", (20, 20), 65535)
+    img.paste(20000, (3, 3, 9, 9))
+    text, skipped = _read(_saved(img, fmt))
+    assert "two tones" in text and skipped == []
+
+
+@pytest.mark.parametrize(("mode", "paper", "ink"), [("I", 1 << 20, 1 << 18), ("F", 1000.0, 300.0)])
+def test_a_grey_range_with_no_one_picture_is_not_called_screened(
+    image, mode: str, paper: float, ink: float
+) -> None:
+    img = image.new(mode, (20, 20), paper)
+    img.paste(ink, (3, 3, 9, 9))
+    assert _read(_saved(img, "TIFF"))[1] == ["image: a pixel range this module does not scale"]
+
+
+def test_a_transparent_16_bit_grey_is_not_called_screened(image) -> None:
+    data = _saved(image.new("I;16", (20, 20), 65535), "PNG", transparency=65535)
+    assert _read(data)[1] != []
 
 
 def test_an_eps_file_named_png_is_not_opened(image, monkeypatch) -> None:

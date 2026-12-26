@@ -29,6 +29,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 - The write-back check fails closed when a `returns_sensitive` tool returns an async generator, any other async iterable or an awaitable, also inside another object. Before, a later `public_sink` call could repeat its data.
 - The Claude Code hook's commit check sees `git commit` spelled with bash braces, globs `$'\x63'` escapes or a command substitution, with cmd's `^`, and with PowerShell `( )` groups, `` `u{63} ``, `<# #>` comments, typographic quotes or non-ASCII blanks, also in a string that another shell runs. A git command it cannot read plainly is denied while a changed or untracked file holds a live credential.
+- `SafeCommandRunner`: git no longer fetches a commit that is missing in a nested repository, which ran the program that repository's config names (`core.sshCommand`), from `git submodule status`, `stash`, `--submodule=log`, a merge, or `git status` with a submodule summary. `git submodule status --recursive` is refused (it ran a nested `core.fsmonitor`). **Behaviour change:** a partial clone that shares `cwd_roots` with another repository no longer fetches missing objects on demand, and beside another repository `git pull` and `git subtree` need git 2.45.1 or newer.
 
 ## [1.1.0] - 2026-12-25
 

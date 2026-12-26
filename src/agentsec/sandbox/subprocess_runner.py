@@ -492,6 +492,8 @@ _GIT_SAFE_CONFIG = (
     ("diff.ignoreSubmodules", "dirty"),
     # --submodule=diff runs `git diff` inside the submodule, with its config and without ours.
     ("diff.submodule", "short"),
+    # The summary runs `git log` inside each submodule, with its config.
+    ("status.submoduleSummary", "false"),
     # A %G format can come from config (format.pretty, pretty.<name>), so no signing program
     # runs at all: verifying reports no signature, signing fails.
     *((f"gpg{fmt}.program", _NULL_PROGRAM) for fmt in ("", ".openpgp", ".x509", ".ssh")),
@@ -618,6 +620,22 @@ _GIT_LFS_FILTER = {
 _GIT_BOOLEANS = ("", "true", "false", "yes", "no", "on", "off", "1", "0")
 
 
+def _git_partial_clone(listing: bytes) -> bool:
+    """The repository's own config, as listed, makes it a partial clone (git fetches lazily)."""
+    fields = listing.decode("utf-8", "replace").split("\0")
+    for scope, item in zip(fields[::2], fields[1::2], strict=False):
+        key, _, value = item.partition("\n")
+        if scope in ("local", "worktree") and (
+            key.lower() == "extensions.partialclone"
+            or (
+                re.fullmatch(r"remote\..+\.promisor", key.lower())
+                and value.lower() not in ("false", "no", "off", "0")
+            )
+        ):
+            return True
+    return False
+
+
 def _git_command_key(listing: bytes, args: Sequence[str] = ()) -> str | None:
     """The first repository-scope key in ``git config --show-scope -z`` output that would run
     a command for ``git *args``."""
@@ -629,15 +647,12 @@ def _git_command_key(listing: bytes, args: Sequence[str] = ()) -> str | None:
         lfs = lfs or key.lower() in _GIT_LFS_DOWNLOAD_KEYS  # usually in global or system config
         if scope in ("local", "worktree"):
             local.append((key.lower(), value))
-    partial = any(
-        k == "extensions.partialclone"
-        or (
-            re.fullmatch(r"remote\..+\.promisor", k) and v.lower() in ("", "true", "yes", "on", "1")
-        )
-        for k, v in local
-    )
     sub, rest = (args[0], args[1:]) if args else ("", ())
-    network = partial or sub in _GIT_NETWORK_SUBCOMMANDS or (lfs and sub in _GIT_SMUDGE_SUBCOMMANDS)
+    network = (
+        _git_partial_clone(listing)
+        or sub in _GIT_NETWORK_SUBCOMMANDS
+        or (lfs and sub in _GIT_SMUDGE_SUBCOMMANDS)
+    )
     signs = (
         sub in _GIT_SIGNING_SUBCOMMANDS
         or _git_option(rest, "--show-signature")
@@ -781,6 +796,8 @@ def _git_runs_option_command(args: Sequence[str]) -> bool:
         or _git_hidden_option(args)
         # submodule update/foreach/sync run git, or a command, inside each submodule
         or (sub == "submodule" and words[:1] not in ([], ["status"]))
+        # status --recursive reads the index inside each one, which runs its core.fsmonitor
+        or (sub == "submodule" and _git_option(rest, "--recursive"))
         or (sub in ("ls-remote", "clone") and _git_option(rest, "", "u", "objc"))
         or (sub == "rebase" and _git_option(rest, "", "x", "sXCS"))
         # grep -O[<cmd>] / --open-files-in-pager[=<cmd>] runs <cmd> on the matching files
@@ -921,26 +938,45 @@ def _git_header_names(text: bytes) -> set[str]:
     return names
 
 
-def _git_repository_below(tree: str) -> bool:
-    """Some directory under ``tree`` has a .git, or there are too many to tell. The index cannot
-    say: the command may be what adds the gitlink for a directory that is already there."""
-    stack, seen = [tree], 0
+def _git_repository_below(tree: str, roots: Sequence[str] = ()) -> bool:
+    """Some directory under ``tree`` (or ``roots``) other than ``tree`` itself has a .git, or there
+    are too many to tell. The index cannot say: the command may be what adds the gitlink for a
+    directory that is already there."""
+    own = os.path.normcase(os.path.realpath(tree))
+    stack, seen = [os.path.realpath(r) for r in roots or [tree]], 0
     while stack:
         seen += 1
         path = stack.pop()
         try:
             with os.scandir(path) as it:
                 for e in it:
-                    if e.name.lower() == ".git":
-                        if path != tree:
-                            return True
-                    elif e.is_dir(follow_symlinks=False):
+                    if e.name.lower() == ".git" and os.path.normcase(path) != own:
+                        return True
+                    if e.is_dir(follow_symlinks=False):
                         stack.append(e.path)
         except OSError:
             return True
         if seen > _GIT_WALK_DIRS:
             return True
     return False
+
+
+# Git reads the commits a gitlink names inside the nested repository: submodule status,
+# --submodule=log, and any merge where both sides changed it. If one is missing there and that
+# repository is a partial clone, git fetches it with that repository's config, which can name a
+# program (core.sshCommand). GIT_NO_LAZY_FETCH stops that. Git 2.45.0 knows it only as a default
+# (environment.c); from 2.45.1 fetch_objects() in promisor-remote.c refuses. Older series got
+# the same check in security releases (2.39.4), but count as not having it here.
+_GIT_NO_LAZY_FETCH = (2, 45, 1)
+# With an older git no transport is allowed instead, which these need while they also merge or look
+# inside. Other network subcommands never look inside: submodule recursion is pinned off.
+_GIT_MERGES_AND_FETCHES = _GIT_NETWORK_SUBCOMMANDS & {*_GIT_NESTED_UNNAMED, *_GIT_UNSEEN_COMMITS}
+
+
+def _git_blocks_lazy_fetch(version: bytes) -> bool:
+    """``version`` (``git --version`` output) is of a git that obeys GIT_NO_LAZY_FETCH."""
+    m = re.match(rb"git version (\d+)\.(\d+)\.(\d+)", version)
+    return m is not None and tuple(map(int, m.groups())) >= _GIT_NO_LAZY_FETCH
 
 
 def _git_revision_words(args: Sequence[str]) -> list[str]:
@@ -1990,6 +2026,29 @@ class SafeCommandRunner:
             child_env = _git_env(
                 child_env, [(f"submodule.{n}.ignore", "dirty") for n in sorted(names)]
             )
+            # clone fetches the missing objects of the repository it makes.
+            if args and args[0] != "clone":
+                blocks = _git_blocks_lazy_fetch(start([argv0, "--version"])[0])
+                git_dirs = [os.fsdecode(d) for d in dirs[0].splitlines()] if dirs[2] == 0 else []
+                # A partial clone needs its own lazy fetches, so there they are blocked only when
+                # another repository is about. A gitlink can be named "..", or lie in .git, so any
+                # repository the agent can write counts, not only one below the work tree.
+                if (blocks and not _git_partial_clone(out)) or (
+                    not git_dirs
+                    or any(os.path.lexists(os.path.join(d, "modules")) for d in git_dirs)
+                    or any(re.match(r"(?i)submodule\..+\.gitdir\n", f) for f in fields[1::2])
+                    or _git_repository_below(tree or git_dirs[0], self.cwd_roots)
+                ):
+                    if blocks:
+                        child_env["GIT_NO_LAZY_FETCH"] = "1"
+                    elif args[0] in _GIT_MERGES_AND_FETCHES:
+                        raise CommandDenied(
+                            f"git {args[0]} may not run beside a nested repository with git older "
+                            "than 2.45.1: it could fetch inside with that repository's config. "
+                            "Upgrade git, or fetch first and then merge"
+                        )
+                    elif args[0] not in _GIT_NETWORK_SUBCOMMANDS or args[0] == "submodule":
+                        child_env["GIT_ALLOW_PROTOCOL"] = "none"
             if top[2] == 0 and args:
                 found: list[str] = []
                 if args[0] in _GIT_NESTED_BY_PATH:
@@ -1999,7 +2058,8 @@ class SafeCommandRunner:
                     and any(_git_option(args[1:], o) for o in ("--dirty", "--broken"))
                 ):
                     found = nested((), tree)
-                    # Fails for a path that .gitmodules does not name; it runs nothing inside.
+                    # Fails for a path that .gitmodules does not name. It runs `git describe`
+                    # inside, which reads commits there: lazy fetches are blocked above.
                     specs = [f":(top,literal){p}" for p in found]
                     if found and len(found) <= _GIT_SUBMODULE_CAP:
                         status = start([argv0, "submodule", "status", "--", *specs])

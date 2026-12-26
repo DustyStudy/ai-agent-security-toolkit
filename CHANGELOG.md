@@ -38,7 +38,7 @@ Security release. A review of the whole code base confirmed 83 bugs, two of them
 - Fixed: a UTF-8 byte order mark in the PDP token file no longer becomes part of the first caller's name. Action: that caller now gets its tenant settings and a new session, so taint recorded under the old name does not carry over. Caller names with invisible or control characters are refused; the PDP does not start with such a file.
 - Security: the PDP request log escapes control characters.
 - Fixed: verify_credential raises CredentialError, not RecursionError, on deeply nested raw arguments.
-- Security (TypeScript SDK): requests to a loopback PDP never go through a proxy, even with NODE_USE_ENV_PROXY or a global proxy agent. Action: upgrade @dustystudy/agentsec-pdp once a new version is released.
+- Security (TypeScript SDK): requests to a loopback PDP never go through a proxy, even with NODE_USE_ENV_PROXY or a global proxy agent. Action: upgrade @dustystudy/agentsec-pdp to 1.0.2 (the Go and Java SDK fixes are in 1.0.1).
 - Security (TypeScript, Go and Java SDKs): a token that is not a valid HTTP header value is refused when the client is built, without being quoted.
 - Security (Java SDK): only loopback literals and `localhost` count as loopback, \u escapes need four hex digits, and BigDecimal or BigInteger arguments that are not exactly a double cannot be bound to a credential.
 - PDP: a large check no longer holds its turn while it waits for a DNS answer or a busy session. Before, one tool call with a slow URL host could make every other check over 2 KiB wait up to 5 s and be blocked by the client's timeout. A check that gets no new turn within 30 s is answered 429 (block).

@@ -577,11 +577,11 @@ class _Collector:
                 body = self.rfile.read(int(self.headers["Content-Length"]))
                 outer.posts += 1
                 refuse = bad in body
+                if not refuse:  # before answering: the client may read ``taken`` at once
+                    outer.taken.append(json.loads(body))
                 self.send_response(code if refuse else 200)
                 self.send_header("Content-Length", "0")
                 self.end_headers()
-                if not refuse:
-                    outer.taken.append(json.loads(body))
 
             def log_message(self, *a):
                 pass

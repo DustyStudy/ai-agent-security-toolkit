@@ -133,7 +133,7 @@ agentsec fuzz-adaptive --seeds-per-category 1 --variants 3 --rounds 3 \
 
 ## 2. Constrain tool calls
 
-Policies are data, so they can be reviewed and diffed. Unknown keys are load-time errors and anything unlisted is denied. So is an argument key its `type` does not read (the default type is `string`): `roots` needs `type: path`; `hosts`, `schemes`, `block_private` and `resolve_dns` need `url`; `minimum` and `maximum` need `integer`, `number` or `any`; `pattern`, `deny_patterns` and `max_length` need `string`, `path`, `url` or `any`. See [`examples/policy.yaml`](../examples/policy.yaml).
+Policies are data, so they can be reviewed and diffed. Unknown keys are load-time errors and anything unlisted is denied. So is an argument key its `type` does not read (the default type is `string`): `roots` needs `type: path`; `hosts`, `schemes`, `block_private` and `resolve_dns` need `url`; `minimum` and `maximum` need `integer`, `number` or `any`; `pattern`, `deny_patterns` and `max_length` need `string`, `path`, `url` or `any`. On `any`, `minimum` and `maximum` accept only a number and the text keys only a string (with both, either); a list, an object or any other value is denied. An argument key left blank (`enum:` with every entry commented out) and a section that is not a mapping (`taint: false`) are errors too; `resolve_dns: null` means automatic. See [`examples/policy.yaml`](../examples/policy.yaml).
 
 ```bash
 agentsec policy validate --strict policy.yaml   # load errors, plus warnings such as an unbounded string (exit 1)

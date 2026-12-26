@@ -251,13 +251,15 @@ class Policy:
             ("dataflow", ("dlp_results",)),
             ("flow", ("value_labels", "plan_waives_taint", "action")),
         ):
-            raw = data.get(section) or {}
+            raw = data.get(section)
+            raw = {} if raw is None else raw  # `flow: false` is a mistake, refused below
             if isinstance(raw, dict):
                 data[section] = {
                     **{k: profiles.value(f"tools.{section}.{k}", profile) for k in keys},
                     **raw,
                 }  # fmt: skip
-        tools_raw = data.get("tools") or {}
+        tools_raw = data.get("tools")
+        tools_raw = {} if tools_raw is None else tools_raw
         if not isinstance(tools_raw, dict):
             raise PolicyError("'tools' must be a mapping of tool name -> rule")
         if not all(isinstance(name, str) for name in tools_raw):
@@ -266,7 +268,8 @@ class Policy:
         # A blank `files:` (every entry commented out) is an error: it would drop the folder rules.
         files = _build(FilesPolicy, data.get("files", {}), "files")
         _apply_files(files, tools)
-        taint = _build(TaintPolicy, data.get("taint") or {}, "taint")
+        taint_raw = data.get("taint")
+        taint = _build(TaintPolicy, {} if taint_raw is None else taint_raw, "taint")
         if taint.action not in ("deny", "approve"):
             raise PolicyError("taint.action must be 'deny' or 'approve'")
         arg_checks = _build_arg_checks(data.get("arg_checks"), "arg_checks")
@@ -276,14 +279,14 @@ class Policy:
             listed = data[scope]
             if not (isinstance(listed, list) and all(c in CHECKS for c in listed)):
                 raise PolicyError(f"{scope} must be a list of {', '.join(CHECKS)}")
-        dataflow = _build(DataflowPolicy, data.get("dataflow") or {}, "dataflow")
+        dataflow = _build(DataflowPolicy, data["dataflow"], "dataflow")
         if dataflow.action not in ("deny", "approve"):
             raise PolicyError("dataflow.action must be 'deny' or 'approve'")
         rate_raw = data.get("rate_limit")
         rate = None if rate_raw is None else _build(RateLimit, rate_raw, "rate_limit")
         if rate is not None and not (rate.max_calls >= 1 and rate.window_s > 0):
             raise PolicyError("rate_limit needs max_calls >= 1 and window_s > 0")
-        flow = _build(FlowPolicy, data.get("flow") or {}, "flow")
+        flow = _build(FlowPolicy, data["flow"], "flow")
         if flow.action not in ("deny", "approve"):
             raise PolicyError("flow.action must be 'deny' or 'approve'")
         max_total = data.get("max_total_calls")
@@ -438,7 +441,6 @@ _KINDS: dict[str, tuple[Callable[[Any], bool], str]] = {
     "bool": (lambda v: isinstance(v, bool), "true or false"),
     "bool?": (lambda v: v is None or isinstance(v, bool), "true or false"),
     "str": (lambda v: isinstance(v, str), "a string"),
-    "str?": (lambda v: v is None or isinstance(v, str), "a string"),
     "int": (lambda v: _is_int(v) and v >= 0, "a non-negative integer"),
     "pos": (
         lambda v: (
@@ -447,14 +449,11 @@ _KINDS: dict[str, tuple[Callable[[Any], bool], str]] = {
         "a positive number",
     ),
     "int?": (lambda v: v is None or (_is_int(v) and v >= 0), "a non-negative integer"),
-    "num?": (
-        lambda v: (
-            v is None
-            or (isinstance(v, int | float) and not isinstance(v, bool) and math.isfinite(v))
-        ),
+    "num": (
+        lambda v: isinstance(v, int | float) and not isinstance(v, bool) and math.isfinite(v),
         "a finite number",
     ),
-    "list?": (lambda v: v is None or isinstance(v, list), "a list"),
+    "list": (lambda v: isinstance(v, list), "a list"),
     "strs": (
         lambda v: isinstance(v, list) and all(isinstance(x, str) for x in v),
         "a list of strings",
@@ -479,15 +478,16 @@ _FIELD_KINDS: dict[str, dict[str, str]] = {
         "public_sink": "bool",
         "accepts_untrusted": "strs",
     },
+    # A blank key (null, every entry under it commented out) is refused: the check would be gone.
     "ArgRule": {
         "type": "str",
         "required": "bool",
-        "enum": "list?",
-        "pattern": "str?",
+        "enum": "list",
+        "pattern": "str",
         "deny_patterns": "strs",
-        "max_length": "int?",
-        "minimum": "num?",
-        "maximum": "num?",
+        "max_length": "int",
+        "minimum": "num",
+        "maximum": "num",
         "roots": "strs",
         "schemes": "strs",
         "hosts": "strs",
@@ -587,7 +587,8 @@ def _build_tool(name: str, raw: Any) -> ToolRule:
     if not isinstance(raw, dict):
         raise PolicyError(f"tools.{name} must be a mapping")
     raw = dict(raw)
-    args_raw = raw.pop("args", None) or {}
+    args_raw = raw.pop("args", None)
+    args_raw = {} if args_raw is None else args_raw
     if not isinstance(args_raw, dict):
         raise PolicyError(f"tools.{name}.args must be a mapping")
     raw.setdefault("name", name)

@@ -60,7 +60,8 @@ class CapabilityManifest:
         agent = data.get("agent")
         if not isinstance(agent, str) or not agent:
             raise PolicyError("manifest.agent must be a non-empty string")
-        raw = data.get("tools") or {}
+        raw = data.get("tools")
+        raw = {} if raw is None else raw
         if isinstance(raw, list):
             raw = dict.fromkeys(raw, {})
         if not isinstance(raw, dict) or not all(isinstance(k, str) for k in raw):

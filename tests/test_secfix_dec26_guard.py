@@ -14,9 +14,11 @@ import yaml
 
 from agentsec import configscan
 from agentsec.cli import main
+from agentsec.integrations import authorize_call
 from agentsec.middleware import AuditLogger, MemorySink
 from agentsec.policy import load_policy
 from agentsec.sandbox import Decision, Policy, PolicyError, ToolDenied, ToolGuard, Verdict
+from agentsec.sandbox.manifest import CapabilityManifest
 from agentsec.types import ToolCall
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -112,6 +114,35 @@ def test_a_folder_swapped_for_a_link_while_someone_is_asked_is_refused(root, who
         _run(guard, root / "public" / "f.txt", use_async)
 
 
+@pytest.mark.parametrize("run", ["execute", "aexecute", "authorize_call"])
+@pytest.mark.parametrize("who", ["hook", "check", "approver"])
+def test_a_tools_own_root_swapped_while_someone_is_asked_is_refused(root, who, run):
+    """The text below the root is unchanged, and the new target is inside the files ceiling."""
+    public = root / "public"
+
+    def swap(call, _):
+        if not (root / "old").exists():
+            public.rename(root / "old")
+            _link_dir(root / "private", public)
+        return True
+
+    guard = _guard(root, who, [], ask=swap, files={"read_roots": [str(root)]})
+    guard.policy.tools["read"].args["path"].roots = [str(public)]
+    path = public / "f.txt"
+    with pytest.raises(ToolDenied, match="changed after authorization: not the path"):
+        if run == "authorize_call":
+            authorize_call(guard, ToolCall("read", {"path": str(path)}))
+        else:
+            _run(guard, path, run == "aexecute")
+
+
+def test_authorize_call_runs_a_link_when_the_approver_is_not_asked_about_it(root):
+    tools = {"read": {"args": {"path": {"type": "path", "roots": [str(root)]}}}}
+    guard = ToolGuard(Policy.from_dict({"version": 2, "tools": tools}), approver=lambda c, d: False)
+    call = ToolCall("read", {"path": str(root / "public" / "latest" / "f.txt")})
+    assert _read(authorize_call(guard, call).arguments["path"]) == "private"
+
+
 def test_links_below_a_root_still_work_when_nobody_is_asked(root):
     link = root / "public" / "latest" / "f.txt"
     tools = {"read": {"args": {"path": {"type": "path", "roots": [str(root)]}}}}
@@ -150,6 +181,11 @@ def _arg_policy(arg):
         ({"type": "number", "max_length": 1}, "max_length needs"),
         ({"type": "integer", "deny_patterns": ["x"]}, "deny_patterns needs"),
         ({"root": ["/srv"]}, "unknown key.*'root'.*'roots'"),
+        ({"enum": None}, "tools.t.args.a.enum must be a list"),
+        ({"pattern": None}, "tools.t.args.a.pattern must be a string"),
+        ({"max_length": None}, "tools.t.args.a.max_length must be"),
+        ({"type": "integer", "minimum": None}, "tools.t.args.a.minimum must be"),
+        ({"type": "integer", "maximum": None}, "tools.t.args.a.maximum must be"),
         (False, "tools.t.args.a must be a mapping"),
         ([], "tools.t.args.a must be a mapping"),
     ],
@@ -166,11 +202,49 @@ def test_an_argument_key_that_would_do_nothing_is_a_load_error(arg, message):
         {"type": "path", "roots": ["/srv"], "pattern": ".*", "max_length": 9, "enum": ["/srv/a"]},
         {"type": "url", "hosts": ["a.example"], "schemes": ["https"], "deny_patterns": ["x"]},
         {"type": "any", "minimum": 0, "maximum": 9, "pattern": ".*", "max_length": 9},
-        {"type": "integer", "minimum": 0, "pattern": None, "max_length": None},  # null: unset
+        {"type": "url", "resolve_dns": None},  # null: automatic
     ],
 )
 def test_keys_the_type_reads_still_load(arg):
     assert "a" in _arg_policy(arg).tools["t"].args
+
+
+@pytest.mark.parametrize("value", [False, 0, "", []])
+def test_a_section_of_the_wrong_type_is_a_load_error(value):
+    for section in ("taint", "dataflow", "flow", "tools"):
+        with pytest.raises(PolicyError, match=f"{section}'? must be a mapping"):
+            Policy.from_dict({"version": 2, section: value})
+    with pytest.raises(PolicyError, match="tools.t.args must be a mapping"):
+        Policy.from_dict({"version": 2, "tools": {"t": {"args": value}}})
+    if value != []:  # a manifest's tools may be a list of names
+        with pytest.raises(PolicyError, match="manifest.tools must be"):
+            CapabilityManifest.from_dict({"agent": "bot", "tools": value})
+
+
+def test_a_blank_section_still_means_its_defaults():
+    blank = dict.fromkeys(("taint", "dataflow", "flow", "tools"))
+    assert Policy.from_dict({"version": 2, **blank}) == Policy.from_dict({"version": 2})
+
+
+@pytest.mark.parametrize(
+    ("keys", "good", "bad", "message"),
+    [
+        ({"max_length": 5}, ["ok"], [["x" * 9], {"k": "v"}, 123456, True, None], "string"),
+        ({"pattern": "[a-z]+"}, ["ok"], [["OK"], 1], "string"),
+        ({"deny_patterns": ["secret"]}, ["ok"], [["secret"], {"k": "secret"}], "string"),
+        ({"maximum": 5}, [4, 4.5], ["99", [99], True, None], "number"),
+        ({"minimum": 0, "pattern": "[a-z]+"}, [1, "ok"], [[1], True], "string or number"),
+        ({}, ["ok", 1, True, [1], {"k": 1}, None], [], ""),
+        ({"enum": [[1], "a"]}, [[1], "a"], [], ""),
+    ],
+)
+def test_a_key_on_type_any_refuses_the_values_it_cannot_read(keys, good, bad, message):
+    guard = ToolGuard(_arg_policy({"type": "any", **keys}))
+    for value in good:
+        assert guard.evaluate(ToolCall("t", {"a": value})).allowed, value
+    for value in bad:
+        got = guard.evaluate(ToolCall("t", {"a": value}))
+        assert got.reasons == (f"argument 'a': expected {message}",), value
 
 
 @pytest.mark.parametrize("files", [None, False, []])

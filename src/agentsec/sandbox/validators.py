@@ -700,6 +700,18 @@ def check_arg(
         return ["expected boolean"]
     if t in {"string", "path", "url"} and not isinstance(value, str):
         return ["expected string"]
+    if t == "any":
+        # A key that reads one kind of value must not wave the other kinds through unchecked.
+        kinds = {
+            "string": bool(rule.deny_patterns)
+            or rule.pattern is not None
+            or rule.max_length is not None,
+            "number": rule.minimum is not None or rule.maximum is not None,
+        }
+        is_number = isinstance(value, int | float) and not isinstance(value, bool)
+        kind = "string" if isinstance(value, str) else "number" if is_number else ""
+        if any(kinds.values()) and not kinds.get(kind):
+            return ["expected " + " or ".join(k for k, read in kinds.items() if read)]
     if isinstance(value, float) and not math.isfinite(value):
         # NaN compares false to everything, so it would sail past every minimum/maximum
         # below (and json.loads accepts it by default). Infinity is rejected for symmetry.

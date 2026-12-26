@@ -515,6 +515,13 @@ def _object_calls(v: Any, known: frozenset[str] | None) -> list[tuple[str, Any]]
         keys = ("name",) if std else _NAME_KEYS if known is not None else ()
         name = next((item[k] for k in keys if isinstance(item.get(k), str)), None)
         given = [item[k] for k in _ARG_KEYS if k in item]
+        if name is not None and given and known is not None:
+            # Clients read one name key or another: a known tool under a key that is not the one
+            # judged here is refused.
+            names = [item[k] for k in _NAME_KEYS if isinstance(item.get(k), str)]
+            if any(_norm(n) != _norm(name) and _listed(n, known) for n in names):
+                out.append(_BROKEN)
+                continue
         if name is None or not given or not std and not _listed(name, known or frozenset()):
             continue
         # Keys that differ: clients read one or another (see _json_calls), so refused.
@@ -783,7 +790,7 @@ def _at(
         head = _GEMMA4.match(text, i)
         return [(head.group(1), _UNPARSED) if head else _BROKEN]
     if opener.startswith(("<function=", "<invoke name=", "<steptml:invoke name=")):
-        return _xml(text, opener, i)
+        return _xml(text, opener, i, names)
     j = _ws(text, i)
     if _OPENERS.match(text, j):
         return []  # a wrapper (<tool_call><function=...>): the opener inside is read on its own
@@ -829,7 +836,9 @@ def _at(
     return [_BROKEN] if bare or _ARGISH.search(body) else []
 
 
-def _xml(text: str, opener: str, i: int) -> list[tuple[str, Any]]:
+def _xml(
+    text: str, opener: str, i: int, names: frozenset[str] | None = None
+) -> list[tuple[str, Any]]:
     """``<function=NAME>`` (Qwen3-Coder; ``{json}`` after it for Llama 3.1) or ``<invoke
     name="NAME">`` (MiniMax, Step3) with ``<parameter=K>`` / ``<parameter name="K">`` values
     to the closer. Read strictly: anything else in the body, or no closer, is unreadable."""
@@ -844,7 +853,14 @@ def _xml(text: str, opener: str, i: int) -> list[tuple[str, Any]]:
     # Nothing after the name (the end of a view) is a call, as 0.25.0 read it.
     tail = _ws(text, m.end()) < len(text)
     if k < 0 and tail and not wrapped and not _SHAPED.match(text, m.end()):
-        return []  # prose naming the format ("write <function=NAME> then the arguments")
+        # Prose naming the format ("write <function=NAME> then the arguments"), unless it names a
+        # known tool or a parameter follows: vLLM reads an unclosed call to the end of the text.
+        listed = names is not None and _listed(name, names)
+        given = "<parameter=" if opener == "<function=" else f"<{ns}parameter name="
+        if name == "NAME" or not listed and text.find(given, m.end()) < 0:
+            return []
+        if names is not None and not listed:
+            return [(name, {})]  # as the closed form: denied by its name, an example in code
     if text.startswith("{", m.end()):  # <function=NAME>{json}</function>
         args, end = _json(text, m.end())
         ok = isinstance(args, dict) and not isinstance(args, _Dup) and _ws(text, end) == k

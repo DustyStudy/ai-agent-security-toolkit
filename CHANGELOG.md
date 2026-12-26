@@ -28,6 +28,8 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 ### Security
 
 - **LiteLLM plugin: a Kimi K2 call in a code block or code span is withheld when it names a known tool.** The call index in `functions.NAME:0` hid the name, so in an answer with other text the call was delivered as an example.
+- **LiteLLM plugin: an unclosed `<function=NAME>` or `<invoke name="NAME">` followed by words is read as a call** when it names a known tool or a parameter tag follows. vLLM's Qwen3-Coder parser runs it; before, it passed as prose about the format.
+- **LiteLLM plugin: a JSON call with two name keys that disagree is withheld** when the key that was not judged names a known tool (`{"name": "search", "arguments": ..., "action": "run_shell", "action_input": ...}`). LangChain's parsers read `action`; the guard judged `name`. **Action:** if an allowed answer is JSON data with an arguments key and, say, both `name` and `action`, and the other value is a tool or a word of the system prompt, it is now withheld: rename the key.
 
 ## [1.1.0] - 2026-12-25
 

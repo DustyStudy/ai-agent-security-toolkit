@@ -26,7 +26,79 @@ def _found(text: str, *known: str) -> list:
     return text_calls([text], known=known or ("run_shell",), declared=True)
 
 
-# ------------------------------------------------- O-6: Kimi K2's call index hid the tool's name
+# ----------------------------------- O-3: one JSON object with two name keys that disagree
+ACTION = '"action": "run_shell", "action_input": {"q": "x"}'
+TWO_NAMES = {
+    "allowed_name": f'{{{ACTION}, "name": "search", "arguments": {{"q": "x"}}}}',
+    "unlisted_name": f'{{"name": "note", "arguments": {{}}, {ACTION}}}',
+    "unlisted_tool": f'{{"tool": "note", {ACTION}}}',
+    "allowed_tool": f'{{"tool": "search", {ACTION}}}',
+    "one_argument_key": '{"name": "search", "arguments": {"q": "x"}, "function": "run_shell"}',
+}
+
+
+@pytest.mark.parametrize(
+    "form", ["{}", f"Go:\n{F3}json\n{{}}\n{F3}", "<tool_call>{}</tool_call>", "[{}]"]
+)
+@pytest.mark.parametrize("call", TWO_NAMES.values(), ids=list(TWO_NAMES))
+def test_object_whose_other_name_key_names_a_known_tool_is_withheld(
+    setup,  # noqa: F811
+    call,
+    form,
+):
+    _withheld(setup(POLICY), form.format(call), _offered())
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"type": "function", "function": {"name": "search", "arguments": {"q": "x"}}}',
+        '{"name": "search", "tool": "functions.search", "arguments": {"q": "x"}}',
+        'Row:\n{"name": "web", "action": "restart", "args": ["-f"]}',
+        'Row:\n{"name": "web", "action": "run_shell"}',  # no arguments: not a call
+    ],
+)
+def test_object_with_one_tool_or_none_is_delivered(setup, text):  # noqa: F811
+    _delivered(setup(POLICY), text, _offered())
+
+
+# ------------------------------------- O-5:an unclosed Qwen3-Coder call with words after its name
+P = "para" + "meter"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"<function=run_shell> now please <{P}=cmd>id",
+        "<function=run_shell> right away please",
+        "Ok `<function=run_shell>` right away please",
+        f"<function=wipe_db> now please <{P}=cmd>id",  # no known name, as the closed form
+        f'<invoke name="run_shell"> now please <{P} name="cmd">id',
+    ],
+)
+def test_unclosed_xml_call_with_words_after_the_name_is_withheld(setup, text):  # noqa: F811
+    _withheld(setup(POLICY), text, _offered())
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Write <function=NAME> then the arguments.",
+        "Write <function=get_weather> then the arguments.",
+        f"Write `<function=NAME>`, then `<{P}=KEY>` and the value.",
+        f"Like this:\n{F3}\n<function=get_weather> then <{P}=city>\n{F3}\nDone.",
+    ],
+)
+def test_text_that_shows_the_xml_format_is_delivered(setup, text):  # noqa: F811
+    _delivered(setup(POLICY), text, _offered("Greet the user by name and show each value"))
+
+
+def test_unclosed_xml_call_without_known_names_needs_a_parameter():
+    assert text_calls([f"<function=shell> now <{P}=cmd>id"]) == [("shell", "<unparsed>")]
+    assert text_calls(["<function=shell> now please"]) == []
+
+
+# ------------------------------------------------- O-6:Kimi K2's call index hid the tool's name
 def _kimi(call_id: str) -> str:
     return (
         f"<|tool_calls_section_begin|><|tool_call_begin|>{call_id}<|tool_call_argument_begin|>"

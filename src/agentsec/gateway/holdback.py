@@ -85,6 +85,7 @@ from agentsec.middleware.validators import (
 from agentsec.middleware.validators import (
     variants as _variants,
 )
+from agentsec.middleware.validators.bidi import _bidi_rtl
 
 FENCE = "```"
 _SPACES = re.compile(r"\s+")
@@ -366,6 +367,33 @@ def _code_cut(text: str, limit: int) -> int:
         if pos > limit or not _one_pairing(text, a, pos):
             return a
     return limit
+
+
+# Where a bidi client starts a new line (validators.bidi splits its text there too).
+_LINE_END = re.compile("[\n\r\u2029\x1c-\x1e\x85]")
+
+
+def _bidi_cut(text: str, mask: bytearray) -> int:
+    """Start of the last, unfinished line of ``text`` if a bidi client may reorder it, else
+    ``len(text)``: digits after right-to-left letters show before them, right after what stands
+    before the letters, however many there are. A line end in markup (``mask``) or in a code
+    span ends no line.
+    shortcut: each line is read on its own; a protected string whose halves meet only over a
+    line end once both lines are reordered is left to the final check."""
+    if text.isascii() and "&" not in text and "\\" not in text:
+        return len(text)
+    line = 0
+    ends = [m.end() for m in _LINE_END.finditer(text) if not mask[m.start()]]
+    while ends:
+        line = ends.pop()
+        if (cut := _code_cut(text, line)) == line:
+            break
+        while ends and ends[-1] > cut:
+            ends.pop()
+        line = 0
+    last = text[line:]
+    levels = [last, *_string_levels(last)]
+    return line if any(_bidi_rtl(r) for x in levels for r in (x, _unescape(x))) else len(text)
 
 
 # cmark: spaces and tabs, with at most one line end. Possessive, so a failed match cannot
@@ -748,7 +776,11 @@ class Holdback:
         end = self._base + _code_cut(self._pending, len(self._pending) - 1)
         shown = [p for p in self._seen if p < end and not mask[at + p]]
         behind = shown[-self._hold - 1] + 1 - self._base if len(shown) > self._hold else 0
-        limit = min(behind, unclosed(self._pending, self._fence_open))
+        limit = min(
+            behind,
+            unclosed(self._pending, self._fence_open),
+            _bidi_cut(self._pending, mask[len(self._tail) :]),
+        )
         while limit > 0 and self._pending[limit - 1] in "`\\":
             limit -= 1  # never split a fence, so fence parity stays countable, nor "\" and "`"
         limit = _code_cut(self._pending, limit)

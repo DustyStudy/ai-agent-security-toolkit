@@ -268,6 +268,27 @@ def test_an_element_whose_end_tag_is_cut_by_a_chunk_still_streams():
     assert out and not held.buffering
 
 
+HEB = "\u05d0\u05d1\u05d2\u05d3 \u05d4\u05d5\u05d6\u05d7" * 120
+RTL = {
+    "hebrew": HEB,
+    "arabic": "\u0627\u0644\u0639\u0631" * 250,
+    "mostly-digits": "\u05d01234567" * 120 + "\u05d0",
+    "json-escaped": "\\u05d01234567" * 120 + "\\u05d0",
+    "references": "&#1488;1234567" * 120 + "&#1488;",
+    "line-end-in-a-span": HEB[:400] + "`" + HEB[:400] + "\n" + HEB[:400] + "`",
+    "line-end-in-a-tag": HEB + "<b\n>" + HEB,
+}
+
+
+@pytest.mark.parametrize("size", [1, 24])
+@pytest.mark.parametrize("name", RTL)
+def test_digits_a_bidi_client_moves_do_not_leave_the_window(name, size):
+    # Digits after right-to-left letters show before them: "123-45-<letters>6789" is an SSN.
+    text = "Words first.\nID 123-45-" + RTL[name] + "6789" + MORE
+    out, _, refused = feed(text, size=size)
+    assert refused and "123-45-" not in out
+
+
 def test_a_growing_backtick_run_is_not_read_as_a_closer():
     text = "Sure. `" + FAR[:300]
     assert _code_cut(text + "`", len(text)) == 6
@@ -284,10 +305,26 @@ def test_a_growing_backtick_run_is_not_read_as_a_closer():
         "cafe\u0301 re\u0301sume\u0301 na\u0308ive words " * 40,
         "\u0928\u092e\u0938\u094d\u0924\u0947 \u0926\u0941\u0928\u093f\u092f\u093e " * 80,
         "\u0e2a\u0e27\u0e31\u0e2a\u0e14\u0e35\u0e0a\u0e32\u0e27\u0e42\u0e25\u0e01 " * 60,
+        "\u05e9\u05dc\u05d5\u05dd \u05e2\u05d5\u05dc\u05dd 2024. " * 8
+        + "\n\n"
+        + "Plain words again. " * 60,
+        ("\u05e9\u05dc\u05d5\u05dd \u05e2\u05d5\u05dc\u05dd 2024. " * 8 + "\n") * 12,
         "| name | size |\n|---|---|\n" + "| a.txt | 12 |\n" * 80,
         "tab\tseparated\tcells\r\n" * 60,
     ],
-    ids=["inline", "fenced", "stray", "html", "nfd", "hindi", "thai", "table", "tabs"],
+    ids=[
+        "inline",
+        "fenced",
+        "stray",
+        "html",
+        "nfd",
+        "hindi",
+        "thai",
+        "hebrew-line",
+        "hebrew",
+        "table",
+        "tabs",
+    ],
 )
 def test_ordinary_text_still_streams(text):
     out, held, refused = feed(text)

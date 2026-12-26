@@ -7,6 +7,7 @@ from collections.abc import Callable
 
 from agentsec.middleware.redact.formats import (
     _CLOSE_TAGS,
+    _CONN_PASSWORD,
     _EXPR_VALUE,
     _KEY_PATH,
     _LINE_START,
@@ -28,9 +29,12 @@ from agentsec.middleware.redact.formats import (
     _YAML_INLINE,
     _YAML_NV_BLOCK,
     _assignment_rules,
+    _heredoc,
     _line_rest,
     _not_scheme_reference,
     _nvu_name,
+    _split_argument,
+    _split_password,
     _yaml_name_first,
     _yaml_rest,
     _yaml_value_first,
@@ -47,6 +51,7 @@ from agentsec.middleware.redact.fragments import (
     _EDGE_START,
     _ESC_QUOTE,
     _FETCH_MODE,
+    _FLAG_GAP,
     _KEY_START,
     _LINE_OP,
     _LINE_REST,
@@ -79,6 +84,15 @@ from agentsec.middleware.redact.values import (
     _not_mysql_client,
 )
 
+# A <value> element, on one line or more, and its text (the group). Cut at the cap, the text
+# runs on to the next tag or line end.
+_XML_BREAK = r"(?:\s|\\{1,7}[nrt])*+"  # the line break also escaped: the file in a JSON string
+_XML_OPEN = r"(?i:<value(?:\s[^<>]{0,128})?>)" + _XML_BREAK
+_CDATA = r"<!\[CDATA\[(?:[^\]]|\](?!\]>)){1,4096}+\]\]>"
+_XML_VALUE = (
+    "(" + _CDATA + "|"
+    r"[^<\s](?:(?:[^<\n]{0,4094}[^<\s])?(?=\s*+(?i:</value>))|[^<\n]{4095}+(?=[^<\n])))"
+)
 _NVU_UNIT = r"[^\s,;}\]\"']"  # one character of an unquoted name=value value
 
 
@@ -165,6 +179,49 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
     # strings). A lookbehind, not \b: "_" before PASSWORD is a word character.
     *_assignment_rules("password_assignment", _PW_KEY, _holds_value),
     *_assignment_rules("secret_assignment", _CREDENTIAL_FIELD, _holds_value),
+    _Rule(
+        "password_assignment",
+        "secret",
+        re.compile(_CONN_PASSWORD),
+        check=_split_password,
+        group=1,
+    ),
+    # A NAME=value argument is one word: kubectl's --from-literal=password=a,b runs to a blank,
+    # a quoted one (-var 'db_password=a b') to its closing quote. So does a quoted environment
+    # entry, whose name is in capitals ("Env": ["DB_PASSWORD=a b"], - "DB_PASSWORD=a b").
+    *(
+        _Rule(kind, "secret", re.compile(pattern), check=check, group=group, rest=rest)
+        for kind, name in (
+            ("password_assignment", _PW_NAME),
+            ("secret_assignment", _CREDENTIAL_NAME),
+        )
+        for pattern, check, group, rest in (
+            (
+                r"--from-literal(?:=|[ \t]+)[\w.-]{0,64}?"
+                + name
+                + "="
+                + _REDACTED
+                + r"([^\s\"'\\]{4,}+)",
+                _holds_value,
+                1,
+                None,
+            ),
+            *(
+                (
+                    start + name + "=" + _REDACTED + _capped(_json_unit(r"\1"), r"\1"),
+                    _split_argument,
+                    2,
+                    _rest_to(_json_unit, 1),
+                )
+                for start in (
+                    r"(?<![\w-])--?[A-Za-z][\w-]{0,32}"
+                    + _FLAG_GAP
+                    + r"(\\{0,7}[\"'])[\w.-]{0,64}?",
+                    r"(?<![\w\\])(\\{0,7}[\"'])(?=[A-Z][A-Z0-9_]{0,64}=)[A-Z0-9_]{0,64}?",
+                )
+            ),
+        )
+    ),
     # credentials: include, S / include<TAB>S: the rule above takes the mode word only; what
     # follows a blank or a comma is the rest of the value when it is secret-shaped (a digit, a
     # capital after a small letter, or 12+ characters) and not another mode word, so prose
@@ -386,23 +443,46 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
                 re.compile(
                     r"(?i:<name>)[ \t]*[^<\s]{0,128}?"
                     + name
-                    + r"[ \t]*(?i:</name>)\s*(?:(?i:<description>)[^<]{0,1024}"
-                    r"(?i:</description>)\s*)?(?i:<value>)[ \t]*"
+                    + r"[ \t]*(?i:</name>)"
+                    + _XML_BREAK
+                    + r"(?:(?i:<description>)[^<]{0,1024}(?i:</description>)"
+                    + _XML_BREAK
+                    + ")?"
+                    + _XML_OPEN
                     + _REDACTED
-                    # Cut at the cap, the value runs on to the next tag or line end.
-                    + r"([^<\s](?:(?:[^<\n]{0,4094}[^<\s])?(?=[ \t]*(?i:</value>))"
-                    r"|[^<\n]{4095}+(?=[^<\n])))"
+                    + _XML_VALUE
                 ),
                 1,
                 _TAG_REST,
             ),
+            (  # .NET applicationSettings: <setting name="Password" serializeAs="String"><value>
+                re.compile(
+                    r"(?i:<setting)\s[^<>]{0,256}?(?i:name)=(\\{0,7}[\"'])[^\"'<>\s]{0,128}?"
+                    + name
+                    + r"\1[^<>]{0,256}>"
+                    + _XML_BREAK
+                    + _XML_OPEN
+                    + _REDACTED
+                    + _XML_VALUE
+                ),
+                2,
+                _TAG_REST,
+            ),
             (  # The same with the value first: <value>v</value><name>x.password</name>
                 re.compile(
-                    r"(?i:<value>)[ \t]*"
+                    _XML_OPEN
                     + _REDACTED
-                    + r"([^<\s](?:[^<\n]{0,4094}[^<\s])?)(?=[ \t]*(?i:</value>)\s*"
-                    r"(?:(?i:<description>)[^<]{0,1024}(?i:</description>)\s*)?"
-                    r"(?i:<name>)[ \t]*[^<\s]{0,128}?" + name + r"[ \t]*(?i:</name>))"
+                    + "("
+                    + _CDATA
+                    + r"|[^<\s](?:[^<\n]{0,4094}[^<\s])?)(?="
+                    + _XML_BREAK
+                    + "(?i:</value>)"
+                    + _XML_BREAK
+                    + r"(?:(?i:<description>)[^<]{0,1024}(?i:</description>)"
+                    + _XML_BREAK
+                    + r")?(?i:<name>)[ \t]*[^<\s]{0,128}?"
+                    + name
+                    + r"[ \t]*(?i:</name>))"
                 ),
                 1,
                 _TAG_REST,
@@ -465,10 +545,20 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
     # A YAML block scalar (password: |, >-, |2) holds the value on the indented lines after it;
     # the value runs while lines keep the first line's indent.
     *(
-        _Rule(kind, "secret", re.compile(name + _ESC_QUOTE + _YAML_BLOCK), group=2)
+        rule
         for kind, name in (
             ("password_assignment", _PW_NAME),
             ("secret_assignment", _CREDENTIAL_NAME),
+        )
+        for rule in (
+            _Rule(kind, "secret", re.compile(name + _ESC_QUOTE + _YAML_BLOCK), group=2),
+            _Rule(
+                kind,
+                "secret",
+                _heredoc(name),
+                check=lambda m: not _REFERENCE.fullmatch(m.group(3).strip()),
+                group=3,
+            ),
         )
     ),
     # Plain on-disk credential formats with no "=" or ":" after the key: a YAML list under the
@@ -499,12 +589,13 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
                 re.compile(
                     r"<([\w.:-]{0,64}?"
                     + name
-                    + r")(?:[ \t][^<>\n]{0,256})?>[ \t]*"
+                    + r")(?:[ \t][^<>\n]{0,256})?>\s*+"
                     + _NOT_LITERAL
                     + _REDACTED
-                    # Cut at the cap, a value runs on to the end of its CDATA, or to the next
-                    # tag or line end.
-                    + r"((?:<!\[CDATA\[[^\]]{1,4096}\]\]>|[^<\s][^<\n]{3,4095}?)(?=[ \t]*</\1>)"
+                    # A one-token value may have line breaks around it. Cut at the cap, a value
+                    # runs on to the end of its CDATA, or to the next tag or line end.
+                    + r"((?:<!\[CDATA\[[^\]]{1,4096}+\]\]>|[^\s<]{4,4096}+)(?=\s*+</\1>)"
+                    r"|[^<\s][^<\n]{3,4095}?(?=[ \t]*</\1>)"
                     r"|<!\[CDATA\[[^\]]{4096}+(?=[^\]])|[^<\s][^<\n]{4095}+(?=[^<\n]))"
                 ),
                 2,

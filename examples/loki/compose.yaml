@@ -29,6 +29,8 @@ services:
     volumes:
       - ./config.alloy:/etc/alloy/config.alloy:ro
       - /opt/alloy/data:/alloy-data     # chown 10001 first; holds the read position
+      # With audit.max_bytes set, mount the folder instead (/var/lib/agentsec:/var/log/agentsec:ro):
+      # a single-file mount stays on the file that was rotated away.
       - /var/lib/agentsec/audit.jsonl:/var/log/agentsec/audit.jsonl:ro
     depends_on: [loki]
     networks: [aitk]

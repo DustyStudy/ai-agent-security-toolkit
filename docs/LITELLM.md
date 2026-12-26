@@ -762,6 +762,8 @@ agentsec audit summary --key file:<key> --event litellm_input_blocked audit/lite
 
 The plugin does not write checkpoints. To detect truncation, make your own: at regular intervals, copy the `seq` and `hash` of the last record of each file as a JSON object (`{"seq": ..., "hash": "..."}`) to storage the container cannot write, and later verify against it. A checkpoint made later from the same file proves nothing about earlier truncation.
 
+The files grow without limit unless you set `AGENTSEC_AUDIT_MAX_BYTES` (rotate) and `AGENTSEC_AUDIT_MAX_TOTAL_BYTES` (refuse), both per worker file. The proxy does not start with under 16 MiB free on the audit volume. When a record cannot be written, enforce mode refuses the request and monitor mode lets it through unrecorded. See [AUDIT.md](AUDIT.md#3b-size-limits-rotation-and-a-full-disk).
+
 The chain verifies across a proxy restart.
 
 On AWS, [`examples/litellm/aws`](../examples/litellm/aws/README.md) ships these files to CloudWatch Logs and S3 (Object Lock) and writes the checkpoints for you. For a POC rollout, see [the version-pin plan](litellm-poc/VERSION_PINS.md) and [the monitor-then-enforce runbook](litellm-poc/ROLLOUT_RUNBOOK.md).

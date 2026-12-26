@@ -95,9 +95,51 @@ def test_clear_session(tmp_path, monkeypatch) -> None:
     assert main([*base, "--session", "s1"]) == 1
     url = f"sqlite:///{(tmp_path / 'pdp-state.db').as_posix()}"
     assert main(["pdp", "clear-session", "--state-url", url, "--caller", "other"]) == 1
-    (record,) = [json.loads(line) for line in audit.read_text().splitlines()]
+    started, record = [json.loads(line) for line in audit.read_text().splitlines()]
+    assert started["event"] == "pdp_session_clear_started"  # before anything was cleared
+    assert started["data"]["caller"] == "ci" and "cleared" not in started["data"]
     assert record["event"] == "pdp_session_cleared"
     assert record["data"]["caller"] == "ci" and record["data"]["cleared"] is True
+
+
+@pytest.mark.parametrize("limit", ["64k", "99"])  # a bad one, and one with no room for a record
+def test_clear_session_clears_nothing_it_cannot_record(
+    tmp_path, monkeypatch, capsys, limit
+) -> None:
+    from agentsec.middleware import audit
+
+    monkeypatch.delenv("AGENTSEC_STATE_URL", raising=False)
+    monkeypatch.setattr(audit, "MIN_LIMIT_BYTES", 1)
+    _taint(tmp_path, "ci")
+    base = ["pdp", "clear-session", "--state-dir", str(tmp_path), "--caller", "ci"]
+    monkeypatch.setenv("AGENTSEC_AUDIT_MAX_TOTAL_BYTES", limit)
+    assert main([*base, "--audit", str(tmp_path / "audit.jsonl")]) == 2
+    err = capsys.readouterr().err
+    assert "AGENTSEC_AUDIT_MAX_TOTAL_BYTES" in err and "nothing was cleared" in err
+    assert main(base) == 0  # it was still there
+
+
+def test_clear_session_says_so_when_only_the_result_is_not_recorded(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    from agentsec.middleware import audit
+
+    monkeypatch.delenv("AGENTSEC_STATE_URL", raising=False)
+    _taint(tmp_path, "ci")
+    real = audit.FileSink.write
+
+    def write(self, record):
+        if record["event"] == "pdp_session_cleared":
+            raise OSError(28, "No space left on device")
+        real(self, record)
+
+    monkeypatch.setattr(audit.FileSink, "write", write)
+    base = ["pdp", "clear-session", "--state-dir", str(tmp_path), "--caller", "ci"]
+    assert main([*base, "--audit", str(tmp_path / "audit.jsonl")]) == 2
+    err = capsys.readouterr().err
+    assert "No space" in err and "cleared ci" in err
+    assert "pdp_session_clear_started" in (tmp_path / "audit.jsonl").read_text()
+    assert main(base) == 1
 
 
 def test_clear_session_needs_exactly_one_store(tmp_path) -> None:

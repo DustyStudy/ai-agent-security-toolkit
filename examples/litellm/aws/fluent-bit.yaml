@@ -26,6 +26,9 @@ pipeline:
       db.locking: true
       read_from_head: true
       refresh_interval: 10
+      # With AGENTSEC_AUDIT_MAX_BYTES set, a full file is renamed to <file>.seg-<seq>, which the
+      # path above does not match: its last lines are read for this many seconds after.
+      rotate_wait: 60
       # A record longer than buffer_max_size stops shipping of that file (logged by Fluent Bit);
       # skip_long_lines would drop the record instead, and the copy would no longer verify.
       buffer_chunk_size: 64k

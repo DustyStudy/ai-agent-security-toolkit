@@ -89,7 +89,7 @@ def cmd_pdp_serve(args: argparse.Namespace) -> int:
             audit=log,
             component="pdp",
         )
-    except profiles.MonitorNotAllowed as e:
+    except ValueError as e:  # monitor without consent, or a bad audit setting
         print(f"agentsec pdp: {e}", file=sys.stderr)
         return 2
     from agentsec.middleware.classifier import ClassifierStartupError
@@ -194,19 +194,37 @@ def cmd_pdp_clear_session(args: argparse.Namespace) -> int:
     except StateError as exc:
         print(f"agentsec pdp clear-session: {exc}", file=sys.stderr)
         return 2
+    log = None
     try:
+        if args.audit:  # on the record first: a full disk or a bad limit must not hide a reset
+            try:
+                log = AuditLogger(FileSink(args.audit), actor="operator")
+                log.log("pdp_session_clear_started", caller=args.caller, session=args.session)
+            except (OSError, ValueError) as exc:
+                print(
+                    f"agentsec pdp clear-session: {exc}; nothing was cleared",
+                    file=sys.stderr,
+                )
+                return 2
         cleared = StoreSessions(store).clear(args.caller, session=args.session)
     finally:
         store.close()
-    if args.audit:
-        AuditLogger(FileSink(args.audit), actor="operator").log(
-            "pdp_session_cleared", caller=args.caller, session=args.session, cleared=cleared
-        )
     print(
         f"agentsec pdp: {'cleared' if cleared else 'no session for'} {args.caller}"
         + (f" session {args.session}" if args.session else ""),
         file=sys.stderr,
     )
+    if log is not None:
+        try:
+            log.log(
+                "pdp_session_cleared", caller=args.caller, session=args.session, cleared=cleared
+            )
+        except (OSError, ValueError) as exc:
+            print(
+                f"agentsec pdp clear-session: the result is not on the record: {exc}",
+                file=sys.stderr,
+            )
+            return 2
     return 0 if cleared else 1
 
 

@@ -25,6 +25,10 @@ local file stays the source of truth: keep running `agentsec audit verify` on it
 
 3. Check the audit file path in `compose.yaml` matches `audit.file` in your gateway config,
    then `docker compose up -d`. Neither container publishes a port.
+   If the gateway rotates the log (`audit.max_bytes`), mount its folder instead of the file, as the
+   comment there says, or Alloy stops at the first rotation. Keep the chain key out of that folder.
+   Records Alloy had not read when a file was rotated are only in the closed segment. This has not
+   been tried on staging.
 
 ## Check
 

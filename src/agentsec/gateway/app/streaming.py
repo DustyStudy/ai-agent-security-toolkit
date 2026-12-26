@@ -27,6 +27,10 @@ from agentsec.gateway.policyset import GroupPolicy
 from agentsec.middleware.audit import AuditLogger
 from agentsec.middleware.pipeline import AgentMiddleware
 from agentsec.sandbox.guard import Session
+from agentsec.types import decided
+
+# This record reports text already sent; what was still held is in the records beside it.
+_DELIVERED = {"action": "log", "reason_code": "output.violation_after_delivery"}
 
 
 class _Streaming(_Screening):
@@ -44,8 +48,10 @@ class _Streaming(_Screening):
         removed_tools: list[str],
         user: str,
         max_tokens: int,
+        stream: list[Holdback],
     ) -> Generator[dict[str, Any], None, None]:
-        """Chunks to send. Text is released through Holdback; tool calls only at the end."""
+        """Chunks to send. Text is released through Holdback; tool calls only at the end.
+        ``stream`` gets the Holdback, for the caller's records of what was already sent."""
         cfg = self.config
         base = {
             "id": f"chatcmpl-{request_id}",
@@ -58,6 +64,7 @@ class _Streaming(_Screening):
             return base | {"choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
 
         held = Holdback(gp.output_guard, gp.holdback_chars)
+        stream.append(held)
         checks = self._check_budget()  # one for the whole response, grown as text arrives
         calls: dict[int, dict[str, Any]] = {}
         finish: Any = None
@@ -132,7 +139,12 @@ class _Streaming(_Screening):
             # once the stream has started the client only sees an error event.
             _LOG.error("holdback stream %s failed", request_id, exc_info=e)
             self._audit_cut_stream(held, mw, log, enforce)
-            log.log("gateway_error", error=type(e).__name__, released_chars=len(held.released))
+            log.log(
+                "gateway_error",
+                decided("gateway.internal_error", True),
+                error=type(e).__name__,
+                released_chars=len(held.released),
+            )
             raise HttpError(500, "internal error", "internal_error", audited=True) from None
         finally:
             upstream_events.close()  # client gone or upstream failed: stop the upstream too
@@ -154,13 +166,15 @@ class _Streaming(_Screening):
             "usage": usage,
         }
         checks.chars += len(held.text)
-        result = self._check_response(raw, mw, session, enforce, log, gp, checks)
+        sent = held.released
+        result = self._check_response(raw, mw, session, enforce, log, gp, checks, sent)
         msg, final_reason = result["choices"][0]["message"], result["choices"][0]["finish_reason"]
-        final, sent = msg.get("content") or "", held.released
+        final = msg.get("content") or ""
         if not final.startswith(sent):
             # Already delivered and cannot be recalled: end without [DONE], loudly.
             log.log(
                 "gateway_output_violation_after_delivery",
+                _DELIVERED,
                 severity="high",
                 released_chars=len(sent),
                 enforced=enforce,
@@ -181,6 +195,7 @@ class _Streaming(_Screening):
             yield base | {"choices": [], "usage": result["usage"]}
         log.log(
             "gateway_response",
+            {"action": "allow"},
             tools_removed=removed_tools,
             finish_reason=final_reason,
             released_early=len(sent),
@@ -202,10 +217,11 @@ class _Streaming(_Screening):
         if not sent:
             return
         try:
-            checked = mw.screen_output(sent)
+            checked = mw.screen_output(sent, sent)
             if not checked.allowed or checked.text != sent:
                 log.log(
                     "gateway_output_violation_after_delivery",
+                    _DELIVERED,
                     severity="high",
                     released_chars=len(sent),
                     enforced=enforce,

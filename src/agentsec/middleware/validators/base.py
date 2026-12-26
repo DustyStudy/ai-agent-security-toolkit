@@ -52,6 +52,7 @@ class GuardResult:
     text: str
     allowed: bool
     violations: list[Violation] = field(default_factory=list)
+    delivered: bool = False  # refused, but the client already had it (screen_output's ``sent``)
 
     @property
     def redacted(self) -> bool:

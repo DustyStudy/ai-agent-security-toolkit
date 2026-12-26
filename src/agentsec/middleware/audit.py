@@ -60,6 +60,7 @@ from agentsec.middleware.redact import (
 from agentsec.middleware.redact import (
     Rule as _Rule,
 )
+from agentsec.types import REASON_CODE, ranked_by_data
 
 _LOG = logging.getLogger("agentsec.audit")
 _T = TypeVar("_T")
@@ -705,13 +706,22 @@ def log_unkeyed_start(logger: AuditLogger, component: str) -> None:
         )
 
 
+@functools.lru_cache(maxsize=256)
+def _redacted_code(text: str) -> str:
+    """A reason code through the built-in rules, once per code: every decision's record has one
+    from a small set, and the pass costs about 95 us. The rules read nothing but the text."""
+    return redact_text(text, raw=True)[0]
+
+
 def _blocking(record: Mapping[str, Any]) -> bool:
     """A block or deny that was enforced: anchored at once, not at the next cadence."""
     data = record.get("data")
     data = data if isinstance(data, Mapping) else {}
-    if "block" in (record.get("action"), data.get("action")) or data.get("verdict") == "deny":
+    event = str(record.get("event", ""))
+    action = None if ranked_by_data(event, data) else record.get("action")
+    if "block" in (action, data.get("action")) or data.get("verdict") == "deny":
         return True
-    return str(record.get("event", "")).endswith("_blocked") and data.get("enforced") is not False
+    return event.endswith("_blocked") and data.get("enforced") is not False
 
 
 class AuditLogger:
@@ -1034,7 +1044,12 @@ class AuditLogger:
             text = text[: TOP_FIELD_CHARS + REDACT_LOOKAHEAD]
         if self._redact:
             try:
-                text = self._redact_escaped(_relabel_json(text))
+                if len(text) <= 64 and REASON_CODE.match(
+                    text
+                ):  # nothing in it to relabel or decode
+                    text = self._redact_data(_redacted_code(text))
+                else:
+                    text = self._redact_escaped(_relabel_json(text))
                 text = _redact_spans(text, _named_values(text))
             except RecursionError:
                 return "[REDACTED:too_deep]"

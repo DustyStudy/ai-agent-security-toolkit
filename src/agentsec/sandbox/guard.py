@@ -29,7 +29,7 @@ from agentsec.protocols import CheckContext, PolicyCheck
 from agentsec.sandbox import argchecks
 from agentsec.sandbox.policy import Policy, ToolRule, dns_check_enabled
 from agentsec.sandbox.validators import Resolver, check_arg, check_path
-from agentsec.types import Action, Outcome, ToolCall
+from agentsec.types import Action, Outcome, ToolCall, decided
 
 if TYPE_CHECKING:
     from agentsec.flow.plan import PlanState
@@ -361,6 +361,7 @@ class ToolGuard:
         policy_hook: Approver | None = None,
         policy_hook_timeout_s: float = 5.0,
         policy_checks: Mapping[str, PolicyCheck] | None = None,
+        report_only: bool = False,
     ) -> None:
         """``dlp`` checks every string in a call's arguments for credentials, non-human
         identities and PII (see :mod:`agentsec.middleware.dlp`); ``None`` turns that off.
@@ -377,7 +378,11 @@ class ToolGuard:
         ``policy_checks``: name -> :class:`~agentsec.protocols.PolicyCheck` plugins, run after
         the built-in checks (see :meth:`from_config`). ``None`` is no opinion; a deny from any
         check wins; a check cannot turn a built-in deny into an allow; one that raises or
-        returns anything but a Decision or ``None`` denies the call (fail closed)."""
+        returns anything but a Decision or ``None`` denies the call (fail closed).
+
+        ``report_only``: the caller lets a denied call through (the gateway's and the LiteLLM
+        plugin's monitor mode). Decisions are the same; the audit records say ``log`` with
+        ``would_block`` instead of ``block``."""
         for name, value in (
             ("approval_timeout_s", approval_timeout_s),
             ("policy_hook_timeout_s", policy_hook_timeout_s),
@@ -397,6 +402,7 @@ class ToolGuard:
         self.policy_checks = dict(policy_checks or {})
         self.policy_hook_timeout_s = policy_hook_timeout_s
         self.policy = policy
+        self.report_only = report_only
         self.dlp = dlp
         self.approver = approver
         self.audit = audit
@@ -1100,6 +1106,9 @@ class ToolGuard:
         self._audit(
             "policy_hook",
             session,
+            {"action": "allow"}
+            if allowed
+            else decided(reason_code(str(reason)), not (self.report_only or self.policy.monitor)),
             tool=call.name,
             allowed=allowed,
             **({"error": type(exc).__name__} if exc is not None else {}),
@@ -1192,13 +1201,15 @@ class ToolGuard:
 
     def _audit_decision(self, call: ToolCall, session: Session, decision: Decision) -> None:
         extra: dict[str, Any] = {"action": decision.action}
-        if decision.reason_code is not None:
-            extra["reason_code"] = decision.reason_code
+        code = decision.reason_code
+        if code is not None:
+            extra["reason_code"] = code
         if decision.would_block:
             extra["would_block"] = True
         self._audit(
             "tool_decision",
             session,
+            extra if decision.allowed or not self.report_only else decided(str(code), False),
             tool=call.name,
             verdict=decision.verdict.value,
             reasons=list(decision.reasons),
@@ -1382,11 +1393,13 @@ class ToolGuard:
             return f"{_RATE_PREFIX} {rate.max_calls} calls per {rate.window_s:g}s reached"
         return None
 
-    def _audit(self, event: str, session: Session, **data: Any) -> None:
+    def _audit(
+        self, event: str, session: Session, top: Mapping[str, Any] | None = None, /, **data: Any
+    ) -> None:
         if self.audit is not None:
             if (cid := _CALL_ID.get()) is not None:
                 data["call_id"] = cid
-            self.audit.log(event, tool_session=session.id, **data)
+            self.audit.log(event, top, tool_session=session.id, **data)
 
 
 def _warn_if_shared(session: Session | None) -> None:

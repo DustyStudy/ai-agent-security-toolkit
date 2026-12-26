@@ -12,6 +12,7 @@ from typing import Any
 
 from agentsec.commands import audit_keys
 from agentsec.middleware.audit import read_records
+from agentsec.middleware.cef import act
 from agentsec.sarif import clean
 
 ORDER = 30
@@ -32,8 +33,11 @@ def _iso(text: str) -> datetime:
     return when if when.tzinfo else when.replace(tzinfo=UTC)  # the logger writes UTC
 
 
-def _decision(data: dict[str, Any]) -> str | None:
-    """The decision a record carries: the guard's ``verdict``, or the MCP gateway's ``allowed``."""
+def _decision(record: dict[str, Any], data: dict[str, Any]) -> str | None:
+    """The decision a record carries: its top-level ``action`` in the guard's words, else (a
+    record without one) the guard's ``verdict`` or the MCP gateway's ``allowed``."""
+    if record.get("action") is not None:
+        return act(record)
     verdict, allowed = data.get("verdict"), data.get("allowed")
     if isinstance(verdict, str):
         return verdict
@@ -78,7 +82,7 @@ def _audit_summary(args: argparse.Namespace) -> int:
             data = rec.get("data")
             if not isinstance(data, dict):
                 continue
-            decision = _decision(data)
+            decision = _decision(rec, data)
             if decision is None:
                 continue
             decisions[clean(decision)] += 1

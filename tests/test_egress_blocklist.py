@@ -199,7 +199,7 @@ class Sink:
     def __init__(self):
         self.records = []
 
-    def log(self, event, **data):
+    def log(self, event, fields=None, /, **data):  # as AuditLogger.log
         self.records.append({"event": event, "data": data})
 
 
@@ -513,6 +513,92 @@ def test_gateway_redacts_listed_links_in_model_text_without_dns(tmp_path, keys, 
     recs = [r["data"] for r in sink.records if r["event"] == "egress_blocked"]
     assert {r["source"] for r in recs} == {"model_text"} and len(recs) == 2
     assert "hunter2" not in json.dumps(recs)
+
+
+@pytest.mark.parametrize("fail_at", [2, None])
+@pytest.mark.parametrize("sent", [True, False])
+def test_a_listed_link_already_streamed_is_logged_not_blocked(
+    tmp_path, keys, monkeypatch, sent, fail_at
+):
+    """The final check, or the check of a cut stream, finds a link the window missed: a client
+    that has it was not protected from it, so the record must not say ``block``."""
+    from agentsec.gateway import Gateway
+    from agentsec.middleware.audit import MemorySink
+    from tests.test_gateway import FakeUpstream, call, chat
+    from tests.test_gateway_holdback import BlindHoldback, FakeStream
+
+    if not sent and fail_at:
+        pytest.skip("a cut stream is checked only for what it sent")
+    monkeypatch.setattr("agentsec.gateway.app.streaming.Holdback", BlindHoldback)
+    link = "[x](https://cdn.evil.example/a) "
+    pieces = [link + "hello " * 100, "x" * 600, "end"]
+    if not sent:
+        pieces = ["hello " * 100, "x" * 600, link]
+    out = "stream_mode: holdback, holdback_chars: 256, allowed_hosts: ['*.example']"
+    sink = MemorySink()
+    app = Gateway(
+        gw_config(tmp_path, keys, extra=f"output: {{{out}}}\n"),
+        transport=FakeUpstream(),
+        stream_transport=FakeStream(pieces, fail_at=fail_at),
+        sink=sink,
+        allow_unprotected_header_identity=True,
+    )
+    _, text = call(app, body=chat(stream=True))
+    assert ("evil.example" in text) == sent
+    (rec,) = [r for r in sink.records if r["event"] == "egress_blocked"]
+    assert rec["action"] == ("log" if sent else "block")
+    assert rec["reason_code"] == "egress.blocklisted" and "would_block" not in rec
+
+
+@pytest.mark.parametrize("mode", ["enforce", "monitor"])
+@pytest.mark.parametrize("error", ["deadline", "bug"])
+def test_a_listed_link_is_recorded_when_the_check_of_what_was_sent_fails(
+    tmp_path, keys, monkeypatch, mode, error
+):
+    """That check only labels the record, and a host is reported once: a record lost here is
+    never written."""
+    from agentsec.gateway import Gateway
+    from agentsec.middleware.audit import MemorySink
+    from agentsec.middleware.cancel import CANCEL, checkpoint
+    from agentsec.middleware.validators import BlocklistLinkValidator
+    from tests.test_gateway import FakeUpstream, call, chat
+    from tests.test_gateway_holdback import BlindHoldback, FakeStream
+
+    real, running = BlocklistLinkValidator.check, []
+
+    def check(self, text):
+        if running:  # the lookup, made from inside the answer's own check
+            if error == "bug":
+                raise ValueError("cannot read this prefix")
+            CANCEL.get().set()  # the deadline passes here, and stays passed
+            checkpoint()
+        running.append(1)
+        try:
+            return real(self, text)
+        finally:
+            running.pop()
+
+    monkeypatch.setattr(BlocklistLinkValidator, "check", check)
+    monkeypatch.setattr("agentsec.gateway.app.streaming.Holdback", BlindHoldback)
+    out = "stream_mode: holdback, holdback_chars: 256, allowed_hosts: ['*.example']"
+    links = "[x](https://cdn.evil.example/a) [y](https://b.evil.example/a)"
+    sink = MemorySink()
+    app = Gateway(
+        gw_config(tmp_path, keys, extra=f"output: {{{out}}}\n", mode=mode),
+        transport=FakeUpstream(),
+        stream_transport=FakeStream(["hello " * 200, links]),
+        sink=sink,
+        allow_unprotected_header_identity=True,
+    )
+    _, text = call(app, body=chat(stream=True))
+    assert ("evil.example" in text) == (mode == "monitor")
+    recs = [r for r in sink.records if r["event"] == "egress_blocked"]
+    # Past the deadline the check still stops: at the first host, not after every link.
+    assert len(recs) == (1 if error == "deadline" else 2)
+    want = ("block", None) if mode == "enforce" else ("log", True)
+    assert {(r["action"], r.get("would_block")) for r in recs} == {want}
+    timeouts = [r for r in sink.records if r["event"] == "gateway_check_timeout"]
+    assert len(timeouts) == (error == "deadline")
 
 
 def test_gateway_refuses_to_start_with_an_unsigned_feed(tmp_path, keys):

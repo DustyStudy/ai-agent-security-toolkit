@@ -57,6 +57,29 @@ class Upstream:
         return self.result
 
 
+CODES = {
+    "dlp.secret",
+    "injection.pattern",
+    "output.blocked",
+    "output.too_large",
+    "output.unscannable",
+}
+
+
+@pytest.mark.parametrize(
+    ("reason", "code"),
+    [
+        ("binary resource 0", "output.unscannable"),
+        ("result too large to scan", "output.too_large"),
+        ("injection signals: instruction_override", "injection.pattern"),
+        ("secret split across blocks", "dlp.secret"),
+        ("output policy", "output.blocked"),
+    ],
+)
+def test_a_withheld_result_has_a_reason_code(reason, code):
+    assert gwmcp._result_code(reason) == code
+
+
 def screened(tmp_path, result, **group):
     """Call docs__search through the gateway's handlers; returns (result, its audit record)."""
     cfg = write_config(tmp_path)
@@ -76,7 +99,14 @@ def screened(tmp_path, result, **group):
         return await gw._call_tool(ctx, SimpleNamespace(name="docs__search", arguments={"q": "x"}))
 
     out = run(main())
-    (record,) = [r["data"] for r in sink.records if r["event"] == "gateway_mcp_result"]
+    (full,) = [r for r in sink.records if r["event"] == "gateway_mcp_result"]
+    record = full["data"]
+    if not record["withheld"]:
+        assert full["action"] == "allow" and "reason_code" not in full
+    else:  # monitor mode delivered it: never a block
+        assert full["action"] == ("block" if record["enforced"] else "log")
+        assert full.get("would_block") is (None if record["enforced"] else True)
+        assert full["reason_code"] in CODES
     assert fake_aws_key() not in str(sink.records)
     return out, record
 

@@ -119,6 +119,8 @@ def test_cross_tenant_and_unlabelled_chunks_are_dropped_everywhere(setup, tmp_pa
     assert [c["doc"] for c in rec["data"]["chunks"]] == ["a1", "b1", "u1"]
     assert "salary" not in json.dumps(rec)  # ids and hashes, never chunk text
     assert rec["actor"] == "alice"
+    assert (rec["action"], rec["reason_code"]) == ("block", "retrieval.chunk_dropped")
+    assert rec["data"]["policy_rev"].startswith("sha256:")
 
 
 def test_monitor_mode_records_and_changes_nothing(setup, tmp_path) -> None:
@@ -129,6 +131,7 @@ def test_monitor_mode_records_and_changes_nothing(setup, tmp_path) -> None:
     (rec,) = _records(tmp_path)
     assert rec["data"]["enforced"] is False
     assert rec["data"]["chunks"][0]["decision"] == "acl:tenant"
+    assert (rec["action"], rec["would_block"]) == ("log", True)
 
 
 def test_store_with_no_permitted_chunk_sends_nothing(setup) -> None:
@@ -267,7 +270,9 @@ def test_secret_split_across_chunks_is_not_sent(setup, tmp_path) -> None:
     assert exc.value.status_code == 400 and "retrieved_split_finding" in str(exc.value.detail)
     lines = (tmp_path / "audit.jsonl").read_text(encoding="utf-8").splitlines()
     (rec,) = [r for r in map(json.loads, lines) if r["event"] == "litellm_input_blocked"]
+    assert rec["data"].pop("policy_rev").startswith("sha256:")
     assert rec["data"] == {"code": "retrieved_split_finding", "enforced": True}
+    assert (rec["action"], rec["reason_code"]) == ("block", "retrieval.split_finding")
     assert value not in "\n".join(lines)
 
 

@@ -35,6 +35,7 @@ from agentsec.integrations.litellm_policy.constants import (
     _DATA_URI,
     _MEDIA,
     CHECK_S_PER_CHAR,
+    INPUT_CODES,
     MAX_CHECK_S,
     MEMO_ENTRIES,
     Path_,
@@ -60,6 +61,7 @@ from agentsec.middleware.validators import (
 )
 from agentsec.sandbox.guard import Session, ToolGuard
 from agentsec.sandbox.policy import Policy
+from agentsec.types import decided
 
 # Text the final-body check scans before it refuses, and the longest one string either layer
 # reads (past the detectors' scan limit, in overlapping windows) before it refuses it unread.
@@ -481,7 +483,7 @@ class _CheckerBase:
         log = self._logger(data, who)
         cfg = self.config
         policy, name = self._policy(who)
-        guard = ToolGuard(policy, audit=log, dlp=cfg.dlp)
+        guard = ToolGuard(policy, audit=log, dlp=cfg.dlp, report_only=not self.enforce)
         mw = AgentMiddleware(
             guard=guard,
             output_guard=cfg.output_guard,
@@ -489,6 +491,7 @@ class _CheckerBase:
             audit=log,
             block_on_injection=cfg.block_on_injection,
             spotlight_untrusted=False,
+            report_only=not self.enforce,
         )
         return _Ctx(log, mw, guard, Session(id=log.session_id), name)
 
@@ -498,7 +501,25 @@ class _CheckerBase:
             return self.config.team_policies[team], f"team:{team}"
         return self.config.policy, "default"
 
-    def _block(self, c: _Ctx, code: str, message: str, status: int = 400, **data: Any) -> None:
-        c.log.log("litellm_input_blocked", code=code, enforced=self.enforce, **data)
+    def _policy_rev(self, who: Mapping[str, Any]) -> str | None:
+        """The revision of the policy file that decides for ``who``, as the gateway writes it."""
+        return self.config.policy_revs.get(self._policy(who)[1])
+
+    def _block(
+        self,
+        c: _Ctx,
+        code: str,
+        message: str,
+        status: int = 400,
+        reason_code: str | None = None,
+        **data: Any,
+    ) -> None:
+        """``code`` is what the client sees; ``reason_code``, where it says less than the audit
+        record should (``injection`` for a text too long to scan)."""
+        top = decided(reason_code or INPUT_CODES.get(code, "input.blocked"), self.enforce)
+        rev = self.config.policy_revs.get(c.policy_name)
+        c.log.log(
+            "litellm_input_blocked", top, code=code, policy_rev=rev, enforced=self.enforce, **data
+        )
         if self.enforce:
             raise Blocked(code, message, status=status)

@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import dataclasses
+import functools
 import json
 import time
 from collections.abc import Generator
 from typing import Any
 
-from agentsec.gateway.app.common import HttpError, UpstreamError, _upstream_http_error
+from agentsec.gateway.app.common import _LOG, HttpError, UpstreamError, _upstream_http_error
 from agentsec.gateway.app.limits import _tokens_used
+from agentsec.gateway.app.screening import _input_code
 from agentsec.gateway.app.streaming import _Streaming
+from agentsec.gateway.holdback import Holdback
 from agentsec.gateway.names import owner_key
 from agentsec.gateway.outbound import (
     upstream_policy,
@@ -19,10 +22,11 @@ from agentsec.gateway.policyset import GroupPolicy, PolicySet
 from agentsec.integrations.litellm_policy import (
     Stop as _Stop,
 )
-from agentsec.middleware.cancel import CANCEL, Cancelled
+from agentsec.middleware.cancel import CANCEL, Cancelled, checkpoint, uncancelled
 from agentsec.middleware.pipeline import AgentMiddleware
 from agentsec.middleware.validators import BlocklistLinkValidator, OutputGuard
 from agentsec.sandbox.guard import Session, ToolGuard
+from agentsec.types import decided
 
 
 class _Forwarding(_Streaming):
@@ -51,7 +55,12 @@ class _Forwarding(_Streaming):
         if gp.reject_assistant_prefill and turns and turns[-1]["role"] == "assistant":
             # The model would continue text the caller wrote as its own (sockpuppeting).
             why = "the last message is the assistant's (prefill)"
-            log.log("gateway_input_blocked", reasons=[why], enforced=enforce)
+            log.log(
+                "gateway_input_blocked",
+                decided("input.assistant_prefill", enforce),
+                reasons=[why],
+                enforced=enforce,
+            )
             if enforce:
                 raise HttpError(400, why + "; end with a user turn", "assistant_prefill")
         stream = req.pop("stream")
@@ -68,17 +77,40 @@ class _Forwarding(_Streaming):
         )
         upstream = cfg.upstreams[req["model"]]
         blocklist = self._blocklist()  # one read: this request keeps the list it started with
+        streamed: list[Holdback] = []  # the holdback stream, once it starts
         if blocklist is not None and cfg.egress is not None and cfg.egress.check_model_links:
-            links = BlocklistLinkValidator(
-                blocklist, lambda fields: log.log("egress_blocked", **fields), fingerprint_key=key
-            )
+
+            @functools.lru_cache(maxsize=1)  # once per released text, not once per listed host
+            def listed_hosts(text: str) -> set[str]:
+                seen: list[dict[str, Any]] = []
+                BlocklistLinkValidator(blocklist, seen.append).check(text)
+                return {f["host"] for f in seen}
+
+            def on_link(fields: dict[str, Any]) -> None:
+                top = decided("egress.blocklisted", enforce)
+                try:
+                    if streamed and fields["host"] in listed_hosts(streamed[0].released):
+                        # The client has the link: nothing was blocked.
+                        top = {"action": "log", "reason_code": "egress.blocklisted"}
+                except Exception as e:  # noqa: BLE001 - only the label; a host is reported once
+                    _LOG.warning("could not check what a stream already sent: %s", type(e).__name__)
+                with uncancelled():
+                    log.log("egress_blocked", top, **fields)
+                checkpoint()  # past the deadline the check stops here, with the record written
+
+            links = BlocklistLinkValidator(blocklist, on_link, fingerprint_key=key)
             guard_out = OutputGuard(
                 [*gp.output_guard.validators, links],
                 blocked_message=gp.output_guard.blocked_message,
             )
             gp = dataclasses.replace(gp, output_guard=guard_out)
         guard = ToolGuard(
-            gp.policy, audit=log, blocklist=blocklist, dlp=gp.dlp, **self.policy_hook_args(user)
+            gp.policy,
+            audit=log,
+            blocklist=blocklist,
+            dlp=gp.dlp,
+            report_only=not enforce,
+            **self.policy_hook_args(user),
         )
         mw = AgentMiddleware(
             guard=guard,
@@ -87,6 +119,7 @@ class _Forwarding(_Streaming):
             audit=log,
             block_on_injection=gp.block_on_injection,
             spotlight_untrusted=gp.spotlight_tool_results,
+            report_only=not enforce,
         )
         session = Session(id=request_id)  # taint is per request: the history is resent each turn
 
@@ -103,6 +136,7 @@ class _Forwarding(_Streaming):
             if blocked:
                 log.log(
                     "gateway_input_blocked",
+                    decided(_input_code(blocked), enforce),
                     reasons=blocked,
                     enforced=enforce,
                     **({"history_only": True} if old else {}),
@@ -120,7 +154,13 @@ class _Forwarding(_Streaming):
                 gp.dlp, upstream.outbound_on_secret, upstream.outbound_on_pii
             )
             closed = stage == "input" or outbound.strictest("upstream") != "monitor"
-            log.log("gateway_check_timeout", stage=stage, upstream=upstream.name, enforced=closed)
+            log.log(
+                "gateway_check_timeout",
+                decided("input.check_timeout", closed),
+                stage=stage,
+                upstream=upstream.name,
+                enforced=closed,
+            )
             if closed:
                 raise HttpError(
                     503, "request check timed out", "check_timeout", audited=True
@@ -129,7 +169,12 @@ class _Forwarding(_Streaming):
             # Joins of many short parts cost far more to check than their size (see _windows):
             # refused unchecked, in monitor mode too, as LiteLLM's hooks refuse them.
             msg = "request has too many text parts to check"
-            log.log("gateway_input_blocked", reasons=[msg], enforced=True)
+            log.log(
+                "gateway_input_blocked",
+                decided("input.too_many_parts", True),
+                reasons=[msg],
+                enforced=True,
+            )
             raise HttpError(400, msg, stop.reason) from None
         finally:
             CANCEL.reset(token)
@@ -137,7 +182,11 @@ class _Forwarding(_Streaming):
             try:
                 self._budget.check(owner_key(user))
             except HttpError as e:
-                log.log("gateway_budget_exceeded", retry_after_s=e.retry_after)
+                log.log(
+                    "gateway_budget_exceeded",
+                    decided("budget.exceeded", True),
+                    retry_after_s=e.retry_after,
+                )
                 e.audited = True
                 raise
 
@@ -148,6 +197,7 @@ class _Forwarding(_Streaming):
             events = self._holdback_events(
                 upstream, json.dumps(req).encode(), mw, session, enforce, log, gp,
                 request_id, include_usage, removed_tools, user, req["max_tokens"],
+                streamed,
             )  # fmt: skip
             return 200, events, True
         req["model"], req["stream"] = upstream.model, False
@@ -178,6 +228,7 @@ class _Forwarding(_Streaming):
             result.pop("usage", None)
         log.log(
             "gateway_response",
+            {"action": "allow"},
             tools_removed=removed_tools,
             finish_reason=result["choices"][0]["finish_reason"],
         )

@@ -17,7 +17,7 @@ from datetime import datetime
 from typing import Any
 
 from agentsec import __version__
-from agentsec.middleware.cef import severity
+from agentsec.middleware.cef import record_severity
 
 OCSF_VERSION = "1.5.0"
 CLASS_UID = 6003  # API Activity
@@ -36,7 +36,8 @@ _DECISIONS: dict[str, tuple[int, str, int, str]] = {
 
 def decision(record: dict[str, Any]) -> str | None:
     """allow | log | ask | block for a record: its ``action`` field, else the guard's
-    ``verdict`` or the gateway's ``allowed`` in ``data`` (records from before 0.26)."""
+    ``verdict`` or the gateway's ``allowed`` or ``blocked`` in ``data`` (records from
+    1.0.3 and earlier, which carry no top-level ``action``)."""
     action = record.get("action")
     if action in _DECISIONS:
         return str(action)
@@ -55,9 +56,8 @@ def decision(record: dict[str, Any]) -> str | None:
 def severity_id(record: dict[str, Any]) -> int:
     """OCSF severity 1 Informational .. 5 Critical, from the CEF severity of the record."""
     data = record.get("data")
-    cef = severity(str(record.get("event", "")), data if isinstance(data, dict) else {})
-    if record.get("action") == "block" or record.get("would_block") is True:
-        cef = max(cef, 6)
+    data = data if isinstance(data, dict) else {}
+    cef = record_severity(record, str(record.get("event", "")), data)
     return 1 if cef <= 1 else 2 if cef <= 3 else 3 if cef <= 6 else 4 if cef <= 8 else 5
 
 

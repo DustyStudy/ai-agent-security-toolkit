@@ -59,6 +59,7 @@ from agentsec.middleware.validators import (
 )
 from agentsec.sandbox.blocklist import Blocklist
 from agentsec.sandbox.guard import Session, ToolDenied, ToolGuard
+from agentsec.types import decided
 
 if TYPE_CHECKING:
     from agentsec.state import StateStore
@@ -72,6 +73,13 @@ MAX_USER_SESSIONS = 32  # open MCP sessions one user may hold, so no one fills M
 MAX_TOOLS = 1000  # tools one upstream may list, across pages
 MAX_PAGES = 20  # tools/list pages fetched from one upstream
 MAX_BLOCKS = MAX_RESULT_BLOCKS  # content blocks in one tool result, as MAX_EXTRA_PARTS
+# What a withheld result's first reason starts with -> its reason code.
+_RESULT_CODES = (
+    ("binary resource", "output.unscannable"),
+    ("result too large", "output.too_large"),
+    ("injection signals", "injection.pattern"),
+    ("secret split", "dlp.secret"),
+)
 
 Connector = Callable[[McpUpstream, float, int], contextlib.AbstractAsyncContextManager[Any]]
 
@@ -579,20 +587,42 @@ class McpGateway:
         split, signals = await asyncio.to_thread(split_tool_names, tools, self._scanner)
         state.split = split
         if split:
-            state.audit.log("gateway_tool_definition_flagged", tools=sorted(split), signals=signals)
+            state.audit.log(
+                "gateway_tool_definition_flagged",
+                decided("tool.definition_flagged", True),
+                tools=sorted(split),
+                signals=signals,
+            )
             tools = [t for t in tools if t.name not in split]
-        state.audit.log("gateway_mcp_list", upstreams=self._reachable(caller), tools=len(tools))
+        state.audit.log(
+            "gateway_mcp_list",
+            {"action": "allow"},
+            upstreams=self._reachable(caller),
+            tools=len(tools),
+        )
         return self._types.ListToolsResult(tools=tools)
 
     async def _call_tool_for(self, caller: Caller, state: _State, rev: Rev, params: Any) -> Any:
         name = params.name
         upstream = name.split(NAMESPACE, 1)[0] if NAMESPACE in name else ""
         if upstream not in self._reachable(caller):
-            state.audit.log("gateway_mcp_call", tool=name, allowed=False, reason="no such tool")
+            state.audit.log(
+                "gateway_mcp_call",
+                decided("tool.undeclared", True),
+                tool=name,
+                allowed=False,
+                reason="no such tool",
+            )
             return self._error(f"unknown tool {name!r}")
         if name in state.split:
             reason = "tool definition failed a check (instruction split across tools)"
-            state.audit.log("gateway_mcp_call", tool=name, allowed=False, reason=reason)
+            state.audit.log(
+                "gateway_mcp_call",
+                decided("tool.definition_flagged", True),
+                tool=name,
+                allowed=False,
+                reason=reason,
+            )
             return self._error(f"denied by policy: {reason}")
         arguments = dict(params.arguments or {})
         # As on the model path: a secret (also markdown- or HTML-escaped) or protected string
@@ -607,6 +637,7 @@ class McpGateway:
             validators = sorted({v.validator for v in arg_check.violations})
             state.audit.log(
                 "gateway_tool_call_output_violation",
+                decided("dlp.secret", True),
                 tool=name,
                 validators=validators,
                 enforced=True,
@@ -622,6 +653,7 @@ class McpGateway:
         except ToolDenied as e:
             state.audit.log(
                 "gateway_mcp_call",
+                decided(e.decision.reason_code or "tool.denied", True),
                 tool=name,
                 allowed=False,
                 reason=str(e),
@@ -631,7 +663,7 @@ class McpGateway:
             state.drop((rev, upstream))  # reconnect, and list again, before the next call
             state.audit.log("gateway_mcp_upstream_error", upstream=upstream, error=_reason(e))
             return self._error("upstream error")
-        state.audit.log("gateway_mcp_call", tool=name, allowed=True)
+        state.audit.log("gateway_mcp_call", {"action": "allow"}, tool=name, allowed=True)
         log = state.audit.bind(
             email_key=caller.gp.dlp.fingerprint_key, detectors=caller.gp.dlp.detectors
         )
@@ -655,7 +687,14 @@ class McpGateway:
                 # Screening cost grows with the joins between blocks; withheld unscanned, in
                 # monitor mode too, as the model path refuses over MAX_EXTRA_PARTS content parts.
                 why = [f"more than {MAX_BLOCKS} content blocks"]
-                log.log("gateway_mcp_result", tool=name, withheld=True, reasons=why, enforced=True)
+                log.log(
+                    "gateway_mcp_result",
+                    decided("output.too_large", True),
+                    tool=name,
+                    withheld=True,
+                    reasons=why,
+                    enforced=True,
+                )
                 return self._error(f"tool result withheld by policy: {why[0]}")
             parts, as_json, binary = _scannable(result)
             texts = _block_texts(result)
@@ -700,13 +739,28 @@ class McpGateway:
             # Many tiny blocks: their joins cost far more to scan than their size. Withheld
             # unscanned, in monitor mode too, as for more than MAX_BLOCKS blocks.
             why = ["too many content blocks to screen"]
-            log.log("gateway_mcp_result", tool=name, withheld=True, reasons=why, enforced=True)
+            log.log(
+                "gateway_mcp_result",
+                decided("output.too_large", True),
+                tool=name,
+                withheld=True,
+                reasons=why,
+                enforced=True,
+            )
             return self._error(f"tool result withheld by policy: {why[0]}")
         except Exception as e:  # noqa: BLE001 - fail closed, in monitor mode too: nothing was checked
-            log.log("gateway_mcp_result", tool=name, withheld=True, error=_reason(e), enforced=True)
+            log.log(
+                "gateway_mcp_result",
+                decided("output.unscannable", True),
+                tool=name,
+                withheld=True,
+                error=_reason(e),
+                enforced=True,
+            )
             return self._error("tool result withheld: it could not be scanned")
         log.log(
             "gateway_mcp_result",
+            decided(_result_code(why[0]), enforce) if why else {"action": "allow"},
             tool=name,
             score=round(scan.score, 2),
             signals=scan.signals,
@@ -879,6 +933,10 @@ def _decrement(counts: dict[str, int], key: str) -> None:
     left = counts.pop(key) - 1
     if left:
         counts[key] = left
+
+
+def _result_code(reason: str) -> str:
+    return next((c for start, c in _RESULT_CODES if reason.startswith(start)), "output.blocked")
 
 
 def _reason(e: BaseException) -> str:

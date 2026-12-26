@@ -11,7 +11,10 @@ You receive agentsec's records and need to trust them, alert on them and investi
 
 ## Triage notes
 
-- `would_block` records come from the `monitor` profile: nothing was blocked. A profile downgrade is itself audited.
+- `would_block` records come from the `monitor` profile or from the gateway's or LiteLLM guardrail's monitor mode: nothing was blocked, and they export as `Observed`, never `Denied`. A profile downgrade is itself audited.
+- One refused request can write several `Denied` records (the finding, the refusal, the tool decision). Count requests by `data.request_id` where a record has it, else by `session_id`.
+- A 401, 403 or 429 is `Denied` with low severity. Alert on its rate, not on each one.
+- You keep the log; agentsec only sets how long its S3 checkpoints are locked ([retention](../AUDIT.md#3a-retention-who-keeps-what)).
 - Honeytoken hits (`agentsec honeytoken`) are high-signal: a planted value left the agent.
 - A broken chain, a missing checkpoint or an unanchored log is a finding, not a formatting problem.
 

@@ -119,7 +119,8 @@ logger = AuditLogger(sink, chain_key=load_chain_key(), anchoring=anchoring_from_
 | Variable | Effect |
 |---|---|
 | `AGENTSEC_AUDIT_SIGNING_KEY` | Ed25519 private key PEM; checkpoints are signed (`sig_alg`, `pub_id`, `sig`) |
-| `AGENTSEC_AUDIT_ANCHOR_S3` | `bucket` or `bucket/prefix/`: S3 Object Lock, `COMPLIANCE` mode, 400 days |
+| `AGENTSEC_AUDIT_ANCHOR_S3` | `bucket` or `bucket/prefix/`: S3 Object Lock, `COMPLIANCE` mode |
+| `AGENTSEC_AUDIT_ANCHOR_S3_RETAIN_DAYS` | days each S3 checkpoint is locked: 1 to 36500, default 400. With a bucket set, anything else stops the start; without one it is not read. [Checkpoints only](#3a-retention-who-keeps-what), not the log |
 | `AGENTSEC_AUDIT_ANCHOR_DIR` | local WORM directory: each checkpoint written once (`O_EXCL`), read-only |
 | `AGENTSEC_AUDIT_ANCHOR_REKOR` | Sigstore Rekor URL (e.g. `https://rekor.sigstore.dev`); needs the signing key and `AGENTSEC_AUDIT_ANCHOR_REKOR_PUBKEY` |
 | `AGENTSEC_AUDIT_ANCHOR_REKOR_PUBKEY` | path to the Rekor instance's public key PEM, pinned (public instance: `GET /api/v1/log/publicKey`, checked out of band) |
@@ -160,6 +161,21 @@ A Rekor answer counts only when it proves the entry was logged: the returned bod
 `rekord` (with its data as a SHA-256), the signed entry timestamp verifies under the pinned key, the
 inclusion proof leads to the root of a tree head signed by that key, and the tree size and root agree.
 Anything else (including a bare 2xx) fails the anchor, which is logged and counted like any failure.
+
+### 3a. Retention: who keeps what
+
+agentsec writes the log and locks the checkpoints. It does not keep, ship, rotate or delete the log.
+
+| What | Who keeps it | For how long |
+|---|---|---|
+| The audit log (JSONL files) | You, the deployer: ship it to storage you control, such as an S3 bucket with Object Lock and a lifecycle rule | Your record retention policy (NIST SP 800-53 AU-11). agentsec has no setting for it |
+| The S3 checkpoints | S3 Object Lock, set per checkpoint by agentsec | `AGENTSEC_AUDIT_ANCHOR_S3_RETAIN_DAYS` days from the write, default 400 |
+| Chain keys and the checkpoint public keys, retired ones too | You | At least as long as the logs they verify |
+
+- The default of 400 days is a product default, not a compliance value. Set it to at least as long as you keep the log: without its checkpoints a log can still be checked for edits, but not for a cut tail or for a rebuild by someone who holds the chain key.
+- `COMPLIANCE` mode cannot be shortened or removed later, by root either, and the bucket cannot be emptied until every lock ends. Try a short value first.
+- A new value applies to checkpoints written after the restart. The ones already in the bucket keep their date.
+- Object Lock only stops deletion. After the date passes nothing is deleted until a lifecycle rule or a person does it.
 
 ## 4. Multiple replicas
 
@@ -224,6 +240,30 @@ printf '%s' 'evil.example' | agentsec dlp hash --key env:DLP_KEY --purpose redac
 
 `--purpose redact` hashes stdin exactly (one trailing newline dropped, no folding), unlike the default
 `--purpose allow`, which prints the full `dlp.allow` `match.hmac_sha256` digest of the folded value.
+
+### 5b. Decisions in gateway and LiteLLM records
+
+A gateway or LiteLLM record that decides something carries `action`, and `reason_code` unless it is an
+allow. So do the guard's `tool_decision` and `policy_hook` and the `validation` and `injection_signal`
+records those two write.
+
+| What happened | `action` | `would_block` |
+|---|---|---|
+| Refused, removed or withheld | `block` | absent |
+| Would have been, but monitor mode let it through | `log` | `true` |
+| Passed on changed (redacted), unscanned, or already delivered when the finding was made | `log` | absent |
+| Passed | `allow` | absent |
+
+The `validation` record of a redacted answer is `allow`, since the answer went out; `gateway_output_changed` or `litellm_output_changed` beside it is the `log`. In monitor mode nothing is redacted, so that record has `would_block: true`: the finding went out.
+
+A holdback stream can find a violation after it has sent part of the answer. If the part already sent holds everything the answer was refused for, every record of the finding is a plain `log`, since the client has it. If any of it was only in the held part, or the gateway could not check the sent part on its own (out of time, say), `validation` and `gateway_output_changed` are what they are for any refusal: `block`, or `log` with `would_block: true` in monitor mode. `gateway_output_violation_after_delivery` is a `log` either way: it reports what went out.
+
+- **No `action`** means no decision: `gateway_request`, `gateway_mcp_request` and `litellm_request` (written before the checks), start and reload records, `litellm_opt_out_ignored` (the checks ran anyway), upstream failures, `dlp_match`, `prompt` and `model_output`, and a `gateway_rejected` whose block another record already holds (`input_blocked`, `outbound_blocked`, `assistant_prefill`, `too_many_parts`). The guard's `egress_blocked` has none either: the call's `tool_decision` carries it.
+- **One refused request can write several `block` records** (`injection_signal` and `gateway_input_blocked`; `tool_decision` and `gateway_tool_calls_withheld`). Count requests, not records: by `data.request_id` where a record has it (`gateway_rejected`, `gateway_auth_failed`, `gateway_error`), else by `session_id`, which holds the same id on the gateway's other request records. On `/mcp` one `session_id` covers all of a user's calls.
+- **`reason_code` is a fixed set**, never content or a tool name: `injection.pattern`, `input.*`, `dlp.*`, `tool.*`, `output.*`, `egress.blocklisted`, `retrieval.*`, `final_body.<reason>`, `budget.exceeded`, `policy.external_*`, `identity.unauthenticated`, `gateway.<error code>` and `litellm.internal_error`, and the tool guard's own codes ([SANDBOX.md](SANDBOX.md)). A call a policy check plugin denied is `tool.denied`; the plugin's name and reason are in `data.reasons`. On LiteLLM, input too long or of a kind no check can read is `input.too_large` or `input.unscannable`, although `data.code` (what the client sees) is `injection` or `dlp_input`.
+- **Severity and anchoring ignore this `action`.** They come from the event and its `data`, as before: a 401 or 429 is a `block` with low severity, and it waits for the next anchor instead of forcing one, so refused callers cannot make the gateway wait for S3 or Rekor. This goes by the record's name and data, so it also covers records your own code logs under a `gateway_*` or `litellm_*` name, or as `tool_decision`, `validation`, `injection_signal` or `policy_hook` with `verdict`, `allowed` or `blocked` in the data. Give your own records another name if their `block` must anchor at once.
+- `data.enforced` and `data.verdict` keep their meaning. In monitor mode `data.verdict` is what the guard answered; the top-level `action` is what happened.
+- Exports: OCSF `action` is `Allowed`, `Denied` or `Observed` and `policy.uid` is the reason code. CEF `act` is `allow` or `deny`: monitor mode's `log` is `allow`, any other `log` has no `act`. `audit summary` uses the CEF words.
 
 ## 6. Export: OCSF and OpenTelemetry
 

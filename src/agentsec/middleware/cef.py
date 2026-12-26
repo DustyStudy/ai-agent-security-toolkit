@@ -29,6 +29,7 @@ from datetime import datetime
 from typing import IO, Any
 
 from agentsec import __version__
+from agentsec.types import ranked_by_data
 
 CEF_VERSION = 0
 MAX_VALUE_CHARS = 1023  # the CEF-recommended cap for free-text extension values
@@ -195,14 +196,29 @@ def severity(event: str, data: dict[str, Any]) -> int:
 
 def _record_severity(record: dict[str, Any], event: str, data: dict[str, Any]) -> int:
     """``severity``, raised to 6 for a record whose top-level ``action`` is block or that a
-    stricter profile would have blocked (monitor mode), as the OCSF export ranks it."""
+    stricter profile would have blocked (monitor mode), as the OCSF export ranks it. The
+    records of :func:`~agentsec.types.ranked_by_data` keep the severity of their event and data."""
     sev = severity(event, data)
+    if ranked_by_data(event, data):
+        return sev
     if record.get("action") == "block" or record.get("would_block") is True:
         sev = max(sev, 6)
     return sev
 
 
 record_severity = _record_severity
+
+
+_ACT = {"allow": "allow", "ask": "needs_approval", "block": "deny"}
+
+
+def act(record: dict[str, Any]) -> str | None:
+    """A record's top-level ``action`` in the guard's verdict words. ``log`` with ``would_block``
+    (monitor mode) is ``allow``, since nothing was stopped; any other ``log`` is no decision."""
+    action = record.get("action")
+    if action == "log":
+        return "allow" if record.get("would_block") is True else None
+    return _ACT.get(action) if isinstance(action, str) else None
 
 
 def _epoch_ms(timestamp: Any) -> int | None:
@@ -239,7 +255,9 @@ def format_cef(
         fields.append(("suser", record["actor"]))
     if record.get("session_id"):
         fields.append(("deviceExternalId", record["session_id"]))
-    if "verdict" in data:
+    if (word := act(record)) is not None:
+        fields.append(("act", word))
+    elif "verdict" in data:  # a record without the top-level action (1.0.3 and earlier)
         fields.append(("act", data["verdict"]))
     if "tool" in data:
         fields += [("cs1", data["tool"]), ("cs1Label", "tool")]

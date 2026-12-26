@@ -6,6 +6,7 @@ never from a request, so a client cannot mint series.
 
 * ``agentsec_decisions_total{surface,action,reason_code}``
 * ``agentsec_decision_seconds{surface}``: histogram of decision latency
+* ``agentsec_audit_anchor_failures_total``: audit checkpoints an anchor did not take
 
 ``surface`` is one of :data:`SURFACES`, ``action`` one of :data:`ACTIONS`. A ``reason_code``
 is kept only if it looks like a dotted code (``tool.undeclared``) and fewer than
@@ -45,6 +46,12 @@ class Registry:
         self._codes: set[str] = set()
         self._hist: dict[str, list[int]] = {}
         self._sum: dict[str, float] = {}
+        self._anchor_failures = 0
+
+    def audit_anchor_failed(self) -> None:
+        """Count one checkpoint that could not be made, signed or stored on an anchor."""
+        with self._lock:
+            self._anchor_failures += 1
 
     def record_decision(
         self, surface: str, action: str, reason_code: str | None, seconds: float
@@ -101,6 +108,11 @@ class Registry:
                 f'agentsec_decision_seconds_sum{{surface="{surface}"}} {sums[surface]:.6f}'
             )
             lines.append(f'agentsec_decision_seconds_count{{surface="{surface}"}} {row[-1]}')
+        lines += [
+            "# HELP agentsec_audit_anchor_failures_total Audit checkpoints an anchor did not take.",
+            "# TYPE agentsec_audit_anchor_failures_total counter",
+            f"agentsec_audit_anchor_failures_total {self._anchor_failures}",
+        ]
         return "\n".join(lines) + "\n"
 
 

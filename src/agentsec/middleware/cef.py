@@ -128,6 +128,7 @@ _SEVERITY: dict[str, int] = {
     "blocklist_stale": 5,
     "auth_rate_limited": 5,
     "audit_chain_unkeyed": 5,  # AGENTSEC_AUDIT_KEY=none: a deliberate downgrade
+    "audit_anchor_failed": 5,
     "profile_downgrade": 5,  # monitor allowed by --allow-monitor / AGENTSEC_ALLOW_MONITOR
     "approval_answered": 3,
     "injection_signal": 4,
@@ -251,7 +252,7 @@ def act(record: dict[str, Any]) -> str | None:
 def _epoch_ms(timestamp: Any) -> int | None:
     try:
         return int(datetime.fromisoformat(str(timestamp)).timestamp() * 1000)
-    except ValueError:
+    except (ValueError, OverflowError, OSError):  # the last two: out of the platform's range
         return None
 
 

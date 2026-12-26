@@ -186,7 +186,8 @@ CLI: `agentsec serve --config gateway.yaml [--check]`, `agentsec bundle sign|ver
 | Replica id lease lost | `/readyz` 503 `replica_lease_lost` | Two chains must not share one file |
 | Unknown `kid` | One rate-limited refresh, then 401 | Stops key-confusion floods |
 | Primary audit sink write fails | 503, request not forwarded | An unaudited model call is a gap in evidence |
-| SIEM (secondary) down | Continue; logged; metric | Existing `TeeSink` semantics |
+| SIEM (secondary) down | Continue; logged; metric; resumed from the audit file, also after a restart | The file is the record, the SIEM a copy |
+| Audit anchor failing | Continue; logged, audited, metric, `audit_anchor: failing`; `/readyz` 503 `audit_unanchored` after three intervals with no checkpoint stored in any anchor (Rekor stores only a hash and does not count) | A short S3 outage, or a long one of a second anchor, must not stop traffic; no provable log for long must |
 | Scanner/validator raises | Request denied / response withheld | Fail closed |
 | Upstream model down or timeout | 502/504; no automatic fallback to another model | Fallback could change policy context |
 | Client disconnects mid-stream | Holdback: close the upstream connection at the next chunk and audit `gateway_client_disconnected`. Buffer: the upstream call is not cancelled | Avoid wasted compute and orphaned streams where it can be done |
@@ -203,7 +204,7 @@ From PRODUCTION.md: about 1.3 ms to scan 10 KB, about 1 ms for `OutputGuard` on 
 
 - Non-streaming with 32 KB in and 4 KB out: p50 added latency under 15 ms, p99 under 50 ms. There is no scan cache, so the whole history is rescanned each turn and a long multi-turn history costs more.
 - `holdback` streaming: under 50 ms added to time to first token beyond the window, and under 2 ms per chunk.
-- Audit writes are synchronous for the primary sink, because evidence comes first. SIEM shipping goes through a bounded queue.
+- Audit writes are synchronous for the primary sink, because evidence comes first. SIEM shipping goes through a small bounded queue; what does not fit is read back from the audit file.
 - Planned, not implemented: `scripts/bench_overhead.py` has no gateway rows and no CI job gates on these targets, so no release has been measured or blocked against them.
 
 ## Security decisions and rationale

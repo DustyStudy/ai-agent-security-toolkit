@@ -130,7 +130,39 @@ logger = AuditLogger(sink, chain_key=load_chain_key(), anchoring=anchoring_from_
 Anchors are stored as `<replica_id>/<seq:012d>.json`. A checkpoint holds `seq`, `hash`, `replica_id`,
 `key_id`, `ts` and the signature: no record content, so the public Rekor log sees nothing sensitive.
 A failed anchor is logged at ERROR and counted (`Anchoring.failures`); the record is already written
-and the agent is not interrupted. Call `logger.anchoring.anchor(logger)` at shutdown to anchor the tail.
+and the agent is not interrupted. `Anchoring.failing`, `Anchoring.unanchored_s` (how long records have
+waited for the anchor furthest behind) and `Anchoring.uncovered_s` (how long they have waited for any
+checkpoint that `audit verify` can use, so Rekor does not count) hold the state. The gateway shows it in `/metrics` and `/readyz` and writes an `audit_anchor_failed` record
+([GATEWAY.md](GATEWAY.md#metrics-and-readiness)); the PDP counts it in
+`agentsec_audit_anchor_failures_total`. Anchors are tried at the same time, each on a thread of its
+own. One that has not answered after 60 seconds counts as failed (`TimeoutError`) and is not tried again
+until that call returns. After a failure the next try comes with the first record after `INTERVAL_S` or 60
+seconds, whichever is less (the gateway's probes also start it without a record), or after `EVERY` more
+records if that is sooner, and goes only to the anchors that lack the checkpoint. A block is anchored at
+once on the anchors that work, not on one that failed. While no anchor that stores checkpoints works,
+blocks wait and an ERROR says so: one background thread tries again every `INTERVAL_S` or 60 seconds,
+whichever is less, until they are anchored, also when no record or probe follows. That thread does not
+keep the process alive: a process that ends during the outage leaves them unanchored, unless the
+shutdown call below reaches an anchor.
+
+Which calls wait for an upload:
+
+- Never one on an event loop. A due anchor, a retry or a block logged there is handed to another thread,
+  so a slow store cannot stall an async server. The process still finishes that upload when it exits.
+- In the gateway no request waits for a due anchor or a retry. Elsewhere the call whose record starts one
+  waits for it, also when that record is a block.
+- A block logged on another thread waits until the anchors that work have a checkpoint that covers it:
+  the put already running, if any, and the next one, which all blocks that wait by then share.
+- A put to S3 that cannot be reached usually takes about 16 seconds (two attempts, 3 s to connect and 5 s
+  to answer), but it can take longer, for example when the name has several addresses. Rekor usually
+  takes up to 10 seconds. No call waits more than 60 seconds for one put, whatever the cause: it then
+  counts as failed, and no other call waits for it while it hangs.
+
+Call `logger.anchoring.anchor(logger, wait=True)` at shutdown to anchor the tail. Without `wait=True` it
+skips when an upload is running, and the records logged during that upload stay unanchored. It waits
+for the uploads, so call it after the event loop has ended, or with `asyncio.to_thread`. The gateway
+does the same, first on the anchors that work, and gives up after 10 seconds (less if
+`limits.shutdown_timeout_s` is).
 Every component that writes an audit file (gateway, Claude Code hook, LiteLLM guardrail, PDP) picks up
 `AGENTSEC_AUDIT_KEY` and these variables: an `AuditLogger` on a file reads them unless given
 `chain_key=`/`anchoring=` (None opts out). The cadence is counted per process and file; a new

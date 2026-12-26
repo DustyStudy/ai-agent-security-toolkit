@@ -9,27 +9,34 @@ record itself, or as an OCSF event (:func:`~agentsec.middleware.ocsf.to_ocsf`).
 Wrap a network sink in :class:`BackgroundSink` and put that behind the hash-chained file with
 :class:`~agentsec.middleware.audit.TeeSink`: the file stays the record, delivery happens off the
 request path, and a SIEM that is down only grows the backlog, which is retried oldest first
-with backoff.
+with backoff. Given that file as its ``journal``, the feed resumes from it after a restart.
 """
 
 from __future__ import annotations
 
+import contextlib
 import ipaddress
 import json
 import logging
+import math
+import os
 import re
 import socket
 import ssl
+import stat
 import threading
 import time
 import urllib.error
 import urllib.request
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Generator, Mapping
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from agentsec import _files
+from agentsec.middleware.audit import _parse, compute_hash, key_id
 from agentsec.middleware.cef import format_cef
 from agentsec.middleware.cef import record_severity as _record_severity
 from agentsec.middleware.ocsf import to_ocsf
@@ -127,9 +134,10 @@ def _render(record: dict[str, Any], fmt: str) -> str:
         if fmt == "ocsf":
             record = to_ocsf(record)
         return json.dumps(record, sort_keys=True, separators=(",", ":"), default=str)
-    except (ValueError, TypeError, RecursionError) as e:
-        # Retrying cannot help (an int past the digit limit, reasons not a list): dropped and
-        # counted, so it does not hold up every record behind it.
+    except Exception as e:  # noqa: BLE001 - it depends on the record alone
+        # Retrying cannot help (an int past the digit limit, reasons not a list, anything an
+        # edit of the audit file put there): dropped and counted, so it does not hold up every
+        # record behind it.
         raise RecordRejected(f"record cannot be rendered ({type(e).__name__})") from None
 
 
@@ -382,30 +390,189 @@ class HttpSink:
         return None
 
 
+class CefFileSink:
+    """Appends each record to a file as one CEF line, whole or not at all.
+
+    No buffer: a stream kept what a full disk refused in its own, and wrote it again beside
+    every retry.
+    """
+
+    def __init__(self, path: str | Path) -> None:
+        self._fd = _files.open_fd(path, _files.PRIVATE, append=True)
+        info = os.fstat(self._fd)
+        if stat.S_ISREG(info.st_mode) and info.st_size:
+            last = b"\n"
+            with contextlib.suppress(OSError), open(path, "rb") as fh:
+                fh.seek(-1, os.SEEK_END)
+                last = fh.read(1)
+            if last != b"\n":  # a crash cut the last line short: it ends here
+                os.write(self._fd, os.linesep.encode())
+
+    def close(self) -> None:
+        os.close(self._fd)
+
+    def write(self, record: dict[str, Any]) -> None:
+        line = (_render(record, "cef") + os.linesep).encode("utf-8", "backslashreplace")
+        try:
+            end = os.lseek(self._fd, 0, os.SEEK_END)
+        except OSError:  # a pipe: nothing to cut off
+            end = None
+        try:
+            while line:  # a write may be short (a full disk, a quota)
+                line = line[os.write(self._fd, line) :]
+        except OSError:
+            if end is not None:
+                with contextlib.suppress(OSError):
+                    os.ftruncate(self._fd, end)
+            raise
+
+    def last_record(self) -> dict[str, Any] | None:
+        return None
+
+
+_Place = tuple[int, int]  # a file's inode and an offset in it
+_OLDEST: _Place = (0, 0)
+_MAX_LINE = 32 << 20  # more than any record the logger writes (see MAX_RECORD_CHARS)
+_BATCH_RECORDS, _BATCH_BYTES = 100, 1 << 20
+
+
+class _FileJournal:
+    """Reads records back from a JSONL audit file, for a feed that is behind it.
+
+    The file is open only inside a call, so nothing here keeps it from being renamed.
+    """
+
+    def __init__(self, path: str | Path) -> None:
+        self._path = Path(path)
+        self._at: tuple[int, _Place] = (-1, _OLDEST)  # a seq, and the place just after it
+
+    def _log_files(self) -> list[Path]:
+        """Every file of the log, oldest first. shortcut: one file, the log is not rotated;
+        return its closed files too once it is."""
+        return [self._path]
+
+    def _records(
+        self, start: _Place = _OLDEST, needle: bytes = b""
+    ) -> Generator[tuple[dict[str, Any], _Place, int]]:
+        """Each record from ``start`` on whose line holds ``needle``, the place after it and
+        its length. Lines that are not a record are skipped: the caller sees the gap in ``seq``."""
+        for path in self._log_files():
+            try:
+                fh = path.open("rb")
+            except FileNotFoundError:
+                continue
+            with fh:
+                inode, offset = os.fstat(fh.fileno()).st_ino, 0
+                if start[0]:
+                    if inode != start[0]:
+                        continue
+                    offset, start = start[1], _OLDEST
+                fh.seek(offset)
+                while line := fh.readline(_MAX_LINE):
+                    offset += len(line)
+                    if needle in line:
+                        record = _parse(line)
+                        if isinstance(record, dict) and type(record.get("seq")) is int:
+                            yield record, (inode, offset), len(line)
+
+    def _past(self, seq: int, digest: str | None = None) -> _Place | None:
+        """The place just after record ``seq`` (with this hash), or None if it is not there."""
+        at, place = self._at
+        if at == seq and digest is None:
+            return place
+        # Only lines that hold the number are parsed: a log may be gigabytes long.
+        for start in dict.fromkeys((place if at <= seq else _OLDEST, _OLDEST)):
+            with contextlib.closing(self._records(start, b'"seq":%d' % seq)) as found:
+                for record, after, _ in found:
+                    if record["seq"] == seq and digest in (None, record.get("hash")):
+                        self._at = seq, after
+                        return after
+        return None
+
+    def has(self, seq: int, digest: str) -> bool:
+        return self._past(seq, digest) is not None
+
+    def first(self) -> dict[str, Any] | None:
+        with contextlib.closing(self._records()) as records:
+            return next((record for record, *_ in records), None)
+
+    def after(self, seq: int, before: int) -> list[dict[str, Any]]:
+        """The next records between ``seq`` and ``before``, by rising seq: at most
+        _BATCH_RECORDS, and no more once they pass _BATCH_BYTES. Empty: the log has none."""
+        out: list[dict[str, Any]] = []
+        for start in (self._past(seq), _OLDEST):  # again from the start: the file was replaced
+            if start is None:
+                continue
+            out, size, last = [], 0, seq
+            with contextlib.closing(self._records(start)) as records:
+                for record, place, length in records:
+                    # Not the end at a seq past ``before``: a forged line can hold any number.
+                    if last < record["seq"] < before:
+                        out.append(record)
+                        last = record["seq"]
+                        size += length
+                        self._at = last, place
+                        full = len(out) >= _BATCH_RECORDS or size >= _BATCH_BYTES
+                        if full or last == before - 1:
+                            break
+            if out and out[0]["seq"] == seq + 1:
+                break
+        return out
+
+
+CURSOR_S = 1.0  # how often a feed's cursor is written, at most
+
+
 class BackgroundSink:
     """Delivers records to *sink* from a worker thread, in order, retrying with backoff.
 
     ``write`` only queues, so a slow or unreachable SIEM never delays a request. A failed
-    delivery is retried after 1, 2, 4 ... up to *max_backoff_s* seconds. Past *max_backlog*
-    queued records the oldest are dropped and counted in ``dropped`` (the audit file still has
-    them). A record the sink refuses as such (:class:`RecordRejected`) is dropped and counted
-    the same way, so it cannot hold the records behind it, unless more than
+    delivery is retried after 1, 2, 4 ... up to *max_backoff_s* seconds. A record the sink
+    refuses as such (:class:`RecordRejected`) is dropped and counted in ``dropped`` (the audit
+    file still has it), so it cannot hold the records behind it, unless more than
     ``MAX_CONSECUTIVE_REJECTS`` in a row are refused: then the endpoint is taken to be
-    misconfigured and the records are kept and retried like any other failure. The backlog is in memory, so a
-    restart loses it too.
+    misconfigured and the records are kept and retried like any other failure.
+
+    On its own the backlog is in memory: a restart loses it, and past *max_backlog* records
+    (100,000) the oldest are dropped and counted. With *journal*, the audit file these records
+    are also written to (the primary of the same :class:`~agentsec.middleware.audit.TeeSink`),
+    and *cursor*, a file of this feed's own, neither loses any: the cursor holds the ``seq`` and
+    ``hash`` of the last record delivered, only *max_backlog* records (100) stay in memory, and
+    the rest are read back from the audit file. Delivery is then at least once: after a crash,
+    about the last second's records are sent again (same ``seq`` and ``hash``). ``dropped`` then
+    also counts records the file no longer has. Set ``hmac_key`` (returns the chain key, None for
+    an unkeyed chain) to have records read back checked against their hash; that they follow each
+    other in the chain is always checked. A mismatch is logged as an error and sent on. Call
+    :meth:`open_cursor` before the first record to know that the cursor can be written: until
+    there is one, a restart skips the records that wait.
     """
 
     def __init__(
         self,
         sink: Any,
         *,
-        max_backlog: int = 100_000,
+        max_backlog: int | None = None,
         max_backoff_s: float = 60.0,
         clock: Callable[[], float] = time.time,
         sleep: Callable[[float], Any] | None = None,
+        journal: str | Path | None = None,
+        cursor: str | Path | None = None,
     ) -> None:
+        if (journal is None) != (cursor is None):
+            raise ValueError("journal and cursor go together")
         self._sink = sink
-        self._max = max_backlog
+        # A record can hold about 1 MB of text, so this also bounds the bytes held.
+        default = 100_000 if journal is None else 100
+        self._max = default if max_backlog is None else max_backlog
+        self._journal = None if journal is None else _FileJournal(journal)
+        self._cursor = cursor
+        self.hmac_key: Callable[[], bytes | None] | None = None
+        self._sent: tuple[int, str] | None = None  # seq and hash of the last record dealt with
+        self._start: tuple[int, str] = (-1, "")  # the same, of the one before this run's first
+        self._newest = -1  # seq of the last record written
+        self._read: deque[dict[str, Any]] = deque()  # read back from the file, not sent yet
+        self._unsaved = self._cursor_failed = False
+        self._saved_at = -math.inf
         self._max_backoff = max_backoff_s
         self._clock = clock
         self._pending: deque[dict[str, Any]] = deque()
@@ -420,16 +587,45 @@ class BackgroundSink:
         self._thread = threading.Thread(target=self._run, name="agentsec-siem", daemon=True)
         self._thread.start()
 
+    def open_cursor(self, seq: int, digest: str) -> None:
+        """Write the cursor now; OSError if it cannot be. One that is there is written again as
+        it is; a new one starts after record ``seq`` (with this hash), the last in the log."""
+        if self._cursor is None:
+            return
+        try:
+            text = (_files.read_regular(self._cursor, 4096) or b"").decode("utf-8", "replace")
+        except FileNotFoundError:
+            text = json.dumps({"seq": seq, "hash": digest})
+            self._warn_new(seq + 1)
+        except OSError:
+            text = ""  # as any cursor that cannot be read: _resume() sends everything again
+        _files.write_atomic(self._cursor, text, _files.PRIVATE)
+
+    def _warn_new(self, seq: int) -> None:
+        if seq:
+            _LOG.warning(
+                "SIEM feed via %s has no cursor yet: it starts at audit record %d; ship "
+                "earlier ones from the audit file if the SIEM needs them",
+                type(self._sink).__name__,
+                seq,
+            )
+
     def write(self, record: dict[str, Any]) -> None:
         with self._cond:
+            if self._journal is not None:
+                if self._newest < 0:  # noted here: the queue can drop it before the worker runs
+                    self._start = record["seq"] - 1, record["prev_hash"]
+                self._newest = record["seq"]
             if self._closed:
-                self.dropped += 1  # no worker left to send it
+                if self._journal is None:  # else the next start sends it from the file
+                    self.dropped += 1  # no worker left to send it
                 return
             # The head being sent is the worker's: it is neither counted nor dropped here.
             busy = bool(self._pending) and self._pending[0] is self._inflight
             if len(self._pending) - busy >= self._max and len(self._pending) > busy:
                 del self._pending[1 if busy else 0]
-                self.dropped += 1
+                if self._journal is None:  # else _next() reads it back from the file
+                    self.dropped += 1
             self._pending.append(record)
             self._cond.notify()
 
@@ -437,15 +633,182 @@ class BackgroundSink:
         with self._cond:
             self._cond.notify()
 
+    def _next(self) -> dict[str, Any] | None:
+        """The record to send now, or None once closed with an empty queue. With a journal, the
+        records the queue does not have (since a restart, or past its limit) come first."""
+        while True:
+            self._save_cursor()
+            with self._cond:
+                if not self._pending:
+                    if self._closed:
+                        return None
+                    self._cond.wait(CURSOR_S if self._unsaved else None)
+                    continue
+                head = self._pending[0]
+                if self._journal is None or (self._sent and head["seq"] <= self._sent[0] + 1):
+                    if self._sent and head["prev_hash"] != self._sent[1]:
+                        self._mismatch(head["seq"] - 1)
+                        self._sent = head["seq"] - 1, head["prev_hash"]  # said once
+                    self._inflight = head
+                    return head
+            if self._sent is None:
+                self._sent, self._unsaved = self._resume(self._journal, self._start), True
+            elif self._read:
+                return self._read[0]
+            else:
+                self._read_back(self._journal, self._sent, head)
+
+    def _resume(self, journal: _FileJournal, now: tuple[int, str]) -> tuple[int, str]:
+        """Where the feed stands: the cursor's seq and hash, or without one *now*, those of the
+        record before the first of this run."""
+        first = None
+        try:
+            at = json.loads(_files.read_regular(self._cursor or "", 4096) or b"")
+            seq, digest = at["seq"], at["hash"]
+            if type(seq) is not int or type(digest) is not str:
+                raise ValueError("not a cursor")
+        except FileNotFoundError:
+            self._warn_new(now[0] + 1)
+            return now
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+            why = "cannot be read"
+            first = journal.first()
+        else:
+            if (seq, digest) == now or journal.has(seq, digest):
+                return seq, digest
+            first = journal.first()
+            if first is not None and first["seq"] > seq:
+                return seq, digest  # moved out of the log since: _read_back() counts the gap
+            why = "does not match the audit file (replaced or edited)"
+        _LOG.error(
+            "the cursor of the SIEM feed via %s %s: sending again from the oldest record there is",
+            type(self._sink).__name__,
+            why,
+        )
+        if first is None or first["seq"] > now[0]:
+            return now
+        return first["seq"] - 1, str(first.get("prev_hash"))
+
+    def _read_back(
+        self, journal: _FileJournal, sent: tuple[int, str], head: dict[str, Any]
+    ) -> None:
+        """Take the next records before ``head`` from the audit file, checked, into _read."""
+        batch = journal.after(sent[0], head["seq"])
+        (seq, digest), lost, bad = sent, 0, None
+        old: list[int] = []  # under another key, so only their links are checked
+        for record in batch:
+            intact = self._intact(record)
+            if intact is None:
+                old.append(record["seq"])
+            if record["seq"] != seq + 1:
+                lost += record["seq"] - seq - 1
+            elif record.get("prev_hash") != digest or intact is False:
+                bad = record["seq"] if bad is None else bad
+            seq, digest = record["seq"], str(record.get("hash"))
+        if not batch:
+            lost = head["seq"] - 1 - seq
+            self._sent, self._unsaved = (head["seq"] - 1, head["prev_hash"]), True
+        self._read.extend(batch)
+        if bad is not None:
+            self._mismatch(bad)
+        if old:
+            _LOG.warning(
+                "SIEM delivery via %s: %d records from %d on were written under another key, as "
+                "before a key rotation, and sent without a check of their hash; `agentsec audit "
+                "verify` with both keys checks them",
+                type(self._sink).__name__,
+                len(old),
+                old[0],
+            )
+        if lost:
+            _LOG.error(
+                "SIEM delivery via %s: %d records are no longer in the audit file; going on "
+                "without them",
+                type(self._sink).__name__,
+                lost,
+            )
+            with self._cond:
+                self.dropped += lost
+
+    def _intact(self, record: dict[str, Any]) -> bool | None:
+        """Whether its hash verifies; None if it names another key than the current one."""
+        if self.hmac_key is None:
+            return True
+        key, named = self.hmac_key(), record.get("key_id")
+        if key is not None and named and named != key_id(key):
+            return None
+        body = {k: v for k, v in record.items() if k != "hash"}
+        try:
+            return compute_hash(body, key) == record.get("hash")
+        except (ValueError, RecursionError):
+            return False
+
+    def _mismatch(self, seq: int) -> None:
+        _LOG.error(
+            "SIEM delivery via %s: audit record %d, read back from the audit file, does not "
+            "verify (edited). Sent as it is; run `agentsec audit verify`",
+            type(self._sink).__name__,
+            seq,
+        )
+
+    def _save_cursor(self, *, now: bool = False) -> None:
+        """Write how far the feed got, at most every CURSOR_S. Only the worker calls this."""
+        if self._cursor is None or self._sent is None or not self._unsaved:
+            return
+        clock = time.monotonic()
+        if not now and clock - self._saved_at < CURSOR_S:
+            return
+        self._saved_at = clock
+        seq, digest = self._sent
+        try:
+            _files.write_atomic(
+                self._cursor, json.dumps({"seq": seq, "hash": digest}), _files.PRIVATE
+            )
+        except OSError as e:
+            if not self._cursor_failed:  # once: it is tried again every second
+                _LOG.error(
+                    "cannot write the cursor of the SIEM feed via %s (%s): until it can, a "
+                    "restart sends records again; with no cursor on disk, a restart skips the "
+                    "records that wait",
+                    type(self._sink).__name__,
+                    type(e).__name__,
+                )
+            self._cursor_failed = True
+        else:
+            self._unsaved = self._cursor_failed = False
+
+    def _done(self, record: dict[str, Any], *, delivered: bool) -> None:
+        with self._cond:
+            queue = self._read if self._read and self._read[0] is record else self._pending
+            if queue and queue[0] is record:
+                queue.popleft()
+                self.dropped += not delivered
+            if self._journal is not None:
+                self._sent, self._unsaved = (record["seq"], str(record.get("hash"))), True
+            if delivered:
+                self._last_ok = self._clock()
+            self._cond.notify_all()
+
     def _run(self) -> None:
+        try:
+            self._deliver()
+        finally:
+            self._save_cursor(now=True)
+
+    def _deliver(self) -> None:
         backoff = 1.0
         while True:
-            with self._cond:
-                while not self._pending and not self._closed:
-                    self._cond.wait()
-                if not self._pending:
-                    return
-                record = self._inflight = self._pending[0]
+            try:
+                record = self._next()
+            except Exception:  # noqa: BLE001 - the audit file cannot be read now: retry
+                _LOG.exception("SIEM delivery via %s cannot read back", type(self._sink).__name__)
+                if self._closed:
+                    return self._count_unsent()
+                self._wait(backoff)
+                backoff = min(backoff * 2, self._max_backoff)
+                continue
+            if record is None:
+                return
             try:
                 self._sink.write(record)
             except RecordRejected as e:
@@ -467,11 +830,7 @@ class BackgroundSink:
                 _LOG.warning(
                     "SIEM delivery via %s dropped record: %s", type(self._sink).__name__, e
                 )
-                with self._cond:
-                    if self._pending and self._pending[0] is record:
-                        self._pending.popleft()
-                        self.dropped += 1
-                    self._cond.notify_all()
+                self._done(record, delivered=False)
                 continue
             except Exception:  # noqa: BLE001 - keep the record, back off and retry
                 _LOG.exception("SIEM delivery via %s failed", type(self._sink).__name__)
@@ -482,11 +841,7 @@ class BackgroundSink:
                 continue
             backoff = 1.0
             self._rejected_in_a_row = 0
-            with self._cond:
-                if self._pending and self._pending[0] is record:
-                    self._pending.popleft()
-                self._last_ok = self._clock()
-                self._cond.notify_all()
+            self._done(record, delivered=True)
 
     def drain(self, timeout_s: float) -> bool:
         """Wait up to *timeout_s* for the backlog to empty; True if it did."""
@@ -510,7 +865,8 @@ class BackgroundSink:
             # Mid-send: the worker owns its record and counts what is left when it ends.
             with self._cond:
                 keep = [r for r in self._pending if r is self._inflight]
-                self.dropped += len(self._pending) - len(keep)
+                if self._journal is None:
+                    self.dropped += len(self._pending) - len(keep)
                 self._pending.clear()
                 self._pending.extend(keep)
             return
@@ -519,14 +875,27 @@ class BackgroundSink:
 
     def _count_unsent(self) -> None:
         with self._cond:
-            if self._pending:  # the collector was down: counted, not left queued unseen
+            if self._pending and self._journal is not None:
+                _LOG.warning(
+                    "SIEM delivery closed with %d records unsent: %s",
+                    self.backlog,
+                    "its cursor could not be written, so the next start may skip them; they are "
+                    "in the audit file"
+                    if self._cursor_failed
+                    else "the next start sends them from the audit file",
+                )
+                self._pending.clear()
+            elif self._pending:  # the collector was down: counted, not left queued unseen
                 _LOG.warning("SIEM delivery closed with %d records unsent", len(self._pending))
                 self.dropped += len(self._pending)
                 self._pending.clear()
 
     @property
     def backlog(self) -> int:
-        return len(self._pending)
+        """Records written and not delivered yet, those only in the audit file included."""
+        if self._journal is None:
+            return len(self._pending)
+        return max(self._newest - (self._sent or self._start)[0], 0)
 
     @property
     def last_delivery_age(self) -> float:
@@ -536,4 +905,11 @@ class BackgroundSink:
         return None
 
 
-__all__ = ["BackgroundSink", "HttpSink", "RecordRejected", "SyslogSink", "tls_context"]
+__all__ = [
+    "BackgroundSink",
+    "CefFileSink",
+    "HttpSink",
+    "RecordRejected",
+    "SyslogSink",
+    "tls_context",
+]

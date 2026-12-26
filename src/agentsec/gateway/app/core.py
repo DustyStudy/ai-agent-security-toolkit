@@ -7,10 +7,10 @@ import contextlib
 import contextvars
 import hashlib
 import json
-import os
 import re
 import threading
 import time
+from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
@@ -64,18 +64,17 @@ from agentsec.integrations.litellm_policy import (
     MAX_CHECK_S,
 )
 from agentsec.middleware import redact as redact_rules
+from agentsec.middleware.anchor import Anchoring
 from agentsec.middleware.audit import (
     AuditLogger,
     AuditSink,
     FileSink,
-    RetrySink,
     TeeSink,
     log_unkeyed_start,
 )
-from agentsec.middleware.cef import CefSink
 from agentsec.middleware.classifier import build_scanner
 from agentsec.middleware.risk import RiskWindow
-from agentsec.middleware.siem import BackgroundSink
+from agentsec.middleware.siem import BackgroundSink, CefFileSink
 from agentsec.sandbox.blocklist import Blocklist
 from agentsec.sandbox.policy_hook import HttpPolicyHook
 from agentsec.state import StateStore, open_store
@@ -165,24 +164,33 @@ class _GatewayCore:
             # Created owner-only (POSIX; Windows uses the folder's ACL).
             sink = FileSink(config.audit_file, fsync=config.audit_fsync or None, mode=0o600)
             self._audit_probe = sink.check_writable
+            log = sink.path
+            named: Counter[tuple[str, ...]] = Counter()
+
+            def feed(target: Any, *name: str) -> BackgroundSink:
+                """A worker thread's feed: a slow SIEM never holds a request. Its cursor, beside
+                the audit file, is named by a hash: a SIEM URL may hold a token."""
+                named[name] += 1  # the same feed twice: a cursor each
+                feed_id = hashlib.sha256(repr((*name, named[name])).encode()).hexdigest()[:16]
+                return BackgroundSink(
+                    target, journal=log, cursor=log.with_name(f"{log.name}.{feed_id}.cursor")
+                )
+
             if config.cef_file:
-                # The hash-chained file is the record; CEF is a copy for the SIEM, and TeeSink
-                # carries on (and logs) if that copy fails.
-                os.close(os.open(config.cef_file, os.O_CREAT | os.O_WRONLY, 0o600))
-                cef = open(config.cef_file, "a", encoding="utf-8")  # noqa: SIM115 - lives with the app
-                delivery.append(RetrySink(CefSink(cef)))
-            # Network feeds deliver from a worker thread: a slow SIEM never holds a request.
+                # The hash-chained file is the record; CEF is a copy for the SIEM. Opened here,
+                # so a path that cannot be written stops the start.
+                delivery.append(feed(CefFileSink(config.cef_file), "cef_file", config.cef_file))
             try:
-                feeds = [siem_sink(t, siem_headers(t)) for t in config.siem]
+                targets = [(siem_sink(t, siem_headers(t)), t) for t in config.siem]
             except ValueError as e:  # a secret that is not a header value; never named
                 raise ConfigError(f"audit.siem: {e}") from None
-            delivery += [BackgroundSink(f) for f in feeds]
+            delivery += [feed(target, "siem", t.url, t.format) for target, t in targets]
             # Plugin sinks are copies, like the SIEM feeds: the chained file stays the record.
             try:
                 found = plugins.load("agentsec.sinks", config.sink_plugins)
             except plugins.PluginError as e:
                 raise ConfigError(f"plugins: {e}") from None
-            delivery += [BackgroundSink(plugins.instance(obj)) for obj in found.values()]
+            delivery += [feed(plugins.instance(o), "plugin", name) for name, o in found.items()]
             if delivery:
                 sink = TeeSink(sink, *delivery)
         self.metrics = Metrics()
@@ -204,6 +212,18 @@ class _GatewayCore:
             # the operator gets a config error, not a traceback. Messages name variables and
             # paths, never key material.
             raise ConfigError(f"audit ({config.audit_file}): {e}") from None
+        if isinstance(self._audit.anchoring, Anchoring):
+            self._audit.anchoring.background = True  # no request waits for S3; close() anchors
+        head = self._audit._head
+        for sent in delivery:  # nothing is written, so nothing is read back, before this
+            sent.hmac_key = lambda: head.secret
+            try:
+                sent.open_cursor(head.seq - 1, head.prev_hash)
+            except OSError as e:
+                raise ConfigError(
+                    f"audit ({config.audit_file}): cannot write a SIEM feed's cursor beside it "
+                    f"({type(e).__name__}); without one a restart would skip records that wait"
+                ) from None
         if self._audit_probe is not None:  # the audit file (not a sink passed in code)
             log_unkeyed_start(self._audit, component="gateway")
         try:

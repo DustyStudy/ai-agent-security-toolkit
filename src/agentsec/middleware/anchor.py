@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
 import hashlib
 import json
 import logging
@@ -23,16 +24,18 @@ import math
 import os
 import re
 import stat
+import sys
 import threading
 import time
 import urllib.request
 import warnings
-from collections.abc import Callable, Iterable, Mapping
+import weakref
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol
 
-from agentsec import _files
+from agentsec import _files, metrics
 from agentsec.middleware.audit import MIN_CHAIN_KEY_BYTES
 from agentsec.middleware.audit import canonical as _canonical
 
@@ -239,10 +242,19 @@ class WormDirAnchor:
         path = self.root / _name(checkpoint)
         _files.make_dirs(path.parent, _files.PUBLIC_DIR)
         # Exclusive: an existing anchor is never replaced. Read-only from the start.
-        with _files.open_write(path, 0o444, exclusive=True, binary=True) as fh:
-            fh.write(_blob(checkpoint))
-            fh.flush()
-            os.fsync(fh.fileno())
+        fh = _files.open_write(path, 0o444, exclusive=True, binary=True)
+        try:
+            with fh:
+                fh.write(_blob(checkpoint))
+                fh.flush()
+                os.fsync(fh.fileno())
+        except BaseException:
+            # Our own partial file: left there, it failed every retry of this head, and
+            # `audit verify --checkpoint DIR` could not read the directory.
+            with contextlib.suppress(OSError):
+                path.chmod(stat.S_IWUSR)  # Windows does not delete a read-only file
+                path.unlink()
+            raise
         path.chmod(stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
 
 
@@ -273,8 +285,13 @@ class S3ObjectLockAnchor:
             raise ValueError(f"retain_days must be 1 to {MAX_RETAIN_DAYS}")
         if client is None:
             import boto3  # optional: pip install boto3
+            from botocore.config import Config
 
-            client = boto3.client("s3")
+            # boto3's defaults (60 s to connect, 60 s to read, several tries) would hold the
+            # request that anchors for minutes while S3 cannot be reached. Not a hard limit (the
+            # name can have several addresses): that is STALLED_S.
+            limits = Config(connect_timeout=3, read_timeout=5, retries={"total_max_attempts": 2})
+            client = boto3.client("s3", config=limits)
         self.bucket, self.prefix, self.retain_days, self.mode = bucket, prefix, retain_days, mode
         self._client = client
         self._clock = clock or (lambda: datetime.now(UTC))
@@ -500,15 +517,31 @@ def _window(ts: Any, interval_s: float) -> int | None:
         return None
 
 
+RETRY_S = 60.0  # how soon after a failure an anchor is tried again (interval_s if shorter)
+STALLED_S = 60.0  # an anchor that takes this long has failed (a hung mount, say)
+_CHECKPOINT = -1  # in Anchoring._failed: the checkpoint itself could not be made or signed
+
+
+def _on_event_loop() -> bool:
+    asyncio = sys.modules.get("asyncio.events")  # not loaded: no loop, and the hook starts faster
+    return asyncio is not None and asyncio._get_running_loop() is not None
+
+
 class Anchoring:
     """Anchors the chain head every ``every`` records or ``interval_s`` seconds.
 
     Pass as ``AuditLogger(anchoring=...)``. Anchoring runs on the logging thread after the
-    record is written; a failed anchor is logged and counted (``failures``), never raised:
-    the record is already on disk and the agent goes on.
-    shortcut: synchronous upload on the request path once per ``every`` records; move to a
-    background thread if anchor latency shows up in p99.
+    record is written, or on a thread of its own if that thread runs an event loop, which must
+    not wait for an upload. ``background``: a due anchor never runs on the logging thread (for
+    a process that anchors at its exit, as the gateway does). A failed anchor is logged and
+    counted (``failures``), never raised: the record is already on disk and the agent goes on.
+    ``failing``, ``unanchored_s`` (the anchor furthest behind) and ``uncovered_s`` (no stored
+    checkpoint at all) say how it stands. A process with a health check calls ``anchor`` when
+    ``retry_due()``, so an idle log is anchored and retried too (the gateway's /readyz and
+    /metrics do).
     """
+
+    background = False
 
     def __init__(
         self,
@@ -538,16 +571,37 @@ class Anchoring:
         self.every, self.interval_s = every, interval_s
         self._monotonic = monotonic
         self._clock = clock or (lambda: datetime.now(UTC))
-        self._lock = threading.Lock()
+        self._cadence = threading.Lock()  # held by anchor(), taken before its turn
+        self._lock = threading.Lock()  # guards the fields below; never held during an upload
         self._since = 0
         self._last_at = monotonic()
         self._fresh = True
+        # Turns to put on the anchors that work (_begin, _end), one at a time and numbered
+        self._turn = threading.Condition(self._lock)
+        self._begun = self._done = 0
+        self._started: float | None = None  # when the turn in progress began
+        self._handed: set[str] = set()  # the kinds of work a thread of _later does now
+        self._block = (0, -1)  # _begun and _seen when the last block came
+        # By position in ``anchors``: the last checkpoint it took, and its last put
+        self._stored: dict[int, dict[str, Any]] = {}
+        self._puts: dict[int, threading.Thread] = {}
+        # By position: class name and error type of what failed when it was last tried
+        self._failed: dict[int, tuple[str, str]] = {}
+        self._seen = -1  # the last seq logged
+        # By position: when the first record that this anchor does not cover was logged
+        self._waiting: dict[int, float] = {}
         self.failures = 0
         self.last: dict[str, Any] | None = None
 
     def observe(self, logger: Any, record: Mapping[str, Any], prev_ts: Any = None) -> None:
         """Count ``record`` and anchor when due. ``prev_ts``: the ts of the record before it."""
         with self._lock:
+            seq = record.get("seq")
+            if type(seq) is int:
+                self._seen = max(self._seen, seq)
+                for i in range(len(self.anchors)):
+                    if seq > self._stored.get(i, {"seq": -1})["seq"]:
+                        self._waiting.setdefault(i, self._monotonic())
             crossed = False
             if self._fresh:
                 # A new process (the Claude Code hook runs one per tool call) starts its count
@@ -555,7 +609,6 @@ class Anchoring:
                 # anchor at each multiple of `every`, and when this record is the first in a
                 # new `interval_s` window after the one before it.
                 self._fresh = False
-                seq = record.get("seq")
                 if type(seq) is int and seq >= 0:
                     self._since = seq % self.every
                 now, before = (
@@ -564,46 +617,309 @@ class Anchoring:
                 )
                 crossed = None not in (now, before) and now != before
             self._since += 1
-            due = (
-                crossed
-                or self._since >= self.every
-                or self._monotonic() - self._last_at >= self.interval_s
-            )
-        if due:
+            due = crossed or self._due()
+        if due and (self.background or _on_event_loop()):
+            # Without ``background`` this record may be the last: wait for a put already running.
+            wait = not self.background
+            self._later("due", lambda: self.anchor(logger, wait=wait) is not None, self._due)
+        elif due:
             self.anchor(logger)
 
+    def _due(self) -> bool:
+        return self._since >= self.every or self._monotonic() - self._last_at >= self._pause()
+
+    def _later(self, kind: str, work: Callable[[], bool], again: Callable[[], bool]) -> None:
+        """Do ``work`` on another thread, one for each ``kind``, and repeat it while it succeeds
+        and ``again`` (called under ``_lock``) says that records logged meanwhile need it."""
+        with self._lock:
+            if kind in self._handed:
+                return
+            self._handed.add(kind)
+
+        def run() -> None:
+            while True:
+                try:
+                    ok = work()
+                except Exception:  # noqa: BLE001 - or no later record would be anchored
+                    ok = False
+                    _LOG.error("audit anchoring failed", exc_info=True)
+                with self._lock:
+                    if not (ok and again()):
+                        self._handed.discard(kind)
+                        return
+
+        # Not a daemon by default: a script that ends now still anchors what it logged. A retry
+        # is one, or a dead store would keep the process from ending.
+        daemon = self.background or kind == "retry"
+        thread = threading.Thread(target=run, name=f"agentsec-anchor-{kind}", daemon=daemon)
+        try:
+            thread.start()
+        except RuntimeError:  # not run() here: an event loop could wait for another's upload
+            with self._lock:
+                self._handed.discard(kind)
+            _LOG.error("no thread to anchor the audit log: left to a later record", exc_info=True)
+
+    def _pause(self) -> float:
+        """How long to wait after an attempt: less while an anchor fails."""
+        return min(self.interval_s, RETRY_S) if self._failed else self.interval_s
+
+    @property
+    def failed(self) -> tuple[tuple[str, str], ...]:
+        """(class name, error type) of each anchor that failed when it was last tried."""
+        return tuple(self._failed.values())
+
+    @property
+    def failing(self) -> bool:
+        """Some anchor failed when it was last tried, or the attempt in progress has stalled."""
+        return bool(self._failed) or self._stalled()
+
+    def _stalled(self) -> bool:
+        started = self._started
+        return started is not None and self._monotonic() - started > STALLED_S
+
+    @property
+    def unanchored_s(self) -> float:
+        """Seconds since the first record that not every anchor covers yet; 0 if there is none."""
+        with self._lock:
+            now = self._monotonic()
+            return max((now - at for at in self._waiting.values()), default=0.0)
+
+    @property
+    def uncovered_s(self) -> float:
+        """Seconds since the first record that no stored checkpoint covers yet; 0 if there is
+        none. One anchor is enough, but not Rekor: `audit verify --checkpoint` cannot use the
+        hash it keeps."""
+        with self._lock:
+            now = self._monotonic()
+            return min(
+                now - self._waiting.get(i, now)
+                for i, a in enumerate(self.anchors)
+                if not isinstance(a, RekorAnchor)
+            )
+
+    def retry_due(self) -> bool:
+        """Whether records wait to be anchored, or an anchor counts as failed, and it is time to
+        try (sooner after a failure)."""
+        with self._lock:
+            if not self._waiting and not self._failed:
+                return False
+            return self._monotonic() - self._last_at >= self._pause()
+
     def anchor(self, logger: Any, *, wait: bool = False) -> dict[str, Any] | None:
-        """Sign and anchor ``logger``'s chain head now (also call it at shutdown). ``wait``: if
-        another thread is anchoring, wait for it and anchor the head after, instead of skipping."""
-        if not self._lock.acquire(blocking=wait):
+        """Sign and anchor ``logger``'s chain head now. ``wait``: if another thread is anchoring,
+        wait for it and anchor the head after, instead of skipping. At shutdown call it with
+        ``wait=True``, or the records logged during that upload stay unanchored.
+
+        The anchors that work come first. Those that failed are tried after that, outside the
+        turn, so ``anchor_block`` does not wait for them."""
+        if not self._cadence.acquire(blocking=wait):
             return None  # another thread is anchoring this head
+        try:
+            seen, took = self._seen, None
+            if self._begin(None if wait else 0):
+                try:
+                    if working := self._working():
+                        took = self._attempt(logger, working)
+                finally:
+                    self._end()
+            elif not (working := self._working()):  # a block is putting on those that work
+                return None
+            failed = [i for i in range(len(self.anchors)) if i not in working]
+            if failed:
+                took = self._attempt(logger, failed) or took
+            elif took is None:
+                return None
+            with self._lock:
+                self._reset(seen)
+            return took
+        finally:
+            self._cadence.release()
+
+    def _reset(self, seen: int) -> None:
+        """Count from ``seen``, the last seq logged before the attempt that ends now."""
+        self._since = max(0, self._seen - seen)
+        self._last_at = self._monotonic()
+
+    def _begin(self, timeout: float | None, since: float = math.inf) -> bool:
+        """Wait for the turn to put on the anchors that work; ``_end`` gives it back. False if it
+        did not come in time, or a turn that began after number ``since`` has ended."""
+        with self._turn:
+            self._turn.wait_for(lambda: self._started is None or self._done > since, timeout)
+            if self._started is not None or self._done > since:
+                return False
+            self._started = self._monotonic()
+            self._begun += 1
+            return True
+
+    def _end(self) -> None:
+        with self._turn:
+            self._started, self._done = None, self._begun
+            self._turn.notify_all()
+
+    def _working(self) -> list[int]:
+        failed = self._failed
+        return [
+            i for i in range(len(self.anchors)) if i not in failed and _CHECKPOINT not in failed
+        ]
+
+    def anchor_block(self, logger: Any) -> None:
+        """``anchor(wait=True)`` for an enforced block, but only on the anchors that work: the
+        next cadence retries the others, or every blocked request would wait out their outage.
+        Waits for the turn in progress and the next one, which covers every block logged by then.
+        If that leaves the block on no anchor that stores checkpoints, one thread tries again
+        until it is on one, without a later record or a probe."""
+        with self._lock:
+            # A turn numbered above _begun reads the head after the record of this block.
+            block = self._block = (self._begun, self._seen)
+        if _on_event_loop():
+            self._later(
+                "block",
+                lambda: self._anchor_block(logger, *self._block),
+                lambda: self._done <= self._block[0],
+            )
+        else:
+            self._anchor_block(logger, *block)
+
+    def _anchor_block(self, logger: Any, since: int, seq: int) -> bool:
+        ok = self._put_block(logger, since)
+        with self._lock:
+            retry = not self._covers(seq) and "retry" not in self._handed
+        if retry:
+            _LOG.error("audit block (up to seq %d) not anchored yet: trying again", seq)
+            self._later(
+                "retry", self._retry(weakref.ref(logger)), lambda: not self._covers(self._block[1])
+            )
+        return ok
+
+    def _covers(self, seq: int) -> bool:
+        """Whether an anchor that stores checkpoints (Rekor does not) has one for ``seq``."""
+        return any(
+            self._stored.get(i, {"seq": -1})["seq"] >= seq
+            for i, a in enumerate(self.anchors)
+            if not isinstance(a, RekorAnchor)
+        )
+
+    def _retry(self, ref: Callable[[], Any]) -> Callable[[], bool]:
+        """Work for ``_later``: wait, then anchor if no other thread did. It ends with the logger,
+        or an outage would leave a thread for every short-lived one."""
+
+        def work() -> bool:
+            time.sleep(min(self.interval_s, RETRY_S))
+            logger = ref()
+            if logger is not None and self.retry_due():
+                self.anchor(logger)
+            return logger is not None
+
+        return work
+
+    def _put_block(self, logger: Any, since: int) -> bool:
+        if not self._working() or self._stalled():
+            return False
+        if self._begin(STALLED_S, since):
+            try:
+                # Asked again: they may have failed while this thread waited.
+                if working := self._working():
+                    self._attempt(logger, working)
+            finally:
+                self._end()
+        elif self._done <= since:
+            _LOG.error("audit block not anchored yet: another upload hangs")
+            return False
+        return True
+
+    def _put(self, i: int, cp: dict[str, Any], began: float, errors: dict[int, str]) -> None:
+        name = type(self.anchors[i]).__name__
+        try:
+            self.anchors[i].put(cp)
+        except Exception as exc:  # noqa: BLE001 - one down must not stop the others
+            errors[i] = type(exc).__name__
+            _LOG.error("audit anchor %s failed", name, exc_info=True)
+        else:
+            # Counted here, so also at once while another anchor hangs, and when this put ends
+            # after _put_all stopped waiting for it.
+            with self._lock:
+                self._stored[i] = cp
+                self._waiting.pop(i, None)
+                if self._seen > cp["seq"]:  # logged during the upload, so not covered by it
+                    self._waiting[i] = began
+
+    def _put_all(
+        self, todo: list[int], cp: dict[str, Any], began: float, hung: set[int]
+    ) -> dict[int, str]:
+        """Put ``cp`` on these anchors at once, each on a thread of its own: one that hangs costs
+        STALLED_S once and holds up neither the others nor the exit. Returns the error types."""
+        errors: dict[int, str] = {}
+        deadline = time.monotonic() + STALLED_S
+        for i in todo:
+            if i in hung:
+                continue
+            self._puts[i] = threading.Thread(
+                target=self._put,
+                args=(i, cp, began, errors),
+                name="agentsec-anchor-put",
+                daemon=True,
+            )
+            try:
+                self._puts[i].start()
+            except RuntimeError as exc:  # no thread to be had
+                del self._puts[i]
+                errors[i] = type(exc).__name__
+                _LOG.error("audit anchor %s failed", type(self.anchors[i]).__name__, exc_info=True)
+        for i in todo:
+            if i in self._puts and i not in hung:
+                self._puts[i].join(max(0.0, deadline - time.monotonic()))
+            if self._stored.get(i) is not cp and i not in errors:
+                errors[i] = "TimeoutError"
+                _LOG.error("audit anchor %s hangs", type(self.anchors[i]).__name__)
+        return dict(errors)
+
+    def _attempt(self, logger: Any, targets: Sequence[int]) -> dict[str, Any] | None:
+        """Put the head on each of the ``targets`` (positions in ``anchors``) that does not have
+        it. Two attempts may run at once only on different anchors: ``anchor_block`` on those that
+        work (it has the turn), ``anchor`` on those that failed (it holds ``_cadence``)."""
+        began, seen = self._monotonic(), self._seen
+        cp: dict[str, Any] = {}
+        todo: list[int] = []
+        failed: dict[int, tuple[str, str]] = {}
+        # Puts of an earlier attempt that still run. Read before _stored, which they update.
+        hung = {i for i, put in list(self._puts.items()) if put.is_alive()}
         try:
             cp = logger.checkpoint()
             cp.pop("session_id", None)  # the chain is per replica, not per session
-            if cp["seq"] < 0 or (self.last and self.last.get("seq") == cp["seq"]):
+            if cp["seq"] < 0:
+                self._failed = {}
                 return self.last
-            cp["ts"] = self._clock().isoformat()
-            if self.signing_key is not None:
-                cp = sign_checkpoint(cp, self.signing_key)
-            stored = 0
-            for a in self.anchors:
-                try:
-                    a.put(cp)
-                    stored += 1
-                except Exception:  # noqa: BLE001 - one anchor down must not stop the others
-                    self.failures += 1
-                    _LOG.error("audit anchor %s failed", type(a).__name__, exc_info=True)
+            todo = [i for i in targets if self._stored.get(i, {}).get("seq") != cp["seq"]]
+            if todo:
+                cp["ts"] = self._clock().isoformat()
+                if self.signing_key is not None:
+                    cp = sign_checkpoint(cp, self.signing_key)
+        except Exception as exc:  # noqa: BLE001 - as a failed put: the record is on disk
+            todo = []
+            failed[_CHECKPOINT] = ("checkpoint", type(exc).__name__)
+            _LOG.error("audit checkpoint could not be made or signed", exc_info=True)
+        for i, error in self._put_all(todo, cp, began, hung).items():
+            failed[i] = (type(self.anchors[i]).__name__, error)
+        for _ in failed:
+            metrics.REGISTRY.audit_anchor_failed()
+        with self._lock:
+            self.failures += len(failed)
+            skipped = {
+                i: f for i, f in self._failed.items() if i not in targets and i != _CHECKPOINT
+            }
+            self._failed = skipped | failed
             # Wait a full cadence before trying again either way (no retry storm on the
-            # request path), but only an anchored checkpoint counts as done: after a total
-            # failure the same head is anchored again, by the next cadence or at shutdown.
-            self._since = 0
-            self._last_at = self._monotonic()
-            if not stored:
-                return None
-            self.last = cp
-            return cp
-        finally:
-            self._lock.release()
+            # request path), but only an anchored checkpoint counts as done: after a failure
+            # the same head is anchored again, by the next cadence or at shutdown. A block
+            # that skipped an anchor does not put off its retry.
+            if not skipped:
+                self._reset(seen)
+            # Also when an anchor took this same head on an earlier attempt.
+            took = [c for c in self._stored.values() if c["seq"] == cp.get("seq")]
+            # A block may have anchored a later head while this attempt ran.
+            if took and (self.last is None or took[0]["seq"] >= self.last["seq"]):
+                self.last = took[0]
+        return took[0] if took else None
 
 
 # Path to the Ed25519 private PEM (encrypted: AGENTSEC_KEY_PASSPHRASE[_FILE]), or kms:/env:.

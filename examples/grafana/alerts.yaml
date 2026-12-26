@@ -95,5 +95,19 @@ groups:
         labels:
           severity: warning
         annotations:
-          summary: The SIEM feed (audit.cef_file) has been behind for over 5 minutes.
-          description: Records are redelivered in order once the sink works again, but only while the gateway runs; a restart drops the backlog (the audit file keeps every record).
+          summary: A SIEM feed (audit.cef_file or audit.siem) has been behind for over 5 minutes.
+          description: Records are redelivered in order from the audit file once the sink works again, also after a restart.
+
+      - alert: AgentsecGatewayAuditAnchorFailing
+        # Cutting records off the end of the log cannot be proven until a checkpoint is stored.
+        # Fires for one dead anchor of two as well, which /readyz does not answer 503 for.
+        # 900: three times AGENTSEC_AUDIT_ANCHOR_INTERVAL_S (default 300); raise it with that.
+        expr: |
+          sum(increase(agentsec_gateway_audit_anchor_failures_total[15m])) > 0
+            or max(agentsec_gateway_audit_unanchored_seconds) > 900
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: The gateway could not sign its audit checkpoint, or at least one anchor did not store it.
+          description: The audit_anchor_failed record names the anchor's class. Check its credentials, network path and the signing key. /readyz on the admin listener stays 200 while S3 or the WORM directory still takes checkpoints, and returns 503 audit_unanchored after three intervals in which neither did.

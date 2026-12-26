@@ -17,6 +17,7 @@ from collections import Counter
 from typing import Any
 
 from agentsec.gateway.policyset import PolicySet
+from agentsec.middleware.anchor import Anchoring
 from agentsec.middleware.audit import AuditSink, RetrySink
 from agentsec.middleware.dlp import CATEGORIES, SURFACES
 from agentsec.middleware.siem import BackgroundSink
@@ -78,7 +79,12 @@ class Metrics:
             "siem_dropped": dropped,
         }
 
-    def render(self, policies: PolicySet, blocklist_ages: dict[str, float] | None = None) -> str:
+    def render(
+        self,
+        policies: PolicySet,
+        blocklist_ages: dict[str, float] | None = None,
+        anchoring: Anchoring | None = None,
+    ) -> str:
         snap = self.snapshot()
         events, responses = snap["events"], snap["responses"]
         failures, backlog, age = snap["write_failures"], snap["siem_backlog"], snap["siem_age"]
@@ -104,13 +110,19 @@ class Metrics:
             "# HELP agentsec_gateway_audit_write_failures_total Records the local audit file refused.",
             "# TYPE agentsec_gateway_audit_write_failures_total counter",
             f"agentsec_gateway_audit_write_failures_total {failures}",
+            "# HELP agentsec_gateway_audit_anchor_failures_total Audit checkpoints an anchor did not take.",
+            "# TYPE agentsec_gateway_audit_anchor_failures_total counter",
+            f"agentsec_gateway_audit_anchor_failures_total {anchoring.failures if anchoring else 0}",
+            "# HELP agentsec_gateway_audit_unanchored_seconds Age of the oldest audit record that some configured anchor does not cover; 0 if none.",
+            "# TYPE agentsec_gateway_audit_unanchored_seconds gauge",
+            f"agentsec_gateway_audit_unanchored_seconds {anchoring.unanchored_s if anchoring else 0:.3f}",
             "# HELP agentsec_gateway_siem_backlog_records Written locally, not yet delivered to the SIEM sink.",
             "# TYPE agentsec_gateway_siem_backlog_records gauge",
             f"agentsec_gateway_siem_backlog_records {backlog}",
             "# HELP agentsec_gateway_siem_last_delivery_age_seconds Seconds since the last SIEM delivery; 0 with no backlog.",
             "# TYPE agentsec_gateway_siem_last_delivery_age_seconds gauge",
             f"agentsec_gateway_siem_last_delivery_age_seconds {age:.3f}",
-            "# HELP agentsec_gateway_siem_dropped_records_total Records dropped from a SIEM feed (backlog full or rejected by the collector); the audit file keeps them.",
+            "# HELP agentsec_gateway_siem_dropped_records_total Records a SIEM feed will not get (rejected by the collector, or no longer in the audit file).",
             "# TYPE agentsec_gateway_siem_dropped_records_total counter",
             f"agentsec_gateway_siem_dropped_records_total {snap['siem_dropped']}",
             "# HELP agentsec_gateway_policy_info The policy revision in force.",

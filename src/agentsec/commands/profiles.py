@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import itertools
 import json
+import os
 import sys
 from typing import Any
 
@@ -41,9 +42,12 @@ def register(subparsers: Any) -> None:
 
 
 def _records(paths: list[str]) -> Any:
+    from agentsec.middleware.audit import log_files
     from agentsec.sandbox.replay import read_records
 
-    return itertools.chain.from_iterable(read_records(p) for p in paths)
+    # Each file once: `audit.jsonl*` names the closed segments that audit.jsonl brings along.
+    files = {os.path.realpath(f): f for p in paths for f in log_files(p)}
+    return itertools.chain.from_iterable(read_records(f) for f in files.values())
 
 
 def cmd_profile(args: argparse.Namespace) -> int:

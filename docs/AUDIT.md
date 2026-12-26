@@ -31,8 +31,8 @@ logger uses when `chain_key` is left out. Only `AGENTSEC_AUDIT_KEY=none` (or `ch
 unkeyed.
 
 **Upgrading from 0.26:** this line gave an unkeyed log in 0.26. On 1.0 it refuses to append to that
-log (`ValueError` at start-up, naming the file). Move the old log aside to start a keyed one, and
-verify the old one with `agentsec audit verify --allow-unkeyed`; or set `AGENTSEC_AUDIT_KEY=none`
+log (`ValueError` at start-up, naming the file). Move the old log aside, with any `.seg-*` files of it
+([3b](#3b-size-limits-rotation-and-a-full-disk)), to start a keyed one, and verify the old one with `agentsec audit verify --allow-unkeyed`; or set `AGENTSEC_AUDIT_KEY=none`
 to keep logging unkeyed.
 
 Key sources (`AGENTSEC_AUDIT_KEY` or `load_chain_key(spec)`):
@@ -46,7 +46,7 @@ Key sources (`AGENTSEC_AUDIT_KEY` or `load_chain_key(spec)`):
 Keyed records add `alg: "hmac-sha256"` and `key_id` (a one-way id of the key, so verifiers pick the
 right key after a rotation). The logger refuses to append to a keyed log without its key, or with a
 different one, instead of forking or downgrading the chain. It also refuses to key an existing
-unkeyed file: when you set the key, move the old file aside (verify it without `--key`) and start a
+unkeyed file: when you set the key, move the old file and its `.seg-*` files aside (verify them without `--key`) and start a
 new one. Keying a file in place would let anyone with write access rewrite its unkeyed history before
 the next start and have the keyed records vouch for it.
 
@@ -90,6 +90,7 @@ agentsec audit verify audit.jsonl --key file:/etc/agentsec/chain.key \
 | `TAMPERED (unkeyed)` | 1 | an unkeyed record where a keyed log is required: `--key` given (or `AGENTSEC_AUDIT_KEY` set), `--require-keyed`, or a keyed checkpoint; someone without the key stripped and rebuilt the chain |
 | `TAMPERED (unknown_key)` | 1 | a key was given, but a record's `key_id` matches none of them: a forged or foreign record (or you left out a key from before a rotation) |
 | `error: ... HMAC-keyed ...; pass --key` | 2 | keyed log and no key given at all |
+| `error: ... --start-seq ...` | 2 | `--start-seq` without `--pubkey` or without a checkpoint at or after it ([3b](#3b-size-limits-rotation-and-a-full-disk)) |
 | `FAIL: no records to verify ...` | 2 | the log is empty, as an emptied one would be; `--allow-empty` (`audit verify` and `audit summary`) exits 0 instead |
 
 `agentsec audit summary` and `agentsec audit-export` take the same `--key`, `--checkpoint`,
@@ -98,7 +99,8 @@ check: it prints nothing and exits 0 on a log with no records, unless a checkpoi
 cut; summary prints nothing for a log that
 fails them. Repeat `--key` to verify across a key rotation (section 1a). A chain key, given or from `AGENTSEC_AUDIT_KEY`,
 means the log must be keyed: to verify an old unkeyed log, run with `AGENTSEC_AUDIT_KEY=`, no `--key` and `--allow-unkeyed`. A `--key` that names no key (empty, from an unset variable in a script, or `none`) is an error (exit 2). Library: `verify_file(path, checkpoint=, keys=)`
-returns `VerifyResult.status` in `keyed | unkeyed | broken | truncated | unknown_key | key_required`
+returns `VerifyResult.status` in `keyed | unkeyed | broken | truncated | unknown_key | key_required |
+checkpoint_required` (the last only with `start_seq=`)
 (`require_keyed=` defaults to true when `keys` are given; `checkpoint=` takes one checkpoint or a list,
 all of which must match).
 
@@ -167,7 +169,7 @@ Anything else (including a bare 2xx) fails the anchor, which is logged and count
 
 ### 3a. Retention: who keeps what
 
-agentsec writes the log and locks the checkpoints. It does not keep, ship, rotate or delete the log.
+agentsec writes the log, can [split it into files](#3b-size-limits-rotation-and-a-full-disk) and locks the checkpoints. It does not keep, ship or delete the log.
 
 | What | Who keeps it | For how long |
 |---|---|---|
@@ -179,6 +181,59 @@ agentsec writes the log and locks the checkpoints. It does not keep, ship, rotat
 - `COMPLIANCE` mode cannot be shortened or removed later, by root either, and the bucket cannot be emptied until every lock ends. Try a short value first.
 - A new value applies to checkpoints written after the restart. The ones already in the bucket keep their date.
 - Object Lock only stops deletion. After the date passes nothing is deleted until a lifecycle rule or a person does it.
+
+### 3b. Size limits, rotation and a full disk
+
+Limits are off by default: one file, which grows until its disk is full (NIST SP 800-53 AU-4, AU-5).
+
+| Variable | Gateway config | Effect |
+|---|---|---|
+| `AGENTSEC_AUDIT_MAX_BYTES` | `audit.max_bytes` | A file that would pass this size is closed and a new one started. 256 MiB (`268435456`) is a good first value |
+| `AGENTSEC_AUDIT_MAX_TOTAL_BYTES` | `audit.max_total_bytes` | A record that would take the file and its closed segments past this size is refused. Set it to what the volume can spare |
+
+Both are whole numbers of bytes, 65536 or more. Anything else stops the start. The gateway's config wins over the variables, which apply to every component that writes an audit file. They are per audit file: LiteLLM writes one per worker process, so divide the volume by the number of workers and clear out the files of workers that are gone.
+
+**Rotation.** The full `audit.jsonl` is renamed to `audit.jsonl.seg-<seq of its last record>`, for example `audit.jsonl.seg-000000041873`, and the same chain goes on in a new `audit.jsonl`. `seq` and `prev_hash` run on, so nothing in the record format changes and an old log needs no conversion. `audit verify`, `audit summary`, `audit-export`, `policy-learn` and `replay` read the segments with the file you name. No record is split between files, and one larger than the limit gets a file of its own.
+
+- agentsec never deletes or overwrites a segment, and refuses the record if the name is taken. A symlinked log keeps its link: the file it points to is the one renamed.
+- After a crash between the rename and the next record, the logger goes on from the newest segment. If that one is damaged it refuses to start.
+- On Windows a file that is open elsewhere, for example by `audit verify`, cannot be renamed. The logger then keeps appending up to twice the limit and retries each second. After that it refuses records until the file is free.
+- New files get the mode the logger gives any audit file (0600 in the gateway, 0640 elsewhere). A `chmod` you made on the old one does not carry over.
+- To start a new log, move `audit.jsonl` and every `audit.jsonl.seg-*` away together. With only the first gone, the logger goes on from the newest segment.
+- With a total limit the logger must be able to list the log's folder. While it cannot, every record is refused.
+- `audit.cef_file` is a copy and has no limit: rotate it with your own tools.
+
+**What happens as room runs out**, in this order:
+
+| When | What happens |
+|---|---|
+| Under 128 MiB free on the log's disk, or 80% of the total limit used | One warning in the `agentsec.audit` log, and the metric `agentsec_gateway_audit_storage_low` (gateway) or `agentsec_audit_storage_low` (PDP) goes to 1. LiteLLM has the log line only. Nothing is refused yet |
+| Under 16 MiB free (a fixed reserve), or under 64 KiB left of the total limit (a tenth of it, for one under 640 KiB) | The gateway's `/readyz` answers 503 `audit_unwritable` and LiteLLM does not start. Records that still fit are written |
+| The record does not fit | The write raises and what reached the file is cut off again. The caller fails closed: the gateway answers 503, the hook blocks, the PDP answers 500, which its clients treat as a deny |
+
+The disk is looked at every 10 seconds while records are written, or sooner when 16 MiB were written since. A scrape or `/readyz` probe of the gateway looks at once. The PDP's gauge changes only when a record is written.
+
+- **LiteLLM in monitor mode lets a request through when its record cannot be written.** Monitor mode never blocks, so that traffic is missing from the log. Use enforce mode where every request must be recorded.
+- **A total limit turns a flood into an outage.** Anyone who can cause records can use the limit up, and then every request is refused until you archive. Without it the same flood fills the disk instead. Rate limits (`limits.requests_per_min`) and the early warning are what buys time.
+
+**Archiving.** Move the oldest segments away, oldest first, and the logger goes on within one record: no restart. Leave the newest segment in place: after a crash it may be all the next start has to continue the chain from. To verify later, put every segment back beside the file, or check only what is left:
+
+```bash
+agentsec audit verify audit.jsonl --key file:/etc/agentsec/chain.key --start-seq 41874 \
+    --checkpoint anchors/pod-7/ --pubkey checkpoint.pub
+```
+
+`--start-seq N` says that the records before `N` were archived. The log must begin exactly at `N`, and at least one signed checkpoint at or after `N` must match, because the first record left cannot prove what came before it. The result says so: `NOT CHECKED: records 0 to 41873`. `audit-rotate` has no such option, since it verifies the whole log: put the segments back first, or use `logger.rotate_key()`.
+
+What the verifier says when files are missing:
+
+| Missing | Result |
+|---|---|
+| A segment in the middle, or the newest one | exit 1, `sequence gap` |
+| The oldest segment | exit 1, `the log begins at seq N: an earlier segment is missing` (or use `--start-seq N`) |
+| `audit.jsonl` itself | exit 2, no such file |
+| `audit.jsonl`, replaced by a hard link to a segment | exit 1, `sequence gap` |
+| `audit.jsonl` and the newest segment, with the one before renamed to `audit.jsonl` | **passes without checkpoints**: it is a cut tail. With them: exit 1, `truncated` |
 
 ## 4. Multiple replicas
 
@@ -219,7 +274,8 @@ argument cannot blank them.
 **A write that fails is undone.** When a record cannot be written or synced (a full disk, an I/O error)
 the call raises and what reached the file is cut off again, so the chain goes on once there is room. If
 it cannot be cut off (an append-only file, say), later writes are refused until it can, and the
-gateway's `/readyz` answers 503 `audit_unwritable` meanwhile.
+gateway's `/readyz` answers 503 `audit_unwritable` meanwhile. The warnings before it comes to that are in
+[3b](#3b-size-limits-rotation-and-a-full-disk).
 
 ### 5a. Value fingerprints in violation details
 

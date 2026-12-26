@@ -21,6 +21,7 @@ import builtins
 import io
 import json
 import re
+import string
 import tokenize
 import unicodedata
 from collections.abc import Callable, Iterable
@@ -325,6 +326,8 @@ _ANY_FENCE_MAX = 32
 _IDENT = re.compile(r"[^\W\d]\w*")
 _CALL_START = re.compile(r"\s*(?:await\s+)?(?:[\w.]+\s*=\s*)?([^\W\d][\w.]{0,127})\s*\(")
 _JSON_STARTS = 256  # "{" positions decoded per text
+_TOKEN = string.ascii_letters + string.digits + "\\+-."  # what a JSON literal or escape holds
+_JSON_ESCAPE = re.compile(r"\\u([0-9a-fA-F]{4})")
 # A call's name key in JSON too long to decode in the window.
 _ANY_NAME_KEY = re.compile(
     rf"""["']?(?:{"|".join(_NAME_KEYS)})["']?\s*:\s*["']([^"'\n]{{1,128}})["']"""
@@ -415,9 +418,11 @@ def _prompted(
         starts.append(i)
         i = text.find("{", i + 1)
     # Each start in a bounded window (a start may sit in every object of a large answer).
-    blobs += [(text[i : i + _WINDOW], 0, i) for i in starts[:_JSON_STARTS]]
+    # Without a token the window's end may cut in two (true, -1.5, an escape): _CUT, not an error.
+    blobs += [(text[i : i + _WINDOW].rstrip(_TOKEN), 0, i) for i in starts[:_JSON_STARTS]]
     blobs += [(b, 4 * b.startswith("json"), -1) for b in _FENCE_PAIR.findall(text)[:MAX_OPENERS]]
     inside = -1  # the end of the last object read as calls: its inner objects are its own
+    unread = starts[_JSON_STARTS] if len(starts) > _JSON_STARTS else len(text)
     for blob, at, pos in blobs:
         if 0 <= pos < inside:
             continue
@@ -427,15 +432,14 @@ def _prompted(
         if calls and pos >= 0:
             inside = pos + end
         out += calls
-        if value is _CUT and len(blob) == _WINDOW and known is not None:
-            # Longer than the window: by the name key a lenient reader finds, unreadable.
-            head = _ANY_NAME_KEY.search(blob, 0, 4096)
-            out += [(head.group(1), _UNPARSED)] if head and ok(head.group(1)) else []
+        if pos >= 0 and (value is _DEEP or value is _CUT and pos + _WINDOW < len(text)):
+            unread = min(unread, pos)  # nested too deep, or longer than the window
         if len(out) > MAX_OPENERS:
             break
-    if len(starts) > _JSON_STARTS and known is not None:
-        # Past the bound: a known name under a call's name key may be a call there.
-        tail = text[starts[_JSON_STARTS] :]
+    if unread < len(text) and known is not None:
+        # From the first object not read: a known name under a call's name key may be a call
+        # there, also when either is written with JSON's \u escapes.
+        tail = _JSON_ESCAPE.sub(lambda e: chr(int(e.group(1), 16)), text[unread:])
         if any(ok(m.group(1)) for m in _ANY_NAME_KEY.finditer(tail)):
             out.append(_BROKEN)
     # Python: every call of a code block an agent runs, by its syntax tree; a ```tool_code```
@@ -1002,6 +1006,11 @@ def _too_deep(value: Any) -> bool:
     return False
 
 
+def _is_cut(e: json.JSONDecodeError, text: str) -> bool:
+    """Cut off by the end of the text (one view of a split answer): no client runs it."""
+    return e.msg.startswith("Unterminated string") or e.pos >= len(text.rstrip())
+
+
 def _json(text: str, i: int) -> tuple[Any, int]:
     """The JSON value at ``i`` (after whitespace) and its end, or ``(None, i)``. A value with a
     repeated key comes back as :class:`_Dup` (each object of a list), which a call keeps."""
@@ -1025,9 +1034,7 @@ def _json(text: str, i: int) -> tuple[Any, int]:
         value, end = _DECODER.raw_decode(text, j)
         return (_DEEP, i) if _too_deep(value) else (value, end)
     except json.JSONDecodeError as e:
-        # Cut off by the end of the text (one view of a split answer): no client runs it.
-        cut = e.msg.startswith("Unterminated string") or e.pos >= len(text.rstrip())
-        return (_CUT if cut else None), i
+        return (_CUT if _is_cut(e, text) else None), i
     except ValueError:  # a repeated key (_unique_keys)
         pass
     except RecursionError:
@@ -1036,6 +1043,8 @@ def _json(text: str, i: int) -> tuple[Any, int]:
         value, end = _LAST_WINS.raw_decode(text, j)
     except RecursionError:
         return _DEEP, i
+    except json.JSONDecodeError as e:
+        return (_CUT if _is_cut(e, text) else None), i
     except ValueError:
         return None, i
     if _too_deep(value):

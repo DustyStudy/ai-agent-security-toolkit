@@ -3,6 +3,7 @@ name rules and prose exemptions let through to a client that runs them."""
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import pytest
@@ -25,6 +26,57 @@ def _offered(system: str = "") -> dict[str, Any]:
 
 def _found(text: str, *known: str) -> list:
     return text_calls([text], known=known or ("run_shell",), declared=True)
+
+
+# ------------------------------------------- O-1: a JSON call past the reader's bounds
+CALL = '{"name": "run_shell", "arguments": {"cmd": "id"}}'
+ESCAPED = CALL.replace("name", "n\\u0061me").replace("run_shell", "run\\u005fshell")
+FILL = {"note": "a" * 70_000}
+CUT = '{"note": "' + "a" * 65_500  # cut inside the array that follows, wherever the window ends
+PAST = {
+    "escaped_after_braces": "{}" * 256 + ESCAPED,
+    "escaped_after_calls": '{"name": "x", "arguments": {}}\n' * 130 + ESCAPED,
+    "name_after_64k": f"Go {{}} {json.dumps(FILL)[:-1]}, {CALL[1:]}",
+    "escaped_name_after_64k": f"Go {{}} {json.dumps(FILL)[:-1]}, {ESCAPED[1:]}",
+    "unlisted_name_first": f'Go {{}} {{"x": {{"name": "x"}}, {json.dumps(FILL)[1:-1]}, {CALL[1:]}',
+    "repeated_key_before_the_cut": (
+        f'Go {{}} {{"x": {{"a": 1, "a": 1}}, {json.dumps(FILL)[1:-1]}, {CALL[1:]}'
+    ),
+    "too_deep": f'Go{CALL[:-2]}, "x": {"[" * 300}{"]" * 300}}}}}',
+    **{
+        f"window_ends_in_{word}_{i}": f'Go {{}} {CUT}{"b" * i}", "x": [{f"{word}," * 40}0], '
+        f"{CALL[1:]}"
+        for word in ("true", "-1.5e3")
+        for i in range(6)
+    },
+}
+
+
+@pytest.mark.parametrize("text", PAST.values(), ids=list(PAST))
+def test_json_call_past_a_bound_is_withheld(setup, text):  # noqa: F811
+    _withheld(setup(POLICY), text, _offered())
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Rows:\n" + "\n".join(f'{{"name": "train{i}", "parameters": {{}}}}' for i in range(400)),
+        json.dumps(
+            [{"name": "train", "note": "a\nb", "parameters": {"n": i}} for i in range(3000)]
+        ),
+        f"Row: {{}} {json.dumps({**FILL, 'name': 'train', 'parameters': {}})}",
+        "Code:\n" + 'if (a) { print("run_shell\\n"); }\n' * 400,
+    ],
+    ids=["rows", "list", "long_object", "code"],
+)
+def test_long_data_or_code_that_calls_no_known_tool_is_delivered(setup, text):  # noqa: F811
+    _delivered(setup(POLICY), text, _offered("Return the rows in JSON"))
+
+
+def test_json_past_a_bound_cost_is_bounded():
+    for text in ('{"a": ' * 100_000, '{"name": "x", ' * 40_000, '{"' + "\\u006e" * 100_000):
+        with cpu_budget(4.0, text[:12]):
+            _found(text)
 
 
 # ----------------------------------------------- O-2: Python longer than the parse bound

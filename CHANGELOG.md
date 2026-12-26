@@ -25,6 +25,11 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - `agentsec pdp clear-session --audit` opens the audit log and loads its key before it clears the session. If it cannot, it clears nothing and exits 2; before, the session was cleared without a record.
 - **Monitor mode no longer exports `Denied`.** With the gateway group or the LiteLLM guardrail in monitor mode, `tool_decision`, `validation`, `injection_signal` and `policy_hook` records of traffic that went through were exported as `Denied` (OCSF), `act=deny` (CEF) and status ERROR (OpenTelemetry). They are now `log` with `would_block: true`. The guard's own answer is still in `data.verdict`.
 
+### Security
+
+- LiteLLM: a secret split between `instructions` and a string `input` on `/v1/responses` is now refused by request DLP and the final-body gate, as it was with an `input` list.
+- LiteLLM: an answer that is not an object or a list is refused (400 `[agentsec:output_blocked]`, reason `shape`). Before, it was delivered unread. No LiteLLM 1.113.7 path that returns one is known.
+
 ## [1.1.0] - 2026-12-25
 
 Security release. A review of the whole code base confirmed 83 bugs, two of them critical (short inputs that could hang redaction forever). Read the lines marked **Action** or **Behaviour change** before upgrading.

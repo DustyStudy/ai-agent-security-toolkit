@@ -553,6 +553,14 @@ def test_tool_call_not_in_policy_gives_the_withheld_notice(guard) -> None:
     _http("tool_call_withheld", 400, _post, g, data, resp)
 
 
+def test_answer_object_of_an_unknown_type_is_refused(guard) -> None:
+    g = guard()
+    data = _chat("hi")
+    _pre(g, data)
+    for resp in (SimpleNamespace(choices=[]), "text", None):
+        _http("output_blocked", 400, _post, g, data, resp)
+
+
 def test_tainted_request_withholds_side_effect_calls(guard) -> None:
     g = guard()
     data = _data(messages=[{"role": "tool", "tool_call_id": "x", "content": "doc"}])

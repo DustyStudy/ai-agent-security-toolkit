@@ -67,7 +67,7 @@ class CapabilityManifest:
             raise PolicyError("manifest.tools must be a list of names or a mapping")
         grants: dict[str, ToolGrant] = {}
         for name, grant in raw.items():
-            g = grant or {}
+            g = {} if grant is None else grant  # `tool: false` is not a grant
             if not isinstance(g, dict):
                 raise PolicyError(f"manifest.tools.{name} must be a mapping")
             _reject_unknown(g, {"max_calls", "require_approval"}, f"manifest.tools.{name}")

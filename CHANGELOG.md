@@ -56,6 +56,13 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - The write-back check fails closed when a `returns_sensitive` tool returns an async generator, any other async iterable or an awaitable, also inside another object. Before, a later `public_sink` call could repeat its data.
 - The Claude Code hook's commit check sees `git commit` spelled with bash braces, globs `$'\x63'` escapes or a command substitution, with cmd's `^`, and with PowerShell `( )` groups, `` `u{63} ``, `<# #>` comments, typographic quotes or non-ASCII blanks, also in a string that another shell runs. A git command it cannot read plainly is denied while a changed or untracked file holds a live credential.
 
+### Security
+
+- **A 59-character prompt could stall the injection scanner.** An image link with a run of escaped slashes (`![a](https:\/\/...`) doubled the scan time with every two characters. It is now linear, with the same matches.
+- Long runs of blanks after "note to" and its German, Spanish, French, Portuguese and Russian forms, long `rm -rrr...` flags, and repeated "remind me of password" phrases joined by invisible characters took quadratic time in the injection scanner. They are now linear, with the same matches. A test times every detection pattern on repeats built from the pattern itself.
+- The ML injection classifier now reads orders dressed as data, which it skipped as `base64`, `logs` or `json`: words joined by digits, separators or changes of case, words after a base64 blob, and orders spread over log fields, field names, JSON keys or padded JSON values. Ordinary logs, paths, URLs and base64 are still skipped. Text joined this way counts as an order only if it holds common words such as "the" or "your" (English, German, Spanish, French, Portuguese, Italian, Dutch); without them only the regex scanner reads it.
+- Honeytokens and protected strings are found with terminal escapes (colours, hyperlinks, of any length) or control characters inside them, and when a backspace or cursor-left overwrites wrong letters (as in `man` bold). Text drawn out of order with other cursor movements is not put back together.
+
 ## [1.1.0] - 2026-12-25
 
 Security release. A review of the whole code base confirmed 83 bugs, two of them critical (short inputs that could hang redaction forever). Read the lines marked **Action** or **Behaviour change** before upgrading.

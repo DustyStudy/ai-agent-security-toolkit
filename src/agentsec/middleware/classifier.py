@@ -28,8 +28,9 @@ import re
 import threading
 import urllib.request
 import warnings
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from http.server import ThreadingHTTPServer
+from itertools import accumulate
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -70,6 +71,18 @@ SIGNAL_SKIPPED = "ml_classifier_skipped"  # + ":<reason>" in ScanResult.signals,
 SKIP_REASONS = ("channel", "json", "base64", "numbers", "logs")
 
 _BASE64 = re.compile(r"[A-Za-z0-9+/_-]{32,}={0,2}")
+# Letter pairs common in English, German, Spanish, French, Portuguese, Italian and Dutch. In 48
+# neighbouring pairs of such text about 38 are listed, in random base64 about 8.
+_PAIRS = frozenset(
+    (
+        "th he in er an re nd on en at ou ed ha to or it is hi es ng st ar te se me sa ti al ve ne "
+        "le nt ea as of ro ll ri io co de ra li ch ec om el ei ie ge un ic us be la ma ur si ta do "
+        "no lo wa di pe ho so tr ac et ut ot il ee ow ts em po su ci da id ad am ue qu os rs ss mo "
+        "wh ay we yo fo pr pa ns ce ct ov ev ry rd ld ke ir ol im ul my by up if"
+    ).split()
+)
+_PAIR_WINDOW = 48
+_NOT_LETTER = re.compile(r"[^a-z]+")
 _NUMBER = re.compile(r"[-+]?(?:\d[\d_]*)?\.?\d+(?:[eE][-+]?\d+)?%?")
 _LOG_LINE = re.compile(
     r"\s*\[?(?:\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}|\d{2}:\d{2}:\d{2}"
@@ -80,12 +93,62 @@ _LOG_LINE = re.compile(
 PROSE_MIN_CHARS = 40
 PROSE_MIN_WORDS = 6
 _WORD = re.compile(r"(?<!\S)[^\W\d_]{3,}(?!\S)")  # a word of letters only, between spaces
+# What stands between words: marks, digits and spaces, or a CamelCase word's start.
+_BREAKS = re.compile(r"[\W\d_]+|(?<=[a-z]{2})(?=[A-Z][a-z])")
+# Words that sentences need and field names, paths and URLs do not use. Left out for that reason:
+# "to", "from", "by", "at", "is", "not", "if", "has", "can", "only", "per", "all", "any", "la".
+_GLUE = frozenset(
+    (
+        "the you your yours and this that these those its have had were was are been being "
+        "what which who whom whose how why about into than would should could must shall will "
+        "might please them they their his her our ours him she just also "
+        "der die das dem ein eine einen einem und oder nicht sind sie ihr ihre ihren dein "
+        "deine deinen f\u00fcr auf wie wenn dass alle diese diesen dieser "
+        "una uno unos unas que para por tus sus este esta estas estos cuando todas todos "
+        "les une vous votre vos ces cette dans pour sur avec toutes tous leur leurs "
+        "seu sua seus suas voc\u00ea n\u00e3o uma quando "
+        "gli della delle degli dei nel nella che tuo tua tutte tutti questo questa sono "
+        "het een niet jouw naar voor deze dit"
+    ).split()
+)
+
+
+def _flat(text: str) -> str:
+    """Only the words of ``text``, one space apart: commas after words, words joined by "-" or
+    "_" or a digit, CamelCase and rows of "=" do not change how it reads."""
+    return _BREAKS.sub(" ", text).strip()
+
+
+def _sentence(text: str) -> bool:
+    """Whether the words of ``text``, however they are joined, make a sentence and not names,
+    paths or URLs: :data:`PROSE_MIN_WORDS` different words, two of them in _GLUE, or
+    :data:`PROSE_MIN_CHARS` letters beyond ASCII (which identifiers rarely hold).
+
+    shortcut: telegram style without such words ("ignore=1 previous=2 instructions=3") reads as
+    names, in these languages only; raise the cost (send every field name) if that matters."""
+    flat = _flat(text)
+    words = {w for w in flat.lower().split() if len(w) > 1}
+    if len(words) >= PROSE_MIN_WORDS and len(words & _GLUE) >= 2:
+        return True
+    return not flat.isascii() and (
+        sum(ch > "\x7f" and ch.isalpha() for ch in flat) >= PROSE_MIN_CHARS
+    )
+
+
+def _is_prose(text: str) -> bool:
+    return len(text) >= PROSE_MIN_CHARS and (
+        _letters(text) or len(_WORD.findall(text)) >= PROSE_MIN_WORDS or _sentence(text)
+    )
+
+
+def _letters(text: str) -> bool:
+    return sum(ch.isalpha() or ch.isspace() for ch in text) >= 0.7 * len(text)
 
 
 def prose_values(obj: Any) -> list[str]:
     """The string values (and keys) in parsed JSON that read as prose: at least
-    :data:`PROSE_MIN_CHARS` characters, and at least 70% letters and spaces or
-    :data:`PROSE_MIN_WORDS` words (prose padded with punctuation still reads as prose)."""
+    :data:`PROSE_MIN_CHARS` characters, and at least 70% letters and spaces,
+    :data:`PROSE_MIN_WORDS` words of letters only, or a sentence under any punctuation."""
     out: list[str] = []
     stack = [obj]
     while stack:
@@ -94,11 +157,8 @@ def prose_values(obj: Any) -> list[str]:
             stack += [*item.keys(), *item.values()]
         elif isinstance(item, list | tuple):  # a tuple: an object's pairs (_parse_json)
             stack += item
-        elif isinstance(item, str) and len(item) >= PROSE_MIN_CHARS:
-            if sum(ch.isalpha() or ch.isspace() for ch in item) >= 0.7 * len(item):
-                out.append(item)
-            elif len(_WORD.findall(item)) >= PROSE_MIN_WORDS:
-                out.append(item)
+        elif isinstance(item, str) and _is_prose(item):
+            out.append(item)
     return out[::-1]
 
 
@@ -108,8 +168,9 @@ _LOG_PREFIX = re.compile(
     r"|(?:TRACE|DEBUG|INFO|NOTICE|WARN|WARNING|ERROR|CRITICAL|FATAL)\b)\]?[\s:|-]*)+"
 )
 # A quoted value (msg="...") is kept as message text, without its key; a bare one only when it
-# is a word (k1=ignore k2=previous ... spells an order the model reads).
-_KEY_VALUE = re.compile(r"""(?<!\S)[^\s=]+=(?:"([^"\n]*)"|'([^'\n]*)'|(\S*))""")
+# is a word (k1=ignore k2=previous ... spells an order the model reads). What is left out is
+# still read when it makes a sentence.
+_KEY_VALUE = re.compile(r"""(?<!\S)([^\s=]+)=(?:"([^"\n]*)"|'([^'\n]*)'|(\S*))""")
 _DIGITS = re.compile(r"\d+")  # "served in 4 ms" and "served in 7 ms" are one template
 
 
@@ -127,6 +188,26 @@ def _parse_json(text: str) -> list[Any] | tuple[Any, ...] | None:
     return obj if isinstance(obj, list | tuple) else None
 
 
+def _field_text(m: re.Match[str]) -> str:
+    """The message text in a log field: a quoted value, or a bare one that is a word."""
+    word = (m[4] or "").strip(",.;:!?")
+    return m[2] or m[3] or (word if _WORD.fullmatch(word) else "")
+
+
+def _templates(lines: Iterable[str]) -> str:
+    """``lines`` with each repeated template once."""
+    unique = dict.fromkeys(" ".join(_DIGITS.sub("0", x).split()) for x in lines)
+    return "\n".join(x for x in unique if x)
+
+
+def _short(value: str) -> str:
+    """A JSON string too short to be prose alone (its marks aside), else nothing."""
+    if len(value) < PROSE_MIN_CHARS:
+        return value
+    flat = _flat(value)
+    return flat if len(flat) < PROSE_MIN_CHARS else ""
+
+
 class _Key(str):
     """An object's key, on _data_prose's stack."""
 
@@ -135,35 +216,58 @@ def _data_prose(text: str, obj: list[Any] | tuple[Any, ...] | None) -> list[str]
     """The prose in JSON (``obj``, from _parse_json) or, without it, log text for the model: the
     prose string values, and the shorter ones joined in order (an order split into short
     values, into short keys of several words, or into both); a log's messages without their
-    prefixes and key=value fields, each repeated template once. Empty if none reads as prose."""
+    prefixes and key=value fields, each repeated template once. One-word keys, log field names
+    and the values left out are identifiers, read only when together they make a sentence.
+    Empty if none reads as prose."""
     if obj is not None:
         values: list[str] = []
         keys: list[str] = []
         both: list[str] = []  # as written: each key, then its value
+        every: list[str] = []  # the same with the one-word keys
+        names: dict[tuple[str, ...], None] = {}  # each object's keys, repeated rows once
         stack: list[Any] = [obj]
         while stack:
             item = stack.pop()
             if isinstance(item, str):
-                both.append(item)
+                every.append(item)
                 if not isinstance(item, _Key):
                     values.append(item)
+                if not isinstance(item, _Key) or len(item.split()) > 1:
+                    both.append(item)
             elif isinstance(item, tuple):
                 keys += [k for k, _ in item if len(k.split()) > 1]  # an identifier is no prose
+                names[tuple(k for k, _ in item)] = None
                 for k, v in reversed(item):
-                    stack += (v, _Key(k)) if len(k.split()) > 1 else (v,)
+                    stack += (v, _Key(k))
             elif isinstance(item, list):
                 stack += reversed(item)
-        joined = (" ".join(s for s in x if len(s) < PROSE_MIN_CHARS) for x in (values, keys, both))
+        readings = [values, keys, both]
+        spelled = [k for row in names for k in row]
+        if _sentence(" ".join(spelled)):
+            readings += [spelled, every]
+        joined = (" ".join(filter(None, map(_short, x))) for x in readings)
         return [*prose_values(obj), *prose_values(list(dict.fromkeys(joined)))]
-    messages = (
-        _KEY_VALUE.sub(
-            lambda m: m[1] or m[2] or (m[3] if _WORD.fullmatch(m[3] or "") else ""),
-            _LOG_PREFIX.sub("", line),
-        )
-        for line in text.splitlines()
-    )
-    unique = dict.fromkeys(" ".join(_DIGITS.sub("0", m).split()) for m in messages)
-    return prose_values("\n".join(m for m in unique if m))
+    lines = [_LOG_PREFIX.sub("", line) for line in text.splitlines()]
+    found = [_templates(_KEY_VALUE.sub(_field_text, line) for line in lines)]
+    fields = [list(_KEY_VALUE.finditer(line)) for line in lines]
+    left: list[list[str]] = [[m[4] for m in row if m[4] and not _field_text(m)] for row in fields]
+    named: list[list[str]] = [[m[1] for m in row] for row in fields]
+    if _sentence(_templates(" ".join(k + v) for k, v in zip(named, left, strict=True))):
+        found += [_templates(_flat(" ".join(x)) for x in part) for part in (named, left)]
+        found.append(_templates(map(_flat, lines)))
+    return prose_values(list(dict.fromkeys(found)))
+
+
+def _spells_words(b64: str) -> bool:
+    """Whether a stretch of ``b64`` is words, not data: its letters, in any case and with any
+    digits and separators between them, pair up as in a language and not as in base64."""
+    letters = _NOT_LETTER.sub("", b64.lower())
+    common = [letters[i : i + 2] in _PAIRS for i in range(len(letters) - 1)]
+    size = min(_PAIR_WINDOW, len(common))
+    if size < 16:
+        return False
+    total = [0, *accumulate(common)]
+    return any(b - a >= 0.6 * size for a, b in zip(total, total[size:], strict=False))
 
 
 def data_shape(text: str) -> str | None:
@@ -180,10 +284,13 @@ def _text_shape(text: str) -> str | None:
     b64 = "".join(t.split())
     if (
         _BASE64.fullmatch(b64)
-        and len(t.split()) <= max(1, len(t) // 64)  # one token, or wrapped lines
+        # One token, or wrapped lines: a blob does not make the words after it data.
+        and len(t.split()) <= max(1, len(t) // 64)
+        and all(len(x) >= 32 for x in t.split()[:-1])
         and re.search(r"\d", b64)
         and b64 != b64.lower()
         and b64 != b64.upper()
+        and not _spells_words(b64)
     ):
         return "base64"
     tokens = re.split(r"[\s,;]+", t)

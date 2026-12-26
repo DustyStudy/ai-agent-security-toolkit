@@ -61,8 +61,9 @@ from agentsec.middleware.redact import (
 from agentsec.middleware.redact import (
     Rule as _Rule,
 )
-from agentsec.middleware.redact.fold import _scan_fold_char
+from agentsec.middleware.redact.fold import _FOLD_RUN, ANY_CONTROL, _scan_fold_char
 from agentsec.middleware.redact.formats import _URL_QUOTE
+from agentsec.middleware.redact.scan import _join_runs
 from agentsec.types import REASON_CODE, ranked_by_data
 
 _LOG = logging.getLogger("agentsec.audit")
@@ -503,7 +504,11 @@ def _open_secret(text: str) -> int:
     maps: list[list[int]] = []
     while True:
         end = m.start() if (m := _SPLIT_ESCAPE.search(level)) else len(level)
-        for view, origin in ((level[:end], None), _folded(level[:end], _scan_fold_char, True)):
+        head = level[:end]
+        runs = [_FOLD_RUN, *(_join_runs(head) if ANY_CONTROL.search(head) else ())]
+        nul_free = head.replace("\x00", "\x01")  # a NUL does not end a token
+        folds = [_folded(nul_free, _scan_fold_char, run) for run in runs]
+        for view, origin in ((head, None), *folds):
             url = _OPEN_URL_PASSWORD.search(view)
             at = min(len(view.rstrip(_RUN_CHARS)), url.start(1) if url else len(view))
             if at == len(view):

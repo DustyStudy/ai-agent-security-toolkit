@@ -145,6 +145,18 @@ def test_a_match_inside_a_split_token_does_not_uncover_it():
         _everywhere(secret, text)
 
 
+@pytest.mark.parametrize(
+    "sep",
+    ["\x1f", "\x00", "\x1b[3 1m", "\x1b]0;t\x07", "\x90", "\x1b\x01[31m"],
+    ids=ascii,
+)
+def test_a_token_split_by_control_characters_across_the_cut(sep):
+    """find_sensitive reads the token past these, so uncut it is redacted."""
+    token = _jwt(9000)
+    split = sep.join(token[i : i + 300] for i in range(0, len(token), 300))
+    _everywhere(token, "session " + split + " ok " + "word " * 4000)
+
+
 def test_text_before_a_split_secret_is_kept_and_redacted():
     key = fake_aws_key()
     text = f"first line, key {key}\nthen " + _jwt(12_000)

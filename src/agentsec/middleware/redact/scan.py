@@ -353,6 +353,19 @@ _SHAPED_RULES = _PREFIXED_RULES + tuple(
 _NOT_CSI = re.compile(r"[\x00-\x08\x0e-\x1a\x1c-\x1f\x7f-\x84\x86-\x9f]|\x1b(?!\[)")
 
 
+def _join_runs(text: str) -> list[re.Pattern[str]]:
+    """How else to read ``text``, which has control characters, than by _FOLD_RUN: with
+    \\x1c-\\x1f and sequences of any length dropped (\\s reads \\x1c-\\x1f as blanks, but a client
+    draws them as nothing), as each kind of terminal reads them; and with each control character
+    dropped alone, as a browser, which shows the text inside a sequence (not for colour codes
+    only: that text splits what they colour)."""
+    return [
+        _JOIN_RUN,
+        *(_JOIN_RUNS_C1 if C1.search(text) else ()),
+        *((_EACH_RUN,) if _NOT_CSI.search(text) else ()),
+    ]
+
+
 def _end_of(origin: list[int], ends: list[int] | None, end: int) -> int:
     return origin[end - 1] + 1 if ends is None else ends[end - 1]
 
@@ -395,17 +408,7 @@ def find_sensitive(
     scanned, origin = _folded(prefix, _scan_fold_char, _FOLD_RUN)
     folds = [(scanned, origin)]
     controls = ANY_CONTROL.search(prefix) is not None
-    joins: list[re.Pattern[str]] = []
-    if controls:
-        # Also with \x1c-\x1f and sequences of any length dropped (\s reads \x1c-\x1f as
-        # blanks, but a client draws them as nothing), as each kind of terminal reads them;
-        # and with each control character dropped alone, as a browser, which shows the text
-        # inside a sequence (not for colour codes only: that text splits what they colour).
-        joins.append(_JOIN_RUN)
-        if C1.search(prefix):
-            joins += _JOIN_RUNS_C1
-        if _NOT_CSI.search(prefix):
-            joins.append(_EACH_RUN)
+    joins = _join_runs(prefix) if controls else []
     for run in joins:
         joined = _folded(prefix, _scan_fold_char, run)
         if all(joined[0] != f[0] for f in folds):

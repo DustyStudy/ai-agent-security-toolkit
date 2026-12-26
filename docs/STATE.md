@@ -92,8 +92,10 @@ leaves the caller's other sessions alone. The command exits 0 if a session was c
 none matched. With `--audit` it appends two records (actor `operator`) to a hash-chained audit log, so
 a reset is on the record: `pdp_session_clear_started` before anything is cleared, and
 `pdp_session_cleared` with the result. If the log cannot be opened, its key cannot be loaded or the
-first record cannot be written (a full disk, a bad `AGENTSEC_AUDIT_*` setting), nothing is cleared. If
-the second cannot be written, the command says so. Each of these exits 2. From Python the same reset,
+first record cannot be written (a full disk, a bad `AGENTSEC_AUDIT_*` setting), or `--audit` is empty (an
+unset variable in a script), nothing is cleared. If the second cannot be written, the command says so. If
+the state store fails during the reset, the session may still be there: only the first record is written,
+so run the command again. Each of these exits 2. From Python the same reset,
 without the records, is:
 
 ```bash

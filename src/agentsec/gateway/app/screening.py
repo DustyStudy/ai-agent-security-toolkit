@@ -158,6 +158,12 @@ def _tool_findings(tools: list[dict[str, Any]]) -> list[Any]:
     return out
 
 
+def _removed_code(undeclared: list[str]) -> str:
+    """The reason code of a ``gateway_tools_removed`` record: ``tool.undeclared`` if any tool in
+    it is, else all were flagged. ``gateway_tool_definition_flagged`` names the flagged ones."""
+    return "tool.undeclared" if undeclared else "tool.definition_flagged"
+
+
 def _input_code(reasons: list[str]) -> str:
     """The reason code of the first of :meth:`_Screening._screen_messages`' reasons."""
     if ": injection signals: " in reasons[0]:
@@ -263,6 +269,7 @@ class _Screening(_GatewayCore):
                 removed.append(str(name))
                 continue
             kept.append(_tool_fields(t))
+        code = _removed_code(removed)
         flagged = {f.tool for f in _tool_findings(kept)}
         kept_clean = [t for t in kept if t["function"]["name"] not in flagged]
         split, signals = split_tool_names([_scannable(t) for t in kept_clean], self._scanner)
@@ -285,7 +292,7 @@ class _Screening(_GatewayCore):
         if removed:
             log.log(
                 "gateway_tools_removed",
-                decided("tool.undeclared", True),
+                decided(code, True),
                 tools=removed,
                 enforced=True,
             )
@@ -326,18 +333,32 @@ class _Screening(_GatewayCore):
             for t in tools
         ]
         named = [t for t in tools if isinstance(t, dict) and isinstance(t.get("function"), dict)]
-        would = []
+        kept, would = [], []
         for t in named:
             name = t["function"].get("name")
             rule = rules.get(name) if isinstance(name, str) else None
-            if rule is None or not rule.allow:
+            if rule is None or not rule.allow or t.get("type") != "function":
                 would.append(str(name))
-        would += [f.tool for f in _tool_findings(named)]
-        would += sorted(split_tool_names([_scannable(t) for t in named], self._scanner)[0])
+            else:
+                kept.append(t)
+        code = _removed_code(would)
+        # Only what enforce mode would scan: an undeclared tool is removed there, not flagged.
+        flagged = {f.tool for f in _tool_findings(kept)}
+        kept = [t for t in kept if t["function"]["name"] not in flagged]
+        split, signals = split_tool_names([_scannable(t) for t in kept], self._scanner)
+        flagged |= split
+        if flagged:
+            log.log(
+                "gateway_tool_definition_flagged",
+                decided("tool.definition_flagged", False),
+                tools=sorted(flagged),
+                **({"signals": signals} if split else {}),
+            )
+            would += flagged
         if would:
             log.log(
                 "gateway_tools_removed",
-                decided("tool.undeclared", False),
+                decided(code, False),
                 tools=sorted(set(would)),
                 enforced=False,
             )

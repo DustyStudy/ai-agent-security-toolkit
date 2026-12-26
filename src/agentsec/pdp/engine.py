@@ -441,6 +441,7 @@ class Engine:
             block_approvals=rules.block_approvals,
             local_checks=False,
             sessions=self.sessions,
+            report_only=not profiles.enforcing(rules.profile),  # as _finish answers
         )
         if result.exit_code == BLOCK:
             reason = result.stderr.removeprefix("agentsec policy: ")

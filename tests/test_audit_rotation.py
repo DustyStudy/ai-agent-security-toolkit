@@ -1047,3 +1047,81 @@ def test_start_seq_zero_is_the_whole_log(path, archived, capsys):
     assert start(path, 0, archived.anchor(39)) == 0
     out = capsys.readouterr().out
     assert "40 record(s)" in out and "NOT CHECKED" not in out
+
+
+def test_summary_and_export_read_a_log_whose_start_was_archived(path, archived, capsys):
+    n = archived(3)
+    args = [str(path), "--key", "env:CHAIN"]
+    signed = ["--checkpoint", str(archived.anchor(39)), "--pubkey", str(path.parent / "pub.pem")]
+    note = f"NOT CHECKED: records 0 to {n - 1}"
+    for command in (["audit", "summary"], ["audit-export"]):
+        assert main([*command, *args]) == 1
+        capsys.readouterr()
+        # The same conditions as `audit verify`.
+        assert main([*command, *args, "--start-seq", str(n)]) == 2
+        assert main([*command, *args, *signed, "--start-seq", str(n + 1)]) == 1
+        assert capsys.readouterr().out == ""
+    assert main(["audit", "summary", *args, *signed, "--start-seq", str(n), "--json"]) == 0
+    out, err = capsys.readouterr()
+    summary = json.loads(out)
+    assert summary["records"] == 40 - n and summary["start_seq"] == n and note in err
+    assert main(["audit-export", *args, *signed, "--start-seq", str(n)]) == 0
+    out, err = capsys.readouterr()
+    assert len(out.splitlines()) == 40 - n and note in err
+    with pytest.raises(SystemExit):
+        main(["audit-export", *args, *signed, "--start-seq", "-1"])
+    # It is a verify option: --no-verify would ignore it.
+    assert main(["audit", "summary", *args, "--no-verify", "--start-seq", str(n)]) == 2
+
+
+def test_another_sink_makes_the_new_file_as_the_one_that_rotated_would(path, monkeypatch):
+    first, second = logger(path), logger(path)
+    fill(first, 4)
+    real, fail, made = audit._files.open_fd, [True], []
+
+    def open_fd(name, mode, **kwargs):
+        if fail[0]:
+            raise OSError(errno.EMFILE, "Too many open files")
+        made.append((mode, kwargs.get("nofollow"), os.path.exists(name)))
+        return real(name, mode, **kwargs)
+
+    monkeypatch.setattr(audit._files, "open_fd", open_fd)
+    with pytest.raises(OSError, match="Too many"):
+        fill(first, 20)
+    assert not path.exists()
+    fail[0] = False
+    second.log("x")  # with a plain open, the file got the umask's mode
+    assert made == [(second.sink._mode, True, False)]
+    fill(first, 5)
+    assert verify_file(path, keys=KEY).ok
+
+
+def test_a_segment_name_just_claimed_is_not_read_as_the_file_it_becomes(path, monkeypatch):
+    # POSIX: the logger makes an empty segment, then renames the full file over it. A verifier
+    # that lists the first and opens the second read the active file twice.
+    fill(logger(path), 20)
+    last = seqs(path)[-1]
+    claimed = path.with_name(f"audit.jsonl.seg-{last:012d}")
+    claimed.touch()
+    listed = audit._segments(path)
+    assert [f for f, info in listed if not info.st_size] == [Path(os.path.realpath(claimed))]
+    claimed.write_bytes(path.read_bytes())  # what the name leads to once the rename is done
+    monkeypatch.setattr(audit, "_segments", lambda p: listed)
+    result = verify_file(path, keys=KEY)
+    assert result.ok and result.records_checked == 20, result.reason
+
+
+def test_git_ignores_every_file_of_a_log():
+    git, root = shutil.which("git"), Path(__file__).parent.parent
+    if git is None or not (root / ".git").exists():
+        pytest.skip("not a git checkout")
+    names = [
+        "audit.jsonl",
+        "audit.jsonl.seg-000000000004",
+        "audit.jsonl.torn-20261226T000000000000Z",
+        "audit-1.jsonl.seg-000000000004",
+    ]
+    out = subprocess.run(  # noqa: S603
+        [git, "-C", str(root), "check-ignore", *names], capture_output=True, text=True, check=False
+    )
+    assert out.stdout.split() == names

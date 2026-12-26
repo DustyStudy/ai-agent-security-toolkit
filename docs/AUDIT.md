@@ -94,7 +94,7 @@ agentsec audit verify audit.jsonl --key file:/etc/agentsec/chain.key \
 | `FAIL: no records to verify ...` | 2 | the log is empty, as an emptied one would be; `--allow-empty` (`audit verify` and `audit summary`) exits 0 instead |
 
 `agentsec audit summary` and `agentsec audit-export` take the same `--key`, `--checkpoint`,
-`--pubkey` and `--require-keyed` and exit with the same codes, except that `audit-export` has no empty-log
+`--pubkey`, `--require-keyed` and `--start-seq` and exit with the same codes, except that `audit-export` has no empty-log
 check: it prints nothing and exits 0 on a log with no records, unless a checkpoint shows the log was
 cut; summary prints nothing for a log that
 fails them. Repeat `--key` to verify across a key rotation (section 1a). A chain key, given or from `AGENTSEC_AUDIT_KEY`,
@@ -223,7 +223,7 @@ agentsec audit verify audit.jsonl --key file:/etc/agentsec/chain.key --start-seq
     --checkpoint anchors/pod-7/ --pubkey checkpoint.pub
 ```
 
-`--start-seq N` says that the records before `N` were archived. The log must begin exactly at `N`, and at least one signed checkpoint at or after `N` must match, because the first record left cannot prove what came before it. The result says so: `NOT CHECKED: records 0 to 41873`. `audit-rotate` has no such option, since it verifies the whole log: put the segments back first, or use `logger.rotate_key()`.
+`--start-seq N` says that the records before `N` were archived. The log must begin exactly at `N`, and at least one signed checkpoint at or after `N` must match, because the first record left cannot prove what came before it. The result says so: `NOT CHECKED: records 0 to 41873`. `audit summary` and `audit-export` take the same option under the same conditions, print that line on stderr and cover only the records left; without it they fail like `audit verify` once a segment is archived, so add it to scheduled exports. `audit-rotate` has no such option, since it verifies the whole log: put the segments back first, or use `logger.rotate_key()`.
 
 What the verifier says when files are missing:
 
@@ -318,7 +318,9 @@ printf '%s' 'evil.example' | agentsec dlp hash --key env:DLP_KEY --purpose redac
 
 A gateway or LiteLLM record that decides something carries `action`, and `reason_code` unless it is an
 allow. So do the guard's `tool_decision` and `policy_hook` and the `validation` and `injection_signal`
-records those two write.
+records those two write, and the `tool_decision` of the Claude Code hook and the PDP. The hook's is `ask`
+when the person is asked, and `block` when `--block-approvals` refuses instead. Under a PDP's monitor
+profile it is `log` with `would_block: true`, as its `pdp_decision` is.
 
 | What happened | `action` | `would_block` |
 |---|---|---|
@@ -333,9 +335,10 @@ A holdback stream can find a violation after it has sent part of the answer. If 
 
 Some requests are refused in monitor mode too, and their records are `block` there as well: a remote image or inline data that is not an image (`input.remote_attachment`), too many text parts to check, and calls on `/mcp`, which are enforced under the monitor profile.
 
-- **No `action`** means no decision: `gateway_request`, `gateway_mcp_request` and `litellm_request` (written before the checks), start and reload records, `litellm_opt_out_ignored` (the checks ran anyway), upstream failures, `dlp_match`, `prompt` and `model_output`, and a `gateway_rejected` whose block another record already holds (`input_blocked`, `outbound_blocked`, `assistant_prefill`, `too_many_parts`). The guard's `egress_blocked` has none either: the call's `tool_decision` carries it.
+- **No `action`** means no decision: `gateway_request`, `gateway_mcp_request` and `litellm_request` (written before the checks), start and reload records, `litellm_opt_out_ignored` (the checks ran anyway), upstream failures, `dlp_match`, `prompt` and `model_output`, and a `gateway_rejected` whose block another record already holds (`input_blocked`, `outbound_blocked`, `assistant_prefill`, `too_many_parts`) or whose client hung up while sending its request (`bad_request`). The guard's `egress_blocked` has none either: the call's `tool_decision` carries it.
 - **One refused request can write several `block` records** (`injection_signal` and `gateway_input_blocked`; `tool_decision` and `gateway_tool_calls_withheld`). Count requests, not records: by `data.request_id` where a record has it (`gateway_rejected`, `gateway_auth_failed`, `gateway_error`), else by `session_id`, which holds the same id on the gateway's other request records. On `/mcp` one `session_id` covers all of a user's calls.
 - **`reason_code` is a fixed set**, never content or a tool name: `injection.pattern`, `input.*`, `dlp.*`, `tool.*`, `output.*`, `egress.blocklisted`, `retrieval.*`, `final_body.<reason>`, `budget.exceeded`, `policy.external_*`, `identity.unauthenticated`, `gateway.<error code>` and `litellm.internal_error`, and the tool guard's own codes ([SANDBOX.md](SANDBOX.md)). A call a policy check plugin denied is `tool.denied`; the plugin's name and reason are in `data.reasons`. On LiteLLM, input too long or of a kind no check can read is `input.too_large` or `input.unscannable`, although `data.code` (what the client sees) is `injection` or `dlp_input`.
+- **`gateway_tools_removed` and `litellm_tools_removed` list every tool taken out**, so they have one code for possibly two reasons: `tool.undeclared` if any of the tools is not in the policy, `tool.definition_flagged` if all are and their definitions read as an injection. `gateway_tool_definition_flagged` and `litellm_tool_definition_flagged` name the flagged ones, in monitor mode too.
 - **Severity and anchoring ignore this `action`.** They come from the event and its `data`, as before: a 401 or 429 is a `block` with low severity, and it waits for the next anchor instead of forcing one, so refused callers cannot make the gateway wait for S3 or Rekor. This goes by the record's name and data, so it also covers records your own code logs under a `gateway_*` or `litellm_*` name, or as `tool_decision`, `validation`, `injection_signal` or `policy_hook` with `verdict`, `allowed` or `blocked` in the data. Give your own records another name if their `block` must anchor at once.
 - `data.enforced` and `data.verdict` keep their meaning. In monitor mode `data.verdict` is what the guard answered; the top-level `action` is what happened.
 - Exports: OCSF `action` is `Allowed`, `Denied` or `Observed` and `policy.uid` is the reason code. CEF `act` is `allow` or `deny`: monitor mode's `log` is `allow`, any other `log` has no `act`. `audit summary` uses the CEF words. The PDP's `pdp_decision` keeps its fields in `data`, and the exports read them there; the summary counts its `log` as `allow`.

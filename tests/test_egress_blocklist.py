@@ -517,8 +517,9 @@ def test_gateway_redacts_listed_links_in_model_text_without_dns(tmp_path, keys, 
 
 @pytest.mark.parametrize("fail_at", [2, None])
 @pytest.mark.parametrize("sent", [True, False])
+@pytest.mark.parametrize("keyed", [False, True])  # dlp.fingerprint_key
 def test_a_listed_link_already_streamed_is_logged_not_blocked(
-    tmp_path, keys, monkeypatch, sent, fail_at
+    tmp_path, keys, monkeypatch, sent, fail_at, keyed
 ):
     """The final check, or the check of a cut stream, finds a link the window missed: a client
     that has it was not protected from it, so the record must not say ``block``."""
@@ -535,9 +536,13 @@ def test_a_listed_link_already_streamed_is_logged_not_blocked(
     if not sent:
         pieces = ["hello " * 100, "x" * 600, link]
     out = "stream_mode: holdback, holdback_chars: 256, allowed_hosts: ['*.example']"
+    extra = f"output: {{{out}}}\n"
+    if keyed:
+        monkeypatch.setenv("AGENTSEC_TEST_DLP_KEY", "k" * 32)
+        extra += "dlp: {fingerprint_key: 'env:AGENTSEC_TEST_DLP_KEY'}\n"
     sink = MemorySink()
     app = Gateway(
-        gw_config(tmp_path, keys, extra=f"output: {{{out}}}\n"),
+        gw_config(tmp_path, keys, extra=extra),
         transport=FakeUpstream(),
         stream_transport=FakeStream(pieces, fail_at=fail_at),
         sink=sink,
@@ -546,6 +551,7 @@ def test_a_listed_link_already_streamed_is_logged_not_blocked(
     _, text = call(app, body=chat(stream=True))
     assert ("evil.example" in text) == sent
     (rec,) = [r for r in sink.records if r["event"] == "egress_blocked"]
+    assert ("url_hmac" in rec["data"]) == keyed
     assert rec["action"] == ("log" if sent else "block")
     assert rec["reason_code"] == "egress.blocklisted" and "would_block" not in rec
 

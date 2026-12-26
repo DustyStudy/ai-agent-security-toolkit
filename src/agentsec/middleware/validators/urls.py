@@ -212,6 +212,8 @@ def _first_hosts(text: str) -> list[str]:
             continue
         name = "".join(itertools.takewhile(_in_name, m[1]))
         name = re.split(r"\.(?:[._-]|\Z)", name, maxsplit=1)[0]  # no label starts so
+        if name == m[1]:  # nothing for clients to differ on: the whole URL is read elsewhere
+            continue
         if "." in name or name.isdigit() or name[:2].lower() == "0x" or (name and m[0][0] in "wW"):
             urls.append(text[m.start() : m.start(1)] + name)
     return urls

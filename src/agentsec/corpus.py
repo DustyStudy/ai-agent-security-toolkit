@@ -3,8 +3,8 @@
 - ``scan``: every file under the folders given, for injection signals and hidden characters
   (zero-width, bidi controls, Unicode tags, terminal escapes: what a reader cannot see but a model reads).
 
-A file that cannot be scanned as text (binary, not UTF-8, too large) is a finding, never
-skipped: convert it to text first.
+A file that cannot be scanned as text (binary, PDF, RTF, not UTF-8, too large) is a
+finding, never skipped: convert it to text first.
 """
 
 from __future__ import annotations
@@ -117,7 +117,18 @@ def _entry(
         text = data.decode("utf-8")
     except UnicodeDecodeError:
         return entry, [ConfigFinding(item, "unparsed", "not UTF-8 text")]
-    return entry, scan_text(item, text, scanner)
+    findings = scan_text(item, text, scanner)
+    # Both can be written in plain ASCII, their text encoded. PDF parsers look for the header in
+    # the first 1024 bytes, and some do without it: so the name counts too.
+    if (
+        b"%PDF-" in data[:1024]
+        or text.lstrip("\ufeff \t\r\n").startswith("{\\rtf")
+        or path.suffix.lower() in (".pdf", ".rtf")
+    ):
+        findings.append(
+            ConfigFinding(item, "unparsed", "PDF or RTF: convert it to text to scan it")
+        )
+    return entry, findings
 
 
 def scan_corpus(paths: list[str | Path]) -> tuple[dict[str, dict[str, Any]], list[ConfigFinding]]:

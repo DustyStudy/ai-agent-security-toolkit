@@ -29,6 +29,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 - OCR (`screen_attachment`): the 40-megapixel limit now also covers the tile size a TIFF declares. A 1 MB file that called itself 16 x 16 pixels could take 1 GiB of memory. A TIFF whose tile size is over the limit, repeated or malformed is now `available=False`.
 - OCR (`screen_attachment`): text past the limit of the scanner you pass (`max_scan_chars`) now makes the result `available=False`. Before, the unread part counted as clean.
+- `agentsec corpus scan` reports every PDF and RTF file as `unparsed`, also one written in plain ASCII, which passed as clean text before. **Action:** a corpus that holds such files, or text with `%PDF-` in its first 1024 bytes, now exits 1: convert them to text and scan that.
 
 ## [1.1.0] - 2026-12-25
 

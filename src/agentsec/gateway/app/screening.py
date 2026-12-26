@@ -363,6 +363,7 @@ class _Screening(_GatewayCore):
         runs: list[tuple[str, list[str]]] = []
         fresh: list[str] = []  # the caller's text new in this request
         run_new: list[bool] = []  # per run: holds a new message
+        hit_runs: list[list[str]] = []  # runs flagged as joined
         # Messages up to the last assistant turn are history the client re-sends every turn,
         # whose findings the risk window counted when they were new; unless this actor never
         # sent them (a made-up history), which the window remembers.
@@ -477,7 +478,10 @@ class _Screening(_GatewayCore):
                 )
                 if mw.block_on_injection:
                     reasons.append(f"{at}: injection signals: {', '.join(joined_scan.signals)}")
+                hit_runs.append(group)
         if self._risk is not None and mw.audit is not None:
+            if any(self._risk.novel(mw.audit.actor, hit_runs, runs=True)):
+                new_hit[0] = True  # its messages may each have been seen alone, never joined
             self._risk.observe_texts(mw.audit, fresh)
         for event, texts in records.items():
             if texts and mw.audit is not None:

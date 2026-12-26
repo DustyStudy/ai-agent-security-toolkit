@@ -36,8 +36,9 @@ if TYPE_CHECKING:
     from agentsec.state import StateStore
 
 BUCKETS = 16  # a shared window is counted in this many time buckets
-# With a shared store, novel() checks only the newest this many messages (a store round trip and
-# a key each); older ones count as new, the safe direction (their findings count again).
+# With a shared store, novel() checks only the newest this many messages, and as many runs flagged
+# as joined (a store round trip and a key each); older ones count as new, the safe direction
+# (their findings count again).
 MAX_SHARED_NOVEL_CHECKS = 64
 
 ALERT = "risk_threshold_exceeded"
@@ -184,12 +185,16 @@ class RiskWindow:
         self._known_total = 0
         self._lock = threading.Lock()
 
-    def novel(self, actor: str, messages: Sequence[Any]) -> list[bool]:
+    def novel(self, actor: str, messages: Sequence[Any], *, runs: bool = False) -> list[bool]:
         """For each message (a chat, Anthropic or Responses item), whether this actor has not
         sent it before (and note it). History is what this window saw, not what the client
         labels as earlier turns: a made-up turn before an "assistant" one must not pass a
         payload off as already counted. The model's own turns are history: the window read
-        them when they were answers. Past the bounds old history counts again (the safe way)."""
+        them when they were answers. Past the bounds old history counts again (the safe way).
+
+        ``runs``: ``messages`` are the text lists of runs flagged only as joined. Such a
+        finding was counted when that run was seen, not when each of its messages was. Kept
+        apart from messages, so no message can pass a run off as seen."""
         out = []
         with self._lock:
             actor = self._key(actor)
@@ -213,7 +218,8 @@ class RiskWindow:
                 except (RecursionError, ValueError, TypeError):
                     out.append(True)
                     continue
-                key = hashlib.blake2b(blob.encode(), digest_size=16).digest()
+                person = b"run" if runs else b""
+                key = hashlib.blake2b(blob.encode(), digest_size=16, person=person).digest()
                 if self._store is not None:
                     # Atomic: of two replicas reading one message, exactly one counts it.
                     seen = self._sk("seen", actor, key.hex())

@@ -25,7 +25,8 @@ import json
 import logging
 import os
 import re
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -280,6 +281,18 @@ def _warn_v026_sessions(state_dir: Path) -> None:
         )
 
 
+@contextmanager
+def _own_faults() -> Iterator[None]:
+    """Raise a ValueError that is not the caller's (a damaged audit log or session record) as a
+    RuntimeError: the server answers a ValueError with a 400 that quotes it to the caller."""
+    try:
+        yield
+    except BadRequest:
+        raise
+    except ValueError as exc:
+        raise RuntimeError(f"{type(exc).__name__}: {exc}") from exc
+
+
 class Engine:
     """Answers the four checks for authenticated callers. Thread-safe, and safe across
     processes and replicas that share its state store."""
@@ -382,6 +395,7 @@ class Engine:
             )
         return out
 
+    @_own_faults()
     def check_input(
         self, caller: str, body: dict[str, Any], *, session: str | None = None
     ) -> dict[str, Any]:
@@ -416,6 +430,7 @@ class Engine:
         with self.sessions.locked(key):
             self.sessions.taint(key, source)
 
+    @_own_faults()
     def check_tool_call(
         self, caller: str, body: dict[str, Any], *, session: str | None = None
     ) -> dict[str, Any]:
@@ -471,6 +486,7 @@ class Engine:
                 out["reasons"] = [f"no credential: {exc}"]
         return self._finish(caller, "tool-call", out)
 
+    @_own_faults()
     def check_tool_result(
         self, caller: str, body: dict[str, Any], *, session: str | None = None
     ) -> dict[str, Any]:
@@ -516,6 +532,7 @@ class Engine:
             )
         return self._finish(caller, "tool-result", decision("allow", None, []))
 
+    @_own_faults()
     def check_output(
         self, caller: str, body: dict[str, Any], *, session: str | None = None
     ) -> dict[str, Any]:

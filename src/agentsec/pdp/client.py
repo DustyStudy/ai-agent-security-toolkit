@@ -170,10 +170,13 @@ class PdpClient:
                 f"{self.base}/v1/check/{kind}", data=data, headers=self._headers, method="POST"
             )
             with opener.open(request, timeout=self.timeout_s) as response:
+                if response.status != 200:  # urllib raises only outside 2xx
+                    return unavailable(f"HTTP status {response.status}")
                 raw = response.read(MAX_ANSWER_BYTES + 1)
             if len(raw) > MAX_ANSWER_BYTES:
                 return unavailable("answer too large")
-            answer = json.loads(raw, object_pairs_hook=_unique_keys)
+            # Decoded here: json.loads would guess an encoding for bytes, or skip a BOM.
+            answer = json.loads(raw.decode(), object_pairs_hook=_unique_keys)
         except Exception as exc:  # noqa: BLE001 - every failure blocks
             return unavailable(f"{type(exc).__name__}: {exc}")
         finally:

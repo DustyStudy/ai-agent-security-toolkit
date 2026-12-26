@@ -367,7 +367,21 @@ def test_a_dotnet_setting_loses_its_value(gap: str) -> None:
     _hidden(json.dumps({"config": text}))
 
 
-@pytest.mark.parametrize("eol", ["\n", "\r\n"])
+@pytest.mark.parametrize("tag", ["<value>", '<value xml:space="preserve">', "<Value>\r\n  "])
+@pytest.mark.parametrize("value", [S, f"{S1} {S2}", f"<![CDATA[{S1}]{S2}]]>"])
+@pytest.mark.parametrize("after", ["", "\n  "])
+def test_a_value_element_loses_its_text_in_any_layout(tag: str, value: str, after: str) -> None:
+    element = f"{tag}{value}{after}</value>"
+    for text in (
+        f'<setting name="Password" serializeAs="String">\n{element}\n</setting>',
+        f"<property>\n<name>x.{PW}</name>\n{element}\n</property>",
+        f"<property>\n{element}\n<name>x.{PW}</name>\n</property>",
+    ):
+        assert f"{tag}{MARK}{after}</value>" in _hidden(text)
+        _hidden(json.dumps({"config": text}))
+
+
+@pytest.mark.parametrize("eol", ["\n", "\r\n", "\n\n"])
 @pytest.mark.parametrize("value", [S, f"<![CDATA[{S}]]>"])
 def test_an_element_value_on_its_own_line_is_cut(value: str, eol: str) -> None:
     for before, after in ((f"{eol}  ", eol), (f"{eol}  ", ""), ("", f"{eol}  ")):
@@ -390,10 +404,12 @@ def test_xml_without_a_secret_stays(text: str) -> None:
 
 @pytest.mark.parametrize(
     "unit",
-    ["<setting ", f'<setting name="{PW}" ', f"<{PW}>\n", f"<{PW}>\nabcd", f"<{PW}>\n<![CDATA["],
+    ["<setting ", f'<setting name="{PW}" ', f"<{PW}>\n", f"<{PW}>\nabcd", f"<{PW}>\n<![CDATA["]
+    + ["<value>", "<value>\n", "<value>a ", "<value>\\n", "<value><![CDATA[", "a ", "\n"],
 )
 def test_xml_stays_linear(unit: str) -> None:
     _slow(unit)
+    _slow(unit, f"<name>{PW}</name><value>a")
 
 
 # --- Connection strings and command arguments: a separator inside the password --------------------

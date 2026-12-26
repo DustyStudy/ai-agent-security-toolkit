@@ -85,8 +85,15 @@ from agentsec.middleware.redact.values import (
     _not_mysql_client,
 )
 
-# The text of a <value> element. Cut at the cap, it runs on to the next tag or line end.
-_XML_VALUE = r"([^<\s](?:(?:[^<\n]{0,4094}[^<\s])?(?=[ \t]*(?i:</value>))|[^<\n]{4095}+(?=[^<\n])))"
+# A <value> element, on one line or more, and its text (the group). Cut at the cap, the text
+# runs on to the next tag or line end.
+_XML_BREAK = r"(?:\s|\\{1,7}[nrt])*+"  # the line break also escaped: the file in a JSON string
+_XML_OPEN = r"(?i:<value(?:\s[^<>]{0,128})?>)" + _XML_BREAK
+_CDATA = r"<!\[CDATA\[(?:[^\]]|\](?!\]>)){1,4096}+\]\]>"
+_XML_VALUE = (
+    "(" + _CDATA + "|"
+    r"[^<\s](?:(?:[^<\n]{0,4094}[^<\s])?(?=\s*+(?i:</value>))|[^<\n]{4095}+(?=[^<\n])))"
+)
 _NVU_UNIT = r"[^\s,;}\]\"']"  # one character of an unquoted name=value value
 
 
@@ -434,8 +441,14 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
                 re.compile(
                     r"(?i:<name>)[ \t]*[^<\s]{0,128}?"
                     + name
-                    + r"[ \t]*(?i:</name>)\s*(?:(?i:<description>)[^<]{0,1024}"
-                    r"(?i:</description>)\s*)?(?i:<value>)[ \t]*" + _REDACTED + _XML_VALUE
+                    + r"[ \t]*(?i:</name>)"
+                    + _XML_BREAK
+                    + r"(?:(?i:<description>)[^<]{0,1024}(?i:</description>)"
+                    + _XML_BREAK
+                    + ")?"
+                    + _XML_OPEN
+                    + _REDACTED
+                    + _XML_VALUE
                 ),
                 1,
                 _TAG_REST,
@@ -444,8 +457,9 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
                 re.compile(
                     r"(?i:<setting)\s[^<>]{0,256}?(?i:name)=(\\{0,7}[\"'])[^\"'<>\s]{0,128}?"
                     + name
-                    # The line break also escaped: the file in a JSON string.
-                    + r"\1[^<>]{0,256}>(?:\s|\\{1,7}[nrt])*+(?i:<value>)[ \t]*"
+                    + r"\1[^<>]{0,256}>"
+                    + _XML_BREAK
+                    + _XML_OPEN
                     + _REDACTED
                     + _XML_VALUE
                 ),
@@ -454,11 +468,17 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
             ),
             (  # The same with the value first: <value>v</value><name>x.password</name>
                 re.compile(
-                    r"(?i:<value>)[ \t]*"
+                    _XML_OPEN
                     + _REDACTED
-                    + r"([^<\s](?:[^<\n]{0,4094}[^<\s])?)(?=[ \t]*(?i:</value>)\s*"
-                    r"(?:(?i:<description>)[^<]{0,1024}(?i:</description>)\s*)?"
-                    r"(?i:<name>)[ \t]*[^<\s]{0,128}?" + name + r"[ \t]*(?i:</name>))"
+                    + "("
+                    + _CDATA
+                    + r"|[^<\s](?:[^<\n]{0,4094}[^<\s])?)(?="
+                    + _XML_BREAK
+                    + "(?i:</value>)"
+                    + _XML_BREAK
+                    + r"(?:(?i:<description>)[^<]{0,1024}(?i:</description>)"
+                    + _XML_BREAK
+                    + r")?(?i:<name>)[ \t]*[^<\s]{0,128}?" + name + r"[ \t]*(?i:</name>))"
                 ),
                 1,
                 _TAG_REST,
@@ -559,30 +579,18 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
                 re.compile(
                     r"<([\w.:-]{0,64}?"
                     + name
-                    + r")(?:[ \t][^<>\n]{0,256})?>[ \t]*"
+                    + r")(?:[ \t][^<>\n]{0,256})?>\s*+"
                     + _NOT_LITERAL
                     + _REDACTED
-                    # Cut at the cap, a value runs on to the end of its CDATA, or to the next
-                    # tag or line end.
-                    + r"((?:<!\[CDATA\[[^\]]{1,4096}\]\]>|[^<\s][^<\n]{3,4095}?)(?=[ \t]*</\1>)"
+                    # A one-token value may have line breaks around it. Cut at the cap, a value
+                    # runs on to the end of its CDATA, or to the next tag or line end.
+                    + r"((?:<!\[CDATA\[[^\]]{1,4096}+\]\]>|[^\s<]{4,4096}+)(?=\s*+</\1>)"
+                    r"|[^<\s][^<\n]{3,4095}?(?=[ \t]*</\1>)"
                     r"|<!\[CDATA\[[^\]]{4096}+(?=[^\]])|[^<\s][^<\n]{4095}+(?=[^<\n]))"
                 ),
                 2,
                 lambda m: not _REFERENCE.fullmatch(m.group(2)),
                 lambda m: _CDATA_REST if m.group(2).startswith("<![CDATA[") else _TAG_REST,
-            ),
-            (  # The same with a line break around a one-token value.
-                re.compile(
-                    r"<([\w.:-]{0,64}?"
-                    + name
-                    + r")(?:[ \t][^<>\n]{0,256})?>[ \t]*+(?:\r?\n[ \t]*+)?"
-                    + _NOT_LITERAL
-                    + _REDACTED
-                    + r"(<!\[CDATA\[[^\]]{1,4096}+\]\]>|[^\s<]{4,}+)[ \t]*+(?:\r?\n[ \t]*+)?</\1>"
-                ),
-                2,
-                lambda m: not _REFERENCE.fullmatch(m.group(2)),
-                None,
             ),
             (  # An HTML table: <td>Password</td><td>x</td>, any case, tags or line breaks.
                 re.compile(

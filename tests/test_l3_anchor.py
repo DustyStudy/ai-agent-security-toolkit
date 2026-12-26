@@ -235,7 +235,8 @@ def test_anchoring_from_env(tmp_path):
 def s3_env(tmp_path, monkeypatch):
     """The variables for an S3 anchor, with a stand-in for boto3 that keeps every put."""
     puts = []
-    client = types.SimpleNamespace(put_object=lambda **kw: puts.append(kw))
+    meta = types.SimpleNamespace(region_name="us-east-1")
+    client = types.SimpleNamespace(put_object=lambda **kw: puts.append(kw), meta=meta)
     boto3 = types.SimpleNamespace(client=lambda name: client)
     monkeypatch.setitem(sys.modules, "boto3", boto3)
     priv, _ = generate_signing_key()

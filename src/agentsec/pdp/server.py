@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Any
 
 from agentsec import metrics
+from agentsec._aws import AwsError
 from agentsec._httpserve import (
     DRAIN_S,
     CappedServer,
@@ -409,6 +410,8 @@ class _Handler(DeadlineHandler):
                 started = time.monotonic()
                 out = getattr(self.server.engine, method)(caller, body, session=session)
                 _count(out, started)
+        except AwsError:  # a ValueError, but ours (the audit key): _dispatch logs it, answers 500
+            raise
         except (BadRequest, ValueError) as exc:
             self._send(400, decision("block", "pdp.bad_request", [str(exc)]))
             return
@@ -544,6 +547,8 @@ class _Handler(DeadlineHandler):
                     },
                     session=session,  # authenticated by Envoy: it binds the session
                 )
+            except AwsError:  # as in _check
+                raise
             except (BadRequest, ValueError) as exc:
                 self._send(403, decision("block", "pdp.bad_request", [str(exc)]))
                 return

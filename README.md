@@ -95,9 +95,28 @@ More: [method and raw reports](docs/evidence/v0.26.0/README.md) · [full 500-cas
 
 ## How it works
 
-A 47-second walkthrough (narrated, with captions):
+A 106-second film (narrated):
 
-https://github.com/user-attachments/assets/186928c3-cac2-43d3-b956-1f2f8a149dff
+https://github.com/user-attachments/assets/87857b82-95f8-49af-98a6-a5ef546ee26d
+
+<details>
+<summary>Transcript</summary>
+
+Your AI agent reads. It decides. It acts. Then it opens a document. And hidden inside, is an instruction from an attacker. The model can't reliably tell your instructions from theirs. So it obeys.
+
+You can't promise a model will never be fooled. You can decide what happens when it is. This is the AI Agent Security Toolkit. Three checkpoints, around everything your agent does.
+
+First, screen what comes in. Known attacks are withheld. A clever rewrite can still slip through. So anything from outside marks the whole session as untrusted.
+
+Second, check every tool call. The agent has been fooled, and asks to send the email. The tool is in the policy. The address is valid. But this session has read untrusted content. Denied. And it never had to spot the attack.
+
+Third, check what goes out. External images and leaked keys are stripped, before anyone sees the reply. Every decision goes into a tamper-evident log. Change one record, and the chain breaks.
+
+Don't take our word for it. Attack it. Two hundred attempts to misuse tools, steal data, and leak prompts, on a simulated model that obeys every one. Zero succeeded. It fits the agent frameworks you already use. The AI Agent Security Toolkit. Free, and open source. Let your agents act. Stay in control.
+
+The 0 of 200 figure comes from the built-in simulator on v1.1.0; live-model numbers are in [Measured results](#measured-results).
+
+</details>
 
 ```mermaid
 flowchart LR

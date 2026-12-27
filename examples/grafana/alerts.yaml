@@ -84,7 +84,16 @@ groups:
           severity: critical
         annotations:
           summary: The gateway could not write to its audit file.
-          description: Check disk space, permissions and the volume. /readyz on the admin listener returns 503 while the file cannot be opened for append.
+          description: Check disk space, permissions and the volume. /readyz on the admin listener returns 503 while the file cannot be opened for append, its disk has under 16 MiB free, or audit.max_total_bytes is nearly reached.
+
+      - alert: AgentsecGatewayAuditStorageLow
+        # Fires before anything is refused: under 128 MiB free, or 80% of audit.max_total_bytes used.
+        expr: max(agentsec_gateway_audit_storage_low) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: The gateway's audit log is running out of room.
+          description: Archive closed segments (audit.jsonl.seg-*) or grow the volume. When it is full every request gets 503. See docs/AUDIT.md, 3b.
 
       - alert: AgentsecGatewaySiemBacklog
         # Records are safe in the local audit file; the SIEM copy is behind. Age is 0 with no backlog.

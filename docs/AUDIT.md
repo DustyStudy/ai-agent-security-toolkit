@@ -97,7 +97,7 @@ agentsec audit verify audit.jsonl --key file:/etc/agentsec/chain.key \
 | `FAIL: no records to verify ...` | 2 | the log is empty, as an emptied one would be; `--allow-empty` (`audit verify` and `audit summary`) exits 0 instead |
 
 `agentsec audit summary` and `agentsec audit-export` take the same `--key`, `--checkpoint`,
-`--pubkey` and `--require-keyed` and exit with the same codes, except that `audit-export` has no empty-log
+`--pubkey`, `--require-keyed` and `--start-seq` and exit with the same codes, except that `audit-export` has no empty-log
 check: it prints nothing and exits 0 on a log with no records, unless a checkpoint shows the log was
 cut; summary prints nothing for a log that
 fails them. Repeat `--key` to verify across a key rotation (section 1a). A chain key, given or from `AGENTSEC_AUDIT_KEY`,
@@ -135,7 +135,39 @@ logger = AuditLogger(sink, chain_key=load_chain_key(), anchoring=anchoring_from_
 Anchors are stored as `<replica_id>/<seq:012d>.json`. A checkpoint holds `seq`, `hash`, `replica_id`,
 `key_id`, `ts` and the signature: no record content, so the public Rekor log sees nothing sensitive.
 A failed anchor is logged at ERROR and counted (`Anchoring.failures`); the record is already written
-and the agent is not interrupted. Call `logger.anchoring.anchor(logger)` at shutdown to anchor the tail.
+and the agent is not interrupted. `Anchoring.failing`, `Anchoring.unanchored_s` (how long records have
+waited for the anchor furthest behind) and `Anchoring.uncovered_s` (how long they have waited for any
+checkpoint that `audit verify` can use, so Rekor does not count) hold the state. The gateway shows it in `/metrics` and `/readyz` and writes an `audit_anchor_failed` record
+([GATEWAY.md](GATEWAY.md#metrics-and-readiness)); the PDP counts it in
+`agentsec_audit_anchor_failures_total`. Anchors are tried at the same time, each on a thread of its
+own. One that has not answered after 60 seconds counts as failed (`TimeoutError`) and is not tried again
+until that call returns. After a failure the next try comes with the first record after `INTERVAL_S` or 60
+seconds, whichever is less (the gateway's probes also start it without a record), or after `EVERY` more
+records if that is sooner, and goes only to the anchors that lack the checkpoint. A block is anchored at
+once on the anchors that work, not on one that failed. While no anchor that stores checkpoints works,
+blocks wait and an ERROR says so: one background thread tries again every `INTERVAL_S` or 60 seconds,
+whichever is less, until they are anchored, also when no record or probe follows. That thread does not
+keep the process alive: a process that ends during the outage leaves them unanchored, unless the
+shutdown call below reaches an anchor.
+
+Which calls wait for an upload:
+
+- Never one on an event loop. A due anchor, a retry or a block logged there is handed to another thread,
+  so a slow store cannot stall an async server. The process still finishes that upload when it exits.
+- In the gateway no request waits for a due anchor or a retry. Elsewhere the call whose record starts one
+  waits for it, also when that record is a block.
+- A block logged on another thread waits until the anchors that work have a checkpoint that covers it:
+  the put already running, if any, and the next one, which all blocks that wait by then share.
+- A put to S3 that cannot be reached usually takes about 16 seconds (two attempts, 3 s to connect and 5 s
+  to answer), but it can take longer, for example when the name has several addresses. Rekor usually
+  takes up to 10 seconds. No call waits more than 60 seconds for one put, whatever the cause: it then
+  counts as failed, and no other call waits for it while it hangs.
+
+Call `logger.anchoring.anchor(logger, wait=True)` at shutdown to anchor the tail. Without `wait=True` it
+skips when an upload is running, and the records logged during that upload stay unanchored. It waits
+for the uploads, so call it after the event loop has ended, or with `asyncio.to_thread`. The gateway
+does the same, first on the anchors that work, and gives up after 10 seconds (less if
+`limits.shutdown_timeout_s` is).
 Every component that writes an audit file (gateway, Claude Code hook, LiteLLM guardrail, PDP) picks up
 `AGENTSEC_AUDIT_KEY` and these variables: an `AuditLogger` on a file reads them unless given
 `chain_key=`/`anchoring=` (None opts out). The cadence is counted per process and file; a new
@@ -200,7 +232,7 @@ Both are whole numbers of bytes, 65536 or more. Anything else stops the start. T
 
 - agentsec never deletes or overwrites a segment, and refuses the record if the name is taken. A symlinked log keeps its link: the file it points to is the one renamed.
 - After a crash between the rename and the next record, the logger goes on from the newest segment. If that one is damaged it refuses to start.
-- On Windows a file that is open elsewhere, for example by `audit verify`, cannot be renamed. The logger then keeps appending up to twice the limit and retries each second. After that it refuses records until the file is free.
+- On Windows a file that is open elsewhere, for example by `audit verify` or a SIEM feed that is catching up, cannot be renamed. The logger then keeps appending up to twice the limit and retries each second. After that it refuses records until the file is free.
 - New files get the mode the logger gives any audit file (0600 in the gateway, 0640 elsewhere). A `chmod` you made on the old one does not carry over.
 - To start a new log, move `audit.jsonl` and every `audit.jsonl.seg-*` away together. With only the first gone, the logger goes on from the newest segment.
 - With a total limit the logger must be able to list the log's folder. While it cannot, every record is refused.
@@ -219,14 +251,22 @@ The disk is looked at every 10 seconds while records are written, or sooner when
 - **LiteLLM in monitor mode lets a request through when its record cannot be written.** Monitor mode never blocks, so that traffic is missing from the log. Use enforce mode where every request must be recorded.
 - **A total limit turns a flood into an outage.** Anyone who can cause records can use the limit up, and then every request is refused until you archive. Without it the same flood fills the disk instead. Rate limits (`limits.requests_per_min`) and the early warning are what buys time.
 
-**Archiving.** Move the oldest segments away, oldest first, and the logger goes on within one record: no restart. Leave the newest segment in place: after a crash it may be all the next start has to continue the chain from. To verify later, put every segment back beside the file, or check only what is left:
+**Archiving.** Move the oldest segments away, oldest first, and the logger goes on within one record: no restart. agentsec does not check that a segment is still needed. Archive `audit.jsonl.seg-N` only when all of these hold:
+
+- **Every SIEM feed is past it** (gateway: `cef_file`, `audit.siem`, plugin sinks). The `seq` in each `audit.jsonl.*.cursor` beside the log is `N` or more. If not, the feed never sends the rest of that segment: it logs an error, counts the records in `agentsec_gateway_siem_dropped_records_total` and goes on. Ignore the cursor of a feed you removed or changed.
+- **A signed checkpoint after `N` is stored**, so that `--start-seq N+1` (below) can verify what is left.
+- **It is not the newest segment.** After a crash that one may be all the next start has to continue the chain from.
+
+**At the total limit** a running gateway refuses requests but its feeds go on draining. A gateway that is restarted there does not start, because its first record does not fit, so its feeds do not drain either. Do not archive what they still need: raise `audit.max_total_bytes` (make sure the disk has the room), start the gateway, wait until `agentsec_gateway_siem_backlog_records` is 0, archive, and set the limit back.
+
+To verify later, put every segment back beside the file, or check only what is left:
 
 ```bash
 agentsec audit verify audit.jsonl --key file:/etc/agentsec/chain.key --start-seq 41874 \
     --checkpoint anchors/pod-7/ --pubkey checkpoint.pub
 ```
 
-`--start-seq N` says that the records before `N` were archived. The log must begin exactly at `N`, and at least one signed checkpoint at or after `N` must match, because the first record left cannot prove what came before it. The result says so: `NOT CHECKED: records 0 to 41873`. `audit-rotate` has no such option, since it verifies the whole log: put the segments back first, or use `logger.rotate_key()`.
+`--start-seq N` says that the records before `N` were archived. The log must begin exactly at `N`, and at least one signed checkpoint at or after `N` must match, because the first record left cannot prove what came before it. The result says so: `NOT CHECKED: records 0 to 41873`. `audit summary` and `audit-export` take the same option under the same conditions, print that line on stderr and cover only the records left; without it they fail like `audit verify` once a segment is archived, so add it to scheduled exports. `audit-rotate` has no such option, since it verifies the whole log: put the segments back first, or use `logger.rotate_key()`.
 
 What the verifier says when files are missing:
 
@@ -321,7 +361,9 @@ printf '%s' 'evil.example' | agentsec dlp hash --key env:DLP_KEY --purpose redac
 
 A gateway or LiteLLM record that decides something carries `action`, and `reason_code` unless it is an
 allow. So do the guard's `tool_decision` and `policy_hook` and the `validation` and `injection_signal`
-records those two write.
+records those two write, and the `tool_decision` of the Claude Code hook and the PDP. The hook's is `ask`
+when the person is asked, and `block` when `--block-approvals` refuses instead. Under a PDP's monitor
+profile it is `log` with `would_block: true`, as its `pdp_decision` is.
 
 | What happened | `action` | `would_block` |
 |---|---|---|
@@ -336,9 +378,10 @@ A holdback stream can find a violation after it has sent part of the answer. If 
 
 Some requests are refused in monitor mode too, and their records are `block` there as well: a remote image or inline data that is not an image (`input.remote_attachment`), too many text parts to check, and calls on `/mcp`, which are enforced under the monitor profile.
 
-- **No `action`** means no decision: `gateway_request`, `gateway_mcp_request` and `litellm_request` (written before the checks), start and reload records, `litellm_opt_out_ignored` (the checks ran anyway), upstream failures, `dlp_match`, `prompt` and `model_output`, and a `gateway_rejected` whose block another record already holds (`input_blocked`, `outbound_blocked`, `assistant_prefill`, `too_many_parts`). The guard's `egress_blocked` has none either: the call's `tool_decision` carries it.
+- **No `action`** means no decision: `gateway_request`, `gateway_mcp_request` and `litellm_request` (written before the checks), start and reload records, `litellm_opt_out_ignored` (the checks ran anyway), upstream failures, `dlp_match`, `prompt` and `model_output`, and a `gateway_rejected` whose block another record already holds (`input_blocked`, `outbound_blocked`, `assistant_prefill`, `too_many_parts`) or whose client hung up while sending its request (`bad_request`). The guard's `egress_blocked` has none either: the call's `tool_decision` carries it.
 - **One refused request can write several `block` records** (`injection_signal` and `gateway_input_blocked`; `tool_decision` and `gateway_tool_calls_withheld`). Count requests, not records: by `data.request_id` where a record has it (`gateway_rejected`, `gateway_auth_failed`, `gateway_error`), else by `session_id`, which holds the same id on the gateway's other request records. On `/mcp` one `session_id` covers all of a user's calls.
 - **`reason_code` is a fixed set**, never content or a tool name: `injection.pattern`, `input.*`, `dlp.*`, `tool.*`, `output.*`, `egress.blocklisted`, `retrieval.*`, `final_body.<reason>`, `budget.exceeded`, `policy.external_*`, `identity.unauthenticated`, `gateway.<error code>` and `litellm.internal_error`, and the tool guard's own codes ([SANDBOX.md](SANDBOX.md)). A call a policy check plugin denied is `tool.denied`; the plugin's name and reason are in `data.reasons`. On LiteLLM, input too long or of a kind no check can read is `input.too_large` or `input.unscannable`, although `data.code` (what the client sees) is `injection` or `dlp_input`.
+- **`gateway_tools_removed` and `litellm_tools_removed` list every tool taken out**, so they have one code for possibly two reasons: `tool.undeclared` if any of the tools is not in the policy, `tool.definition_flagged` if all are and their definitions read as an injection. `gateway_tool_definition_flagged` and `litellm_tool_definition_flagged` name the flagged ones, in monitor mode too.
 - **Severity and anchoring ignore this `action`.** They come from the event and its `data`, as before: a 401 or 429 is a `block` with low severity, and it waits for the next anchor instead of forcing one, so refused callers cannot make the gateway wait for S3 or Rekor. This goes by the record's name and data, so it also covers records your own code logs under a `gateway_*` or `litellm_*` name, or as `tool_decision`, `validation`, `injection_signal` or `policy_hook` with `verdict`, `allowed` or `blocked` in the data. Give your own records another name if their `block` must anchor at once.
 - `data.enforced` and `data.verdict` keep their meaning. In monitor mode `data.verdict` is what the guard answered; the top-level `action` is what happened.
 - Exports: OCSF `action` is `Allowed`, `Denied` or `Observed` and `policy.uid` is the reason code. CEF `act` is `allow` or `deny`: monitor mode's `log` is `allow`, any other `log` has no `act`. `audit summary` uses the CEF words. The PDP's `pdp_decision` keeps its fields in `data`, and the exports read them there; the summary counts its `log` as `allow`.

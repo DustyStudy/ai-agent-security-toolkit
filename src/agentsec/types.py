@@ -135,6 +135,21 @@ def redaction(reason_code: str, enforced: bool) -> dict[str, Any]:
     )
 
 
+def log_with_fields(
+    audit: Any, event: str, top: Mapping[str, Any] | None, data: Mapping[str, Any]
+) -> None:
+    """``audit.log(event, top, **data)``, without ``top`` where there is none or where a caller's
+    own logger takes ``log(event, **data)`` only, which was enough up to 1.1.0."""
+    if top is not None:
+        try:
+            inspect.signature(audit.log).bind(event, top, **data)
+        except TypeError:
+            top = None
+        except ValueError:
+            pass  # no signature to read
+    audit.log(event, *(() if top is None else (top,)), **data)
+
+
 def ranked_by_data(event: str, data: Mapping[str, Any]) -> bool:
     """Whether a record's severity and anchoring come from its event name and data alone, not
     its top-level ``action``: the gateway's and the LiteLLM plugin's records, and those of the

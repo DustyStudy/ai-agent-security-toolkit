@@ -164,3 +164,43 @@ def test_clear_session_says_so_when_only_the_result_is_not_recorded(
 def test_clear_session_needs_exactly_one_store(tmp_path) -> None:
     with pytest.raises(SystemExit):
         main(["pdp", "clear-session", "--caller", "ci"])
+
+
+@pytest.mark.parametrize("empty", ["", " "])
+def test_clear_session_refuses_an_empty_audit_path(tmp_path, monkeypatch, capsys, empty) -> None:
+    """An unset variable in a script (``--audit "$LOG"``) must not clear unrecorded."""
+    monkeypatch.delenv("AGENTSEC_STATE_URL", raising=False)
+    _taint(tmp_path, "ci")
+    base = ["pdp", "clear-session", "--state-dir", str(tmp_path), "--caller", "ci"]
+    assert main([*base, "--audit", empty]) == 2
+    err = capsys.readouterr().err
+    assert "--audit" in err and "nothing was cleared" in err
+    assert main(base) == 0  # it was still there
+
+
+@pytest.mark.parametrize("error", ["sqlite", "busy", "unknown"])
+def test_clear_session_exits_2_when_the_store_fails(tmp_path, monkeypatch, capsys, error) -> None:
+    import sqlite3
+
+    from agentsec.pdp import sessions
+
+    raised = {
+        "sqlite": sqlite3.OperationalError("disk I/O error"),
+        "busy": sessions.SessionBusy("session is busy"),
+        "unknown": Exception("a redis client's own error"),
+    }[error]
+
+    def clear(self, caller, session=None):
+        raise raised
+
+    monkeypatch.delenv("AGENTSEC_STATE_URL", raising=False)
+    _taint(tmp_path, "ci")
+    monkeypatch.setattr(sessions.StoreSessions, "clear", clear)
+    audit = tmp_path / "audit.jsonl"
+    base = ["pdp", "clear-session", "--state-dir", str(tmp_path), "--caller", "ci"]
+    assert main([*base, "--audit", str(audit)]) == 2
+    err = capsys.readouterr().err
+    assert str(raised) in err and "may not have been cleared" in err and "Traceback" not in err
+    # Only the start is on the record: no result is claimed.
+    events = [json.loads(line)["event"] for line in audit.read_text().splitlines()]
+    assert events == ["pdp_session_clear_started"]

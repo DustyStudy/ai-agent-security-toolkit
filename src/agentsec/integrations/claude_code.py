@@ -69,7 +69,7 @@ from agentsec.sandbox.guard import Decision, Verdict
 from agentsec.sandbox.policy import ArgRule, dns_check_enabled
 from agentsec.sandbox.validators import Resolver, check_arg
 from agentsec.sandbox.validators import default_resolver as _default_resolver
-from agentsec.types import ToolCall
+from agentsec.types import ToolCall, decided
 
 BLOCK = 2  # the only exit code Claude Code treats as "do not run the tool"
 # Events that name a tool but have nothing left to gate: the tool has already run. A
@@ -648,6 +648,7 @@ def handle(
     local_checks: bool = True,
     sessions: SessionBackend | None = None,
     profile: str | None = None,
+    report_only: bool = False,
 ) -> HookResult:
     """Decide one hook event. Raises on malformed input; the caller must turn that into BLOCK.
 
@@ -663,6 +664,9 @@ def handle(
     store); not with ``own_remote``, whose starting git state is file-only.
 
     ``profile``: picks the classifier setting for a tool-result scan (default: the policy's).
+
+    ``report_only``: the caller lets a refused call go on (a PDP under the monitor profile). The
+    answer is the same; the audit record says ``log`` with ``would_block``, not ``block``.
     """
     if sessions is not None and own_remote:
         raise ValueError("own_remote needs file sessions")
@@ -763,9 +767,17 @@ def handle(
             guard._audit("tool_request", session, tool=name, arguments=guard.logged_arguments(call))
             reason = f"hook event {event_name!r} is not PreToolUse"
             decision = Decision(Verdict.DENY, name, (reason,))
+        code = str(decision.reason_code)
+        if decision.verdict == Verdict.ALLOW:
+            top = {"action": "allow"}
+        elif decision.verdict == Verdict.APPROVE and not (block_approvals or report_only):
+            top = {"action": "ask", "reason_code": code}
+        else:
+            top = decided(code, not report_only)
         guard._audit(
             "tool_decision",
             session,
+            top,
             tool=name,
             verdict=decision.verdict.value,
             reasons=list(decision.reasons),

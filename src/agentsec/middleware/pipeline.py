@@ -18,7 +18,7 @@ from agentsec.middleware.risk import refused
 from agentsec.middleware.validators import Action, GuardResult, OutputGuard, Violation
 from agentsec.sandbox.guard import Decision, Session, ToolGuard
 from agentsec.types import Action as OutcomeAction
-from agentsec.types import Outcome, ToolCall, decided
+from agentsec.types import Outcome, ToolCall, decided, log_with_fields
 
 _LOG = logging.getLogger(__name__)
 
@@ -283,4 +283,4 @@ class AgentMiddleware:
 
     def _log(self, event: str, top: dict[str, Any] | None = None, /, **data: object) -> None:
         if self.audit is not None:
-            self.audit.log(event, top, **data)
+            log_with_fields(self.audit, event, top, data)

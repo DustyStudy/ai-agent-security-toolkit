@@ -15,6 +15,7 @@ import errno
 import os
 import re
 import stat
+import time
 import uuid
 from pathlib import Path
 from typing import IO, Any
@@ -155,7 +156,8 @@ def create_key_pair(out: str | os.PathLike[str], private: bytes, public: bytes) 
 
 def write_atomic(path: str | os.PathLike[str], data: str, mode: int) -> None:
     """Write a new file with ``mode`` beside ``path``, sync it, then rename it into place: a
-    crash leaves the old content or the new, and an old file's wider mode is not kept."""
+    crash leaves the old content or the new, and an old file's wider mode is not kept. Windows
+    refuses the rename while another process has ``path`` open: tried again for a second."""
     path = Path(path)
     tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     try:
@@ -163,7 +165,15 @@ def write_atomic(path: str | os.PathLike[str], data: str, mode: int) -> None:
             fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp, path)
+        deadline = time.monotonic() + 1
+        while True:
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:
+                if os.name != "nt" or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.02)
     except BaseException:
         with contextlib.suppress(OSError):  # the write error is the one to report
             tmp.unlink()

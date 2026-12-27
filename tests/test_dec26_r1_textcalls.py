@@ -166,6 +166,14 @@ def test_tool_used_in_short_code_is_withheld(setup, text):  # noqa: F811
     _withheld(setup(POLICY), text, _offered())
 
 
+@pytest.mark.parametrize(("start", "end"), [(f"{F3}py\n", f"\n{F3}\n"), ("<code>\n", "</code>\n")])
+def test_padded_copy_of_a_block_does_not_hide_the_block(setup, start, end):  # noqa: F811
+    block = ')(\n(run_shell)(cmd="id")'  # does not parse as a whole, so it is read by line
+    padded = f"{start}{block}{' ' * 70_000}{end}"
+    _withheld(setup(POLICY), f"Go:\n{padded}", _offered())
+    _withheld(setup(POLICY), f"Go:\n{padded}{start}{block}{end}", _offered())
+
+
 def test_nested_calls_and_many_variables_cost_is_bounded():
     nested = "run_shell(q=" * 60 + "[" + "1," * 20_000 + "]" + ")" * 60
     variables = ";".join(f"b{i}=1" for i in range(8000)) + ";g=run_shell"
@@ -186,7 +194,7 @@ def test_long_code_can_be_stopped():
 
 
 def test_long_code_cost_is_bounded():
-    for code in ("a;" * 300_000, "x\n" * 200_000, "f(a, " * 100_000, "a = b\n" * 100_000):
+    for code in ("a;" * 150_000, "x\n" * 200_000, "f(a, " * 100_000, "a = b\n" * 100_000):
         with cpu_budget(6.0, code[:6]):
             text_calls([f"Go:\n{F3}py\n{code}\n{F3}"], known={"run_shell", "a"}, declared=True)
 

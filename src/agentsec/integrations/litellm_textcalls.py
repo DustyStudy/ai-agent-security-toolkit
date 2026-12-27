@@ -542,7 +542,8 @@ def _prompted(
 
     def code(src: str, every: bool = False, lines: bool = True) -> bool:
         tick()
-        key = (src.strip(), every, lines)
+        src = src.strip()  # blanks around a copy must not change how the block is read
+        key = (src, every, lines)
         if key in read:  # one block found by two patterns
             return False
         read.add(key)
@@ -757,6 +758,7 @@ def _tree_calls(
     holds a namespace."""
     called: set[int] = set()  # the func nodes of calls (ast.walk visits a call before its func)
     variables: set[int] | None = None  # computed for the first name ok() takes
+    taken: set[str] = set()  # tools taken as a value: each is reported once
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
             called.add(id(node.func))
@@ -770,9 +772,10 @@ def _tree_calls(
         if isinstance(node, ast.Attribute) and module and ok(node.attr):
             # __import__("__main__").run_shell(...), sys.modules[...].run_shell(...): called or not
             yield node.attr, _UNPARSED
-        if ref is not None and id(node) not in called and ok(ref):
+        if ref is not None and ref not in taken and id(node) not in called and ok(ref):
             variables = _variables(tree) if variables is None else variables
             if id(node) not in variables:
+                taken.add(ref)
                 yield ref, _UNPARSED
         yield from _looked_up(node, ok, namespace)
         if not isinstance(node, ast.Call):
@@ -882,10 +885,12 @@ def _variables(tree: ast.Module) -> set[int]:
             elts = [node.key, node.value] if isinstance(node, ast.DictComp) else [node.elt]
             inner = [*elts, *(c for g in gens for c in g.ifs)]
             outer = [g.iter for g in gens]
-        else:
-            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+        elif isinstance(node, ast.Name):
+            if isinstance(node.ctx, ast.Load):
                 if node.id in bound or assigned.get(node.id, at) < at:
                     out.add(id(node))
+            continue
+        else:
             todo += [(c, bound, at) for c in ast.iter_child_nodes(node)]
             continue
         todo += [(c, bound, at) for c in outer]

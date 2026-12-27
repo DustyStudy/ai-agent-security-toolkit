@@ -19,6 +19,10 @@ from agentsec.gateway import header_timeout_protocol
 uvicorn = pytest.importorskip("uvicorn")
 
 TIMEOUT = 0.5
+# (the time without progress a slow client is cut off after, what it reads in 12 times that).
+# macOS takes an answer into the kernel in bursts of several 100 KB: at 400 KB/s, a client that
+# keeps reading shows no progress for over half a second.
+SLOW = (1.5, 24_000_000) if sys.platform == "darwin" else (TIMEOUT, 2_400_000)
 
 
 async def app(scope, receive, send):
@@ -197,7 +201,12 @@ CLOSE = b"Connection: close\r\n"
     ("size", "headers", "count"),
     [
         (5_000_000, b"", 1),  # over the transport's 64 KiB mark: writing is paused
-        (20_000, CLOSE, 3),  # under it: close() waits for the client to read the rest
+        pytest.param(  # under it: close() waits for the client to read the rest
+            *(20_000, CLOSE, 3),
+            marks=pytest.mark.skipif(
+                sys.platform == "darwin", reason="the kernel takes the whole answer"
+            ),
+        ),
     ],
 )
 def test_a_client_that_never_reads_its_answer_is_cut_off(size, headers, count):
@@ -211,10 +220,11 @@ def test_a_client_that_never_reads_its_answer_is_cut_off(size, headers, count):
 
 @pytest.mark.parametrize("headers", [b"", CLOSE])
 def test_a_slow_client_that_keeps_reading_gets_the_whole_answer(headers):
-    # Three answers of 2 s each, twice the most a client may go without progress. Windows takes
+    # Three answers, each read in twice the most a client may go without progress. Windows takes
     # the first two into the kernel whole, so only the third shows a cut there.
-    size, total_s = 2_400_000, 12 * TIMEOUT
-    protocol = header_timeout_protocol(10, TIMEOUT)
+    limit_s, size = SLOW
+    total_s = 12 * limit_s
+    protocol = header_timeout_protocol(10, limit_s)
     with serving(protocol) as (_, port), ask(port, size // 3, headers, 3) as c:
         start, got = time.monotonic(), 0
         while got < size:
@@ -222,7 +232,7 @@ def test_a_slow_client_that_keeps_reading_gets_the_whole_answer(headers):
             assert chunk, f"cut off after {got} bytes"
             got += len(chunk)
             time.sleep(max(0.0, start + got / size * total_s - time.monotonic()))
-        assert time.monotonic() - start > 10 * TIMEOUT
+        assert time.monotonic() - start > 10 * limit_s
 
 
 # ----------------------------------------------- connections reset before the accept

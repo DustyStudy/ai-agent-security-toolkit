@@ -12,7 +12,7 @@ import time
 import pytest
 
 from agentsec.gateway import header_timeout_protocol
-from tests.test_gateway_serve import serving
+from tests.test_gateway_serve import SLOW, serving
 
 uvicorn = pytest.importorskip("uvicorn")
 x509 = pytest.importorskip("cryptography.x509")
@@ -179,7 +179,8 @@ def test_no_certificate_or_one_from_another_ca_never_reaches_the_app(server, pki
 
 def test_a_slow_tls_client_that_keeps_reading_gets_the_whole_answer(pki):
     # asyncio buffers more under TLS than without it: the reader's progress must still show.
-    size, total_s, limit_s = 2_400_000, 6.0, 0.5
+    limit_s, size = SLOW
+    total_s = 12 * limit_s
     config = {
         "ssl_certfile": str(pki / "server.pem"),
         "ssl_keyfile": str(pki / "server.key"),

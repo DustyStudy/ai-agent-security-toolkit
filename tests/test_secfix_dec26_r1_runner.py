@@ -7,13 +7,14 @@ control that shows plain git runs it.
 
 from __future__ import annotations
 
+import os
 import shutil
 
 import pytest
 
 from agentsec.sandbox import CommandDenied, ExecRule, SafeCommandRunner
 from agentsec.sandbox import subprocess_runner as sr
-from tests.test_secfix_dec25_sandbox_runner import WHO, _make, _plain, needs_git
+from tests.test_secfix_dec25_sandbox_runner import WHO, _make, _plain, needs_git, needs_lfs
 from tests.test_secfix_laneC_sandbox_runner import GIT
 
 X, Y, Z = "1234567890" * 4, "abcdef1234" * 4, "9876543210" * 4  # commits no repository here holds
@@ -274,3 +275,133 @@ def test_git_versions_that_obey_no_lazy_fetch(version, obeys):
 def test_partial_clone_config(item, partial):
     assert sr._git_partial_clone(b"local\0" + item + b"\0") is partial
     assert not sr._git_partial_clone(b"global\0" + item + b"\0")
+
+
+# ---------------------------------------------------------------- <work tree>/.git is another one
+
+
+def _apart(repo):
+    """Moves the git directory of ``repo`` to g/, with core.worktree naming the work tree."""
+    (repo / ".git").rename(repo / "g")
+    _config(repo / "g", core__worktree="..")
+    return repo / "g"
+
+
+def _filtered(repo, tmp_path):
+    """Gitlink ``sub`` that .gitmodules does not name, whose own config plants a clean filter. The
+    changed file keeps its size, or git would not run the filter to compare it."""
+    sub = _make(repo / "sub")
+    _out(repo, "add", "sub")
+    _out(repo, "commit", "-qm", "sub")
+    (sub / ".git" / "info" / "attributes").write_text("f.txt filter=x\n")
+    _config(sub, filter__x__clean=_marking(tmp_path) + "; cat")
+    (sub / "f.txt").write_text("owt\n")
+    os.utime(sub / "f.txt", (1, 1))
+
+
+def _missing_blob(repo):
+    """``repo`` as a partial clone that lacks the blob of f.txt."""
+    _partial(repo)
+    blob = _out(repo, "rev-parse", "HEAD:f.txt")
+    (repo / ".git" / "objects" / blob[:2] / blob[2:]).chmod(0o600)
+    (repo / ".git" / "objects" / blob[:2] / blob[2:]).unlink()
+
+
+@needs_git
+def test_a_missing_commit_in_the_repository_at_the_top_runs_nothing(repo, tmp_path, git_age):
+    _partial(repo)
+    args = ["diff", "--submodule=log", _link(repo, "x/..", X), _link(repo, "x/..", Y)]
+    g = _apart(repo)
+    (repo / "x").mkdir()
+    _plant(repo, tmp_path)
+    _plain(g, *args)
+    assert _ran(tmp_path)  # control
+    _runner(repo).run("git", args, cwd=str(g))
+    assert not _ran(tmp_path)
+
+
+@needs_git
+@pytest.mark.parametrize("decoy", ["top", "parent"])
+@pytest.mark.parametrize(
+    "args", [["add", "-u"], ["describe", "--dirty", "--always"], ["stash"]], ids=" ".join
+)
+def test_the_index_listed_is_the_one_of_the_command(repo, tmp_path, args, decoy):
+    _filtered(repo, tmp_path)
+    g = _apart(repo)
+    _out(repo if decoy == "top" else tmp_path, "init", "-q")
+    if args == ["stash"]:
+        (repo / "f.txt").write_text("dirty\n")
+    with pytest.raises(CommandDenied, match="nested repository"):
+        _runner(tmp_path).run("git", args, cwd=str(g))
+    assert not _ran(tmp_path)
+    _plain(g, *args)
+    assert _ran(tmp_path)  # control
+
+
+@needs_git
+def test_gitmodules_versions_are_the_ones_of_the_command(repo, tmp_path):
+    # Only the history of g/ names the submodule the way the checkout will.
+    _filtered(repo, tmp_path)
+    (repo / ".gitmodules").write_text('[submodule "a"]\n\tpath = sub\n\turl = ./x\n')
+    _out(repo, "add", ".gitmodules")
+    _out(repo, "commit", "-qm", "a")
+    _out(repo, "checkout", "-q", "-b", "side")
+    (repo / ".gitmodules").write_text(
+        '[submodule "b"]\n\tpath = sub\n\turl = ./x\n\tignore = none\n'
+    )
+    _out(repo, "commit", "-qm", "b", "--", ".gitmodules")
+    _out(repo, "checkout", "-q", "main")
+    g = _apart(repo)
+    _out(repo, "init", "-q")
+    _ran(tmp_path)
+    done = _runner(repo).run("git", ["checkout", "side"], cwd=str(g))
+    assert done.returncode == 0, done.stderr
+    assert not _ran(tmp_path)
+    _out(g, "checkout", "-q", "main")
+    _ran(tmp_path)
+    _plain(g, "checkout", "side")
+    assert _ran(tmp_path)  # control
+
+
+@needs_git
+@pytest.mark.parametrize("layout", ["gitfile", "worktree"])
+def test_the_gitfile_of_a_partial_clone(repo, tmp_path, layout):
+    _missing_blob(repo)
+    top = repo
+    if layout == "gitfile":  # its own .git, by another name: lazy fetches stay on
+        _out(repo, "init", "-q", "--separate-git-dir", str(tmp_path / "elsewhere"))
+    else:  # the main work tree's config.worktree is not the listed one, so it counts as another
+        top = tmp_path / "wt"
+        _out(repo, "worktree", "add", "-q", "--no-checkout", str(top))
+    r = _runner(tmp_path, env={"GIT_SSH_COMMAND": _marking(tmp_path)})
+    assert r.run("git", ["show", "HEAD:f.txt"], cwd=str(top)).returncode != 0
+    assert _ran(tmp_path) is (layout == "gitfile")
+
+
+@needs_lfs
+@pytest.mark.parametrize("args", [["ls-files"], ["status"], ["fsck"], ["prune"]], ids=" ".join)
+def test_lfs_does_not_look_inside_a_nested_repository(repo, tmp_path, args):
+    _filtered(repo, tmp_path)
+    r = _runner(repo)
+    with pytest.raises(CommandDenied, match="nested repository"):
+        r.run("git", ["lfs", *args])
+    assert not _ran(tmp_path)
+    _plain(repo, "lfs", *args)
+    assert _ran(tmp_path)  # control
+    (repo / ".gitmodules").write_text('[submodule "sub"]\n\tpath = sub\n\turl = ./x\n')
+    done = r.run("git", ["lfs", *args])  # named: the pin covers it
+    assert done.returncode == 0, done.stderr
+    assert not _ran(tmp_path)
+
+
+@needs_git
+def test_a_huge_partial_clone_is_walked_once(repo, monkeypatch):
+    _partial(repo)
+    monkeypatch.setattr(sr, "_GIT_WALK_DIRS", 3)
+    looks = []
+    scandir = os.scandir
+    monkeypatch.setattr(os, "scandir", lambda path: looks.append(path) or scandir(path))
+    r = _runner(repo)
+    for _ in range(3):
+        assert r.run("git", ["rev-parse", "HEAD"]).returncode == 0
+    assert len(looks) == 4

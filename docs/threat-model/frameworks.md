@@ -88,6 +88,10 @@ agentsec supports **Measure** and **Manage** most. It does not provide **Govern*
 | MEASURE | MS-2.7 (security and resilience), MS-2.6 (safety), MS-2.10 (privacy) | Fuzzer with attack-success and false-positive rates, AgentDojo and InjecAgent harnesses, release evidence in `docs/evidence`. Results are for the tested model and corpus only. | Partial |
 | MANAGE | MG-2.3, MG-4.1 (respond, monitor) | Tool policy, approvals, profiles, audit log, metrics. Incident response and decommissioning are yours. | Partial |
 
+## NIST SP 800-53 Rev. 5 (Audit and Accountability)
+
+AU-2 to AU-12 have a page of their own, [nist-800-53-au.md](nist-800-53-au.md): what the audit log does for each control, what you must do and what is not covered. The other control families are not mapped.
+
 ## ISO/IEC 42001:2023 (AI management system)
 
 An AI management system is an organizational certification. agentsec cannot make you conformant; it produces technical evidence for some Annex A controls.

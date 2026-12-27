@@ -2,7 +2,8 @@
 
 Every agentsec component writes JSON-lines audit records through `AuditLogger`. Each record
 carries `prev_hash` and `hash`, so editing or deleting a record in the middle breaks the chain.
-This page covers what 0.26 adds on top of that chain.
+This page covers what 0.26 adds on top of that chain. For the NIST SP 800-53 AU controls, see the
+[AU mapping](threat-model/nist-800-53-au.md).
 
 ## Threat model in one table
 
@@ -40,7 +41,9 @@ Key sources (`AGENTSEC_AUDIT_KEY` or `load_chain_key(spec)`):
 - `file:PATH`: hex key in a file only its owner can read (refused if group/other can read it).
 - `env:NAME`: hex key in environment variable `NAME`.
 - `kms:PATH`: base64 AWS KMS ciphertext (`aws kms generate-data-key --key-id ... --number-of-bytes 32
-  --query CiphertextBlob --output text > chain.key.kms`), decrypted with KMS at startup. The host role
+  --encryption-context agentsec:purpose=audit-chain --query CiphertextBlob --output text > chain.key.kms`),
+  decrypted with KMS at startup under that same encryption context. One made without the context still
+  loads, with a `DeprecationWarning`, until 2.0 ([KEYS.md](KEYS.md)). The host role
   needs only `kms:Decrypt` on that key. Needs `boto3`, which the gateway image does not have.
 
 Keyed records add `alg: "hmac-sha256"` and `key_id` (a one-way id of the key, so verifiers pick the
@@ -241,7 +244,7 @@ Both are whole numbers of bytes, 65536 or more. Anything else stops the start. T
 |---|---|
 | Under 128 MiB free on the log's disk, or 80% of the total limit used | One warning in the `agentsec.audit` log, and the metric `agentsec_gateway_audit_storage_low` (gateway) or `agentsec_audit_storage_low` (PDP) goes to 1. LiteLLM has the log line only. Nothing is refused yet |
 | Under 16 MiB free (a fixed reserve), or under 64 KiB left of the total limit (a tenth of it, for one under 640 KiB) | The gateway's `/readyz` answers 503 `audit_unwritable` and LiteLLM does not start. Records that still fit are written |
-| The record does not fit | The write raises and what reached the file is cut off again. The caller fails closed: the gateway answers 503, the hook blocks, the PDP answers 500, which its clients treat as a deny |
+| The record does not fit | The write raises and what reached the file is cut off again. The caller fails closed: the gateway answers 503, the hook blocks, the PDP answers 500, which its clients treat as a deny (403 on the Envoy path) |
 
 The disk is looked at every 10 seconds while records are written, or sooner when 16 MiB were written since. A scrape or `/readyz` probe of the gateway looks at once. The PDP's gauge changes only when a record is written.
 

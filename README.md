@@ -75,7 +75,7 @@ jobs:
 
 The action can also [fuzz your agent in the same job](docs/EVAL.md#github-action); hosted models bill every call. Inputs and outputs are in [action.yml](action.yml).
 
-**New in 1.1.0:** a security release with stricter checks. Read the [upgrade notes](CHANGELOG.md#110---2026-12-25) before you upgrade.
+**New in 1.2.0:** a stronger audit trail (log rotation, visible anchor failures, FIPS endpoint checks, a [NIST 800-53 AU mapping](docs/threat-model/nist-800-53-au.md)) and more security fixes. Read the [upgrade notes](CHANGELOG.md#120---2026-12-27) before you upgrade.
 
 <a name="what-you-can-do"></a>
 
@@ -152,7 +152,7 @@ Read the [full limitations](docs/REFERENCE.md#honest-limitations) and the [produ
 
 - **Start:** [five-minute tour](docs/TOUR.md), [command and integration reference](docs/REFERENCE.md), [production guide](docs/PRODUCTION.md), [architecture](docs/ARCHITECTURE.md)
 - **Go deeper:** [multi-agent flow](docs/MULTI_AGENT.md), [shared state, tenants and quotas](docs/STATE.md), [signing keys, rotation and KMS](docs/KEYS.md), [CI workflow checks](docs/REFERENCE.md#check-ci-workflows-that-run-an-agent)
-- **Compliance:** [crosswalk](docs/threat-model/frameworks.md) to OWASP LLM and Agentic Top 10, MITRE ATLAS, NIST AI RMF, ISO/IEC 42001 and EU AI Act, with what is not mitigated
+- **Compliance:** [crosswalk](docs/threat-model/frameworks.md) to OWASP LLM and Agentic Top 10, MITRE ATLAS, NIST AI RMF, ISO/IEC 42001 and EU AI Act, with what is not mitigated; [NIST SP 800-53 AU controls](docs/threat-model/nist-800-53-au.md) for the audit log
 - **Releases:** [changelog](CHANGELOG.md), [test evidence](docs/evidence/README.md), [release checks](RELEASE_CHECKLIST.md), [support](SUPPORT.md)
 
 [Contributing](CONTRIBUTING.md) · [Report a vulnerability](SECURITY.md) · [MIT license](LICENSE)

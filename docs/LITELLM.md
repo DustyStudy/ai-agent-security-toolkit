@@ -762,7 +762,7 @@ agentsec audit verify --key file:<key> --checkpoint cp.json audit/litellm-<pid>.
 agentsec audit summary --key file:<key> --event litellm_input_blocked audit/litellm-<pid>.jsonl
 ```
 
-The plugin does not write checkpoints. To detect truncation, make your own: at regular intervals, copy the `seq` and `hash` of the last record of each file as a JSON object (`{"seq": ..., "hash": "..."}`) to storage the container cannot write, and later verify against it. A checkpoint made later from the same file proves nothing about earlier truncation.
+The plugin writes checkpoints only when anchoring is set (`AGENTSEC_AUDIT_ANCHOR_DIR`, `_S3` or `_REKOR`; see [AUDIT.md](AUDIT.md#3-signed-checkpoints-and-automatic-anchoring)). Without it, to detect truncation, make your own: at regular intervals, copy the `seq` and `hash` of the last record of each file as a JSON object (`{"seq": ..., "hash": "..."}`) to storage the container cannot write, and later verify against it. A checkpoint made later from the same file proves nothing about earlier truncation.
 
 The files grow without limit unless you set `AGENTSEC_AUDIT_MAX_BYTES` (rotate) and `AGENTSEC_AUDIT_MAX_TOTAL_BYTES` (refuse), both per worker file. The proxy does not start with under 16 MiB free on the audit volume. When a record cannot be written, enforce mode refuses the request and monitor mode lets it through unrecorded. See [AUDIT.md](AUDIT.md#3b-size-limits-rotation-and-a-full-disk).
 

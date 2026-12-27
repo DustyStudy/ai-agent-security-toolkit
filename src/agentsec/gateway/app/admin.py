@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import threading
 import uuid
 from datetime import UTC, datetime
@@ -20,11 +21,18 @@ UNANCHORED_INTERVALS = 3
 
 class _Admin(_GatewayCore):
     _anchor_failures = 0  # how many of them an audit_anchor_failed record covers
+    _anchor_record_at = -math.inf  # not before this: the last such record was refused
     _anchor_thread: threading.Thread | None = None
 
     def _anchoring(self) -> Anchoring | None:
         anchoring = self._audit.anchoring
         return anchoring if isinstance(anchoring, Anchoring) else None
+
+    def _anchor_record_due(self, anchoring: Anchoring) -> bool:
+        return (
+            anchoring.failures > self._anchor_failures
+            and anchoring._monotonic() >= self._anchor_record_at
+        )
 
     def _poll_anchor(self) -> None:
         """Start an anchor that is due, and the record of one that failed. Loggers anchor only as
@@ -33,7 +41,7 @@ class _Admin(_GatewayCore):
         anchoring, running = self._anchoring(), self._anchor_thread
         if anchoring is None or (running is not None and running.is_alive()):
             return
-        if anchoring.failures > self._anchor_failures or anchoring.retry_due():
+        if self._anchor_record_due(anchoring) or anchoring.retry_due():
             # A daemon thread, so a hung anchor holds neither a pool thread nor the exit.
             self._anchor_thread = threading.Thread(
                 target=self._retry_anchor, args=(anchoring,), name="agentsec-anchor", daemon=True
@@ -43,7 +51,7 @@ class _Admin(_GatewayCore):
     def _retry_anchor(self, anchoring: Anchoring) -> None:
         try:
             failures, failed = anchoring.failures, anchoring.failed
-            if failures > self._anchor_failures:
+            if self._anchor_record_due(anchoring):
                 # Types only: an error's text can quote a URL or a path. Written here and not
                 # where the anchor fails, or each failure would log a record to anchor.
                 self._audit.log(
@@ -53,7 +61,8 @@ class _Admin(_GatewayCore):
                     failures=failures,
                 )
                 self._anchor_failures = failures
-        except Exception:  # noqa: BLE001 - the next poll tries again
+        except Exception:  # noqa: BLE001 - tried again as often as an anchor, not at each poll
+            self._anchor_record_at = anchoring._monotonic() + anchoring._pause()
             _LOG.error("the audit_anchor_failed record could not be written", exc_info=True)
         try:  # also with a full disk: what is in the log already still needs its checkpoint
             if anchoring.retry_due():

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import threading
 from collections import Counter
+from collections.abc import Callable
 from typing import Any
 
 from agentsec.gateway.policyset import PolicySet
@@ -34,6 +35,9 @@ class Metrics:
         self._write_failures = 0
         # The secondary (SIEM) feeds, when configured: RetrySink or BackgroundSink.
         self.delivery: list[RetrySink | BackgroundSink] = []
+        # FileSink.storage_low, asked on each scrape or probe (``flush``), off the event loop.
+        self.storage_probe: Callable[[], bool] | None = None
+        self._storage_low = False
 
     def event(self, name: str) -> None:
         with self._lock:
@@ -53,6 +57,8 @@ class Metrics:
             self._responses[status] += 1
 
     def flush(self) -> None:
+        if self.storage_probe is not None:
+            self._storage_low = self.storage_probe()
         for feed in self.delivery:
             feed.flush()
 
@@ -74,6 +80,7 @@ class Metrics:
             "responses": responses,
             "dlp": dlp,
             "write_failures": failures,
+            "audit_storage_low": int(self._storage_low),
             "siem_backlog": backlog,
             "siem_age": age,
             "siem_dropped": dropped,
@@ -116,6 +123,9 @@ class Metrics:
             "# HELP agentsec_gateway_audit_unanchored_seconds Age of the oldest audit record that some configured anchor does not cover; 0 if none.",
             "# TYPE agentsec_gateway_audit_unanchored_seconds gauge",
             f"agentsec_gateway_audit_unanchored_seconds {anchoring.unanchored_s if anchoring else 0:.3f}",
+            "# HELP agentsec_gateway_audit_storage_low 1 when the audit file's disk or total limit is nearly full.",
+            "# TYPE agentsec_gateway_audit_storage_low gauge",
+            f"agentsec_gateway_audit_storage_low {snap['audit_storage_low']}",
             "# HELP agentsec_gateway_siem_backlog_records Written locally, not yet delivered to the SIEM sink.",
             "# TYPE agentsec_gateway_siem_backlog_records gauge",
             f"agentsec_gateway_siem_backlog_records {backlog}",

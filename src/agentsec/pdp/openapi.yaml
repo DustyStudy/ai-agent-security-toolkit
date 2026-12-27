@@ -92,7 +92,7 @@ paths:
         "200": {description: Serving.}
   /metrics:
     get:
-      summary: Prometheus text metrics (agentsec_decisions_total, agentsec_decision_seconds); same bearer token as the checks.
+      summary: Prometheus text metrics (agentsec_decisions_total, agentsec_decision_seconds, agentsec_audit_storage_low); same bearer token as the checks.
       responses:
         "200": {description: "Prometheus text format 0.0.4."}
         default: {$ref: "#/components/responses/Error"}

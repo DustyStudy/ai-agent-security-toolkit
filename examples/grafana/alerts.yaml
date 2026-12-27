@@ -84,7 +84,16 @@ groups:
           severity: critical
         annotations:
           summary: The gateway could not write to its audit file.
-          description: Check disk space, permissions and the volume. /readyz on the admin listener returns 503 while the file cannot be opened for append.
+          description: Check disk space, permissions and the volume. /readyz on the admin listener returns 503 while the file cannot be opened for append, its disk has under 16 MiB free, or audit.max_total_bytes is nearly reached.
+
+      - alert: AgentsecGatewayAuditStorageLow
+        # Fires before anything is refused: under 128 MiB free, or 80% of audit.max_total_bytes used.
+        expr: max(agentsec_gateway_audit_storage_low) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: The gateway's audit log is running out of room.
+          description: Grow the volume, or archive closed segments (audit.jsonl.seg-*), but only those that every SIEM feed's cursor is past, that a stored signed checkpoint covers, and never the newest. When it is full every request gets 503. See docs/AUDIT.md, 3b.
 
       - alert: AgentsecGatewaySiemBacklog
         # Records are safe in the local audit file; the SIEM copy is behind. Age is 0 with no backlog.
@@ -96,7 +105,15 @@ groups:
           severity: warning
         annotations:
           summary: A SIEM feed (audit.cef_file or audit.siem) has been behind for over 5 minutes.
-          description: Records are redelivered in order from the audit file once the sink works again, also after a restart.
+          description: Records are redelivered in order from the audit file and its closed segments once the sink works again, also after a restart. Until then do not archive a segment.
+
+      - alert: AgentsecGatewaySiemRecordsDropped
+        expr: sum(increase(agentsec_gateway_siem_dropped_records_total[15m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: A SIEM feed gave up on audit records.
+          description: The collector refused them, or a closed segment was archived before the feed had read it. The gateway's log says which. To re-ship them, put archived segments back and use agentsec audit-export. See docs/AUDIT.md, 3b.
 
       - alert: AgentsecGatewayAuditAnchorFailing
         # Cutting records off the end of the log cannot be proven until a checkpoint is stored.

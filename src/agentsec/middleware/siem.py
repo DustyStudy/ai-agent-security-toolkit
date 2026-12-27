@@ -32,11 +32,18 @@ from collections import deque
 from collections.abc import Callable, Generator, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 from urllib.parse import urlsplit
 
 from agentsec import _files
-from agentsec.middleware.audit import _parse, compute_hash, key_id
+from agentsec.middleware.audit import (
+    _older_segments,
+    _open_active,
+    _parse,
+    _segments,
+    compute_hash,
+    key_id,
+)
 from agentsec.middleware.cef import format_cef
 from agentsec.middleware.cef import record_severity as _record_severity
 from agentsec.middleware.ocsf import to_ocsf
@@ -437,31 +444,55 @@ _BATCH_RECORDS, _BATCH_BYTES = 100, 1 << 20
 
 
 class _FileJournal:
-    """Reads records back from a JSONL audit file, for a feed that is behind it.
+    """Reads records back from a JSONL audit file and its closed segments, for a feed that is
+    behind it.
 
-    The file is open only inside a call, so nothing here keeps it from being renamed.
+    A file is open only inside a call, and the active one only while it is read itself: Windows
+    does not rename an open file, so a reader holds off the logger's rotation.
     """
 
     def __init__(self, path: str | Path) -> None:
         self._path = Path(path)
         self._at: tuple[int, _Place] = (-1, _OLDEST)  # a seq, and the place just after it
 
-    def _log_files(self) -> list[Path]:
-        """Every file of the log, oldest first. shortcut: one file, the log is not rotated;
-        return its closed files too once it is."""
-        return [self._path]
+    def _files(self, seq: int) -> Generator[BinaryIO]:
+        """Each file of the log, oldest first, but not the segments whose name says that they
+        end before ``seq``. A rotation meanwhile hides no record: the active file is read only
+        once every segment before that very file was."""
+        read: set[Path] = set()
+        while True:
+            try:
+                active = _open_active(self._path)
+            except FileNotFoundError:
+                if _segments(self._path):
+                    raise  # the logger has yet to make the next file: nothing is lost, try later
+                return
+            with active:
+                older = [
+                    segment
+                    for segment in _older_segments(self._path, os.fstat(active.fileno()))
+                    if segment not in read and int(segment.name.rpartition("-")[2]) >= seq
+                ]
+                if not older:
+                    yield active.buffer
+                    return
+            for segment in older:
+                read.add(segment)
+                try:
+                    fh = segment.open("rb")
+                except FileNotFoundError:  # archived since it was listed
+                    continue
+                with fh:
+                    yield fh
 
     def _records(
-        self, start: _Place = _OLDEST, needle: bytes = b""
+        self, start: _Place = _OLDEST, needle: bytes = b"", *, seq: int = 0
     ) -> Generator[tuple[dict[str, Any], _Place, int]]:
         """Each record from ``start`` on whose line holds ``needle``, the place after it and
-        its length. Lines that are not a record are skipped: the caller sees the gap in ``seq``."""
-        for path in self._log_files():
-            try:
-                fh = path.open("rb")
-            except FileNotFoundError:
-                continue
-            with fh:
+        its length, from the files that can hold ``seq`` or later ones. Lines that are not a
+        record are skipped: the caller sees the gap in ``seq``."""
+        with contextlib.closing(self._files(seq)) as files:
+            for fh in files:
                 inode, offset = os.fstat(fh.fileno()).st_ino, 0
                 if start[0]:
                     if inode != start[0]:
@@ -480,9 +511,11 @@ class _FileJournal:
         at, place = self._at
         if at == seq and digest is None:
             return place
-        # Only lines that hold the number are parsed: a log may be gigabytes long.
-        for start in dict.fromkeys((place if at <= seq else _OLDEST, _OLDEST)):
-            with contextlib.closing(self._records(start, b'"seq":%d' % seq)) as found:
+        # Only lines that hold the number are parsed: a log may be gigabytes long. Last, the
+        # whole log: a segment may have been given another name.
+        starts = ((place if at <= seq else _OLDEST, seq), (_OLDEST, seq), (_OLDEST, 0))
+        for start, first in dict.fromkeys(starts):
+            with contextlib.closing(self._records(start, b'"seq":%d' % seq, seq=first)) as found:
                 for record, after, _ in found:
                     if record["seq"] == seq and digest in (None, record.get("hash")):
                         self._at = seq, after
@@ -499,12 +532,14 @@ class _FileJournal:
     def after(self, seq: int, before: int) -> list[dict[str, Any]]:
         """The next records between ``seq`` and ``before``, by rising seq: at most
         _BATCH_RECORDS, and no more once they pass _BATCH_BYTES. Empty: the log has none."""
-        out: list[dict[str, Any]] = []
-        for start in (self._past(seq), _OLDEST):  # again from the start: the file was replaced
+        best: list[dict[str, Any]] = []
+        # Again from the start: the file was replaced, or its place archived. Then the whole log.
+        for start, first in ((self._past(seq), seq), (_OLDEST, seq), (_OLDEST, 0)):
             if start is None:
                 continue
-            out, size, last = [], 0, seq
-            with contextlib.closing(self._records(start)) as records:
+            out: list[dict[str, Any]] = []
+            size, last = 0, seq
+            with contextlib.closing(self._records(start, seq=first)) as records:
                 for record, place, length in records:
                     # Not the end at a seq past ``before``: a forged line can hold any number.
                     if last < record["seq"] < before:
@@ -515,9 +550,11 @@ class _FileJournal:
                         full = len(out) >= _BATCH_RECORDS or size >= _BATCH_BYTES
                         if full or last == before - 1:
                             break
-            if out and out[0]["seq"] == seq + 1:
+            if out and (not best or out[0]["seq"] < best[0]["seq"]):
+                best = out
+            if best and best[0]["seq"] == seq + 1:
                 break
-        return out
+        return best
 
 
 CURSOR_S = 1.0  # how often a feed's cursor is written, at most
@@ -540,7 +577,8 @@ class BackgroundSink:
     ``hash`` of the last record delivered, only *max_backlog* records (100) stay in memory, and
     the rest are read back from the audit file. Delivery is then at least once: after a crash,
     about the last second's records are sent again (same ``seq`` and ``hash``). ``dropped`` then
-    also counts records the file no longer has. Set ``hmac_key`` (returns the chain key, None for
+    also counts records that the file and its closed segments no longer have, as when a segment
+    was archived before the cursor was past it. Set ``hmac_key`` (returns the chain key, None for
     an unkeyed chain) to have records read back checked against their hash; that they follow each
     other in the chain is always checked. A mismatch is logged as an error and sent on. Call
     :meth:`open_cursor` before the first record to know that the cursor can be written: until
@@ -674,11 +712,13 @@ class BackgroundSink:
             why = "cannot be read"
             first = journal.first()
         else:
-            if (seq, digest) == now or journal.has(seq, digest):
-                return seq, digest
+            if (seq, digest) == now:
+                return now
             first = journal.first()
             if first is not None and first["seq"] > seq:
-                return seq, digest  # moved out of the log since: _read_back() counts the gap
+                return seq, digest  # archived since: _read_back() counts the gap, if there is one
+            if journal.has(seq, digest):
+                return seq, digest
             why = "does not match the audit file (replaced or edited)"
         _LOG.error(
             "the cursor of the SIEM feed via %s %s: sending again from the oldest record there is",

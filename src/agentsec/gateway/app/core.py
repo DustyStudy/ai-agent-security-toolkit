@@ -160,10 +160,21 @@ class _GatewayCore:
         self._stream_transport = stream_transport
         delivery: list[Any] = []
         self._audit_probe: Callable[[], None] | None = None
+        storage_probe: Callable[[], bool] | None = None
         if sink is None:
             # Created owner-only (POSIX; Windows uses the folder's ACL).
-            sink = FileSink(config.audit_file, fsync=config.audit_fsync or None, mode=0o600)
+            try:
+                sink = FileSink(
+                    config.audit_file,
+                    fsync=config.audit_fsync or None,
+                    mode=0o600,
+                    max_bytes=config.audit_max_bytes,
+                    max_total_bytes=config.audit_max_total_bytes,
+                )
+            except ValueError as e:
+                raise ConfigError(f"audit: {e}") from None
             self._audit_probe = sink.check_writable
+            storage_probe = sink.storage_low
             log = sink.path
             named: Counter[tuple[str, ...]] = Counter()
 
@@ -195,6 +206,7 @@ class _GatewayCore:
                 sink = TeeSink(sink, *delivery)
         self.metrics = Metrics()
         self.metrics.delivery = delivery
+        self.metrics.storage_probe = storage_probe
         if self._lease is not None:
             sink = _LeasedSink(sink, self._lease)
         sink = CountingSink(sink, self.metrics)  # counts a record only once it was written

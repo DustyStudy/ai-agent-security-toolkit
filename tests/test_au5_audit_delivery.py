@@ -17,7 +17,7 @@ import pytest
 from agentsec import _files, metrics
 from agentsec.gateway import Gateway
 from agentsec.gateway.config import ConfigError
-from agentsec.middleware import anchor, siem
+from agentsec.middleware import anchor, audit, siem
 from agentsec.middleware.anchor import Anchoring, WormDirAnchor, generate_signing_key
 from agentsec.middleware.audit import (
     AuditLogger,
@@ -821,7 +821,7 @@ def _edit(path, seq, relink=False, **fields):
     path.write_text("\n".join(lines) + "\n")
 
 
-def _feed(tmp_path, target, **kw):
+def _feed(tmp_path, target, *, max_bytes=None, **kw):
     path = tmp_path / "audit.jsonl"
     bg = BackgroundSink(
         target,
@@ -830,7 +830,9 @@ def _feed(tmp_path, target, **kw):
         sleep=lambda s: time.sleep(0.01),
         **kw,
     )
-    log = AuditLogger(TeeSink(FileSink(path), bg), chain_key=KEY, anchoring=None)
+    log = AuditLogger(
+        TeeSink(FileSink(path, max_bytes=max_bytes), bg), chain_key=KEY, anchoring=None
+    )
     bg.hmac_key = lambda: log._head.secret
     return bg, log
 
@@ -839,10 +841,10 @@ def _cursor(tmp_path):
     return json.loads((tmp_path / "audit.jsonl.f.cursor").read_text())
 
 
-def _run(tmp_path, target, n, **kw):
+def _run(tmp_path, target, n, *, data=None, **kw):
     """One process: log ``n`` records, then stop."""
     bg, log = _feed(tmp_path, target, **kw)
-    records = [log.log("e", n=i) for i in range(n)]
+    records = [log.log("e", n=i, **(data or {})) for i in range(n)]
     if getattr(target, "up", True):
         assert bg.drain(10)
     bg.close(0.2)
@@ -1154,9 +1156,251 @@ def test_a_record_the_collector_refuses_is_dropped_once(tmp_path):
     assert again.seqs == [3]
 
 
+# ------------------------------------------------------------------------- feeds and rotation
+
+MAX = 65536
+BIG = {"text": "a " * 1500}  # about 20 records in a file of MAX bytes
+
+
+@pytest.fixture
+def rotating(monkeypatch):
+    """Windows refuses a rename while the feed has the file open: try again at each record."""
+    monkeypatch.setattr(audit, "ROTATE_RETRY_S", 0.0)
+
+
+def _closed(tmp_path):
+    """The closed segments, oldest first, by the seq of their last record."""
+    return {int(p.name[-12:]): p for p in sorted(tmp_path.glob("audit.jsonl.seg-*"))}
+
+
+def _rotate(tmp_path, log, most=40):
+    """Log until a segment is closed, but at most ``most`` records."""
+    before = len(_closed(tmp_path))
+    for _ in range(most):
+        log.log("e", **BIG)
+        if len(_closed(tmp_path)) > before:
+            break
+
+
+def _hold_first_record(bg, log):
+    """Until the target is up, the feed waits with record 0 and has read nothing back."""
+    log.log("e")
+    deadline = time.monotonic() + 10
+    while bg._inflight is None and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert bg._inflight
+
+
+def test_an_outage_across_rotations_loses_no_record(tmp_path, rotating):
+    target = Siem(up=False)
+    bg, log = _feed(tmp_path, target, max_bytes=MAX)
+    _hold_first_record(bg, log)
+    for _ in range(149):
+        log.log("e", **BIG)
+    assert len(_closed(tmp_path)) >= 5 and bg.backlog == 150
+    target.up = True
+    for _ in range(60):  # and it goes on rotating while the feed catches up
+        log.log("e", **BIG)
+    assert bg.drain(20)
+    bg.close()
+    assert target.seqs == list(range(210)) and bg.dropped == 0
+    assert verify_file(tmp_path / "audit.jsonl", keys=KEY).records_checked == 210
+
+
+def test_a_restart_with_the_cursor_in_a_closed_segment_loses_no_record(tmp_path, rotating):
+    _run(tmp_path, Siem(), 30, data=BIG, max_bytes=MAX)
+    _run(tmp_path, Siem(up=False), 120, data=BIG, max_bytes=MAX)
+    first, second = list(_closed(tmp_path))[:2]
+    assert first < _cursor(tmp_path)["seq"] == 29 < second
+    again = Siem()
+    bg, _ = _run(tmp_path, again, 1, max_bytes=MAX)
+    assert again.seqs == list(range(30, 151)) and bg.dropped == 0
+
+
+def test_segments_that_end_before_the_cursor_are_not_read(tmp_path, rotating):
+    """After a restart they can be gigabytes."""
+    _run(tmp_path, Siem(), 100, data=BIG, max_bytes=MAX)
+    first, second = list(_closed(tmp_path))[:2]
+    journal = siem._FileJournal(tmp_path / "audit.jsonl")
+    with contextlib.closing(journal._records(seq=first + 1)) as records:
+        assert next(records)[0]["seq"] == first + 1
+    # Unless the names are wrong: a record is not given up before the whole log was read.
+    _closed(tmp_path)[second].rename(tmp_path / "audit.jsonl.seg-000000000000")
+    assert journal.after(first, second + 1)[0]["seq"] == first + 1
+
+
+def test_rotations_while_the_feed_reads_a_segment_hide_no_record(tmp_path, rotating):
+    """The active file at the time of the listing is closed before the feed gets to it."""
+    path = tmp_path / "audit.jsonl"
+    log = AuditLogger(FileSink(path, max_bytes=MAX), chain_key=KEY, anchoring=None)
+    for _ in range(70):
+        log.log("e", **BIG)
+    before = len(_closed(tmp_path))
+    with contextlib.closing(siem._FileJournal(path)._records()) as records:
+        first, *_ = next(records)
+        _rotate(tmp_path, log)
+        _rotate(tmp_path, log)
+        read = [first["seq"], *(r["seq"] for r, *_ in records)]
+    assert len(_closed(tmp_path)) == before + 2
+    assert read == list(range(log.checkpoint()["seq"] + 1))
+
+
+@pytest.mark.parametrize("when", ["before the open", "before the listing", "after the listing"])
+def test_a_rotation_as_the_feed_opens_the_log_loses_no_record(
+    tmp_path, monkeypatch, rotating, when
+):
+    """All it still has to send is in the file that is closed under it."""
+    target, rotated = Siem(up=False), []
+    bg, log = _feed(tmp_path, target, max_bytes=MAX, max_backlog=2)
+    _hold_first_record(bg, log)
+    for _ in range(9):
+        log.log("e", **BIG)
+    assert not _closed(tmp_path)
+    name = "_open_active" if when == "before the open" else "_older_segments"
+    real = getattr(siem, name)
+
+    def rotate():
+        if not rotated:
+            rotated.append(True)
+            _rotate(tmp_path, log, 15)  # more would be refused on Windows while it is open
+            rotated[:] = [len(_closed(tmp_path))]
+
+    def hooked(*args):
+        if when != "after the listing":
+            rotate()
+        found = real(*args)
+        rotate()
+        return found
+
+    monkeypatch.setattr(siem, name, hooked)
+    target.up = True
+    assert bg.drain(20)
+    bg.close()
+    # Windows refuses the other two: the feed has the file open.
+    assert rotated == [1] or (os.name == "nt" and when != "before the open")
+    assert target.seqs == list(range(len(target.got))) and len(target.got) > 10
+    assert bg.dropped == 0
+
+
+def test_a_feed_waits_for_the_file_a_rotation_has_yet_to_make(
+    tmp_path, monkeypatch, caplog, rotating
+):
+    """Between the rename and the create (a full disk can make that long) nothing is lost."""
+    target, renamed, go = Siem(up=False), threading.Event(), threading.Event()
+    bg, log = _feed(tmp_path, target, max_bytes=MAX, max_backlog=2)
+    _hold_first_record(bg, log)
+    real = FileSink._create
+
+    def create(self):
+        if self._to_create is not None:
+            renamed.set()
+            go.wait(30)
+        real(self)
+
+    monkeypatch.setattr(FileSink, "_create", create)
+    writer = threading.Thread(target=lambda: [log.log("e", **BIG) for _ in range(29)])
+    writer.start()
+    try:
+        assert renamed.wait(10) and not (tmp_path / "audit.jsonl").exists()
+        target.up = True
+        deadline = time.monotonic() + 10
+        while "cannot read back" not in caplog.text and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert "cannot read back" in caplog.text and bg.dropped == 0
+    finally:
+        go.set()
+        writer.join(10)
+    assert bg.drain(20)
+    bg.close()
+    assert target.seqs == list(range(30)) and bg.dropped == 0
+
+
+def test_the_empty_name_a_rotation_takes_first_is_no_segment(tmp_path, rotating):
+    """POSIX: the logger makes it just before the rename, and a crash there leaves it."""
+    _run(tmp_path, Siem(up=False), 50, data=BIG, max_bytes=MAX)
+    (tmp_path / "audit.jsonl.seg-000000000049").touch()
+    (tmp_path / "audit.jsonl.f.cursor").write_text("no cursor")  # so it looks for the oldest too
+    target = Siem()
+    bg, _ = _run(tmp_path, target, 1)
+    assert target.seqs == list(range(51)) and bg.dropped == 0
+
+
+def test_a_segment_archived_after_its_delivery_is_not_missed(tmp_path, caplog, rotating):
+    _run(tmp_path, Siem(), 70, data=BIG, max_bytes=MAX)
+    *old, _ = _closed(tmp_path).values()
+    assert len(old) >= 2
+    for segment in old:
+        segment.unlink()
+    target = Siem()
+    bg, _ = _run(tmp_path, target, 40, data=BIG, max_bytes=MAX)
+    assert target.seqs == list(range(70, 110)) and bg.dropped == 0
+    # The one the cursor is in, too, once it is at its end.
+    last = list(_closed(tmp_path))[-1]
+    end = json.loads(_closed(tmp_path)[last].read_text().splitlines()[-1])
+    (tmp_path / "audit.jsonl.f.cursor").write_text(json.dumps({"seq": last, "hash": end["hash"]}))
+    for segment in _closed(tmp_path).values():
+        segment.unlink()
+    target = Siem()
+    bg, _ = _run(tmp_path, target, 1)
+    assert target.seqs == list(range(last + 1, 111)) and bg.dropped == 0
+    assert "no longer in the audit file" not in caplog.text
+    assert "sending again" not in caplog.text and "does not verify" not in caplog.text
+
+
+def test_a_segment_archived_before_its_delivery_is_counted_exactly(tmp_path, caplog, rotating):
+    _run(tmp_path, Siem(), 5, data=BIG, max_bytes=MAX)
+    _run(tmp_path, Siem(up=False), 100, data=BIG, max_bytes=MAX)
+    last, segment = next(iter(_closed(tmp_path).items()))
+    segment.unlink()
+    target = Siem()
+    bg, _ = _run(tmp_path, target, 1)
+    assert target.seqs == list(range(last + 1, 106)) and bg.dropped == last - 4 > 0
+    assert f"{last - 4} records are no longer in the audit file" in caplog.text
+
+
+def test_at_the_total_limit_the_anchor_is_retried_and_its_record_is_written_later(tmp_path):
+    """And that record is not tried again, with a traceback, at every probe."""
+    limits = f"audit: {{file: audit.jsonl, max_bytes: {MAX}, max_total_bytes: {3 * MAX}}}\n"
+    config = write_config(tmp_path, extra=limits)
+    app = Gateway(config, transport=FakeUpstream(), allow_unprotected_header_identity=True)
+    now, store = [0.0], Store(up=False)
+    app._audit.anchoring = Anchoring([store], every=10**6, interval_s=300, monotonic=lambda: now[0])
+    for data in (BIG, {}):
+        with pytest.raises(OSError, match="total limit"):
+            for _ in range(1000):
+                app._audit.log("e", **data)
+
+    def refused():
+        text = admin(app, "/metrics")[1]
+        return metric(text, "agentsec_gateway_audit_write_failures_total")
+
+    def records():
+        files = [*_closed(tmp_path).values(), tmp_path / "audit.jsonl"]
+        found = [json.loads(line) for f in files for line in f.read_text().splitlines()]
+        return [r["data"] for r in found if r["event"] == "audit_anchor_failed"]
+
+    before = refused()
+    now[0] = 301.0
+    for _ in range(5):
+        _poll(app)
+    assert store.tries == 1 and refused() == before + 1
+    now[0] = 362.0
+    for _ in range(5):
+        _poll(app)
+    assert store.tries == 2 and refused() == before + 2
+    store.up, now[0] = True, 423.0
+    _poll(app)
+    assert store.got == [app._audit.checkpoint()["seq"]] and not records()
+    next(iter(_closed(tmp_path).values())).unlink()  # archived: there is room again
+    now[0] = 484.0
+    for _ in range(3):
+        _poll(app)
+    assert records() == [{"anchors": [], "errors": [], "failures": 2}]
+
+
 def test_reading_back_follows_a_log_that_was_split(tmp_path):
     """What rotation needs of the reader: a place found in a file that was then renamed."""
-    path, closed = tmp_path / "audit.jsonl", tmp_path / "audit.jsonl.1"
+    path, closed = tmp_path / "audit.jsonl", tmp_path / "audit.jsonl.seg-000000000005"
     log = AuditLogger(FileSink(path), chain_key=KEY, anchoring=None)
     for i in range(6):
         log.log("e", n=i)
@@ -1165,7 +1409,6 @@ def test_reading_back_follows_a_log_that_was_split(tmp_path):
     path.rename(closed)
     for i in range(3):
         log.log("e", n=i)
-    journal._log_files = lambda: [closed, path]
     assert [r["seq"] for r in journal.after(3, 9)] == [4, 5, 6, 7, 8]
     assert [r["seq"] for r in journal.after(7, 9)] == [8]
 

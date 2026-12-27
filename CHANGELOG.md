@@ -10,12 +10,18 @@ Audit-trail release for NIST SP 800-53 AU controls, plus the fixes from a second
 
 ### Upgrade notes
 
-- **SIEM counts of `Denied` rise**: more gateway and LiteLLM records now carry a decision. Monitor mode no longer reports `Denied`.
+This list covers the changes most likely to stop or surprise you. It is not complete: read every line marked **Action** or **Behaviour change** below.
+
+- **Run `agentsec policy validate` on every tool policy with 1.2.0 before you roll it out.** Policies with a rule that did nothing (`roots` without `type: path`, `hosts` without `type: url`, an empty `enum` and the like) or a tool set to `false`, `no`, `0`, `''` or `[]` no longer load. This is stricter than the stability promise for schema v2 allows in a minor release; it is made for security.
+- **`type: any` argument limits, and policy hooks, checks and approvers with path arguments, refuse more calls.**
+- **SIEM counts of `Denied` rise**: more gateway and LiteLLM records now carry a decision. Monitor mode no longer reports `Denied` for traffic it lets through.
 - **A SIEM or CEF feed needs a writable audit folder** for its cursor. Let the backlog drain before you upgrade.
-- **`/readyz` can answer 503** for two new reasons: `audit_unanchored` (the anchor keeps failing) and `audit_unwritable` (under 16 MiB free, where the LiteLLM plugin also does not start).
-- **A bad `AWS_USE_FIPS_ENDPOINT` setting stops the start** of anything that uses S3 anchors or `kms:` keys.
-- **`agentsec pdp clear-session --audit` writes two records.**
-- If your code logs blocks itself and uses an anchor, call `anchor(logger, wait=True)` at shutdown.
+- **`/readyz` can answer 503 `audit_unanchored`** (new: the anchor keeps failing) and answers `audit_unwritable` earlier, under 16 MiB free. The LiteLLM plugin then does not start.
+- **With `AWS_USE_FIPS_ENDPOINT=true`, anything that uses S3 anchors or `kms:` keys needs a region** (`AWS_DEFAULT_REGION` or the profile's; `AWS_REGION` is not read) and a FIPS endpoint for it, or it does not start. So does a value other than `true` or `false`.
+- **`agentsec serve` on Windows needs uvicorn 0.36 or later**, and the container image no longer scans (`agentsec-scan` is not in it).
+- **`agentsec pdp clear-session --audit` writes two records**, and an empty `--audit` value is refused.
+- **Alerts and library callers:** PDP faults answer 403 on the Envoy path, not 500. A missing boto3 raises `ValueError`, not `ImportError`. `RetrySink` drops the oldest records past 100,000. Your own records with `action: block` no longer force an anchor.
+- If your own process uses an anchor, call `logger.anchoring.anchor(logger, wait=True)` at shutdown.
 
 ### Security
 

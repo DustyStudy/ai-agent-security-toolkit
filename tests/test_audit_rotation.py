@@ -32,6 +32,8 @@ from agentsec.middleware.audit import (
     ENV_MAX_TOTAL_BYTES,
     AuditLogger,
     FileSink,
+    MemorySink,
+    TeeSink,
     read_records,
     verify_file,
 )
@@ -241,6 +243,16 @@ def test_the_downgrade_check_skips_an_empty_segment(path):
     path.with_name("audit.jsonl.seg-000000000004").write_bytes(first)
     with pytest.raises(ValueError, match="downgrade"):
         AuditLogger(FileSink(path), chain_key=None, anchoring=None)
+
+
+def test_the_downgrade_check_sees_through_a_tee(path):
+    fill(logger(path), 1)
+    first = path.read_bytes()
+    path.unlink()
+    fill(AuditLogger(FileSink(path), chain_key=None, anchoring=None), 2)
+    path.with_name("audit.jsonl.seg-000000000000").write_bytes(first)
+    with pytest.raises(ValueError, match="downgrade"):
+        AuditLogger(TeeSink(FileSink(path), MemorySink()), chain_key=None, anchoring=None)
 
 
 def test_an_unkeyed_rotated_log_says_to_move_its_segments_too(path, tmp_path, caplog, monkeypatch):

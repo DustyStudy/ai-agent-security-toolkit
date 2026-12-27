@@ -21,7 +21,11 @@ from botocore.stub import Stubber  # noqa: E402
 from agentsec import _aws  # noqa: E402
 from agentsec.cli import main  # noqa: E402
 from agentsec.keys import kms  # noqa: E402
-from agentsec.middleware.anchor import anchoring_from_env, load_chain_key  # noqa: E402
+from agentsec.middleware.anchor import (  # noqa: E402
+    S3ObjectLockAnchor,
+    anchoring_from_env,
+    load_chain_key,
+)
 
 GOV = "us-gov-west-1"
 CHECKPOINT = {"seq": 1, "hash": "h", "replica_id": "r"}
@@ -151,6 +155,19 @@ def test_an_endpoint_override_that_is_not_fips_is_refused(aws, service, endpoint
     aws(GOV, "true", AWS_ENDPOINT_URL=endpoint.format(s=service))
     with pytest.raises(_aws.AwsError, match="not a FIPS endpoint in us-gov-west-1"):
         _aws.client(service)
+
+
+def test_the_s3_anchor_has_both_the_fips_check_and_its_timeouts(aws, monkeypatch):
+    aws(GOV, "true")
+    client = S3ObjectLockAnchor("audit-bkt")._client
+    assert client.meta.endpoint_url == f"https://s3-fips.{GOV}.amazonaws.com"
+    config = client.meta.config
+    assert (config.connect_timeout, config.read_timeout) == (3, 5)
+    assert config.retries["total_max_attempts"] == 2
+    monkeypatch.setenv("AWS_ENDPOINT_URL_S3", f"https://s3.{GOV}.amazonaws.com")
+    aws()  # a new session, which reads the override
+    with pytest.raises(_aws.AwsError, match="not a FIPS endpoint in us-gov-west-1"):
+        S3ObjectLockAnchor("audit-bkt")
 
 
 @pytest.mark.parametrize("service", ["s3", "kms"])

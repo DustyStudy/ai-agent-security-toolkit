@@ -15,7 +15,8 @@ reports/
 .ruff_cache/
 
 # runtime artifacts: audit logs and fuzz output can contain prompts and evidence
-audit*.jsonl
+audit*.jsonl*
+audit*.cursor
 fuzz*.json
 fuzz*.md
 !docs/sample-fuzz-report.md

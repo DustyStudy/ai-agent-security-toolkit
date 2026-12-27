@@ -402,7 +402,7 @@ from agentsec.middleware.siem import BackgroundSink, SyslogSink
 audit = AuditLogger(TeeSink(FileSink("audit.jsonl"), BackgroundSink(SyslogSink("tls://siem:6514"))))
 ```
 
-The gateway does this from config (`audit.siem`, see [GATEWAY.md](GATEWAY.md#siem-export)).
+The queue is in memory (100,000 records) and a restart loses it. Add `journal="audit.jsonl", cursor="audit.jsonl.siem.cursor"` to read the backlog from the audit file instead and resume after a restart, at least once. The cursor's folder must be writable: until there is a cursor on disk, a restart skips the records that wait (`BackgroundSink.open_cursor` writes it at start, or raises). The gateway does this from config (`audit.siem`, see [GATEWAY.md](GATEWAY.md#siem-export)).
 
 Every CEF value is escaped and bounded, so attacker-influenced text cannot forge a field or start a new event. A failing SIEM sink does not interrupt the agent or break the chain. Details are in the [production guide](PRODUCTION.md#audit-trail). The CEF output has not been ingested by a specific SIEM product.
 

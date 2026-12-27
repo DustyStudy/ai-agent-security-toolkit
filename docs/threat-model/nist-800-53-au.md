@@ -60,11 +60,11 @@ Code: `gateway/app/core.py` (`_log_rejection`), `pdp/engine.py` (`_finish`), `pd
 
 - **agentsec:** `AGENTSEC_AUDIT_MAX_BYTES` closes a full file as a segment and goes on with the same chain in a new one. `AGENTSEC_AUDIT_MAX_TOTAL_BYTES` refuses records past a total. Nothing is deleted. [Details](../AUDIT.md#3b-size-limits-rotation-and-a-full-disk).
 - **AU-4(1), transfer to alternate storage:** the gateway feeds your SIEM (`audit.siem`) and resumes after a restart or a rotation from a cursor beside the audit file, [at least once](../GATEWAY.md#siem-export).
-- **You:** size the volume, set both limits (off by default, so the file grows until the disk is full), and archive closed segments, oldest first. Move `<audit file>.seg-N` away only when all three hold:
+- **You:** size the volume for as long as you keep the log on it, set both limits (off by default, so the file grows until the disk is full), and archive closed segments, oldest first. Move `<audit file>.seg-N` away only when all three hold:
   1. Every feed you still use has delivered it: the `seq` in each `<audit file>.<id>.cursor` is `N` or more. Otherwise the feed counts the records as dropped and the SIEM never gets them.
   2. A signed checkpoint after `N` is stored, so that `--start-seq N+1` can verify what is left.
   3. It is not the newest segment, which the logger may need after a crash.
-- **At the total limit** the gateway refuses requests and does not start. Raise the limit, start it, wait until `agentsec_gateway_siem_backlog_records` is 0, then archive.
+- **At the total limit** the gateway refuses requests, and once stopped it does not start again. Raise the limit, start it, wait until `agentsec_gateway_siem_backlog_records` is 0, then archive.
 - **Not covered:**
   - agentsec does not move segments anywhere or check these three rules. `audit.cef_file` has no limit. The limits are per file, and LiteLLM writes one file per worker.
   - The feed is a copy, not the record. A record that is too large or that the collector refuses goes as a stub, and is dropped if the stub is refused too. A new feed, a changed URL or format, and the first start after an upgrade from a version without cursors begin at the current record. Ship older ones from the audit file.
@@ -81,17 +81,17 @@ Code: `gateway/app/core.py` (`_log_rejection`), `pdp/engine.py` (`_finish`), `pd
 | `ToolGuard` in your code | The error is raised to your code | For `tool_result`, the tool has run |
 
 - **AU-5(1), capacity warning:** a log line, and a metric in the gateway and PDP, when the disk has under 128 MiB free or 80% of the total limit is used. These thresholds are fixed: if your baseline sets another percentage, alert on the volume yourself. Under 16 MiB free, or with little of the total limit left, the gateway's `/readyz` turns 503 `audit_unwritable` and LiteLLM does not start.
-- **AU-5(2), real-time alerts:** the gateway has metrics for failed writes, low storage, SIEM backlog and failing anchors, with [example rules](../../examples/grafana/alerts.yaml). `/readyz` turns 503 `audit_unanchored` when anchoring fails and records have waited three intervals for a checkpoint in S3 or a WORM directory. Rekor does not count, since it keeps only a hash.
-- **AU-5(4), stop on failure:** the table above. It stops agent traffic through agentsec, not the system around it.
+- **AU-5(2), real-time alerts:** the gateway has metrics for failed writes, low storage, SIEM backlog, records a SIEM feed dropped and failing anchors, with [example rules](../../examples/grafana/alerts.yaml). The PDP has metrics for low storage and failing anchors, without example rules. `/readyz` turns 503 `audit_unanchored` when anchoring fails and records have waited more than three intervals for a checkpoint in S3 or a WORM directory. Rekor does not count, since it keeps only a hash.
+- **AU-5(4), shutdown on failure:** the table above. It stops agent traffic through agentsec, not the system around it.
 - **You:** load the rules and route them to a person. Alert on `agentsec`'s own log for LiteLLM and the hook, which have no audit metrics. Register the hook with [`"onFailure": "block"`](../SANDBOX.md#claude-code-hook): without it, a hook that crashes or that Claude Code times out lets the call run, unrecorded.
 - **Not covered:**
   - agentsec notifies nobody itself.
   - There is no alternate logging path (AU-5(5)): a SIEM feed does not stand in for a failed audit file.
-  - Some records are best effort, and traffic goes on or stays refused without them: `gateway_rejected`, `gateway_error`, `litellm_error`, `litellm_opt_out_ignored`, `litellm_final_body_blocked` (in monitor mode that body went out), and what the gateway finds in the text a cut-off stream had already sent (`gateway_output_violation_after_delivery`, `gateway_check_timeout`).
+  - Some records are best effort, and traffic goes on or stays refused without them: `gateway_rejected`, `gateway_error`, `audit_anchor_failed` (tried again later), `litellm_error`, `litellm_opt_out_ignored`, `litellm_final_body_blocked` (in monitor mode that body went out), and what the gateway finds in the text a cut-off stream had already sent (`gateway_output_violation_after_delivery`, `gateway_check_timeout`).
 
 ## AU-6 Review, analysis and reporting
 
-- **AU-6(1) and (4), tool integration and central review:** the gateway's live feed sends CEF or JSON. OCSF comes from `audit-export` or your code, OpenTelemetry from your code. Blocks have a stable `reason_code` to alert on; an allow has none. CEF and OCSF files, not a live feed, were [ingested into OpenSearch](../evidence/siem/README.md) with agentsec 0.26.0 and queried; Splunk and Sentinel were not tried.
+- **AU-6(1) and (4), automated process integration and central review:** the gateway's live feed sends CEF or JSON. OCSF comes from `audit-export` or your code, OpenTelemetry from your code. Blocks have a stable `reason_code` to alert on; an allow has none. CEF and OCSF files, not a live feed, were [ingested into OpenSearch](../evidence/siem/README.md) with agentsec 0.26.0 and queried; Splunk and Sentinel were not tried.
 - **AU-6(3), correlation:** join records across instances by `actor`, `replica_id` and UTC time. `session_id` groups less than its name says:
 
   | Component | `session_id` is | To follow a session |
@@ -103,12 +103,12 @@ Code: `gateway/app/core.py` (`_log_rejection`), `pdp/engine.py` (`_finish`), `pd
   | Your code | One `AuditLogger`, or the id you pass | The same |
 
   The gateway's [risk window](../GATEWAY.md#cross-request-risk-window) counts one user's flagged requests over time.
-- **You:** decide who reviews, how often and what counts as unusual, then do it and report findings. Start with [the SOC page](../start/SOC.md).
+- **You:** decide who reviews, how often and what counts as unusual, then do it, report findings and adjust the level of review when the risk changes (AU-6c). Start with [the SOC page](../start/SOC.md).
 - **Not covered:** agentsec reviews nothing, opens no case and does not correlate with non-agentsec logs. A `pdp_decision` can be matched to its `tool_decision` only by time.
 
 ## AU-7 Audit record reduction and report generation
 
-- **agentsec:** `agentsec audit summary` counts events and decisions and lists the ten most denied tools and actors, as text or JSON. It gives no report on a log that fails verification, unless you pass `--no-verify`. `agentsec audit-export` prints the log as OCSF. Both read the log and its closed segments without changing them, and take `--start-seq` when older segments are archived.
+- **agentsec:** `agentsec audit summary` counts events and decisions and lists the ten most denied tools and actors, as text or JSON. It gives no report on a log that fails verification, unless you pass `--no-verify`. `agentsec audit-export` prints the log as OCSF. Both read the log and its closed segments without changing them, and take `--start-seq` (with a signed checkpoint) when older segments are archived.
 - **AU-7(1), automatic processing:** `summary` filters by `--since`, `--until`, `--actor` and `--event`.
 - **You:** use a SIEM for anything else. `audit-export` verifies as it prints: on a tampered log the records before the bad one are already out when it exits with 1. Check the exit code before you load the output (a pipe hides it), or pass `--checkpoint`, which prints nothing until the whole log has passed.
 - **Not covered:** no filter by tool, reason code, session or content, no free search, no sorting. `audit-export` has no filters. Each command reads one log, so reports over several replicas need a SIEM.
@@ -132,7 +132,7 @@ Code: `AuditLogger` in `src/agentsec/middleware/audit.py`.
   - Set `AGENTSEC_AUDIT_KEY` and keep it from whoever can write the log.
   - Turn on anchoring (off by default) and set `AGENTSEC_AUDIT_SIGNING_KEY`. Without it S3 and WORM checkpoints are stored unsigned, and `--pubkey` and `--start-seq` cannot be used with them. The gateway image has no `boto3`, so S3 anchors need an image you extend.
   - Run `agentsec audit verify` on a schedule from another host, and alert a named person when it exits with anything but 0 (AU-9b).
-  - Limit who can read and manage logs (AU-9(4)) and who can replace the agentsec install, the verifier and their config, since the control covers audit tools too. Encrypt the volume.
+  - Limit who can manage audit logging (AU-9(4)), who can read the logs and who can replace the agentsec install, the verifier and their config, since the control covers audit tools too. Encrypt the volume.
 - **Not covered:** tampering is detected, not prevented, and only when someone runs `audit verify`; agentsec alerts nobody. Someone with both the log and its key can rewrite what no checkpoint covers yet. A compromised host can write false records. agentsec does not encrypt the log, has no roles for reading it and does not check its own program files.
 
 ## AU-10 Non-repudiation

@@ -31,6 +31,11 @@ _BINARY = getattr(os, "O_BINARY", 0)  # Windows: no CRLF translation below Pytho
 _DESCRIPTOR = re.compile(r"/dev/(?:stdout|stderr|fd/\d+)|/proc/(?:self|thread-self|\d+)/fd/\d+")
 
 
+def is_descriptor(path: str | os.PathLike[str]) -> bool:
+    """Whether ``path`` names an open file of the process (/dev/stdout), not a file of its own."""
+    return _DESCRIPTOR.fullmatch(os.path.abspath(path)) is not None
+
+
 def make_dirs(path: str | os.PathLike[str], mode: int = PRIVATE_DIR) -> None:
     """``mkdir -p`` where every directory it creates gets ``mode``, parents included
     (``Path.mkdir(parents=True)`` gives them 0777 less the umask). Existing ones are left."""
@@ -103,7 +108,7 @@ def write_file(
     A link at ``path`` is replaced, not followed: a scanned repository can commit
     ``config.sarif`` as a link to a file outside it. A link to an open file of the process
     (/dev/stdout) is followed, and so is a linked folder on the way to ``path``."""
-    descriptor = _DESCRIPTOR.fullmatch(os.path.abspath(path)) is not None
+    descriptor = is_descriptor(path)
     link = not descriptor and os.path.islink(path)
     if link:
         os.unlink(path)

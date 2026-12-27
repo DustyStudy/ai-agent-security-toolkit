@@ -4,6 +4,19 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-27
+
+Audit-trail release for NIST SP 800-53 AU controls, plus the fixes from a second security review. Read the lines marked **Action** or **Behaviour change** before upgrading.
+
+### Upgrade notes
+
+- **SIEM counts of `Denied` rise**: more gateway and LiteLLM records now carry a decision. Monitor mode no longer reports `Denied`.
+- **A SIEM or CEF feed needs a writable audit folder** for its cursor. Let the backlog drain before you upgrade.
+- **`/readyz` can answer 503** for two new reasons: `audit_unanchored` (the anchor keeps failing) and `audit_unwritable` (under 16 MiB free, where the LiteLLM plugin also does not start).
+- **A bad `AWS_USE_FIPS_ENDPOINT` setting stops the start** of anything that uses S3 anchors or `kms:` keys.
+- **`agentsec pdp clear-session --audit` writes two records.**
+- If your code logs blocks itself and uses an anchor, call `anchor(logger, wait=True)` at shutdown.
+
 ### Security
 
 - Output guard: a backtick glued to a bare URL (``https://host/a` ... ` ``) no longer opens a code span. GitHub-style clients make it part of the link, so an image, form or meta refresh after it was live but read as code. **Action:** inline code in such a paragraph is now checked like other text; put a space before the backtick.
@@ -1883,7 +1896,9 @@ Tagged but never released; use 0.4.1.
 ### Security
 - Closed bypasses found in a security review of the toolkit (see the commit history for details).
 
-[Unreleased]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v1.0.3...HEAD
+[Unreleased]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v1.1.0...v1.2.0
+[1.1.0]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v1.0.3...v1.1.0
 [1.0.3]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v1.0.2...v1.0.3
 [1.0.2]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v1.0.1...v1.0.2
 [1.0.1]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v1.0.0...v1.0.1

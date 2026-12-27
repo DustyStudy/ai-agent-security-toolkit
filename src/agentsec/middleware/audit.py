@@ -792,6 +792,32 @@ def _open_secret(text: str) -> int:
         level = decoded
 
 
+# A value in quotes that a rule reads over several lines, or as a table's cell, only where its
+# quote closes. How a text may write each quote (as it is, or escaped), and what holds one but
+# closes nothing.
+_QUOTE_FORMS = {
+    "'": re.compile(r"['＇]|\\[uUx]0{0,6}27|&(?:apos|#)"),
+    '"': re.compile(r"[\"＂]|\\[uUx]0{0,6}22|&(?:quot|#)"),
+}
+_INNER_QUOTE = re.compile(r"\"\"|''|\\.")
+# What a rule may want after the closing quote: a table row's other cells (after a "#", which
+# starts a comment for the other rules, those of a table with pipes), or the line's end.
+# shortcut: up to 64 more cells; raise it if exports with wider rows turn up.
+_VALUE_ENDS = ("," * 64 + ";" * 64 + "\t" * 64 + "#" + "|" * 64, "\n")
+
+
+def _closed(raw: str) -> Iterator[tuple[str, str]]:
+    """``raw`` (a cut text) as it would read if a quoted value ended at the cut (its text, what
+    ends it), for each quote that may be open there: it is in ``raw`` and none closes in the last
+    part. Ordinary text rarely has one, so it is not read again."""
+    for quote, written in _QUOTE_FORMS.items():
+        head = raw.rstrip("\\" + quote)  # the cut may split a pair, here and before the tail
+        tail = _INNER_QUOTE.sub("", head[-(REDACT_LOOKAHEAD // 2) :])[1:]
+        if quote not in tail and written.search(raw) and _hinted(_LABEL_HINT, raw):
+            for end in _VALUE_ENDS:
+                yield head, quote + end
+
+
 class _RecordFullError(Exception):
     """The record's redaction budget is spent: what was being read becomes RECORD_CAP_MARKER."""
 
@@ -1860,10 +1886,11 @@ class AuditLogger:
         out.append(deepest[cursor:])
         return self._redact_data("".join(out))
 
-    def _redact_head(self, text: str, keep_chars: int) -> tuple[str, int, bool]:
+    def _redact_head(self, text: str, keep_chars: int, end: str = "") -> tuple[str, int, bool]:
         """``text`` cut to ``keep_chars`` + REDACT_LOOKAHEAD, then redacted, so a huge string
-        costs what a short one does. Returns (text, its length with the cut tail counted,
-        whether it was cut)."""
+        costs what a short one does. ``end`` is read after it (_closed), but not as JSON: it
+        would close a string that holds the whole text. Returns (text, its length with the cut
+        tail counted, whether it was cut)."""
         size = len(text)
         cut = size > keep_chars + REDACT_LOOKAHEAD
         if cut:
@@ -1871,7 +1898,7 @@ class AuditLogger:
         if self._redact:
             _spend(len(text))
             # Data only: the actor (often an address) goes through _clean_key and stays.
-            text = self._redact_escaped(_relabel_json(text))
+            text = self._redact_escaped(_relabel_json(text) + end)
             # After the label rules, so a value they redact whole is not cut first.
             text = _redact_spans(text, _named_values(text))
         if not cut:
@@ -1882,16 +1909,21 @@ class AuditLogger:
         """The first ``limit`` chars of redacted ``text``, which was ``raw`` (cut), and
         REDACT_LOOKAHEAD fewer than it has: a secret the cut split may not have matched, and a
         long redaction before it (a key block) would otherwise shift it into the kept part. One
-        that may be longer than that is left out: only what the text redacted without it begins
-        with too is kept. Found in ``raw``, as redaction may decode an escape in it to a blank."""
+        that may be longer than that is left out: only what the text redacted without it, or with
+        its closing quote, begins with too is kept. Found in ``raw``, as redaction may decode an
+        escape in it to a blank."""
         end = max(min(limit, len(text) - REDACT_LOOKAHEAD), 0)
-        at = _open_secret(raw) if self._redact else len(raw)
-        if at < len(raw) - REDACT_LOOKAHEAD // 2:  # half: redactions inside it may lengthen it
-            try:
-                head = self._redact_head(raw[:at], at)[0]
-            except (_RecordFullError, RecursionError):
-                return ""
-            end = min(end, len(os.path.commonprefix([text, head])))
+        if not self._redact:
+            return text[:end]
+        at = _open_secret(raw)
+        # half: redactions inside it may lengthen it
+        heads = [(raw[:at], "")] if at < len(raw) - REDACT_LOOKAHEAD // 2 else []
+        try:
+            for part, close in itertools.chain(heads, _closed(raw)):
+                head = self._redact_head(part, len(part), close)[0]
+                end = min(end, len(os.path.commonprefix([text, head])))
+        except (_RecordFullError, RecursionError):
+            return ""
         return text[:end]
 
     def _clean_str(self, text: str, keep: bool = False) -> Any:

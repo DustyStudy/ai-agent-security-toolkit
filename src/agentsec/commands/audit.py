@@ -28,6 +28,13 @@ def cmd_audit(args: argparse.Namespace) -> int:
     return audit_keys.run_verify(args)
 
 
+def _seq(text: str) -> int:
+    seq = int(text)
+    if seq < 0:
+        raise ValueError
+    return seq
+
+
 def _iso(text: str) -> datetime:
     when = datetime.fromisoformat(text)
     return when if when.tzinfo else when.replace(tzinfo=UTC)  # the logger writes UTC
@@ -175,7 +182,14 @@ def register(sub: Any) -> None:
     a = sub.add_parser("audit", help="Audit-log utilities.")
     a_sub = a.add_subparsers(dest="action", required=True)
     av = a_sub.add_parser("verify", help="Verify a hash-chained JSONL audit log.")
-    av.add_argument("file")
+    av.add_argument("file", help="the log; its closed segments (<file>.seg-*) are read with it")
+    av.add_argument(
+        "--start-seq",
+        type=_seq,
+        metavar="N",
+        help="the segments before record N were archived: the log must begin exactly at N. Needs "
+        "--pubkey and a --checkpoint at or after N; the earlier records are not checked",
+    )
     av.add_argument(
         "--allow-empty",
         action="store_true",

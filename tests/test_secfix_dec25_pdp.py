@@ -472,7 +472,8 @@ def test_a_slow_lookup_holds_no_slot(one_slot, slow_dns, monkeypatch, via, fails
     status, _headers, body = got[0]
     assert json.loads(body)["action"] == ("block" if fails else "allow")
     assert status == (403 if fails and via == "envoy" else 200)
-    assert not one_slot.heavy._running and not one_slot.heavy._served
+    # The Envoy route frees the slot just after it sends the reply.
+    _until(lambda: not one_slot.heavy._running and not one_slot.heavy._served)
 
 
 @pytest.mark.parametrize("via", ["check", "envoy"])

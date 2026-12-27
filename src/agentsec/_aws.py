@@ -30,9 +30,10 @@ class AwsError(ValueError, RuntimeError):
         super().__init__(re.sub(r"(?s)://.*@", "://", message))
 
 
-def client(service: str) -> Any:
-    """A boto3 client for ``service`` (``s3`` or ``kms``); AwsError if it cannot be made, or if
-    ``AWS_USE_FIPS_ENDPOINT`` is set and it would not call a FIPS endpoint."""
+def client(service: str, **config: Any) -> Any:
+    """A boto3 client for ``service`` (``s3`` or ``kms``), with ``config`` as its botocore
+    ``Config``; AwsError if it cannot be made, or if ``AWS_USE_FIPS_ENDPOINT`` is set and it
+    would not call a FIPS endpoint."""
     try:
         import boto3
     except ImportError as exc:
@@ -43,9 +44,14 @@ def client(service: str) -> Any:
     switch = os.environ.get(ENV_FIPS, "")
     required = switch.lower() not in ("", "false")
     try:
+        options = {}
+        if config:
+            from botocore.config import Config
+
+            options["config"] = Config(**config)
         # boto3 sends S3 calls to us-east-1 when no region is set, so ask before it picks one.
         region = (boto3.DEFAULT_SESSION or boto3.Session()).region_name if required else None
-        made = None if required and not region else boto3.client(service)
+        made = None if required and not region else boto3.client(service, **options)
     except Exception as exc:
         raise AwsError(f"cannot make the AWS {service} client: {exc}") from exc
     if made is None:

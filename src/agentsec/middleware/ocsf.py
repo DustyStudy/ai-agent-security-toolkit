@@ -65,7 +65,7 @@ def severity_id(record: dict[str, Any]) -> int:
 def _epoch_ms(ts: Any) -> int | None:
     try:
         return int(datetime.fromisoformat(str(ts)).timestamp() * 1000)
-    except ValueError:
+    except (ValueError, OverflowError, OSError):  # the last two: out of the platform's range
         return None
 
 

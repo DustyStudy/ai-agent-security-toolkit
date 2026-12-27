@@ -792,7 +792,8 @@ def _hidden_commits(text: str, tool: str = "Bash") -> list[_Hidden]:
         if sub is None and not dashed:
             # Quotes in quotes: bash -c "git -C \"a b\" commit", '..'\''..'\''..'.
             unquoted = tail.replace('\\"', '"').replace("'\\''", "'")
-            sub, options = _subcommand(unquoted, tool, ticked)
+            if unquoted != tail:
+                sub, options = _subcommand(unquoted, tool, ticked)
         dark = sub == _DARK_SUB
         if sub != "commit":
             options = options if dark else []

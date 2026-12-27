@@ -27,10 +27,12 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - **`agentsec pdp clear-session --audit` records the reset before it clears anything**, as `pdp_session_clear_started`, and the result as `pdp_session_cleared` as before. If the log cannot be opened, its key cannot be loaded or the first record cannot be written, nothing is cleared and it exits 2. Before, the session was cleared first and a failure left no record of it. An empty `--audit` value (an unset variable in a script) is refused the same way: before, it cleared the session with no record. A state store that fails during the reset exits 2 with one line, not a traceback.
 - The gateway writes `gateway_tool_definition_flagged` in monitor mode too, as LiteLLM does, for tools in the policy whose definition reads as an injection. A tool the policy does not list is only named in `gateway_tools_removed`, as in enforce mode. Such a request now counts toward the `risk` window. `gateway_tools_removed` and `litellm_tools_removed` have `reason_code: tool.definition_flagged` when that is why every listed tool was removed.
 - The tool guard and `AgentMiddleware` pass those top-level fields as a second positional argument of `audit.log`, as `AuditLogger.log` takes them. Your own logger with `log(event, **data)` keeps working and does not get them.
+- The README is shorter, and its measured results are now the 1.0.0 live runs ([docs/evidence/v1.0.0](docs/evidence/v1.0.0/README.md)). The 0.26.0 sample is in [docs/evidence/v0.26.0](docs/evidence/v0.26.0/README.md).
 
 ### Fixed
 
 - AWS errors at start-up (no region, no boto3, access denied, KMS unreachable) stop the gateway, the PDP, the LiteLLM plugin and the key commands with a one-line message, not a traceback. `agentsec pdp serve` also does so for a signing key, audit key, anchor or audit log it cannot use.
+- `audit verify` and the other log readers no longer report a record that is still being written as `not valid JSON`: they read an unfinished last line again for up to 50 ms. One that stays cut is still reported.
 - **Monitor mode no longer exports `Denied`.** With the gateway group or the LiteLLM guardrail in monitor mode, `tool_decision`, `validation`, `injection_signal` and `policy_hook` records of traffic that went through were exported as `Denied` (OCSF), `act=deny` (CEF) and status ERROR (OpenTelemetry). They are now `log` with `would_block: true`. The guard's own answer is still in `data.verdict`.
 
 ## [1.1.0] - 2026-12-25

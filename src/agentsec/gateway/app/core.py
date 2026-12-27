@@ -589,7 +589,8 @@ class _GatewayCore:
             and not self._limited_audit.allow(user)
         ):
             return
-        top = None if e.code in _UNDECIDED else decided(f"gateway.{e.code}", True)
+        undecided = e.code in _UNDECIDED or not e.refused
+        top = None if undecided else decided(f"gateway.{e.code}", True)
         try:
             self._audit.bind(actor=user).log(
                 "gateway_rejected",
@@ -625,7 +626,7 @@ class _GatewayCore:
         while True:
             message = await receive()
             if message["type"] == "http.disconnect":
-                raise HttpError(400, "client disconnected", "bad_request")
+                raise HttpError(400, "client disconnected", "bad_request", refused=False)
             chunk = message.get("body", b"")
             size += len(chunk)
             if size > limit:

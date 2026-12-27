@@ -197,6 +197,8 @@ def cmd_pdp_clear_session(args: argparse.Namespace) -> int:
     store = None
     try:
         # Before the reset: one that cannot be recorded must not happen.
+        if args.audit is not None and not args.audit.strip():
+            raise ValueError("--audit is empty (an unset variable?)")
         log = AuditLogger(FileSink(args.audit), actor="operator") if args.audit else None
         url = state_url(
             args.state_dir, url=args.state_url, allow_plaintext_redis=args.allow_plaintext_redis
@@ -212,6 +214,13 @@ def cmd_pdp_clear_session(args: argparse.Namespace) -> int:
         return 2
     try:
         cleared = StoreSessions(store).clear(args.caller, session=args.session)
+    except Exception as exc:  # noqa: BLE001 - sqlite3 and redis errors share no other base class
+        print(
+            f"agentsec pdp clear-session: {exc}; the session may not have been cleared: run it "
+            "again",
+            file=sys.stderr,
+        )
+        return 2
     finally:
         store.close()
     print(

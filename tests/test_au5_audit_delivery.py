@@ -1292,7 +1292,7 @@ def test_a_feed_waits_for_the_file_a_rotation_has_yet_to_make(
     real = FileSink._create
 
     def create(self):
-        if self._to_create is not None:
+        if self._space.to_create is not None:
             renamed.set()
             go.wait(30)
         real(self)

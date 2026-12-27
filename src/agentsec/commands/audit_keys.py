@@ -14,7 +14,7 @@ import shutil
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 from agentsec import _files
 from agentsec.middleware.anchor import (
@@ -36,7 +36,21 @@ def clean(text: str, limit: int = 300) -> str:
     return "".join(c if c.isprintable() else "?" for c in text[:limit])
 
 
+def _seq(text: str) -> int:
+    seq = int(text)
+    if seq < 0:
+        raise ValueError
+    return seq
+
+
 def add_verify_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--start-seq",
+        type=_seq,
+        metavar="N",
+        help="the segments before record N were archived: the log must begin exactly at N. Needs "
+        "--pubkey and a --checkpoint at or after N; the earlier records are not checked",
+    )
     parser.add_argument(
         "--key",
         action="append",
@@ -226,6 +240,12 @@ def warn_unkeyed(file: Any) -> None:
     )
 
 
+def note_start(args: argparse.Namespace, out: IO[str] | None = None) -> None:
+    """Say which records ``--start-seq`` left out (they were archived), if any."""
+    if start := getattr(args, "start_seq", None):
+        print(f"NOT CHECKED: records 0 to {start - 1} (before --start-seq)", file=out)
+
+
 def run_verify(args: argparse.Namespace) -> int:
     """``agentsec audit verify``: 0 intact, 1 tampered/truncated/policy fail, 2 usage error."""
     result, checkpoints = _verify(args)
@@ -239,8 +259,7 @@ def run_verify(args: argparse.Namespace) -> int:
         return 2
     print(f"OK: {result.records_checked} record(s), chain intact ({result.status})")
     start = getattr(args, "start_seq", None) or 0
-    if start:
-        print(f"NOT CHECKED: records 0 to {start - 1} (before --start-seq)")
+    note_start(args)
     if result.status == "unkeyed":
         warn_unkeyed(args.file)
     checkpoints = [cp for cp in checkpoints if int(cp["seq"]) >= start - 1]  # those checked
@@ -314,6 +333,7 @@ def cmd_export(args: argparse.Namespace) -> int:
         if out is spool:
             spool.seek(0)
             shutil.copyfileobj(spool, sys.stdout)
+    note_start(args, sys.stderr)
     if result.status == "unkeyed" and result.records_checked:
         warn_unkeyed(args.file)
     return 0

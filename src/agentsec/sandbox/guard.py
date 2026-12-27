@@ -30,7 +30,7 @@ from agentsec.protocols import CheckContext, PolicyCheck
 from agentsec.sandbox import argchecks
 from agentsec.sandbox.policy import Policy, ToolRule, dns_check_enabled
 from agentsec.sandbox.validators import Resolver, check_arg, check_path
-from agentsec.types import Action, Outcome, ToolCall, decided
+from agentsec.types import Action, Outcome, ToolCall, decided, log_with_fields
 
 if TYPE_CHECKING:
     from agentsec.flow.plan import PlanState
@@ -1450,7 +1450,7 @@ class ToolGuard:
         if self.audit is not None:
             if (cid := _CALL_ID.get()) is not None:
                 data["call_id"] = cid
-            self.audit.log(event, top, tool_session=session.id, **data)
+            log_with_fields(self.audit, event, top, {"tool_session": session.id, **data})
 
 
 def _warn_if_shared(session: Session | None) -> None:

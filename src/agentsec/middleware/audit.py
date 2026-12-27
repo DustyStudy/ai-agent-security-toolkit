@@ -212,6 +212,7 @@ class _Space:
     look_at: float = 0.0  # when to look again (monotonic)
     low: bool = False
     rotate_at: float = 0.0  # no rotation before this: the last one was refused
+    to_create: str | None = None  # a rotation renamed the file; its successor's path
     lock: threading.Lock = field(default_factory=threading.Lock)  # held for each file access
 
 
@@ -272,7 +273,6 @@ class FileSink:
         # An append not known to be whole: (offset, its bytes, its record's hash).
         self._torn: tuple[int, bytes, Any] | None = None
         self._mode = mode
-        self._to_create: str | None = None  # a rotation renamed the file; its successor's path
         if _files.is_descriptor(self.path):
             limits = None, None
         self._max_bytes, self._max_total_bytes = limits
@@ -360,7 +360,7 @@ class FileSink:
                 )
             space.rotate_at = time.monotonic() + ROTATE_RETRY_S
             return
-        self._to_create = real
+        space.to_create = real
         space.rotate_at = 0.0
         space.closed += size
         self._create()
@@ -374,10 +374,11 @@ class FileSink:
 
     def _create(self) -> None:
         """The successor of a file a rotation renamed, if it is not there yet (a full disk)."""
-        if self._to_create is not None:
+        space = self._space  # shared: any sink on this file may be the next to write
+        if space.to_create is not None:
             # nofollow: whatever link is there now was planted after the rename.
-            os.close(_files.open_fd(self._to_create, self._mode, append=True, nofollow=True))
-            self._to_create = None
+            os.close(_files.open_fd(space.to_create, self._mode, append=True, nofollow=True))
+            space.to_create = None
 
     def _check_room(self, size: int, need: int) -> None:
         """Refuse a record that would pass the total cap; look at the disk now and then."""

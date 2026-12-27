@@ -53,7 +53,8 @@ def test_every_detection_pattern_is_linear_on_its_own_repeats(part: int) -> None
 def test_the_probe_finds_the_shapes_it_is_for(pattern: str) -> None:
     code = (
         "import re, sys; from tests import redos_probe as p; "
-        "print(p.slow(re.compile(sys.argv[1]), 0.15) is not None)"
+        # Low: the last pattern, though quadratic, takes under 0.1 s on a fast machine.
+        "print(p.slow(re.compile(sys.argv[1]), 0.02) is not None)"
     )
     out, killed = _child(["-c", code, pattern], 30)
     assert killed or out.strip() == "True"

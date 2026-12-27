@@ -234,17 +234,20 @@ def test_anchoring_from_env(tmp_path):
 @pytest.fixture
 def s3_env(tmp_path, monkeypatch):
     """The variables for an S3 anchor, with a stand-in for boto3 that keeps every put."""
-    puts = []
+    puts, made = [], []
     meta = types.SimpleNamespace(region_name="us-east-1")
     client = types.SimpleNamespace(put_object=lambda **kw: puts.append(kw), meta=meta)
-    boto3 = types.SimpleNamespace(client=lambda name: client)
+    boto3 = types.SimpleNamespace(client=lambda name, config: made.append(config) or client)
+    config = types.SimpleNamespace(Config=lambda **kw: kw)
     monkeypatch.setitem(sys.modules, "boto3", boto3)
+    monkeypatch.setitem(sys.modules, "botocore", types.SimpleNamespace(config=config))
+    monkeypatch.setitem(sys.modules, "botocore.config", config)
     priv, _ = generate_signing_key()
     env = {
         "AGENTSEC_AUDIT_SIGNING_KEY": str(_secret_file(tmp_path / "sign.pem", priv)),
         "AGENTSEC_AUDIT_ANCHOR_S3": "bucket",
     }
-    return env, puts
+    return env, puts, made
 
 
 RETAIN = "AGENTSEC_AUDIT_ANCHOR_S3_RETAIN_DAYS"
@@ -254,7 +257,7 @@ RETAIN = "AGENTSEC_AUDIT_ANCHOR_S3_RETAIN_DAYS"
     ("value", "days"), [(None, 400), ("1", 1), ("1095", 1095), ("36500", 36500)]
 )
 def test_s3_retention_days_come_from_the_environment(s3_env, value, days):
-    env, puts = s3_env
+    env, puts, _ = s3_env
     anchoring = anchoring_from_env(env | ({} if value is None else {RETAIN: value}))
     before = datetime.now(UTC)
     anchoring.anchors[0].put({"seq": 1, "hash": "h"})
@@ -262,11 +265,20 @@ def test_s3_retention_days_come_from_the_environment(s3_env, value, days):
     assert timedelta(0) <= until - before - timedelta(days=days) < timedelta(minutes=5)
 
 
+def test_the_s3_client_gives_up_within_seconds(s3_env):
+    """boto3's own defaults hold the request that anchors for minutes when S3 is unreachable."""
+    env, _, made = s3_env
+    anchoring_from_env(env)
+    (config,) = made
+    tries = config["retries"]["total_max_attempts"]
+    assert 0 < tries * (config["connect_timeout"] + config["read_timeout"]) <= 20
+
+
 @pytest.mark.parametrize(
     "value", ["", "0", "36501", "-1", "1.5", "3y", " 400", "４００", "9" * 5000]
 )
 def test_a_bad_s3_retention_stops_the_start(s3_env, tmp_path, monkeypatch, value):
-    env, puts = s3_env
+    env, puts, _ = s3_env
     with pytest.raises(ValueError, match=f"{RETAIN} must be .* 1 to 36500") as info:
         anchoring_from_env(env | {RETAIN: value})
     assert len(str(info.value)) < 200

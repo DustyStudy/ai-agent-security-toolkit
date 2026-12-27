@@ -652,6 +652,11 @@ class TeeSink:
     def last_record(self) -> dict[str, Any] | None:
         return self._primary.last_record()
 
+    def first_record(self) -> dict[str, Any] | None:
+        """For the check that a log which starts keyed has not been continued unkeyed."""
+        first = getattr(self._primary, "first_record", None)
+        return first() if first else None
+
     @property
     def chain_key(self) -> str | None:
         return getattr(self._primary, "chain_key", None)
@@ -661,19 +666,31 @@ class RetrySink:
     """Delivers records to a secondary sink in order, keeping the ones it could not deliver.
 
     ``write`` never raises. Undelivered records wait in ``backlog`` and go out, oldest first,
-    on the next ``write`` or ``flush``. shortcut: the backlog is in memory and unbounded, so a
-    restart loses it (the local file still has every record); bound it if outages run for hours.
+    on the next ``write`` or ``flush``. Past ``max_backlog`` the oldest are dropped and counted in
+    ``dropped``. The backlog is in memory, so a restart loses it (the local file still has every
+    record): :class:`~agentsec.middleware.siem.BackgroundSink` can resume from that file.
     """
 
-    def __init__(self, sink: AuditSink, clock: Callable[[], float] = time.time) -> None:
+    def __init__(
+        self,
+        sink: AuditSink,
+        clock: Callable[[], float] = time.time,
+        *,
+        max_backlog: int = 100_000,
+    ) -> None:
         self._sink = sink
         self._clock = clock
+        self._max = max_backlog
+        self.dropped = 0
         self._lock = threading.Lock()
         self._pending: deque[dict[str, Any]] = deque()
         self._last_ok = clock()
 
     def write(self, record: dict[str, Any]) -> None:
         with self._lock:
+            if len(self._pending) >= self._max:
+                self._pending.popleft()
+                self.dropped += 1
             self._pending.append(record)
         self.flush()
 
@@ -1333,7 +1350,10 @@ class AuditLogger:
             self.anchoring.observe(self, record, prev_ts=prev_ts)
             if _blocking(record):
                 # Anchored now: a deny is what an intruder most wants to cut from the tail.
-                self.anchoring.anchor(self, wait=True)
+                if hasattr(self.anchoring, "anchor_block"):  # not every stand-in has it
+                    self.anchoring.anchor_block(self)
+                else:
+                    self.anchoring.anchor(self, wait=True)
         if self.observer is not None:
             try:
                 self.observer(self, record)

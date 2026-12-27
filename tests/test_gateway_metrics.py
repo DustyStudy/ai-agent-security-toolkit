@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import json
+import time
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -225,6 +226,8 @@ def test_siem_outage_and_recovery_are_visible_and_lossless(tmp_path):
     config = dataclasses.replace(write_config(tmp_path), cef_file=str(tmp_path / "cef.log"))
     app = Gateway(config, transport=FakeUpstream(), allow_unprotected_header_identity=True)
     siem, delivery = FlakySiem(), app.metrics.delivery[0]
+    assert delivery.drain(5)  # what the start logged
+    delivery._wait = lambda s: time.sleep(0.01)  # no real backoff in the test
     delivery._sink, delivery._clock, delivery._last_ok = siem, lambda: now[0], now[0]
 
     def signals():
@@ -235,7 +238,7 @@ def test_siem_outage_and_recovery_are_visible_and_lossless(tmp_path):
         )
 
     assert call(app, body=chat())[0] == 200
-    assert signals() == (0, 0)
+    assert delivery.drain(5) and signals() == (0, 0)
     siem.up = False
     now[0] += 60
     assert call(app, body=chat())[0] == 200  # the request is not affected
@@ -248,7 +251,7 @@ def test_siem_outage_and_recovery_are_visible_and_lossless(tmp_path):
     now[0] += 30
     assert signals()[0] > held and signals()[1] == 150  # backlog rises, age grows
     siem.up = True
-    assert signals() == (0, 0)  # a scrape alone redelivers
+    assert delivery.drain(5) and signals() == (0, 0)  # with no new record to push it
     local = [json.loads(ln)["seq"] for ln in (tmp_path / "audit.jsonl").read_text().splitlines()]
     assert [r["seq"] for r in siem.got] == local[-len(siem.got) :]  # in order, no gaps
     assert siem.got[-1]["seq"] == local[-1]

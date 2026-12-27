@@ -378,7 +378,12 @@ def test_a_kms_failure_on_a_request_is_a_500_explained_only_in_the_pdp_log(
         for call in calls:
             status, _, body = req(server, "POST", *call)
             answer = json.loads(body)
-            assert (status, answer["action"], answer["reason_code"]) == (500, "block", "pdp.error")
+            fault = 403 if call[2] is ENVOY else 500
+            assert (status, answer["action"], answer["reason_code"]) == (
+                fault,
+                "block",
+                "pdp.error",
+            )
             assert answer["reasons"] == ["internal error"]
             err = capsys.readouterr().err
             assert "AwsError: KMS Decrypt failed: " in err and "pdp-role" in err

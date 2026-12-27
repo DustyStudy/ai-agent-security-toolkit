@@ -86,17 +86,20 @@ def _strip_char(ch: str) -> str:
 
 
 def _folded(
-    text: str, fold_char: Callable[[str], str] = _fold_char, controls: bool = False
+    text: str,
+    fold_char: Callable[[str], str] = _fold_char,
+    controls: re.Pattern[str] | None = None,
 ) -> tuple[str, list[int] | None]:
     """``fold(text)`` plus, for each folded character, the index it came from in ``text``.
 
     A zero-width space or a fullwidth letter inside a key ("AKIA\u200b...") hides it from every
     detector but not from the person or program that reads it, so detectors run on this.
-    ``controls``: also drop terminal escapes and control characters (NUL reads as a space);
-    off for callers that use a control character as a marker.
+    ``controls``: also drop the terminal escapes and control characters it matches as ``ctl``
+    (_FOLD_RUN, _JOIN_RUN, _JOIN_RUNS_C1 or _EACH_RUN; NUL reads as a space); off for callers
+    that use a control character as a marker.
     """
     # str.isascii: a str subclass may override isascii (in-process callers only).
-    if str.isascii(text) and (not controls or _CONTROL.search(text) is None):
+    if str.isascii(text) and (controls is None or ANY_CONTROL.search(text) is None):
         return text, None
     out: list[str] = []
     origin: list[int] = []
@@ -104,10 +107,10 @@ def _folded(
     # ASCII folds to itself: only the other characters go through fold_char, one at a time.
     # Terminal escapes and control characters print as nothing (grep --color, jq -C put SGR
     # codes inside a key or token), so they are dropped too.
-    for m in (_FOLD_RUN if controls else _NON_ASCII).finditer(text):
+    for m in (controls or _NON_ASCII).finditer(text):
         out.append(text[cursor : m.start()])
         origin.extend(range(cursor, m.start()))
-        if controls and m.lastgroup == "ctl":
+        if m.lastgroup == "ctl":
             if m.group() == "\x00":  # a field separator (find -print0, git -z), not a join
                 out.append(" ")
                 origin.append(m.start())
@@ -173,8 +176,42 @@ _FOLD_RUN = re.compile(
     # 8-bit CSI with a parameter (a bare one before a letter is dropped alone below).
     r"|\x9b[0-?]{1,64}[ -/]{0,8}[@-~]"
     r"|\x1b[P_^X][^\x1b\x9c]{0,4096}(?:\x1b\\|\x9c)"  # DCS, APC, PM, SOS strings
-    r"|[\x90\x98\x9d\x9e\x9f][^\x1b\x9c\x07]{0,4096}(?:\x07|\x1b\\|\x9c)"  # their 8-bit forms
+    # Their 8-bit forms: up to the next one, so a run of openers with no end stays cheap.
+    r"|[\x90\x98\x9d-\x9f][^\x07\x1b\x90\x98\x9c-\x9f]{0,4096}+(?:\x07|\x1b\\|\x9c)"
     r"|\x1b[ -/]{0,4}[0-~]"  # other escape sequences (charset, keypad)
     r"|[\x00-\x08\x0e-\x1b\x7f-\x84\x86-\x9f])"
     r"|[^\x00-\x84\x86-\x9f]+"  # other non-ASCII (C1 controls are matched above)
 )
+# Every control character a client may draw as nothing: _CONTROL and \x1c-\x1f.
+_ANY = r"\x00-\x08\x0e-\x1f\x7f-\x84\x86-\x9f"
+ANY_CONTROL = re.compile(f"[{_ANY}]")
+# What starts a sequence of more than one character (ESC, and the 8-bit CSI, OSC, DCS, ...).
+SEQUENCE = re.compile(r"[\x1b\x90\x98\x9b\x9d-\x9f]")
+C1 = re.compile(r"[\x80-\x9f]")
+
+
+def _terminal(c1: str, ends: str) -> re.Pattern[str]:
+    """What a terminal draws as nothing, read as its parser reads it (Williams' VT500 state
+    machine), at any length and well formed or not: a CSI takes parameters and intermediates in
+    any order, controls inside a sequence are run or ignored and it goes on, and CAN, SUB or
+    the next escape cuts it short. ``c1``: the C1 controls a sequence reads through; ``ends``:
+    those that end a control string (none: no C1 control starts a sequence either). Linear: a
+    sequence always matches, up to where it stopped."""
+    mid = rf"\x00-\x08\x0e-\x17\x19\x1c-\x1f\x7f{c1}"
+    csi = rf"[{mid} -?]*+[@-~]?+"
+    osc = rf"[^\x07\x18\x1a\x1b{ends}]*+\x07?+"
+    string = rf"[^\x18\x1a\x1b{ends}]*+"  # DCS, SOS, PM, APC
+    eight_bit = rf"|\x9b{csi}|\x9d{osc}|[\x90\x98\x9e\x9f]{string}" if ends else ""
+    return re.compile(
+        rf"(?P<ctl>\x1b[{mid}]*+(?:\[{csi}|\]{osc}|[PX^_]{string}|[ -/][{mid} -/]*+[0-~]?+|[0-~])?+"
+        rf"{eight_bit}|[{_ANY}])|[^\x00-\x84\x86-\x9f]+"
+    )
+
+
+# _FOLD_RUN with sequences of any length, and \x1c-\x1f, dropped too.
+_JOIN_RUN = _terminal("", r"\x90\x98\x9b-\x9f")
+# Terminals that take C1 controls otherwise: any of them ends a string (DEC), or all are
+# ignored (conhost, and others in UTF-8 mode).
+_JOIN_RUNS_C1 = (_terminal("", r"\x80-\x9f"), _terminal(r"\x80-\x9f", ""))
+# Each control character dropped alone: a browser shows the text inside a sequence.
+_EACH_RUN = re.compile(rf"(?P<ctl>[{_ANY}])|[^\x00-\x84\x86-\x9f]+")

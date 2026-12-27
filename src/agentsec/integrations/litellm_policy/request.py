@@ -329,7 +329,7 @@ class _RequestChecks(_CheckerBase):
         scanned = {s.text for s in texts}
         meta = [sent_ctl[k]["req"] for k in owned if k in sent_ctl]
         for path, obj in [((), body), (("(tool settings)",), sent), (("metadata",), meta)]:
-            keyed = _keyed(dlp, obj)
+            keyed = _keyed(dlp, obj, docs=obj is body and call_type in _EMBEDDINGS)
             if keyed is None:
                 if dlp.strictest("upstream") != "monitor":
                     msg = "request blocked by outbound policy"
@@ -413,6 +413,7 @@ class _RequestChecks(_CheckerBase):
                 reasons.append(f"{where}: injection signals: {', '.join(scan.signals)}")
         tool_texts = {s.text for s in texts if s.path in tool}
         new_texts = {s.text for s in texts if s.path not in old}
+        hit_runs: list[Any] = []  # runs flagged as joined
         for path, group in runs:
             joined = _join_signals(self.scanner, group, _live, tool_texts)
             if joined is not None:
@@ -423,6 +424,10 @@ class _RequestChecks(_CheckerBase):
                 )
                 if self.config.block_on_injection:
                     reasons.append(f"{at}: injection signals: {', '.join(joined.signals)}")
+                hit_runs.append(group)
+        if self.config.risk is not None:
+            # Its messages may each have been seen alone, never joined.
+            new_hit = any(self.config.risk.novel(c.log.actor, hit_runs, runs=True)) or new_hit
         c.log.log(_ev.PROMPT, source=source, strings=len(texts), text=_audit_text(c, record))
         reason_code = "injection.pattern" if reasons else "input.too_large"
         if flagged:

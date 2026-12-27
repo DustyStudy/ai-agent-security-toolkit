@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import functools
 import json
 import sys
@@ -25,7 +26,8 @@ def cmd_hook(args: argparse.Namespace) -> int:
     dog: hook_deadline.Watchdog | None = None
     taint: Callable[[], None] | None = None
     try:
-        dog = hook_deadline.Watchdog(hook_deadline.seconds(getattr(args, "deadline", None)), "hook")
+        limit = hook_deadline.seconds(getattr(args, "deadline", None))
+        dog = hook_deadline.Watchdog(limit, "hook")
         from agentsec.integrations import claude_code
         from agentsec.integrations.claude_code import handle, taint_unread
 
@@ -41,11 +43,15 @@ def cmd_hook(args: argparse.Namespace) -> int:
         if not isinstance(event, dict):
             raise ValueError("hook input must be a JSON object")
         sid, state_dir = event.get("session_id"), args.state_dir
+        pending: contextlib.AbstractContextManager[None] = contextlib.nullcontext()
         if event.get("hook_event_name") in claude_code.NOT_GATED and isinstance(sid, str) and sid:
             # The tool has run, so a result this hook does not finish reading may already be in
             # the model's context. A marker, not the state file: that needs the lock.
             taint = functools.partial(claude_code.mark_taint, state_dir, sid, "result not checked")
             dog.on_expire = taint
+            # The watchdog cannot run during a match (re keeps the GIL), so a hook killed
+            # then would leave no trace: this one is on disk before the scan.
+            pending = claude_code.pending_scan(state_dir, sid, limit)
         policy = Policy.from_yaml(args.policy)
         try:
             profiles.require_allowed(policy.profile, allow=args.allow_monitor, component="hook")
@@ -59,14 +65,15 @@ def cmd_hook(args: argparse.Namespace) -> int:
             )
             data = load_yaml_strict(Path(args.policy).read_bytes()) or {}
             policy = load_policy({**data, "profile": "balanced"})
-        result = handle(
-            event,
-            policy,
-            args.state_dir,
-            audit=args.audit,
-            block_approvals=args.block_approvals,
-            own_remote=args.allow_own_remote_push,
-        )
+        with pending:
+            result = handle(
+                event,
+                policy,
+                args.state_dir,
+                audit=args.audit,
+                block_approvals=args.block_approvals,
+                own_remote=args.allow_own_remote_push,
+            )
         if not dog.claim():
             return 2  # the deadline passed first: the watchdog is ending the process
         # Written and flushed inside the try: an "ask" that never reaches Claude Code would

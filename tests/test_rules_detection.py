@@ -34,8 +34,9 @@ MCP_CONSTANTS = (
 )
 
 # sha256 of _injection_view() and _mcp_view() computed on 0.26.0 (origin/main b1f7b7df, before
-# the patterns moved to YAML).
-INJECTION_SHA256 = "5479e9f0a903f4c9d9445bb7d55472cbc2d79e5c261f53bbd5550ba7a0ef6b95"
+# the patterns moved to YAML), then again when exfil_markdown and secret_elicitation became
+# linear with the same matches (Dec 26, tests/test_detection_redos.py).
+INJECTION_SHA256 = "21eefee9b44fa4b30d82858a71301090075acc9eb0c6945917961de76fdea840"
 # _ARG_NAME changed in mcp_poison 1.1.0 (stage 3, linear with the same matches).
 MCP_SHA256 = "4015e9e222b5bb2c437ecb3600c7b0eba3b1146568b8e22cc0bf4635e338af18"
 

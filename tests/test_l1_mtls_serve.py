@@ -12,6 +12,7 @@ import time
 import pytest
 
 from agentsec.gateway import header_timeout_protocol
+from tests.test_gateway_serve import SLOW, serving
 
 uvicorn = pytest.importorskip("uvicorn")
 x509 = pytest.importorskip("cryptography.x509")
@@ -174,3 +175,29 @@ def test_no_certificate_or_one_from_another_ca_never_reaches_the_app(server, pki
         if not reply:  # TLS 1.3: the refusal can arrive as a closed connection on first read
             raise ConnectionError("closed")
     assert len(seen) == before
+
+
+def test_a_slow_tls_client_that_keeps_reading_gets_the_whole_answer(pki):
+    # asyncio buffers more under TLS than without it: the reader's progress must still show.
+    limit_s, size = SLOW
+    total_s = 12 * limit_s
+    config = {
+        "ssl_certfile": str(pki / "server.pem"),
+        "ssl_keyfile": str(pki / "server.key"),
+        "timeout_keep_alive": 30,
+    }
+    ctx = ssl.create_default_context(cafile=str(pki / "ca.pem"))
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    with serving(header_timeout_protocol(10, limit_s), **config) as (_, port):
+        with socket.socket() as raw:
+            raw.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            raw.settimeout(10)
+            raw.connect(("127.0.0.1", port))
+            with ctx.wrap_socket(raw, server_hostname="localhost") as tls:
+                tls.sendall(b"GET /bytes/%d HTTP/1.1\r\nHost: localhost\r\n\r\n" % size)
+                start, got = time.monotonic(), 0
+                while got < size:
+                    chunk = tls.recv(65536)
+                    assert chunk, f"cut off after {got} bytes"
+                    got += len(chunk)
+                    time.sleep(max(0.0, start + got / size * total_s - time.monotonic()))

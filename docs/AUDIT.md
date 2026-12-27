@@ -305,6 +305,16 @@ digest only ever covers long text. Retrieval records (`litellm_retrieval`) likew
 `sha256` per chunk: it is the chunk's provenance id, the same digest the index stores, so a row can be
 matched to an indexed chunk.
 
+**A preview can be shorter than its limit.** Text over 4,096 characters longer than its limit is cut
+before it is redacted. If its end may be the start of a secret the cut split, the preview stops where
+that secret starts. Some ordinary text reads the same way and loses the rest of its preview: over 2,048
+characters in one unbroken run of token characters (a large base64 blob), or the same length with no
+blank, slash or closing quote after a `scheme://host:port` (a comma-joined broker list, a long query
+string). A quoted value under a credential name (over several lines, a CSV cell, a cookie) that is
+still open at the cut ends the preview too. `sha256` and `length` are not affected. Not covered: a
+value longer than that, with blanks in it, whose name comes only after it
+(`"value": "...", "name": "DB_PASSWORD"`), as the cut drops the name.
+
 **One record has a redaction budget.** Redacting a record is charged 1,048,576 characters at most: its
 text, plus 32 for each list item or object entry, about 400 for each new label checked (some 2,300
 distinct keys use it up), 32 for each word that may be a label (`key`, `auth`, `token`) each time the

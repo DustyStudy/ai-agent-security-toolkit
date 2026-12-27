@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import binascii
+import itertools
 import re
+import unicodedata
 from urllib.parse import unquote_to_bytes
 
 from agentsec import rules
@@ -19,15 +21,15 @@ from agentsec.middleware.validators.css import (
 )
 from agentsec.middleware.validators.decoding import _string_levels, _unescape
 from agentsec.middleware.validators.markdown import (
-    _MD_REF_DEF,
+    _definitions,
     _diagram_bodies,
+    _inline_dests,
     _labels,
     _list_attrs,
     _md_dests,
     _md_images,
     _md_urls,
     _no_browser_host,
-    _pm_dests,
 )
 from agentsec.middleware.validators.tags import _html_attrs
 
@@ -85,6 +87,15 @@ _WWW = _RULES.compile("www")
 # userinfo: "https://ok.com)@evil.com/" goes to evil.com. Group 1 is that authority. A match
 # consumes its authority, and the next "https://" holds a "/", so the scan stays linear.
 _BARE_AUTHORITY = _RULES.compile("bare_authority")
+# An authority every autolinker reads the same: maybe a short userinfo, a host, a port, and
+# punctuation after it.
+_PLAIN_AUTHORITY = re.compile(
+    r"(?:[!-'*-.0-?A-Z\\^-~]{1,50}@)?LABEL(?:\.LABEL)*+(?::[1-5]?\d{1,4})?+[^\w@&-]*+".replace(
+        "LABEL", "[a-z0-9]++(?:-++[a-z0-9]++)*+"
+    ),
+    re.IGNORECASE,
+)
+_NAME_END = frozenset("Pc Pd Ps Pe Pi Pf Po Zs Zl Zp Cc".split())
 
 
 def _fetched_urls(text: str, renderer: str = "python-markdown") -> list[str]:
@@ -95,9 +106,9 @@ def _fetched_urls(text: str, renderer: str = "python-markdown") -> list[str]:
     # Every definition of a label counts, not only the first: one inside a code block is not
     # a definition to a renderer, so the "first" one cannot be picked reliably here.
     definitions: dict[str, list[str]] = {}
-    for label, pointy, bare in _MD_REF_DEF.findall(text):
+    for label, dests in _definitions(text):
         for key in _labels(label):
-            definitions.setdefault(key, []).extend(_md_urls(pointy or bare))
+            definitions.setdefault(key, []).extend(dests)
     if definitions:
         # A set: each referenced label's URLs are added once, however often it is used
         # (otherwise N references x M definitions of one label is quadratic).
@@ -183,13 +194,38 @@ def _attr_urls(tag_name: str, name: str, value: str) -> list[str]:
 attr_urls = _attr_urls
 
 
+def _in_name(c: str) -> bool:
+    """Whether an autolinker reads a host on past ``c``: not at punctuation, a space (U+FEFF is
+    one in JavaScript), a control character or linkify-it's separator U+FF5C."""
+    return c in ".-_" or not (c in "\ufeff\uff5c" or unicodedata.category(c) in _NAME_END)
+
+
+def _first_hosts(text: str) -> list[str]:
+    """Each bare URL whose authority is not plain, up to the end of the name it starts with.
+    cmark-gfm runs such a URL on to a space, but micromark ends it at a Unicode space, and
+    linkify-it ends the host at any punctuation and reads no userinfo with a bracket or over 50
+    characters: "https://evil.com\xa0@ok.com" and "https://evil.com(@ok.com" go to evil.com. A
+    name with no dot ("https://{host}", "https://api.{region}.x.com") is no public host."""
+    urls = []
+    for m in _BARE_AUTHORITY.finditer(text):
+        if _PLAIN_AUTHORITY.fullmatch(m[1]):
+            continue
+        name = "".join(itertools.takewhile(_in_name, m[1]))
+        name = re.split(r"\.(?:[._-]|\Z)", name, maxsplit=1)[0]  # no label starts so
+        if name == m[1]:  # nothing for clients to differ on: the whole URL is read elsewhere
+            continue
+        if "." in name or name.isdigit() or name[:2].lower() == "0x" or (name and m[0][0] in "wW"):
+            urls.append(text[m.start() : m.start(1)] + name)
+    return urls
+
+
 def _linked_urls(text: str, renderer: str = "python-markdown") -> list[str]:
     """URLs a click follows: markdown inline and reference links, autolinks, HTML href on any
     tag (and ping), and bare http(s) and "www." URLs. A superset (code spans and unused definitions included), so
     an extra hit fails closed; each one goes through the same _fetch_host as an image."""
-    pm = _pm_dests(text) if renderer == "python-markdown" else {}
-    urls = [u for t in re.finditer(r"\]", text) for u in _md_dests(text, t.end(), pm)]
-    urls += [u for _, pointy, bare in _MD_REF_DEF.findall(text) for u in _md_urls(pointy or bare)]
+    more = _inline_dests(text, renderer)
+    urls = [u for t in re.finditer(r"\]", text) for u in _md_dests(text, t.end(), more)]
+    urls += [u for _, dests in _definitions(text) for u in dests]
     urls += _AUTOLINK.findall(text)
     for _, name, value in _html_attrs(text):
         if name in _LINK_ATTRS:
@@ -200,7 +236,7 @@ def _linked_urls(text: str, renderer: str = "python-markdown") -> list[str]:
         if name in ("href", "ping"):
             urls += [u for v in _md_urls(value) for u in (v, *v.split())]
     urls += [m[0] for m in _BARE_AUTHORITY.finditer(text) if "@" in m[1]]
-    return list(dict.fromkeys(urls + _URL.findall(text) + _WWW.findall(text)))
+    return list(dict.fromkeys(urls + _URL.findall(text) + _WWW.findall(text) + _first_hosts(text)))
 
 
 # Any URL in a mermaid diagram's source: a scheme or "www." anywhere, "//host" where a value

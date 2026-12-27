@@ -647,6 +647,26 @@ def test_mcp_host_example_replays_the_intrusion_sequence(tmp_path):
     assert asked == ["shell_execute", "fs_write"]
 
 
+@pytest.mark.parametrize(
+    ("tool", "args"),
+    [
+        ("net_http_get", {"url": "https://api.corp.example/feed"}),
+        ("shell_execute", {"command": "whoami"}),
+    ],
+)
+def test_mcp_host_example_asks_before_a_request_once_outside_text_was_read(tmp_path, tool, args):
+    guard = ToolGuard(_host_policy(tmp_path)[0], approver=lambda c, d: True)
+    session = Session()
+    assert guard.authorize(ToolCall(tool, args), session).allowed
+    assert session.tainted
+    fetch = ToolCall("net_http_get", {"url": "https://api.corp.example/u?d=table"})
+    assert guard.evaluate(fetch, session).verdict == Verdict.APPROVE
+
+
+def test_mcp_host_example_passes_the_strict_check_its_header_names(tmp_path):
+    assert _host_policy(tmp_path)[0].lint() == []
+
+
 def test_mcp_host_example_without_dlp_results_lets_the_staged_copy_through(tmp_path):
     policy, work = _host_policy(tmp_path)
     policy.dataflow.dlp_results = False

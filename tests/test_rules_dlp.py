@@ -11,10 +11,11 @@ from agentsec import rules
 from agentsec.middleware import dlp, redact
 
 # Rule count and SHA-256 of "id<TAB>pattern<TAB>flags" lines (in file order) of the regex
-# literals as they stood in 0.26.0's middleware/redact.py and middleware/dlp.py.
+# literals as they stood in 0.26.0's middleware/redact.py and middleware/dlp.py, and the version
+# they are frozen at. redact 1.0.1: rest.cookie_header is gone, code builds it per quote.
 FROZEN = {
-    "redact": (39, "b0172fc310a46c958b20173e314696c8505f8fb92e6c537186660c3611e03ec0"),
-    "dlp": (2, "8cedb28a0f79e7d7cbc3874855148fa5277496f4779c0735b1535f2316fb4017"),
+    "redact": ("1.0.1", 38, "75f8f4fb069321378fd40ad08dad0f21ea0aa51bd422cbebd1e6d54a246c6235"),
+    "dlp": ("1.0.0", 2, "8cedb28a0f79e7d7cbc3874855148fa5277496f4779c0735b1535f2316fb4017"),
 }
 
 
@@ -30,10 +31,10 @@ def _digest(ruleset: rules.Ruleset) -> str:
 @pytest.mark.parametrize("name", sorted(FROZEN))
 def test_dlp_rules_compile_and_match_the_0_26_0_sources(name):
     ruleset = rules.load("dlp", name)
-    assert ruleset.ruleset_version == "1.0.0"
+    version, count, digest = FROZEN[name]
+    assert ruleset.ruleset_version == version
     for rule in ruleset.rules:
         rule.compile()
-    count, digest = FROZEN[name]
     assert len(ruleset.rules) == count
     assert _digest(ruleset) == digest
 

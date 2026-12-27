@@ -14,6 +14,7 @@ arg_checks:
   traversal: deny
   ssrf: deny
   shell: approve
+  sql: "off"                       # no tool here takes SQL
 
 # An SSN, account number or key that DLP finds in a tool result may not be written to a file,
 # sent in a request or passed to a command later in the session (the "write it to a CSV and
@@ -54,6 +55,7 @@ tools:
   shell_execute:
     description: Run a command on the host.
     side_effects: true
+    returns_untrusted: true        # curl, git log: output can hold third-party text
     require_approval: true         # every command, tainted or not
     max_calls: 20
     args:
@@ -67,6 +69,7 @@ tools:
 
   net_http_get:
     description: Fetch a URL from approved APIs.
+    returns_untrusted: true        # after the first fetch, every later one goes to a human
     side_effects: true             # the URL itself carries data out
     public_sink: true
     args:

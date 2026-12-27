@@ -36,8 +36,9 @@ if TYPE_CHECKING:
     from agentsec.state import StateStore
 
 BUCKETS = 16  # a shared window is counted in this many time buckets
-# With a shared store, novel() checks only the newest this many messages (a store round trip and
-# a key each); older ones count as new, the safe direction (their findings count again).
+# With a shared store, novel() checks only the newest this many messages, and as many runs flagged
+# as joined, and notes this many trimmed forms of those runs (a store round trip and a key each);
+# the rest count as new, the safe direction (their findings count again).
 MAX_SHARED_NOVEL_CHECKS = 64
 
 ALERT = "risk_threshold_exceeded"
@@ -184,18 +185,24 @@ class RiskWindow:
         self._known_total = 0
         self._lock = threading.Lock()
 
-    def novel(self, actor: str, messages: Sequence[Any]) -> list[bool]:
+    def novel(self, actor: str, messages: Sequence[Any], *, runs: bool = False) -> list[bool]:
         """For each message (a chat, Anthropic or Responses item), whether this actor has not
         sent it before (and note it). History is what this window saw, not what the client
         labels as earlier turns: a made-up turn before an "assistant" one must not pass a
         payload off as already counted. The model's own turns are history: the window read
-        them when they were answers. Past the bounds old history counts again (the safe way)."""
+        them when they were answers. Past the bounds old history counts again (the safe way).
+
+        ``runs``: ``messages`` are the text lists of runs flagged only as joined. Such a
+        finding was counted when that run was seen, not when each of its messages was. The end
+        of a seen run is seen too: a client that drops its oldest messages sends nothing new.
+        Kept apart from messages, so no message can pass a run off as seen."""
         out = []
         with self._lock:
             actor = self._key(actor)
             known = self._known.pop(actor, None) or OrderedDict()
             self._known[actor] = known
             unchecked = len(messages) - MAX_SHARED_NOVEL_CHECKS if self._store is not None else 0
+            spare = MAX_SHARED_NOVEL_CHECKS
             for i, m in enumerate(messages):
                 if isinstance(m, dict) and (
                     # Real Responses items carry no role: a caller's message with a role and
@@ -209,25 +216,29 @@ class RiskWindow:
                     out.append(True)
                     continue
                 try:
-                    blob = json.dumps(_strip(m), sort_keys=True, default=str)
+                    keys = _run_keys(m) if runs else [_digest(_strip(m))]
                 except (RecursionError, ValueError, TypeError):
                     out.append(True)
                     continue
-                key = hashlib.blake2b(blob.encode(), digest_size=16).digest()
                 if self._store is not None:
                     # Atomic: of two replicas reading one message, exactly one counts it.
-                    seen = self._sk("seen", actor, key.hex())
-                    out.append(self._store.set_if_absent(seen, b"1", ttl=self.window_s))
+                    names = [self._sk("seen", actor, k.hex()) for k in keys[: spare + 1]]
+                    out.append(self._store.set_if_absent(names[0], b"1", ttl=self.window_s))
+                    if out[-1]:
+                        spare -= len(names) - 1
+                        for name in names[1:]:
+                            self._store.set_if_absent(name, b"1", ttl=self.window_s)
                     continue
-                out.append(key not in known)
-                if key in known:
-                    known.move_to_end(key)
-                    continue
-                known[key] = None
-                self._known_total += 1
-                if len(known) > _KNOWN_PER_ACTOR:  # one actor evicts only its own history
-                    known.popitem(last=False)
-                    self._known_total -= 1
+                out.append(keys[0] not in known)
+                for key in reversed(keys):  # the whole run last, so it is evicted last
+                    if key in known:
+                        known.move_to_end(key)
+                        continue
+                    known[key] = None
+                    self._known_total += 1
+                    if len(known) > _KNOWN_PER_ACTOR:  # one actor evicts only its own history
+                        known.popitem(last=False)
+                        self._known_total -= 1
             while len(self._known) > 1 and (
                 self._known_total > _KNOWN_MAX or len(self._known) > self._max_actors
             ):
@@ -381,6 +392,20 @@ COMPOSITION = "risk_composition"
 _KNOWN_MAX = 200_000  # message digests kept in all, about 30 MB
 _KNOWN_PER_ACTOR = 2_000
 _MODEL_ITEMS = frozenset({"function_call", "reasoning", "message_output", "computer_call"})
+
+
+def _digest(item: Any, person: bytes = b"", rest: bytes = b"") -> bytes:
+    blob = json.dumps(item, sort_keys=True, default=str).encode()
+    return hashlib.blake2b(blob + rest, digest_size=16, person=person).digest()
+
+
+def _run_keys(texts: Sequence[str]) -> list[bytes]:
+    """The key of a run, then of each shorter end of it down to two texts, longest first. Each
+    is its first text chained to the key of the rest, so all of them take one pass."""
+    keys = [b""]
+    for text in reversed(texts):
+        keys.append(_digest(text, b"run", keys[-1]))
+    return keys[:1:-1] or keys[-1:]
 
 
 def _strip(node: Any) -> Any:

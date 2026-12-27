@@ -125,7 +125,7 @@ def test_a_call_refused_after_commit_gives_its_plan_step_back(tmp_path, monkeypa
     s = Session(plan=plan)
     call = ToolCall(name="save", arguments={"path": str(tmp_path / "a")})
     # The path changes between the check and the call (a retargeted symlink, say).
-    monkeypatch.setattr("agentsec.sandbox.guard.check_path", lambda v, r: (["moved"], v))
+    monkeypatch.setattr("agentsec.sandbox.guard.check_path", lambda v, r, **kw: (["moved"], v))
     with pytest.raises(ToolDenied):
         guard.execute(call, lambda path: "ok", s)
     monkeypatch.undo()

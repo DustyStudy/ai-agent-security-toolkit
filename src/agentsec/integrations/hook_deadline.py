@@ -1,8 +1,11 @@
 """A deadline for the Claude Code hooks: past it the process exits 2, which blocks the call.
 
 Claude Code kills a hook that outlives the hook timeout in its settings and lets the tool call
-through. A regex already running cannot be interrupted, so the watchdog does not wait for the
-main thread: it writes one line to stderr and ends the process.
+through. The watchdog does not wait for the main thread: it writes one line to stderr and ends
+the process. It is a thread, though, and ``re`` keeps the GIL: a match already running delays
+it until that match returns. So the patterns must stay linear, and a tool-result scan is marked
+on disk before it starts (``claude_code.pending_scan``), for a hook killed before the watchdog
+could run.
 """
 
 from __future__ import annotations

@@ -81,7 +81,7 @@ def header_timeout_protocol(
     Nor does uvicorn time out a client that does not read its answers. Its connection is
     dropped once it has read nothing for ``write_timeout_s`` to twice that.
     shortcut: progress shows only when the kernel takes more of the answer, on macOS in
-    bursts of several 100 KB, so a client below a few KB/s can be dropped at 120 s; ask the
+    bursts of up to 1 MB, so a client below about 10 KB/s can be dropped at 120 s; ask the
     kernel for its unsent bytes if such clients matter.
     """
     from uvicorn.protocols.http.h11_impl import H11Protocol

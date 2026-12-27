@@ -408,7 +408,7 @@ Every CEF value is escaped and bounded, so attacker-influenced text cannot forge
 
 ## 4. Framework crosswalk
 
-The OWASP LLM Top 10, OWASP Agentic Top 10, MITRE ATLAS, NIST AI RMF, ISO/IEC 42001 and EU AI Act mappings are one hand-maintained page, [threat-model/frameworks.md](threat-model/frameworks.md), written for 1.0. Each row says what is mitigated, what is partly covered and what is not.
+The OWASP LLM Top 10, OWASP Agentic Top 10, MITRE ATLAS, NIST AI RMF, ISO/IEC 42001 and EU AI Act mappings are one hand-maintained page, [threat-model/frameworks.md](threat-model/frameworks.md), written for 1.0. Each row says what is mitigated, what is partly covered and what is not. The audit log is mapped to NIST SP 800-53 AU-2 to AU-12 in [threat-model/nist-800-53-au.md](threat-model/nist-800-53-au.md).
 
 ## 5. Put a gateway in front of local models and MCP servers (preview)
 

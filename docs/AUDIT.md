@@ -2,7 +2,8 @@
 
 Every agentsec component writes JSON-lines audit records through `AuditLogger`. Each record
 carries `prev_hash` and `hash`, so editing or deleting a record in the middle breaks the chain.
-This page covers what 0.26 adds on top of that chain.
+This page covers what 0.26 adds on top of that chain. For the NIST SP 800-53 AU controls, see the
+[AU mapping](threat-model/nist-800-53-au.md).
 
 ## Threat model in one table
 

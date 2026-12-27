@@ -10,6 +10,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - **LiteLLM records carry `policy_rev`**, the revision of the tool policy file that decided (`sha256:` and 32 hex characters, the same value the gateway logs for the same file).
 - **`AGENTSEC_AUDIT_ANCHOR_S3_RETAIN_DAYS`** sets how long S3 Object Lock keeps each checkpoint: 1 to 36500 days, default 400 as before. With `AGENTSEC_AUDIT_ANCHOR_S3` set, a bad value stops the start. It covers the checkpoints only: keeping the log itself is the deployer's job (NIST SP 800-53 AU-11), see [docs/AUDIT.md](docs/AUDIT.md#3a-retention-who-keeps-what).
 - **`AWS_USE_FIPS_ENDPOINT` is checked for S3 anchors and `kms:` keys.** With it set, agentsec refuses to start unless a region is set and its S3 or KMS client calls a FIPS endpoint; before, boto3 could ignore the variable without an error (the value `1`, an endpoint override, no region). With it unset in a `us-gov-*` region a warning is logged. [docs/KEYS.md](docs/KEYS.md#fips-endpoints) also says what is and is not FIPS 140 validated: agentsec claims no validation.
+- **NIST SP 800-53 Rev. 5 AU mapping.** [docs/threat-model/nist-800-53-au.md](docs/threat-model/nist-800-53-au.md) says, for AU-2 to AU-12, what the audit log does, what the deployer must do (time synchronization, log retention, review) and what is not covered. It is a mapping, not a compliance claim.
 
 ### Changed
 

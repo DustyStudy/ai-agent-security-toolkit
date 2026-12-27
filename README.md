@@ -129,7 +129,7 @@ See the [production checklist](docs/PRODUCTION.md) and [full limitations](docs/R
 
 - **Start:** [five-minute tour](docs/TOUR.md), [command and integration reference](docs/REFERENCE.md), [production guide](docs/PRODUCTION.md), [architecture](docs/ARCHITECTURE.md)
 - **More guides:** [multi-agent flow](docs/MULTI_AGENT.md), [shared state, tenants and quotas](docs/STATE.md), [signing keys, rotation and KMS](docs/KEYS.md)
-- **Compliance:** [crosswalk](docs/threat-model/frameworks.md) to OWASP LLM and Agentic Top 10, MITRE ATLAS, NIST AI RMF, ISO/IEC 42001 and EU AI Act, with what is not mitigated
+- **Compliance:** [crosswalk](docs/threat-model/frameworks.md) to OWASP LLM and Agentic Top 10, MITRE ATLAS, NIST AI RMF, ISO/IEC 42001 and EU AI Act, with what is not mitigated; [NIST SP 800-53 AU controls](docs/threat-model/nist-800-53-au.md) for the audit log
 - **Releases:** [changelog](CHANGELOG.md), [test evidence](docs/evidence/), [checks run on each release](RELEASE_CHECKLIST.md), [support](SUPPORT.md)
 
 ## Development

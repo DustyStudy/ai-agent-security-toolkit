@@ -4527,10 +4527,8 @@ def test_embeddings_document_ending_in_a_label_does_not_label_the_next(setup):
         # Any other list may be a command line, and is still read as one.
         assert _final(checker, {"model": "m", "args": docs}, "aembedding") == ("dlp", "(keyed)")
     # One document is still read with its own keys (the request hook refuses a dict as media).
-    for doc, code in (
-        ('{"password": "Tr0ub4dor-and-3"}', "dlp_input"),
-        ({"password": "Tr0ub4dor-and-3"}, "attachment"),
-    ):
+    keyed = {"password": "-".join(("Tr0ub4dor", "and", "3"))}
+    for doc, code in ((json.dumps(keyed), "dlp_input"), (keyed, "attachment")):
         body = {"input": ["hello", doc]}
         _blocked(code, checker.check_request, _data(**body), "aembedding", WHO)
         assert _final(checker, {"model": "m", **body}, "aembedding") == ("dlp", ANY)

@@ -186,6 +186,7 @@ def test_a_slow_tls_client_that_keeps_reading_gets_the_whole_answer(pki):
         "timeout_keep_alive": 30,
     }
     ctx = ssl.create_default_context(cafile=str(pki / "ca.pem"))
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
     with serving(header_timeout_protocol(10, limit_s), **config) as (_, port):
         with socket.socket() as raw:
             raw.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)

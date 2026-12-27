@@ -250,15 +250,19 @@ class ExfilLinkValidator:
         return out
 
     def sanitize(self, text: str) -> str:
-        text = _controls_read(text)  # then every client reads the URLs looked for below
-        images, links = self._external_urls(text)
-        for u in sorted(set(images), key=len, reverse=True):
+        # As check reads them: a URL refused only where a control character cuts it goes too.
+        images, links = (
+            {written for u in urls for written in (u, _CONTROL.sub("\ufffd", u))}
+            for urls in self._found_urls(text)
+        )
+        text = _controls_read(text)  # what is left, every client reads the same way
+        for u in sorted(images, key=len, reverse=True):
             # A scheme or "//" with no host ("https:", "//") has nothing to remove, and
             # replacing it would rewrite every link in the answer. Left alone it is still a
             # violation: OutputGuard's re-check then blocks the answer.
             if not self._host_less(u):
                 text = text.replace(u, "[removed-external-url]")
-        for u in sorted(set(links), key=len, reverse=True):
+        for u in sorted(links, key=len, reverse=True):
             if self._link_action(u) == Action.REDACT:
                 text = text.replace(u, "[removed-external-url]")
         return text

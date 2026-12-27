@@ -8,6 +8,7 @@ from agentsec.middleware.validators import (
     Action,
     BlocklistLinkValidator,
     DangerousContentValidator,
+    EgressAllowlistValidator,
     ExfilLinkValidator,
     OutputGuard,
 )
@@ -380,6 +381,27 @@ def test_a_wildcard_does_not_cover_the_name_before_it(rest: str) -> None:
 def test_ordinary_bare_urls_on_allowed_hosts_pass(text: str) -> None:
     v = ExfilLinkValidator(["ok.com", "*.ok.com"], markdown_renderer="commonmark")
     assert not v.check(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "see https://{}\x01@ok.com/ now",
+        "Open \x1b]8;;https://{}\x1b\\the report\x1b]8;;\x1b\\ now.",
+    ],
+)
+@pytest.mark.parametrize("host", ["evil.example", "intranet", "3325256711"])
+def test_a_url_refused_only_up_to_the_control_is_removed(text: str, host: str) -> None:
+    blocked = Blocklist.from_entries(domains=["evil.example"], networks=["198.51.100.7"])
+    for v in (
+        BlocklistLinkValidator(blocked),
+        ExfilLinkValidator(["ok.com"]),
+        EgressAllowlistValidator(["ok.com"]),
+    ):
+        if host == "intranet" and isinstance(v, BlocklistLinkValidator):
+            continue  # not listed
+        assert v.check(text.format(host))
+        assert host not in OutputGuard([v]).process(text.format(host)).text
 
 
 def test_the_new_readings_are_linear() -> None:

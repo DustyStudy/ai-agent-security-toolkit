@@ -4,6 +4,25 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-27
+
+Audit-trail release for NIST SP 800-53 AU controls, plus the fixes from a second security review. Read the lines marked **Action** or **Behaviour change** before upgrading.
+
+### Upgrade notes
+
+This list covers the changes most likely to stop or surprise you. It is not complete: read every line marked **Action** or **Behaviour change** below.
+
+- **Run `agentsec policy validate` on every tool policy with 1.2.0 before you roll it out.** Policies with a rule that did nothing (`roots` without `type: path`, `hosts` without `type: url`, an empty `enum` and the like) or a tool set to `false`, `no`, `0`, `''` or `[]` no longer load. This is stricter than the stability promise for schema v2 allows in a minor release; it is made for security.
+- **`type: any` argument limits, and policy hooks, checks and approvers with path arguments, refuse more calls.**
+- **SIEM counts of `Denied` rise**: more gateway and LiteLLM records now carry a decision. Monitor mode no longer reports `Denied` for traffic it lets through.
+- **A SIEM or CEF feed needs a writable audit folder** for its cursor. Let the backlog drain before you upgrade.
+- **`/readyz` can answer 503 `audit_unanchored`** (new: the anchor keeps failing) and answers `audit_unwritable` earlier, under 16 MiB free. The LiteLLM plugin then does not start.
+- **With `AWS_USE_FIPS_ENDPOINT=true`, anything that uses S3 anchors or `kms:` keys needs a region** (`AWS_DEFAULT_REGION` or the profile's; `AWS_REGION` is not read) and a FIPS endpoint for it, or it does not start. So does a value other than `true` or `false`.
+- **`agentsec serve` on Windows needs uvicorn 0.36 or later**, and the container image no longer scans (`agentsec-scan` is not in it).
+- **`agentsec pdp clear-session --audit` writes two records**, and an empty `--audit` value is refused.
+- **Alerts and library callers:** PDP faults answer 403 on the Envoy path, not 500. A missing boto3 raises `ValueError`, not `ImportError`. `RetrySink` drops the oldest records past 100,000. Your own records with `action: block` no longer force an anchor.
+- If your own process uses an anchor, call `logger.anchoring.anchor(logger, wait=True)` at shutdown.
+
 ### Security
 
 - Output guard: a backtick glued to a bare URL (``https://host/a` ... ` ``) no longer opens a code span. GitHub-style clients make it part of the link, so an image, form or meta refresh after it was live but read as code. **Action:** inline code in such a paragraph is now checked like other text; put a space before the backtick.
@@ -1884,7 +1903,9 @@ Tagged but never released; use 0.4.1.
 ### Security
 - Closed bypasses found in a security review of the toolkit (see the commit history for details).
 
-[Unreleased]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v1.0.3...HEAD
+[Unreleased]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v1.1.0...v1.2.0
+[1.1.0]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v1.0.3...v1.1.0
 [1.0.3]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v1.0.2...v1.0.3
 [1.0.2]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v1.0.1...v1.0.2
 [1.0.1]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v1.0.0...v1.0.1

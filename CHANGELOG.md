@@ -99,6 +99,7 @@ This list covers the changes most likely to stop or surprise you. It is not comp
 - **An early warning before the audit log runs out of room** (AU-5): a log line and the metric `agentsec_gateway_audit_storage_low` (PDP: `agentsec_audit_storage_low`; LiteLLM: the log line only) when its disk has under 128 MiB free or 80% of the total limit is used. `examples/grafana/alerts.yaml` has the alert.
 - **`agentsec audit verify --start-seq N`** verifies a log whose older segments were archived. It needs a signed checkpoint at or after `N` and says which records it did not check. `audit summary` and `audit-export` take it too: without it they fail once a segment is archived. `audit-rotate` does not.
 - **`AWS_USE_FIPS_ENDPOINT` is checked for S3 anchors and `kms:` keys.** With it set, agentsec refuses to start unless a region is set and its S3 or KMS client calls a FIPS endpoint; before, boto3 could ignore the variable without an error (the value `1`, an endpoint override, no region). With it unset in a `us-gov-*` region a warning is logged. [docs/KEYS.md](docs/KEYS.md#fips-endpoints) also says what is and is not FIPS 140 validated: agentsec claims no validation.
+- **NIST SP 800-53 Rev. 5 AU mapping.** [docs/threat-model/nist-800-53-au.md](docs/threat-model/nist-800-53-au.md) says, for AU-2 to AU-12, what the audit log does, what the deployer must do (time synchronization, log retention, review) and what is not covered. It is a mapping, not a compliance claim.
 
 ### Changed
 

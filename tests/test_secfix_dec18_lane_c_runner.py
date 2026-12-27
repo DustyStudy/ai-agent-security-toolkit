@@ -231,7 +231,8 @@ def test_git_command_key(listing, args, key):
         (["submodule", "foreach", "make"], True),
         (["submodule", "--quiet", "sync"], True),
         (["submodule"], False),
-        (["submodule", "status", "--recursive"], False),
+        (["submodule", "status", "--quiet"], False),
+        (["submodule", "status", "--recursive"], True),
     ],
 )
 def test_option_commands(args, refused):

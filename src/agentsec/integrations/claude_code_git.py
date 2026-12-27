@@ -22,6 +22,7 @@ import tempfile
 from collections.abc import Iterator, Sequence
 from contextvars import ContextVar
 from functools import lru_cache, partial
+from itertools import chain
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -190,12 +191,59 @@ def comment_views(command: str, tool: str) -> list[str] | None:
 def _shell_text(command: str, tool: str) -> str:
     """The command as the commit check reads it: continuations joined, CR and CRLF made
     newlines (a lone CR ends a line in PowerShell), PowerShell's backtick escapes removed
-    (co`mmit is commit there)."""
+    (co`mmit is commit there) and its `u{63} decoded where it gives a word character."""
     text = join_lines(command, tool).replace("\r\n", "\n").replace("\r", "\n")
-    return text.replace("`", "") if tool == "PowerShell" else text
+    if tool != "PowerShell":
+        return text
+    return _PS_ESCAPE.sub(partial(_decoded, only=_WORD_CHAR), text).replace("`", "")
 
 
-_BRACE = re.compile(r"[$@]\{[^{}\n]*\}|[{}]")
+# What some shell decodes, drops or takes for a blank or a quote, and the word splitter does
+# not: the escapes of bash's $'..' (after any number of backslashes, as each level of quoting
+# doubles them; after a slash too, which _posix_text makes of a backslash off Windows), cmd's
+# ^, PowerShell 7's `u{63} and PowerShell's typographic quotes and blanks beyond space and tab.
+_HEX = "[0-9a-fA-F]"
+_ESCAPE = re.compile(
+    rf"(?<![\\/])(?:[\\/]+(?:x\{{({_HEX}{{1,8}})\}}|x({_HEX}{{1,2}})|u({_HEX}{{1,4}})"
+    rf"|U({_HEX}{{1,8}})|([0-7]{{1,3}}))|[\\/]*\\([nt]))"
+)
+_PS_ESCAPE = re.compile(rf"`u\{{({_HEX}{{1,6}})\}}")
+_PS_BLANK = re.compile("[\v\f\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]")
+_PS_QUOTES = str.maketrans("\u2018\u2019\u201a\u201b\u201c\u201d\u201e", "''''\"\"\"")
+_POWERSHELL = re.compile(r"(?i)pwsh|powershell")
+# A decoded quote or backslash is left as written, so that decoding never moves where a string
+# ends. A _WORD_CHAR does not move where a word ends either.
+_ANY_CHAR = re.compile(r"[\0\t\n -!#-&(-\[\]-~]")
+_WORD_CHAR = re.compile(r"[A-Za-z0-9_./=-]")
+
+
+def _decoded(m: re.Match[str], only: re.Pattern[str] = _ANY_CHAR) -> str:
+    """The character of an escape, or the escape as written if it is not one of ``only``."""
+    if m.lastindex == 6:
+        char = {"n": "\n", "t": "\t"}[m[6]]
+    else:
+        code = int(m[m.lastindex or 0], 8 if m.lastindex == 5 else 16)
+        char = chr(code & 0xFF if m.lastindex == 5 else min(code, 0x10FFFF))
+    return char if only.match(char) else m[0]
+
+
+def _loosened(text: str, tool: str) -> list[tuple[str, str]]:
+    """Other ways to read ``text``, each with the tool to read it as: what bash, cmd or (if
+    ``tool`` is PowerShell or the text names it) PowerShell may make of it, whichever of them
+    runs which part. Read beside the text, never instead of it, and only to find a commit it
+    does not spell: a folder or a message may well hold what looks like an escape."""
+    plain = text.replace("^", "")
+    ways = [_ESCAPE.sub(partial(_decoded, only=c), plain) for c in (_WORD_CHAR, _ANY_CHAR)]
+    found = [(way, tool) for way in ways]
+    if tool == "PowerShell" or _POWERSHELL.search(text):
+        for way in ways:
+            way = _PS_ESCAPE.sub(_decoded, way).replace("`", "").translate(_PS_QUOTES)
+            found.append((_PS_BLANK.sub(" ", way), "PowerShell"))
+    return [way for way in dict.fromkeys(found) if way != (text, tool)]
+
+
+_EXPANSION = re.compile(r"[$@]\{[^{}\n]*\}")
+_BRACE = re.compile(_EXPANSION.pattern + "|[{}]")
 
 
 def _posix_text(text: str) -> str:
@@ -512,6 +560,8 @@ def _unplaced(text: str, calls: Sequence[_Call], sure: bool) -> str:
     spans = []
     for call in calls:
         inert = sure and call.direct and call.args[:1] and call.args[0] in _INERT
+        # git -c {a=b,commit} log is a commit.
+        inert = inert and "{" not in text[call.git.end : call.args[0].begin]
         # A path to git with a substitution in it can hold a commit of its own.
         if (inert or call.args[:1] == ["commit"]) and not re.search(
             r"[$<]\(|`", text[call.git.begin : call.git.end]
@@ -535,6 +585,7 @@ class _Hidden(NamedTuple):
     starts: bool  # it stands where a command can start, so it is no mere mention
     folders: list[set[str]]  # the ways to read the folder of each -C
     unknown: bool  # it runs in a folder or repository that cannot be told
+    span: tuple[int, int]  # where its word git is
 
 
 _REACH = 2000  # how much is read after a git word; options that go on past it count as a commit
@@ -548,7 +599,11 @@ _PIECE = (
     r"""(?:"(?:\\.|\$\([^()]*\)|\$(?!\([^()]*\))|[^"\\$])*"|'[^']*'"""
     r"""|\$\([^()]*\)|`[^`]*`|\\.|[^\s"'\\;&|()<>`])"""
 )
-_TOKEN = re.compile(rf"[ \t]*(\d*(?:[<>]+&?|&>+)[ \t]*)?({_PIECE}+)")
+_WORD = rf"(\d*(?:[<>]+&?|&>+)[ \t]*)?({_PIECE}+)"
+_TOKEN = re.compile(r"[ \t]*" + _WORD)
+_PS_BLANKS = r"(?:[ \t]|<#.*?#>)*+"  # a block comment is a blank
+_PS_TOKEN = re.compile(_PS_BLANKS + _WORD, re.DOTALL)
+_PS_GROUP = re.compile(_PS_BLANKS + r"\(", re.DOTALL)
 _SIMPLE_SUBSTITUTION = re.compile(r"""\$\([^()"'`\n]*\)""")
 _SUBSTITUTION = re.compile(r"\$\([^()]*\)|`[^`]*`")
 _QUOTED = re.compile(r"\"[^\"]*\"|'[^']*'")
@@ -560,6 +615,10 @@ _VAGUE = re.compile(r"[$%`*?\[]")  # a folder the shell works out
 # What runs the quoted text after it (bash -c '..'), but not grep -c '..'.
 _RUNS_TEXT = re.compile(
     r"(?i)[-/]\w*c|-c\w*|-x|--exec|--command|eval|iex|invoke-expression|foreach|trap|watch"
+)
+# What may run a string it gets another way (bash <<< '..', echo '..' | sh).
+_SHELL = re.compile(
+    r"(?i)\b(?:(?:ba|da|z|k|a)?sh|pwsh|powershell|cmd|wsl|eval|iex|invoke-expression|xargs)\b"
 )
 _SEARCH_TOOL = re.compile(r"(?i)(?:\S*[\\/])?(?:[efz]?grep|rg|ag)(?:\.exe)?\s")
 _WRAPPERS = {"chronic", "cmd", "coproc", "doas", "env", "eval", "exec", "find", "ionice", "nice",
@@ -577,26 +636,82 @@ def _ways(raw: str) -> set[str]:
     return ways
 
 
-def _subcommand(tail: str) -> tuple[str | None, list[tuple[str, str]]]:
-    """(git's subcommand in ``tail``, the text after the word git, or None where that is not
-    plain; the global options before it that move git, with their value as written)."""
+# Braces and globs, which the shell expands, and a NUL, which ends a $'..' string early.
+_DARK = re.compile(r"[*?\[{\0]")
+_DARK_WORD = re.compile(r"(?<![^\s;&|()<>`])[^\s;&|()<>`*?\[{\0]*[*?\[{\0][^\s;&|()<>`]*")
+_DARK_PART = re.compile(r"\{[^{},]*\.\.[^{},]*\}|\[[^\]]*\]|[*?{},\[]|[^*?{},\[]+")
+_DARK_AS = {"*": ".*", "?": ".", "{": "(?:", ",": "|", "}": ")", "[": r"\["}
+_DARK_SUB = "?"  # a subcommand that may be commit
+
+
+def _may_be(raw: str, name: str) -> bool:
+    """Whether braces and globs may make the word ``raw`` into ``name``. A brace that is not
+    closed counts, as does a word too long to try."""
+    word = re.sub(_Q, "", raw)
+    if not _DARK.search(word):
+        return False
+    parts = _DARK_PART.findall(word[:200])
+    if "\0" in word or len(word) > 200 or len(parts) > 16:
+        return True
+    pattern = "".join(
+        _DARK_AS.get(p) or (".*" if p[0] == "{" else "." if p[0] == "[" else re.escape(p))
+        for p in parts
+    )
+    try:
+        return re.fullmatch(pattern, name) is not None
+    except re.error:
+        return True
+
+
+# Braces hold the letters they expand to, or a range; ? and [f-h] need none. Not a bare *.
+_GIT_LIKE = re.compile(r"[git\0]|\{[^{},]*\.\.|^[^{]*(?:\?|\[[^{\]]+\])[^{]*$")
+
+
+def _dark_git(raw: str) -> bool:
+    """Whether the word ``raw`` may be git: ``gi?``, ``{git,commit}``, but not a bare ``*``."""
+    base = raw.lower().rpartition("/")[2]
+    return (
+        not _ASSIGN.match(raw)
+        and _GIT_LIKE.search(base[:200]) is not None
+        and (_may_be(base, "git") or _may_be(base, "git.exe"))
+    )
+
+
+def _subcommand(
+    tail: str, tool: str, ticked: bool = False
+) -> tuple[str | None, list[tuple[str, str]]]:
+    """(git's subcommand in ``tail``, the text after the word git; None where that is not
+    plain, _DARK_SUB where the shell may make it commit; the global options before it that
+    move git, with their value as written). ``ticked``: git itself is between backticks, so
+    the next one ends the command and starts no substitution."""
     options: list[tuple[str, str]] = []
-    pos, valued, plain = 0, "", True
-    while m := _TOKEN.match(tail, pos):
+    token = _PS_TOKEN if tool == "PowerShell" else _TOKEN
+    pos, valued, plain, dark = 0, "", True, False
+    while m := token.match(tail, pos):
         pos = m.end()
         raw = m[2]
         if m[1]:
             continue  # a redirection and its file
         plain &= not re.search(r"[(`]", _SIMPLE_SUBSTITUTION.sub("", raw))
+        word = re.sub(_Q, "", raw)
+        if valued or word.startswith("-"):
+            # {a,b} is several words: what follows may be an option's value, not a subcommand.
+            bare = _EXPANSION.sub("", _QUOTED.sub("", raw))  # ${ROOT}/.. is no brace list
+            dark |= "{" in bare and ("," in bare or ".." in bare)
         if valued:
             options.append((valued, raw))
             valued = ""
             continue
-        word = re.sub(_Q, "", raw)
         name, eq, _ = word.partition("=")
         if word == "commit":
             return word, options
         if not word.startswith("-"):
+            # com$(..)mit, `echo commit`, $(..$(..)..); PowerShell's @('commit').
+            runs = "$(" in raw or ("`" in raw and not ticked)
+            runs |= raw[-1] == "$" and tail[pos : pos + 1] == "("
+            runs |= tool == "PowerShell" and tail.startswith("@(", m.start(2))
+            if dark or runs or _may_be(raw, "commit"):
+                return _DARK_SUB, options
             ends = tail[pos : pos + 1] not in ("'", '"', "`", "(", "\\")
             return (raw if plain and ends and re.fullmatch("[a-z][a-z-]*", raw) else None), options
         if word.startswith("-C") and len(word) > 2:
@@ -605,12 +720,15 @@ def _subcommand(tail: str) -> tuple[str | None, list[tuple[str, str]]]:
             options.append((name, raw))
         elif name in _GLOBAL_VALUED and not eq:
             valued = name
-    return None, options
+    # git ('commit'): PowerShell runs the group for the word.
+    dark |= tool == "PowerShell" and _PS_GROUP.match(tail, pos) is not None
+    return _DARK_SUB if dark else None, options
 
 
-def _starts(before: str) -> tuple[bool, bool]:
-    """(whether a command can start right after ``before``, whether a wrapper that stands
-    there changes folder). ``before``: the last _REACH_BACK characters at most."""
+def _starts(before: str) -> tuple[bool | None, bool]:
+    """(whether a command can start right after ``before``, None in a string or a comment;
+    whether a wrapper that stands there changes folder). ``before``: the last _REACH_BACK
+    characters at most."""
     piece = re.split(r"[\n;&|(){}`]", before)[-1]
     if len(piece) == _REACH_BACK:
         return True, False  # what the command starts with is out of reach
@@ -626,7 +744,7 @@ def _starts(before: str) -> tuple[bool, bool]:
         if runs and not _SEARCH_TOOL.match(outer.lstrip()):
             piece = inner
         elif inner and inner[-1] not in "\\/":
-            return False, False  # text: echo "run git commit"
+            return None, False  # text: echo "run git commit"
         else:
             piece = outer  # sudo "git"
     words = piece.split()
@@ -636,32 +754,49 @@ def _starts(before: str) -> tuple[bool, bool]:
         name = re.split(r"[\\/]", word)[-1].lower().removesuffix(".exe")
         if name in _WRAPPERS:
             return True, _wrapper_moves(words)
+        if word.startswith("#"):
+            return None, False
         known = name in _CHDIR_PREFIX or name in _CHDIR_IF or "<" in word or ">" in word
         if not known and not _ASSIGN.match(word):
             return False, False
     return True, False
 
 
-def _hidden_commits(text: str) -> list[_Hidden]:
+def _hidden_commits(text: str, tool: str = "Bash") -> list[_Hidden]:
     """Every ``git [options] commit`` that ``text`` spells, quoted or not: ``bash -c '..'``,
     ``"$(..)"``, or what a comment's apostrophe makes the parser take for a string. ``text``
-    is without what the parser placed (:func:`_unplaced`)."""
+    is without what the parser placed (:func:`_unplaced`).
+
+    Also a git command that may be a commit once the shell has expanded its braces and globs
+    or run its group or substitution. Not in a string or a comment, unless a shell that may
+    run it is named; nor where git itself is a glob too (ls g* c*), unless a command can
+    start there."""
     found: list[_Hidden] = []
-    for i, m in enumerate(_GIT_WORD.finditer(text)):
+    darks = (m for m in _DARK_WORD.finditer(text) if _dark_git(m[0]))
+    for i, m in enumerate(chain(_GIT_WORD.finditer(text), darks)):
         if i == _MAX_GIT_WORDS:
-            found.append(_Hidden(True, [], False))
+            found.append(_Hidden(True, [], False, (0, 0)))
             break
         tail = text[m.end() : m.end() + _REACH]
-        dashed = tail[0] == "-"  # git-commit
-        sub, options = (None, []) if dashed else _subcommand(tail)
-        if sub is not None and sub != "commit":
+        dashed = tail[:1] == "-"  # git-commit
+        ticked = "`" in tail and text.count("`", 0, m.start()) % 2 == 1
+        sub, options = (None, []) if dashed else _subcommand(tail, tool, ticked)
+        begin = m.start()
+        if m.re is _DARK_WORD:
+            begin += len(m[0]) - len(m[0].lstrip("'\""))
+            if "{" in m[0] and _may_be(m[0], "commit"):
+                sub = _DARK_SUB  # {git,commit,-m,x}
+        if sub not in (None, "commit", _DARK_SUB):
             continue  # git log --grep commit
         unknown = False
         if sub is None and not dashed:
             # Quotes in quotes: bash -c "git -C \"a b\" commit", '..'\''..'\''..'.
-            sub, options = _subcommand(tail.replace('\\"', '"').replace("'\\''", "'"))
+            unquoted = tail.replace('\\"', '"').replace("'\\''", "'")
+            if unquoted != tail:
+                sub, options = _subcommand(unquoted, tool, ticked)
+        dark = sub == _DARK_SUB
         if sub != "commit":
-            options = []
+            options = options if dark else []
             masked = _QUOTED.sub(lambda q: re.sub(r"[\s;&|]", "_", q[0]), tail)
             inside = tail
             for _ in range(8):  # git -C $(cd $(dirname $0) && pwd) commit, from the inside out
@@ -671,13 +806,20 @@ def _hidden_commits(text: str) -> list[_Hidden]:
             hits = [hit[0] for hit in loose if hit]
             if len(tail) == _REACH and not hits:
                 hits = [t for t in bare if _LOOSE_OPEN.match(t)]
-            if not hits:
+            if not hits and not dark:
                 continue
+            dark &= not hits
             unknown = any(o in hit for hit in hits for o in ("-C", *_MOVING))
         folders = [_ways(raw) for name, raw in options if name == "-C"]
         unknown |= any(n in _MOVING or (n == "-C" and _VAGUE.search(raw)) for n, raw in options)
-        starts, moves = _starts(text[max(0, m.start() - _REACH_BACK) : m.start()])
-        found.append(_Hidden(starts, folders, unknown or moves))
+        starts, moves = _starts(text[max(0, begin - _REACH_BACK) : begin])
+        if dark and not starts:
+            globs = m.re is _DARK_WORD and "}" not in m[0]
+            # "git (the tool)" opens with git; "git" (..) is git in quotes.
+            opens = text[max(0, begin - 1) : begin] in ("'", '"') and m[0][-1] not in "'\""
+            if globs or ((starts is None or opens) and not _SHELL.search(text)):
+                continue
+        found.append(_Hidden(bool(starts), folders, unknown or moves, m.span()))
     return found
 
 
@@ -1056,33 +1198,45 @@ def commit_secrets(command: str, cwd: str | None, tool: str = "Bash") -> list[st
 
 def _commit_secrets(command: str, cwd: str | None, tool: str) -> list[str]:
     text = _shell_text(command, tool)
+    both = "\n".join([text, *(way for way, _ in _loosened(text, tool))])
     # c\ommit, co''mmit, co$'mmit', com\<newline>mit
-    bare = re.sub(r"[\\'\"]|\$(?=['\"])", "", text)
-    if "commit" not in bare.replace("$", ""):
+    bare = re.sub(r"[\\'\"]|\$(?=['\"])", "", both)
+    spelled = "commit" in bare.replace("$", "")
+    if not spelled and not _DARK.search(both) and not re.search(r"[(`]", both):
         return []  # most commands: no parsing, no git
-    if _MOVES_GIT.search(text):
-        # Set anywhere in the line (export, $env:, a prefix): the check would read another
-        # repository or index than the commit does.
-        return ["git commit: a GIT_* repository or index override is not checked for secrets"]
+    # Set anywhere in the line (export, $env:, a prefix): the check would read another
+    # repository or index than the commit does.
+    moved_git = ["git commit: a GIT_* repository or index override is not checked for secrets"]
+    if spelled and _MOVES_GIT.search(both):
+        return moved_git
     unread = ["git commit: the command line could not be read to check it for secrets"]
     views = comment_views(command, tool)
     if views is None:
-        return unread
+        return unread if spelled or "git" in bare.lower() else []
     sure = tool in _UNSURE and not _UNSURE[tool].search(command)
     commits: list[_Call] = []
     hidden: list[_Hidden] = []
-    for reading in dict.fromkeys([text, *(_shell_text(v, tool) for v in views)]):
+    for reading in dict.fromkeys(_shell_text(v, tool) for v in (command, *views)):
         parsed = _parsed_text(reading, tool)
         try:
-            calls = list(_git_calls(parsed, cwd or ""))
+            # No word commit in the line: there is none to place, only one to expand to.
+            calls = list(_git_calls(parsed, cwd or "")) if spelled else []
         except ValueError:
             # Unbalanced quotes (a heredoc with an apostrophe): unreadable, so a commit in it
             # cannot be ruled out.
             return unread
         commits += [c for c in calls if c.args[:1] == ["commit"]]
-        hidden += _hidden_commits(_unplaced(parsed, calls, sure))
+        rest = _unplaced(parsed, calls, sure)
+        spelt = _hidden_commits(rest, tool)
+        for begin, end in (h.span for h in spelt):  # found: not looked for again below
+            rest = rest[:begin] + ";" * (end - begin) + rest[end:]
+        hidden += spelt
+        for way, as_tool in _loosened(rest, tool):
+            hidden += _hidden_commits(way, as_tool)
     if not commits and not hidden:
         return []
+    if _MOVES_GIT.search(both):
+        return moved_git
     # Whether a check that cannot be made denies: not for text that only talks about git
     # commit (grep "git commit").
     starts = any(h.starts for h in hidden)
@@ -1097,6 +1251,7 @@ def _commit_secrets(command: str, cwd: str | None, tool: str) -> list[str]:
         unknown |= any(_VAGUE.search(t) for t in targets)
     reasons = [_UNFOLLOWED] if unknown and strict else []
     primary: list[tuple[str, bool, bool, list[str]]] = []
+    seen_commits: set[tuple[str, bool, bool, tuple[str, ...]]] = set()
     for call in commits:
         if call.here is None:
             reasons.append(_UNFOLLOWED)
@@ -1109,8 +1264,12 @@ def _commit_secrets(command: str, cwd: str | None, tool: str) -> list[str]:
             reasons.append(f"git commit with {', '.join(moved)} is not checked for secrets")
             continue
         beyond, messages = _commit_args(call.args[1:])
-        if (entry := (call.here, beyond, call.after, messages)) not in primary:
-            primary.append(entry)
+        # The message as written and with the escapes of $'..' decoded.
+        plain = tuple(_ESCAPE.sub(_decoded, m) for m in messages)
+        if (entry := (call.here, beyond, call.after, plain)) not in seen_commits:
+            seen_commits.add(entry)
+            both_ways = [m if m == p else f"{m}\n{p}" for m, p in zip(messages, plain, strict=True)]
+            primary.append((call.here, beyond, call.after, both_ways))
     if reasons:
         return list(dict.fromkeys(reasons))
     bases = [cwd, *(p[0] for p in primary)]

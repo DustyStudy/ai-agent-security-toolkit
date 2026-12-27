@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import re
 from dataclasses import replace
 
@@ -27,6 +28,57 @@ from agentsec.middleware.redact.rule import (
 )
 from agentsec.middleware.redact.rules_context import _CONTEXT_RULES
 from agentsec.middleware.redact.values import _list_rule, _not_a_reference
+
+# What a token goes on through after a character outside the token set (Laravel Sanctum's
+# "7|<token>"): only while more of it follows, so closing punctuation stays, and not into an
+# HTML reference or the next field (&user=, ,host:).
+_AUTH_TAIL = (
+    r"(?:(?!&#?\w{1,10};|[&,;][\w.-]{1,64}(?::|=[^\s=\"']))"
+    r"[|!$*@#,;()&^?%]++[._~+/=:-]*+[A-Za-z0-9][A-Za-z0-9._~+/=:-]*+)*+"
+)
+
+
+@functools.cache
+def _cookie_to(escapes: int, quote: str) -> re.Pattern[str]:
+    """A cookie header's text in a string that ``quote`` after ``escapes`` backslashes closes
+    ("": in no string, so to the line end). That quote belongs to the value between two word
+    characters (note=it's), or as a pair right after the "=" (sid="..."); any other quote always
+    does. A line folded after a ";" goes on."""
+    fold = r"(?<=;)\r?\n[ \t]+(?=[^\s=;,:\"']{1,256}=)"
+    if not quote:
+        return re.compile(r"(?:[^\r\n]|" + fold + ")*+")
+    closer = r"\\" * escapes + quote
+    char = (
+        r"[^\r\n\\"
+        + quote
+        + "]|"
+        # A quote behind more backslashes is one level deeper: content.
+        + (rf"\\{{{escapes + 1},}}+{quote}|\\++(?!{quote})" if escapes else r"\\[^\r\n]?")
+    )
+    return re.compile(
+        rf"(?:{char}|{fold}|(?<=\w){closer}(?=\w)"
+        rf"|(?<==){closer}(?![\s,;:)}}\]>])(?:{char})*+{closer}(?=[\s,;<)}}\]]|\\{{0,7}}[\"']|\Z))*+"
+    )
+
+
+def _cookie_rest(m: re.Match[str]) -> re.Pattern[str]:
+    """The cookies after the first name. The quote that ends them opened right before them, or is
+    the last one on the line before the header, if it looks like an opening one."""
+    s, start = m.string, m.start()
+    if m[1]:
+        return _cookie_to(len(m[1]) - 1, m[1][-1])
+    floor = max(s.rfind("\n", 0, start) + 1, start - 4096)
+    at = max(s.rfind('"', floor, start), s.rfind("'", floor, start))
+    if at < 0:
+        return _cookie_to(0, "")
+    first = at
+    while first > floor and at - first < 7 and s[first - 1] == "\\":
+        first -= 1
+    opens = first == floor or s[first - 1] in " \t=:([{,>+"
+    if at + 1 == start or (opens and not s[at + 1].isspace()):
+        return _cookie_to(at - first, s[at])
+    return _cookie_to(0, "")
+
 
 _VENDOR_RULES: tuple[_Rule, ...] = (
     # smbclient -U user%password.
@@ -127,7 +179,9 @@ _VENDOR_RULES: tuple[_Rule, ...] = (
             + _REDACTED
             + r"(?:\[REDACTED:[a-z0-9_]+\])*+("
             + _AUTH_PARAMS
-            + r"|[A-Za-z0-9._~+/=:-]+)"
+            + r"|[A-Za-z0-9._~+/=:-]+"
+            + _AUTH_TAIL
+            + ")"
         ),
         group=1,
     ),
@@ -144,7 +198,9 @@ _VENDOR_RULES: tuple[_Rule, ...] = (
             + _REDACTED
             + r"(?:\[REDACTED:[a-z0-9_]+\])*+("
             + _AUTH_PARAMS
-            + r"|[A-Za-z0-9._~+/=:-]{12,})"
+            + r"|[A-Za-z0-9._~+/=:-]{12,}"
+            + _AUTH_TAIL
+            + ")"
         ),
         group=1,
     ),
@@ -419,7 +475,7 @@ _VENDOR_RULES: tuple[_Rule, ...] = (
     _Rule(
         "bearer_token",
         "secret",
-        re.compile(r"(?i)" + _EDGE_START + r"bearer\s+[A-Za-z0-9._~+/=-]{20,}"),
+        re.compile(r"(?i)" + _EDGE_START + r"bearer\s+(?:\d{1,20}\|)?[A-Za-z0-9._~+/=-]{20,}"),
     ),
     _Rule(
         "cookie_header",
@@ -431,12 +487,13 @@ _VENDOR_RULES: tuple[_Rule, ...] = (
             + _EDGE_START
             + r"(?:set-)?cookie"
             + _ESC_QUOTE
-            + r"[ \t]*:[ \t]*(?:[rb]{0,2}\\{0,7}[\"'])?"
+            # A cookie already redacted does not clear the ones after it.
+            + r"[ \t]*:[ \t]*(?:[rb]{0,2}(\\{0,7}[\"']))?(?:\[REDACTED:[a-z0-9_]+\][;,][ \t]*)*+"
             + _REDACTED
-            + r"([^\s=;,\"'\\]{1,256}=(?:[^\r\n\"'\\]|\\(?!\\{0,6}[\"'])){0,4096})"
+            + r"([^\s=;,\"'\\]{1,256}=)"
         ),
-        group=1,
-        rest=_PATTERNS.compile("rest.cookie_header"),
+        group=2,
+        rest=_cookie_rest,
     ),
     _list_rule(
         "cookie_header",

@@ -21,6 +21,7 @@ from __future__ import annotations
 import io
 import itertools
 import shutil
+import struct
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -118,6 +119,35 @@ def _gif_frames(data: bytes) -> int | None:
     return None
 
 
+_WIDTH, _ROWS, _TILE_WIDTH, _TILE_LENGTH = 256, 278, 322, 323  # TIFF tags
+_ONE_STRIP = 0xFFFFFFFF  # RowsPerStrip's default: the whole image is one strip
+
+
+def _block_too_big(data: bytes, offset: int) -> bool:
+    """Whether the TIFF directory at ``offset`` declares a tile or strip over the pixel cap: the
+    decoder's buffer holds a whole one whatever the image's height, and for some files it is as
+    wide as the image, not the tile. Read from the bytes, as Pillow and libtiff can take
+    different values (a repeated tag, an odd type): anything but one plain number for each size
+    counts as too big."""
+    order = "<" if data.startswith(b"II") else ">"
+    big = struct.unpack_from(f"{order}H", data, 2)[0] == 43
+    head, entry = (f"{order}Q", f"{order}HHQ8s") if big else (f"{order}H", f"{order}HHL4s")
+    start = offset + struct.calcsize(head)
+    end = start + struct.unpack_from(head, data, offset)[0] * struct.calcsize(entry)
+    sizes: dict[int, int] = {}
+    for tag, kind, count, value in struct.iter_unpack(entry, data[start:end]):
+        if tag in (_WIDTH, _ROWS, _TILE_WIDTH, _TILE_LENGTH):
+            if kind not in (3, 4) or count != 1 or tag in sizes:  # SHORT, LONG
+                return True
+            sizes[tag] = struct.unpack_from(order + ("H" if kind == 3 else "L"), value)[0]
+    if _WIDTH not in sizes or (_TILE_WIDTH in sizes) != (_TILE_LENGTH in sizes):
+        return True
+    if _TILE_WIDTH in sizes:
+        return _too_big(max(sizes[_WIDTH], sizes[_TILE_WIDTH]), sizes[_TILE_LENGTH])
+    rows = sizes.get(_ROWS, _ONE_STRIP)
+    return rows != _ONE_STRIP and _too_big(sizes[_WIDTH], rows)
+
+
 def _views(img: Any, skipped: list[str]) -> Iterator[Any]:
     """The frame as each picture a viewer could see. With transparency: the colours alone (a
     model that drops alpha), then over white and over black, since text drawn only in the alpha
@@ -171,6 +201,12 @@ def _image_text(data: bytes, skipped: list[str], deadline: float | None = None) 
                 # check the cap here, before load() decodes a single pixel.
                 if _too_big(*img.size):
                     skipped.append(f"image: more than {MAX_PIXELS} pixels")
+                    break
+                tags = getattr(img, "tag_v2", None)  # TIFF only
+                if tags is not None and _block_too_big(data, tags.offset):
+                    skipped.append(
+                        f"image: a TIFF tile or strip unreadable or over {MAX_PIXELS} pixels"
+                    )
                     break
                 img.load()
                 for view in _views(img, skipped):
@@ -250,4 +286,6 @@ def screen_attachment(
     skipped: list[str] = []
     text = extract_text(data, mime, skipped)
     scan = (scanner or InjectionScanner()).scan(text) if text.strip() else None
+    if scan and scan.truncated:
+        skipped.append("text past the scanner's limit")
     return OcrResult(available=not skipped, text=text, scan=scan, skipped=skipped)

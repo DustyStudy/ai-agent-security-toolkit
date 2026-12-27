@@ -132,9 +132,10 @@ def _write_access(permissions: Any, work: _Work) -> str:
     return "all" if permissions == "write-all" else "none"
 
 
-def _ungated_agent(job: Mapping[Any, Any], repo: Path | None, work: _Work) -> str | None:
+def _ungated_agent(job: Mapping[Any, Any], env: Any, repo: Path | None, work: _Work) -> str | None:
     """The first ``uses:`` or ``run:`` (of the job or a step) that names an agent with no gate,
-    or a local composite action (``uses: ./...``) under ``repo`` whose steps run one.
+    or a local composite action (``uses: ./...``) under ``repo`` whose steps run one. ``env`` is
+    the workflow's own.
 
     Every match is checked: a gated step that only mentions an agent must not cover a later
     step that runs one.
@@ -142,18 +143,13 @@ def _ungated_agent(job: Mapping[Any, Any], repo: Path | None, work: _Work) -> st
     if _gated(job, work):
         return None
     matrix = _matrix(job, work)
-
-    def value(m: re.Match[str]) -> str:
-        found = matrix.get(m[1].casefold(), m[0])
-        work.spend(len(found))
-        return found
-
     for step in chain([job], _steps(job, work)):
         if not _gated(step, work):
             run = step.get("run")
-            if matrix and isinstance(run, str):  # run: ${{ matrix.tool }} -p "$BODY"
+            if isinstance(run, str) and "${{" in run:  # run: ${{ matrix.tool }} -p "$BODY"
                 work.spend(len(run))
-                step = {"uses": step.get("uses"), "run": _MATRIX_REF.sub(value, run)}
+                contexts = _env([env, job.get("env"), step.get("env")], matrix, work)
+                step = {"uses": step.get("uses"), "run": _filled(run, contexts, work)}
             work.reads = _ACTION_READS
             found = _agent_in(step, repo, 0, frozenset(), work)
             if found is not None:
@@ -165,28 +161,110 @@ def _ungated_agent(job: Mapping[Any, Any], repo: Path | None, work: _Work) -> st
     return None
 
 
-_MATRIX_REF = re.compile(r"\$\{\{\s*matrix\.([A-Za-z0-9_-]+)\s*\}\}", re.IGNORECASE)
+# One ${{ }}: a }} inside a string literal does not end it. An unclosed one runs to the end.
+_EXPRESSION = re.compile(r"\$\{\{((?:[^'}]++|'[^']*(?:'|\Z)|\}(?!\}))*+)(?:\}\}|\Z)")
+# In an expression: a string literal, or env/matrix with the static part of its path. ASCII, as
+# IGNORECASE alone also takes a dotless i for an i.
+_VALUE_REF = re.compile(
+    r"'[^']*'|(?<![\w.-])(env|matrix)(?![\w-])((?:\s*\.\s*[\w-]+|\s*\[\s*'[^']*'\s*\])*+)",
+    re.IGNORECASE | re.ASCII,
+)
+_PATH_PART = re.compile(r"[\w-]+|'([^']*)'", re.ASCII)
+
+# Static strings by dotted, case-folded path (GitHub reads contexts in any case). Each is held
+# under every shorter path too, and all of them under "", the whole context.
+_Values = dict[str, list[str]]
 
 
-def _matrix(job: Mapping[Any, Any], work: _Work) -> dict[str, str]:
-    """The job's matrix keys (case-folded, as GitHub reads contexts) and their string values
-    joined, from the lists and the ``include`` entries, for matching in ``run:``."""
+def _value(ref: re.Match[str], held: Mapping[str, _Values], work: _Work) -> str | None:
+    """The static strings an ``env`` or ``matrix`` reference can give, joined; None when it
+    names no static value, or for a string literal."""
+    if ref[1] is None:
+        return None
+    values = held[ref[1].lower()]
+    parts = [m[0] if m[1] is None else m[1] for m in _PATH_PART.finditer(ref[2])]
+    names = [p.casefold() for p in parts]
+    if names and names[0] not in values:
+        return None
+    # A step the scan did not see (an index, an object from elsewhere): all that is above it.
+    while names and ".".join(names) not in values:
+        work.spend(len(ref[2]))
+        names.pop()
+    found = values.get(".".join(names))
+    if found is None:
+        return None
+    work.spend(len(found) + sum(map(len, found)))
+    return " ".join(found)
+
+
+def _filled(run: str, held: Mapping[str, _Values], work: _Work) -> str:
+    """``run`` with each ``env`` and ``matrix`` reference, wherever it stands in a ``${{ }}``,
+    replaced by its static strings. An expression that uses none is left as written."""
+
+    def value(ref: re.Match[str]) -> str:
+        found = _value(ref, held, work)
+        return ref[0] if found is None else found
+
+    def fill(m: re.Match[str]) -> str:
+        text = _VALUE_REF.sub(value, m[1])
+        return m[0] if text == m[1] else text.strip()
+
+    return _EXPRESSION.sub(fill, run)
+
+
+def _env(maps: list[Any], matrix: _Values, work: _Work) -> dict[str, _Values]:
+    """The ``matrix`` and the static text of the ``env:`` maps, outermost first. A ``${{ }}`` in
+    a value stands for the env and matrix strings it uses, from the maps outside its own; the
+    rest of it (``${{ inputs.x }}``) is left out."""
+    env: _Values = {}
+    held = {"matrix": matrix, "env": env}
+
+    def fill(m: re.Match[str]) -> str:
+        found = (_value(ref, held, work) for ref in _VALUE_REF.finditer(m[1]))
+        return " ".join(f for f in found if f is not None)
+
+    for row in maps:
+        layer = []
+        for key, value in row.items() if isinstance(row, Mapping) else ():
+            work.spend(10)
+            if isinstance(key, str) and isinstance(value, str):
+                work.spend(len(value))
+                text = _EXPRESSION.sub(fill, value)
+                if text.strip():
+                    layer.append((key.casefold(), text))
+        for name, text in layer:
+            env.setdefault(name, []).append(text)
+            env.setdefault("", []).append(text)
+    return held
+
+
+def _matrix(job: Mapping[Any, Any], work: _Work) -> _Values:
+    """The strings of the job's matrix, from its lists and the ``include`` entries, objects in
+    them included."""
     strategy = job.get("strategy")
     matrix = strategy.get("matrix") if isinstance(strategy, Mapping) else None
     if not isinstance(matrix, Mapping):
         return {}
-    include = matrix.get("include")
-    values: dict[str, list[str]] = {}
-    for row in chain([matrix], include if isinstance(include, list) else ()):
-        work.spend(10)
-        for key, given in row.items() if isinstance(row, Mapping) else ():
-            work.spend(10)
-            for value in given if isinstance(given, list) else [given]:
-                work.spend(10)
-                if isinstance(key, str) and isinstance(value, str):
-                    work.spend(len(value))
-                    values.setdefault(key.casefold(), []).append(value)
-    return {k: " ".join(v) for k, v in values.items()}
+    values: _Values = {}
+    lists = {k: v for k, v in matrix.items() if k not in ("include", "exclude")}
+    left: list[tuple[tuple[str, ...], Any]] = [((), lists), ((), matrix.get("include"))]
+    while left:
+        path, held = left.pop()
+        size = len(held) if isinstance(held, Mapping | list) else 0
+        work.spend(10 * (1 + size) * (1 + len(path)))
+        if isinstance(held, Mapping):
+            left += [((*path, k.casefold()), v) for k, v in held.items() if isinstance(k, str)]
+        elif isinstance(held, list):
+            left += [(path, v) for v in held]
+        else:
+            for depth in range(len(path) + 1):
+                name = ".".join(path[:depth])
+                work.spend(10 + len(name))
+                found = values.setdefault(name, [])
+                if isinstance(held, str):
+                    work.spend(len(held))
+                    found.append(held)
+    return values
 
 
 def _containers(job: Mapping[Any, Any], work: _Work) -> Iterator[tuple[str, str]]:
@@ -400,7 +478,7 @@ def _scan_file(
         for name, job in jobs.items():
             if not isinstance(job, Mapping):
                 continue
-            step = _ungated_agent(job, repo, work)
+            step = _ungated_agent(job, workflow.get("env"), repo, work)
             if step is None:
                 continue
             work.spend(10 * len(step) + len(secrets))

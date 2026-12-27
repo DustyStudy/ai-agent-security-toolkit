@@ -115,3 +115,8 @@ f64e3663df2bdbd595e9d937b4d77044e2431fab:tests/test_secure_defaults_approvers.py
 951301a7c62df20bd3c147768d832864e0633680:tests/upgrade/test_upgrade_from_0_26_0.py:generic-api-key:113
 951301a7c62df20bd3c147768d832864e0633680:tests/upgrade/test_upgrade_from_0_26_0.py:generic-api-key:125
 951301a7c62df20bd3c147768d832864e0633680:src/agentsec/middleware/redact/fragments.py:curl-auth-user:517
+# Made-up passwords in redaction tests on the December 26 review branch (a variant of the xkcd
+# passphrase and a random word). Later commits build them at run time. Reviewed: not secrets.
+b9b5e2f0a884fc01253a56280a85d024eb793cc1:tests/test_secfix_dec26_integration.py:generic-api-key:96
+6b0359199bf35f0c64364884652de1fd112298ad:tests/test_litellm_policy.py:generic-api-key:4453
+6b0359199bf35f0c64364884652de1fd112298ad:tests/test_litellm_policy.py:generic-api-key:4454

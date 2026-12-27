@@ -188,7 +188,8 @@ def test_a_corrupt_session_record_blocks(tmp_path: Path) -> None:
     eng.store.set(
         "session:" + Engine._session("ci", None), b'{"calls": {}, "total": "0", "taint": []}'
     )
-    with pytest.raises(ValueError, match="malformed"):
+    # Not a ValueError: the server would answer it as the caller's bad request.
+    with pytest.raises(RuntimeError, match="ValueError: PDP session record is malformed"):
         call(eng, "send_email")
 
 

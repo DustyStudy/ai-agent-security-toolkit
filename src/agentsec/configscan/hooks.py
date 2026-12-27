@@ -16,6 +16,9 @@ _EXPANDED = {
     "servers": "mcp_server",
     "hooks": "hook",
 }
+# A config file with more entries than this is reported, not scanned: each entry costs a few
+# milliseconds, however short it is.
+MAX_ENTRIES = 1000
 # shortcut: only a handler whose own command line names `agentsec hook` is recognised, not a
 # wrapper script that runs it. Upgrade if wrappers turn out to be how people register it.
 _HOOK_WORD = re.compile(r"hook\b")

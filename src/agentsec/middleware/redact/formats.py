@@ -134,8 +134,6 @@ def _assignment_rules(
 
 
 _LINE_START = r"(?m:^)[ \t]*(?:-[ \t]+)?(?:export[ \t]+)?[\w.-]{0,64}?"
-# The value runs to a blank, so after redaction only a blank or the end follows the placeholder.
-_LINE_VALUE = r"(?!\\{0,7}[\"'])(?!\[REDACTED:[a-z0-9_]+\](?:\s|$))(\S{4,})"
 # Anywhere else (ENV KEY=..., set KEY=..., -e "KEY=...", `KEY=...`), a '&', ',' or ';' in the
 # value's first 4 characters fails closed: the value runs to whitespace or a quote, unless the
 # separator starts the next field (Password=abc;Database=app) or no 4-character run follows
@@ -166,6 +164,13 @@ _CONN_KEY = (
     r"(?i:server|data source|host|addr(?:ess)?|port|uid|user(?: ?id|name)?|database(?:name)?|dbname"
     r"|dsn|initial catalog|driver|provider|encrypt|trusted_connection"
     r"|(?:integrated|persist) security(?: info)?)[ \t]*="
+)
+# The value runs to a blank, so after redaction only a blank or the end follows the placeholder,
+# or the other fields of a connection string whose password _CONN_PASSWORD cut. Each must be
+# name=value up to one of _CONN_KEY: a placeholder written before a bare secret hides nothing.
+_LINE_VALUE = (
+    r"(?!\\{0,7}[\"'])(?!\[REDACTED:[a-z0-9_]+\](?:\s|$|;(?:[ \t]*+[A-Za-z][\w. -]{0,31}="
+    r"[^;\"'\r\n]{0,256}+;){0,16}?[ \t]*+" + _CONN_KEY + r"))(\S{4,})"
 )
 _CONN_BEFORE = re.compile(r"(?<![\w-])" + _CONN_KEY + r"[^\"'\r\n]*;[ \t]*\Z")
 _CONN_AFTER = re.compile(r"[^\"'\r\n]*?;[ \t]*" + _CONN_KEY)

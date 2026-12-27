@@ -111,7 +111,10 @@ def test_allowed_host_prefix_does_not_hide_the_real_host(text):
     v = ExfilLinkValidator(allowed_hosts=["docs.example.com"], fingerprint_key=_KEY)
     found = v.check(text)
     evil = {"host_hmac": redact_hmac(redact_key(_KEY), "evil.test")}
-    assert found and all(x.detail == evil and "evil.test" not in x.message for x in found), found
+    # "www.example.com\u3000@evil.test" is two links, by client: both hosts are reported.
+    first = {"host_hmac": redact_hmac(redact_key(_KEY), "www.example.com")}
+    assert any(x.detail == evil for x in found), found
+    assert all(x.detail in (evil, first) and "evil.test" not in x.message for x in found), found
 
 
 def test_css_allowed_host_prefix_does_not_hide_the_real_host():

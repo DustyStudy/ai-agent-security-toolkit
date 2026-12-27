@@ -75,9 +75,27 @@ PSV_HEADER_CELL = _PSV_HEADER_CELL
 # "label | value" line per column.
 _RECORD_ROW = re.compile(r"\+?-\[ RECORD \d{1,20} \][-+]*+")
 RECORD_ROW = _RECORD_ROW
+# By table kind: the separator, and the blanks around a cell.
+_CSV_SEP = {",": (",", r"[ \t]"), ";": (";", r"[ \t]"), "tsv": (r"\t", " ")}
+# A whole quoted cell, line breaks included (RFC 4180): a note of a password manager's export.
+# Bounded, and the closing quote must end the cell, so a stray quote does not join rows.
+_CSV_QUOTED = {
+    kind: r"\"(?:[^\"]|\"\"){0,8192}+\"(?=" + blank + r"*+\r?(?:" + sep + r"|\n|\Z))"
+    for kind, (sep, blank) in _CSV_SEP.items()
+}
 _CSV_CELL = {
-    sep: re.compile(r"(?:^|" + sep + r")[ \t]*(\"(?:[^\"\n]|\"\"){0,4096}\"|[^" + sep + r"\n]*)")
-    for sep in ",;"
+    kind: re.compile(
+        f"(?:^|{sep}){blank}*({_CSV_QUOTED[kind]}"
+        + r"|\"(?:[^\"\n]|\"\"){0,4096}\"|[^"
+        + sep
+        + r"\n]*)"
+    )
+    for kind, (sep, blank) in _CSV_SEP.items()
+}
+_CSV_ROW = {
+    kind: re.compile(f"{cell}(?:{sep}{cell})*+")
+    for kind, (sep, blank) in _CSV_SEP.items()
+    for cell in (rf"{blank}*+(?:{_CSV_QUOTED[kind]}{blank}*+\r?|[^{sep}\n]*+)",)
 }
 _HTML_TABLE_TAG = _PATTERNS.compile("named.html_table_tag")
 _HTML_CELL_TEXT = re.compile(r"(?:\s|<[^<>]{0,256}>)*+")
@@ -103,7 +121,7 @@ def _table_cells(line: str, kind: str) -> list[tuple[int, int]]:
             spans = spans[1:]  # the outer pipe opens the row
         if spans and bars and line[bars[-1] + 1 :].strip() == "":
             spans = spans[:-1]
-    elif kind == "tsv":
+    elif kind == "tsv" and "\n" not in line:
         edges = [-1, *(i for i, c in enumerate(line) if c == "\t"), len(line)]
         spans = [(a + 1, b) for a, b in itertools.pairwise(edges)]
     else:
@@ -154,6 +172,115 @@ def _label_value(line: str, label: tuple[int, int], cell: tuple[int, int]) -> st
     if m is None or b - a < 4 or re.search(r"\s", line[a:b]) or not _value_cell(line, a, b):
         return None
     return "password_assignment" if m.group(1) else "secret_assignment"
+
+
+# One of these is in every name _TABLE_LABEL takes: a line without them holds no key/value pair.
+_LABEL_WORDS = ("pass", "pw", "key", "secret", "token", "credential", "sig")
+_PAIR_LABEL = re.compile(r"\w[\w .-]{0,63}")
+_PAIR_CELLS = 8  # a wider row is a table's, not a setting with its id and dates
+# A cell that is a name, type, version, date or setting, not a secret: sha256sum, rsa4096,
+# us-east-1, md5_hash, 1.0.0-rc1, 2026-12-01, varchar(255), min:8, expires=3600. All its letters
+# are small, and between separators its digits stand together (a UUID's or token's do not).
+_PLAIN_CELL = re.compile(
+    r"(?i:x?oauth|sha|md|aes|rsa|ed|base|utf|[hre]s|bcrypt|(?:n?var|n)?char|int|address|line"
+    r"|email|phone|user)[_-]?\d{1,5}(?:sum|url|mb\d)?"
+    r"|[a-z]*+\d{0,4}+[a-z]*+(?:[._-][a-z]*+\d{0,4}+[a-z]*+)++"
+    r"|v\d{1,4}(?:alpha|beta|rc)\d{1,4}"
+    r"|[a-z_]++[=:(][a-z0-9_=:|(),.-]*+"
+)
+# A value that may be a column's name (password,field1).
+_NUMBERED_WORD = re.compile(r"[A-Za-z][A-Za-z_-]*\d{1,3}")
+# Where the label may be prose or a word list's (token, a blank by the comma), a value needs more.
+_STRONG = re.compile(r"(?=.*[A-Za-z])(?:(?=.*[a-z])(?=.*[A-Z]).{8,}|.{12,})")
+
+
+def _names_credential(text: str) -> bool:
+    low = text.lower()
+    return any(word in low for word in _LABEL_WORDS)
+
+
+def _secret_cell(value: str) -> bool:
+    return (
+        _SECRET_SHAPED.search(value) is not None
+        and _PLAIN_CELL.fullmatch(value) is None
+        and _TABLE_LABEL.fullmatch(value.rstrip(")]")) is None
+    )
+
+
+def _pair_values(line: str) -> list[tuple[int, int, int, str]]:
+    """A key/value row's secret-shaped values, each right after the cell that names it
+    (db_password,x or sqlite3's 2|db_password|x): the name's column, the span and the kind."""
+    sep = re.search("[,;|]", line)
+    if sep is None or not _names_credential(line):
+        return []
+    cells = _table_cells(line, "psv" if sep[0] == "|" else sep[0])
+    if len(cells) > _PAIR_CELLS:
+        return []
+    # sqlite3's .mode quote: 'db_password','x'.
+    cells = [
+        (a + 1, b - 1) if b - a > 2 and line[a] == line[b - 1] == "'" else (a, b) for a, b in cells
+    ]
+    out = []
+    for col, (label, cell) in enumerate(itertools.pairwise(cells)):
+        value = line[slice(*cell)]
+        if (
+            not _PAIR_LABEL.fullmatch(line, *label)
+            or not _secret_cell(value)
+            or (kind := _label_value(line, label, cell)) is None
+        ):
+            continue
+        # "Admin Password,x" and "db_password, x" may be prose, and with both blanks they are.
+        blanks = (" " in line[slice(*label)]) + (" " in line[label[1] : cell[0]])
+        sure = not blanks and _HEADER_LABEL.fullmatch(line, *label)
+        if sure or (blanks < 2 and _STRONG.fullmatch(value)):
+            out.append((col, *cell, kind))
+    return out
+
+
+def _heads_table(
+    lines: list[str], i: int, kind: str, pairs: list[tuple[int, int, int, str]]
+) -> bool:
+    """A line that reads as a header and as key/value pairs is a header if a value may be a
+    column's name, or if the row below has a secret where the pair has its name."""
+    below = _table_cells(lines[i + 1], kind) if i + 1 < len(lines) else []
+    return any(
+        _NUMBERED_WORD.fullmatch(lines[i], a, b)
+        or (col < len(below) and _secret_cell(lines[i + 1][slice(*below[col])]))
+        for col, a, b, _ in pairs
+    )
+
+
+# A quote that ends a cell: not a doubled or backslash-escaped one.
+_CELL_END = re.compile(r"(?<![\"\\])(?:\"\")*+\"(?= *+\r?(?:[,;|\t]|\Z))")
+_CELL_LINES = 256
+
+
+def _open_row(
+    lines: list[str], starts: list[int], ends: dict[int, int], first: int, stop: int, kind: str
+) -> tuple[int, list[tuple[int, int]]]:
+    """A row whose last cell's quote does not close on its line, read on to the line where one
+    ends a cell (``ends``: its number and place): the row's last line and its cells. For what
+    _CSV_ROW does not read: backslash escapes, a longer cell, pipes.
+    shortcut: a separator after an escaped quote on the row's first line counts as a cell; read
+    the escapes in _CSV_CELL if such exports turn up."""
+    k, at = first, 0  # at: where line k starts in the row
+    cells = _table_cells(lines[first], kind)
+    while cells:
+        line, a = lines[k], cells[-1][0] - at
+        quote = a if line[a : a + 1] == '"' else a - 1
+        if quote < 0 or line[quote] != '"' or _CELL_END.search(line[quote + 1 :]):
+            break
+        nxt = next((n for n in range(k + 1, min(stop, first + _CELL_LINES)) if n in ends), None)
+        if nxt is None:
+            break
+        k, at = nxt, starts[nxt] - starts[first]
+        cells[-1] = (cells[-1][0], at + ends[k] - 1)
+        # The rest of the line, after one character for the cell just closed.
+        more = _table_cells("x" + lines[k][ends[k] :], kind)[1:]
+        if not more:
+            break
+        cells += [(a + at + ends[k] - 1, b + at + ends[k] - 1) for a, b in more]
+    return k, cells
 
 
 # A reference that may run over a separator: $(cat a,b), and {{ a,b }}, which DLP skips.
@@ -229,8 +356,24 @@ def _table_findings(text: str) -> _Findings:
     text = box_ascii(text)
     lines = text.split("\n")
     starts = list(itertools.accumulate((len(x) + 1 for x in lines), initial=0))
-    i = 0
-    while i < len(lines):
+    yield from _line_tables(text, lines, starts, 0, len(lines), _names_credential(text))
+    if "<" in text:
+        yield from _html_table_findings(text)
+
+
+def _line_tables(
+    text: str,
+    lines: list[str],
+    starts: list[int],
+    i: int,
+    stop: int,
+    named: bool,
+    join: bool = True,
+) -> _Findings:
+    """The credentials in the tables of lines ``i`` to ``stop``. ``named``: the text holds a
+    credential's name. ``join``: read a CSV row whose quoted cell holds line breaks as one row."""
+    ends: dict[int, int] | None = None  # see _open_row
+    while i < stop:
         checkpoint()
         line = lines[i]
         if "[ RECORD " in line and _RECORD_ROW.fullmatch(line.strip()):
@@ -250,6 +393,11 @@ def _table_findings(text: str) -> _Findings:
             # Two columns at least: "api_key," alone is a line of a Python list or import.
             if len(parts) > 1 and all(_CSV_HEADER_CELL.fullmatch(c) for c in parts):
                 kind = "tsv" if sep == "\t" else sep
+        if named and kind not in ("md", "tsv") and (pairs := _pair_values(line)):
+            for _, a, b, name in pairs:
+                yield starts[i] + a, starts[i] + b, name
+            if kind is not None and not _heads_table(lines, i, kind, pairs):
+                kind = None  # the cells below it are labels
         if kind is None:
             i += 1
             continue
@@ -258,31 +406,54 @@ def _table_findings(text: str) -> _Findings:
         if not columns and kind != "md":  # prose with commas: its next line may be a header
             i += 1
             continue
+        # A row may lack an empty last column; one with fewer cells ends the table.
+        need = len(header) - (header[-1][0] == header[-1][1]) if kind != "md" else 0
         j = i + (2 if kind == "md" else 1)
-        while j < len(lines) and lines[j].strip():
+        while j < stop and lines[j].strip():
             checkpoint()
+            first, base = j, starts[j]
             row = lines[j]
             if kind == "md" and "|" not in row:
                 break
+            if join and kind in _CSV_ROW and '"' in row:
+                end = _CSV_ROW[kind].match(text, base).end()  # type: ignore[union-attr]
+                if end > base + len(row):
+                    row = text[base:end]
+                    j += row.count("\n")
             cells = _table_cells(row, kind)
-            # Unquoted separators inside a value add cells: a credential column then reads
-            # every cell it may have moved to (fail closed). Fewer cells end the table.
-            extra = len(cells) - len(header)
-            if kind != "md" and (extra < -1 or (extra == -1 and header[-1][0] < header[-1][1])):
+            if join and kind != "md" and '"' in lines[first] and (j == first or len(cells) < need):
+                if ends is None:
+                    found = ((k, _CELL_END.search(x)) for k, x in enumerate(lines) if '"' in x)
+                    ends = {k: m.end() for k, m in found if m}
+                j, cells = _open_row(lines, starts, ends, first, stop, kind)
+                row = text[base : starts[j] + len(lines[j])]
+            if len(cells) < need:
+                j = first  # each line of a joined row may head a table of its own
                 break
-            extra = max(extra, 0) if kind != "md" else 0
-            base = starts[j]
-            for a, b, name in _windows(row, cells, columns, extra):
-                if a < b and _value_cell(row, a, b) and (held := _held_kind(row[a:b], name)):
-                    yield base + a, base + b, held
+            rows = [(base, row, cells)]
+            if j > first:  # as may one inside its quoted cell
+                yield from _line_tables(text, lines, starts, first + 1, j + 1, named, join=False)
+                # Or the quote was a stray one (a ditto mark) and each line is a row.
+                each = ((starts[k], lines[k]) for k in range(first + 1, j + 1))
+                rows += [
+                    (at, x, c) for at, x in each if len(c := _table_cells(x, kind)) >= max(need, 2)
+                ]
+            for at, x, c in rows:
+                # Unquoted separators inside a value add cells: a credential column then reads
+                # every cell it may have moved to (fail closed).
+                extra = max(len(c) - len(header), 0) if kind != "md" else 0
+                for a, b, name in _windows(x, c, columns, extra):
+                    if a < b and _value_cell(x, a, b) and (held := _held_kind(x[a:b], name)):
+                        yield at + a, at + b, held
+            for k in range(first, j + 1) if named and kind not in ("md", "tsv") else ():
+                for _, a, b, name in _pair_values(lines[k]):
+                    yield starts[k] + a, starts[k] + b, name
             # A label cell then its value (a pipe-less row the row rule cannot anchor).
             for label, cell in itertools.pairwise(cells) if kind == "md" else ():
                 if (kind_ := _label_value(row, label, cell)) is not None:
                     yield base + cell[0], base + cell[1], kind_
             j += 1
         i = j
-    if "<" in text:
-        yield from _html_table_findings(text)
 
 
 def _html_cell(text: str, a: int, b: int) -> tuple[int, int]:

@@ -5,6 +5,8 @@ the output guard finds nothing in the window around it (the released tail plus e
 not yet released). The window is checked once per step of ``max(64, hold // 4)`` visible
 characters (``hold`` if smaller), not per chunk, so a release can lag that much. Everything after an unclosed ``[``, ``![``, ``<`` or code fence is held,
 so a link or a fenced block is checked whole. A link closes at its own ``)``, as in cmark.
+A code span is released whole, and a backtick with no closer is held to the end of its
+paragraph (see _code_cut). A line with right-to-left letters is released whole (_bidi_cut).
 
 Markup a reading of the checks may drop is no context (see _markup). Once the window is not
 clean, is read in a way _markup does not model, holds a CSS fetch (``url(``, ``@import``, ``image-set(``) or
@@ -17,7 +19,9 @@ by that final check; the gateway then ends the stream with an error (see app.py)
 from __future__ import annotations
 
 import re
+import string
 from bisect import bisect_left
+from collections.abc import Iterable
 from urllib.parse import unquote
 
 from agentsec.middleware.redact import (
@@ -48,15 +52,18 @@ from agentsec.middleware.redact import (
 from agentsec.middleware.redact import (
     table_cells as _table_cells,
 )
+from agentsec.middleware.redact.fold import SEQUENCE as _SEQUENCE
+from agentsec.middleware.validators import (
+    _BLANK_LINE,
+    _SPAN_BREAK,
+    OutputGuard,
+    css_decoded,
+)
 from agentsec.middleware.validators import (
     TAG_NAME as _TAG_NAME,
 )
 from agentsec.middleware.validators import (
     VOID_TAGS as _VOID_TAGS,
-)
-from agentsec.middleware.validators import (
-    OutputGuard,
-    css_decoded,
 )
 from agentsec.middleware.validators import (
     hides as _hides,
@@ -79,6 +86,7 @@ from agentsec.middleware.validators import (
 from agentsec.middleware.validators import (
     variants as _variants,
 )
+from agentsec.middleware.validators.bidi import _bidi_rtl
 
 FENCE = "```"
 _SPACES = re.compile(r"\s+")
@@ -214,6 +222,17 @@ def _one_space(run: re.Match[str]) -> str:
     return "\n" if "\n" in run[0] or "\r" in run[0] else " "
 
 
+def _context(text: str) -> str:
+    """Released text as the next windows hold it: invisible characters dropped and whitespace
+    runs collapsed. A run with a line break ("\n" or a lone "\r") stays "\n", so ^-anchored
+    rules (reference definitions) see the same line starts as the final check, and a blank line
+    stays one: backticks do not pair across it. Split at blank lines first, as an invisible
+    character on a line makes it no blank one."""
+    parts = _BLANK_LINE.split(text)
+    parts = [_SPACES.sub(_one_space, p if p.isascii() else _visible(p)) for p in parts]
+    return _SPACES.sub(lambda run: "\n\n" if "\n\n" in run[0] else run[0], "\n\n".join(parts))
+
+
 # A CSS fetch (in a <style> body, say) is not held like a tag: escaped newlines, comments or
 # slashes can pad its URL out of the window, so one sends the rest to the final check.
 # So does any <style>: in <svg> or <math> its text is HTML-decoded, and "&#000...117;" (any
@@ -306,6 +325,99 @@ def _held(text: str, openers: list[int], cut: int) -> int:
 
 
 _BRACKET = re.compile(r"!?\[|\]")
+_TICKS = re.compile("`+")
+
+
+# A table's delimiter row ("|---|:-:|"), its line end included in the search.
+_DELIM_LINE = re.compile(r"(?:^|(?<=\r))(?=[^\r\n|]*\|)[ \t>|:-]++(?=[\r\n])", re.MULTILINE)
+
+
+def _one_pairing(text: str, start: int, end: int, cells: bool = True) -> bool:
+    """Whether every reading pairs the backtick runs of text[start:end] alike: no backslash may
+    escape a backtick, and no paragraph may end in it, nor a table cell (``cells``: whether it
+    may be in a table), as written or with its string escapes decoded."""
+    span = text[start:end]
+    return "\\`" not in span and not any(
+        _BLANK_LINE.search(r) or any(cells or m[0] != "|" for m in _SPAN_BREAK.finditer(r))
+        for r in (span, *_string_levels(span))
+    )
+
+
+_LINE_REST = re.compile(r"[ \t]*+[\r\n]")
+
+
+def _fenced(text: str, start: int, end: int, size: int) -> bool:
+    """Whether text[start:end], from one run of ``size`` backticks to the next, is a code fence:
+    both runs start a line and nothing follows the closer on its own. ``text`` starts one."""
+    if size < 3 or not _LINE_REST.match(text, end):
+        return False
+    for at in (start, end - size):
+        while at and text[at - 1] in " \t":
+            at -= 1
+        if at and text[at - 1] not in "\r\n":
+            return False
+    return True
+
+
+def _code_cut(text: str, limit: int) -> int:
+    """``limit``, or the start of an earlier code span that ends past it or may still open:
+    a backtick run pairs with a later one of its length in the paragraph, however far, and a
+    check then reads through both. ``text`` starts outside a span. Runs that readings may
+    pair differently (_one_pairing) are held until the paragraph ends. Linear: each run is
+    popped once, and the spans read do not overlap.
+    shortcut: rendering._rendered's _SPAN_BREAK reading pairs runs across a blank line, which
+    no client does, and ends a cell at any "|". Following it would buffer every answer with a
+    stray backtick or a shell pipe in a code span, so such a pair is left to the final check,
+    unless the "|" is in a table: after another on its line, or below a delimiter row."""
+    start = 0
+    for blank in _BLANK_LINE.finditer(text):
+        start = blank.end()  # no span crosses one: only the last paragraph can be open
+    runs = [m.span() for m in _TICKS.finditer(text, start)]
+    later: dict[int, list[int]] = {}  # length -> starts, the next one last
+    for a, b in reversed(runs):
+        later.setdefault(b - a, []).append(a)
+    pos = start
+    row = table = False  # whether a "|" is before the run on its line, a delimiter row above
+    for a, b in runs:
+        if a >= limit:
+            break
+        if a < pos:  # inside the last span
+            continue
+        line = max(text.rfind("\n", pos, a), text.rfind("\r", pos, a))
+        row = text.find("|", max(line, pos), a) != -1 or (row and line == -1)
+        table = table or _DELIM_LINE.search(text, pos, a) is not None
+        same = later[b - a]
+        while same and same[-1] <= a:
+            same.pop()
+        pos = same[-1] + b - a if same else len(text) + 1
+        fenced = _fenced(text, a, pos, b - a)
+        a -= text[a - 1 : a] == "\\"  # a backslash before it stays with it
+        if pos > limit or not (fenced or _one_pairing(text, a, pos, row or table)):
+            return a
+    return limit
+
+
+# Where a bidi client starts a new line (validators.bidi splits its text there too).
+_LINE_END = re.compile("[\n\r\u2029\x1c-\x1e\x85]")
+
+
+def _bidi_cut(text: str, mask: bytearray) -> int:
+    """Start of the last, unfinished line of ``text`` if a bidi client may reorder it, else
+    ``len(text)``: digits after right-to-left letters show before them, right after what stands
+    before the letters, however many there are. A line end in markup (``mask``) or in a code
+    span ends no line.
+    shortcut: each line is read on its own; a protected string whose halves meet only over a
+    line end once both lines are reordered is left to the final check."""
+    if text.isascii() and "&" not in text and "\\" not in text:
+        return len(text)
+    ends = [m.end() for m in _LINE_END.finditer(text) if not mask[m.start()]]
+    # The last 8 are tried (each reads the text once), then all of it counts as one line.
+    line = next((e for e in ends[:-9:-1] if _code_cut(text, e) == e), 0)
+    last = text[line:]
+    levels = [last, *_string_levels(last)]
+    return line if any(_bidi_rtl(r) for x in levels for r in (x, _unescape(x))) else len(text)
+
+
 # cmark: spaces and tabs, with at most one line end. Possessive, so a failed match cannot
 # retry each split of a long space run (polynomial backtracking, on every streamed chunk).
 _WS = r"[ \t]*+(?:(?:\r\n|\r|\n)[ \t]*+)?+"
@@ -376,6 +488,23 @@ def _unseen(ch: str, gap: bool) -> tuple[bool, bool]:
     return not seen, gap
 
 
+def _shown(text: str, gap: bool) -> tuple[list[int], bool]:
+    """Indexes in ``text`` of the characters that count toward the window, and _unseen's
+    ``gap`` after it: letters and digits as fold() reads them. Those are all that every check
+    keeps: the secret scan drops combining marks and control characters, and a protected
+    token is matched with everything else dropped (validators.readings._bare)."""
+    at = []
+    for i, ch in enumerate(text):
+        if ch.isascii():  # folds to itself
+            gap, seen = ch.isspace(), ch.isalnum()
+        else:
+            unseen, gap = _unseen(ch, gap)
+            seen = not unseen and any(map(str.isalnum, fold(ch)))
+        if seen:
+            at.append(i)
+    return at, gap
+
+
 def _all_unseen(text: str) -> bool:
     gap = True  # where a reference sits is not tracked: a mark counts as on whitespace
     for ch in text:
@@ -385,14 +514,21 @@ def _all_unseen(text: str) -> bool:
     return True
 
 
+_PUNCTUATION = frozenset(string.punctuation)
+
+
 def _visible(text: str) -> str:
     """``text`` with what _unseen skips dropped; whitespace kept, and a space for a character
-    that ends on whitespace ("´"), so runs still collapse."""
-    out = []
+    that ends on whitespace ("´"), so runs still collapse. One is kept after punctuation, or
+    dropping it could make markup ("`\u200b`" is not "``", nor "<\u200bb>" a tag)."""
+    out = [""]
     gap = False
     for ch in text:
         unseen, gap = _unseen(ch, gap)
-        out.append(ch if not unseen or ch.isspace() else " " if gap else "")
+        if not unseen or ch.isspace() or (not gap and out[-1] in _PUNCTUATION):
+            out.append(ch)
+        elif gap:
+            out.append(" ")
     return "".join(out)
 
 
@@ -434,14 +570,17 @@ _HIDDEN_HTML = (("<!--", "-->"), ("<![CDATA[", "]]>"), ("<?", "?>"), ("<!", ">")
 # Where a reading may see a tag (validators._MD_TAG, _LAX_TAG: a letter after "<"); "</" with
 # anything after it is read as one too, which only masks more.
 _TAG_START = re.compile(r"<[/A-Za-z]")
+# An end tag every reading takes: a line break or an attribute in it, or a backslash before
+# it, makes it text to some.
+_END_TAG = re.compile(r"</[A-Za-z][A-Za-z0-9-]*[ \t]*>")
 # What a decoding can make that a rendered reading then reads as markup: a string escape any
 # of these ("\u003c!--" is a comment once decoded), a character reference (decoded after
 # rendering, before links are read) a bracket, parenthesis or "!" ("&#91;" opens alt text).
-_LEVEL_MARKUP = "<>[]()!&`*~_\\%+"
+_LEVEL_MARKUP = (*"<>[]()!&`*~_\\%+", "\\`")
 _REF_MARKUP = "[]()!"
 
 
-def _more(decoded: str, text: str, chars: str) -> bool:
+def _more(decoded: str, text: str, chars: Iterable[str]) -> bool:
     return any(decoded.count(c) > text.count(c) for c in chars)
 
 
@@ -450,6 +589,7 @@ def _decodes_to_markup(text: str) -> bool:
     not have raw, which _markup cannot place (character references: see _ref_brackets)."""
     return "\\" in text and any(
         _more(level, text, _LEVEL_MARKUP)
+        or _SEQUENCE.search(level) is not None
         or ("&" in level and _more(_unescape(level), text, _REF_MARKUP))
         for level in _string_levels(text)
     )
@@ -493,6 +633,15 @@ def _pairs_out(text: str, start: int, end: int) -> bool:
     return depth != 0
 
 
+def _splits_code(text: str, start: int, end: int) -> bool:
+    """Whether only one end of the element text[start:end] may sit in a code span, where it is
+    no tag. Not when its backtick runs pair among themselves."""
+    runs = _TICKS.findall(text, start, end)
+    return bool(runs) and (
+        len(runs) % 2 == 1 or len(set(runs)) > 1 or not _one_pairing(text, start, end)
+    )
+
+
 def _markup(text: str) -> bytearray | None:
     """1 for each character of ``text`` that some reading of the output checks may drop: tags,
     comments, the content of an element that may hide it (any with an attribute, as
@@ -501,17 +650,22 @@ def _markup(text: str) -> bytearray | None:
     link destinations, escapes, character references, markdown markers and %XX and "+".
     Unclosed, it runs to the end. Wider than any one reading, which only holds more.
 
-    None (buffer the rest) where a reading may pair brackets other than the raw text does: a
-    bracket in a tag, comment or hidden element, or one a decoding makes. Linear: each "<"
-    and bracket is read once, and each outermost bracket pair masked once."""
-    if _decodes_to_markup(text):
+    None (buffer the rest) where a reading may pair brackets or backticks other than the raw
+    text does: one in a tag, comment or hidden element, or one a decoding makes. Also where
+    readings may end a hidden element at different end tags (_END_TAG), and at a
+    terminal escape, raw or decoded: the secret scan drops the text in it (redact.fold).
+    Linear: each "<" and bracket is read once, and each outermost bracket pair masked once."""
+    if _SEQUENCE.search(text) or _decodes_to_markup(text):
         return None
     mask = bytearray(len(text))
     for m in _DROPPED.finditer(text):
         mask[m.start() : m.end()] = b"\x01" * (m.end() - m.start())
     done = 0  # end of the last such reference: each character is masked once (linear)
     for m in _PCT_RUN.finditer(text) if "%" in text else ():
-        if m.start() >= done and any("&" in r for r in _pct_rounds(m[0])):
+        rounds = _pct_rounds(m[0])
+        if any(map(_SEQUENCE.search, rounds)):
+            return None
+        if m.start() >= done and any("&" in r for r in rounds):
             done = _REF_REST.match(text, m.end()).end()  # type: ignore[union-attr]
             mask[m.start() : done] = b"\x01" * (done - m.start())
     raw, text = text, _ref_brackets(text)
@@ -531,9 +685,10 @@ def _markup(text: str) -> bytearray | None:
         if opener is not None:
             end = text.find(opener[1], i + 2)
             end = len(text) if end == -1 else end + len(opener[1])
+            tag = text[i:end]
         else:
-            end = _tag_end(text, i)
-            end = len(text) if end == -1 else end + 1
+            end_at = _tag_end(text, i)
+            end = len(text) if end_at == -1 else end_at + 1
             tag = text[i:end]
             name = nm[1].lower() if (nm := _TAG_NAME.match(tag)) else ""
             if hidden == -1:
@@ -543,13 +698,17 @@ def _markup(text: str) -> bytearray | None:
                     and (name == "table" or _hides(tag, name, 2))
                 ):
                     hidden, depth, hidden_name = i, 1, name
-            elif name == hidden_name:
+            elif name == hidden_name and end_at != -1:
+                if tag[1:2] == "/" and (text[i - 1] == "\\" or not _END_TAG.fullmatch(tag)):
+                    return None  # a reading that takes it as text hides more than this
                 depth += -1 if tag[1:2] == "/" else 1
                 if not depth:
-                    if _has_bracket(text, hidden, end):
+                    if _has_bracket(text, hidden, end) or _splits_code(text, hidden, end):
                         return None
                     mask[hidden:end] = b"\x01" * (end - hidden)
                     hidden = -1
+        if end < len(text) and "`" in tag:
+            return None
         if hidden == -1:
             if _pairs_out(text, i, end):
                 return None
@@ -616,12 +775,8 @@ class Holdback:
         if len(self._pending) > self._cap:
             self.buffering = True
             return ""
-        new = []
-        for i, ch in enumerate(piece):
-            unseen, self._gap = _unseen(ch, self._gap)
-            if not unseen:
-                new.append(start + i)
-        self._seen += new
+        new, self._gap = _shown(piece, self._gap)
+        self._seen += [start + i for i in new]
         self._count += len(new)
         # Holding on is always safe: released or stalled, the next check waits for a step more
         # visible text, so padding and per-token chunks never rescan the window each time.
@@ -639,11 +794,18 @@ class Holdback:
             self.buffering = True
             return ""
         at = len(self._tail) - self._base
-        shown = [p for p in self._seen if not mask[at + p]]
+        # Nor does text after a backtick that may still open a span: it may join what is before.
+        end = self._base + _code_cut(self._pending, len(self._pending) - 1)
+        shown = [p for p in self._seen if p < end and not mask[at + p]]
         behind = shown[-self._hold - 1] + 1 - self._base if len(shown) > self._hold else 0
-        limit = min(behind, unclosed(self._pending, self._fence_open))
-        while limit > 0 and self._pending[limit - 1] == "`":
-            limit -= 1  # never split a fence, so fence parity stays countable
+        limit = min(
+            behind,
+            unclosed(self._pending, self._fence_open),
+            _bidi_cut(self._pending, mask[len(self._tail) :]),
+        )
+        while limit > 0 and self._pending[limit - 1] in "`\\":
+            limit -= 1  # never split a fence, so fence parity stays countable, nor "\" and "`"
+        limit = _code_cut(self._pending, limit)
         if limit <= 0:
             return ""
         # A window can start inside a code fence, and the tail's spaces are collapsed, so its
@@ -681,19 +843,20 @@ class Holdback:
         self._base += limit
         del self._seen[: bisect_left(self._seen, self._base)]
         self._sent.append(out)
-        # Invisible characters dropped and whitespace runs collapsed, then cut to start at the
-        # 2 * hold-th character from the end that no reading drops: markup does not crowd the
-        # context out, and the cut is never inside markup. Released text ends outside markup
-        # (it ends after a shown character). A run with a line break ("\n" or a lone "\r")
-        # stays "\n", so ^-anchored rules (reference definitions) see the same line starts as
-        # the final check.
-        tail = self._tail + out
-        if not tail.isascii():
-            tail = _visible(tail)
-        tail = _SPACES.sub(_one_space, tail)
+        # Cut to start at the 2 * hold-th character from the end that no reading drops: markup
+        # does not crowd the context out, and the cut is never inside markup. Released text ends
+        # outside markup (it ends after a shown character). Nor is it inside a code span, whose
+        # closer alone would pair with the next backtick: such a span is kept whole (in a
+        # paragraph that has ended, which nothing to come pairs with, only if it fits).
+        tail = _context(self._tail + out)
         mask = _markup(tail)
-        keep = [i for i, ch in enumerate(tail) if not (mask and mask[i]) and not ch.isspace()]
+        keep = [i for i in _shown(tail, False)[0] if not (mask and mask[i])]
         cut = keep[-2 * self._hold] if len(keep) >= 2 * self._hold else 0
+        if cut and "`" in tail:
+            blank = _BLANK_LINE.search(tail, cut)
+            start = _code_cut(tail[: blank.start()] if blank else tail, cut)
+            if not blank or len(tail) - start <= self._cap:
+                cut = start
         # Markup-heavy (the context would cost too much CPU), or read in a way _markup does
         # not model (collapsing spaces can join a "\" to what follows): buffer the rest.
         if mask is None or len(tail) - cut > self._cap:

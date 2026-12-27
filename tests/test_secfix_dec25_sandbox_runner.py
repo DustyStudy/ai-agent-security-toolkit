@@ -915,17 +915,29 @@ def test_repository_below(tmp_path):
     (tmp_path / ".git").mkdir()
     (tmp_path / "a" / "b").mkdir(parents=True)
     (tmp_path / "A2").mkdir()
-    assert not _git_repository_below(str(tmp_path))
+
+    def below(top, git_dir=tmp_path / ".git", gitfile=""):
+        return _git_repository_below([str(top)], str(git_dir), str(gitfile), set())
+
+    assert not below(tmp_path)
+    assert below(tmp_path, tmp_path / "A2")  # the .git at the top is another repository
     (tmp_path / "a" / "b" / ".git").write_text("gitdir: x\n")
-    assert _git_repository_below(str(tmp_path))
-    assert _git_repository_below(str(tmp_path / "missing"))
+    assert below(tmp_path)
+    assert not below(tmp_path, gitfile=os.path.realpath(tmp_path / "a" / "b" / ".git"))
+    assert below(tmp_path / "missing")
 
 
 def test_repository_below_gives_up_on_a_huge_tree(tmp_path, monkeypatch):
     monkeypatch.setattr("agentsec.sandbox.subprocess_runner._GIT_WALK_DIRS", 3)
     for i in range(5):
         (tmp_path / str(i)).mkdir()
-    assert _git_repository_below(str(tmp_path))
+    look = functools.partial(_git_repository_below, [str(tmp_path)], str(tmp_path / ".git"), "")
+    huge = set()
+    assert look(huge)
+    # The answer is kept, so the next command does not walk the tree again.
+    monkeypatch.setattr("agentsec.sandbox.subprocess_runner._GIT_WALK_DIRS", 100)
+    assert look(huge)
+    assert not look(set())
 
 
 # ---------------------------------------------------------------- "--" and a child git

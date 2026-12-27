@@ -20,7 +20,8 @@ RUN python -m venv --without-pip /opt/agentsec \
     && pip install --require-hashes -r requirements/requirements-release-tools.txt
 
 # The wheel is built as the release builds it: backend from the hashed lock, no isolation.
-COPY pyproject.toml README.md LICENSE ./
+# setup.py keeps the agentsec-scan and agentsec-litellm modules out of it.
+COPY pyproject.toml setup.py README.md LICENSE ./
 COPY src ./src
 RUN python -m build --no-isolation --wheel \
     && pip --python /opt/agentsec/bin/python install --no-deps dist/*.whl

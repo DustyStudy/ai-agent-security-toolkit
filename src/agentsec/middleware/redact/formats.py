@@ -6,17 +6,39 @@ import functools
 import re
 from collections.abc import Callable
 
-from agentsec.middleware.redact.fragments import _REDACTED
+from agentsec.middleware.redact.fragments import _ESC_QUOTE, _NOT_LITERAL, _REDACTED
 from agentsec.middleware.redact.rule import _Rule
 from agentsec.middleware.redact.values import (
     _ESCAPE,
     _LITERAL_PREFIX,
     _NAME_LITERAL,
+    _REFERENCE,
     _SCHEME_REFERENCE,
     _fstring_literal,
+    _holds_value,
     _list_rule,
     _not_a_closer,
 )
+
+# A quote written inside a value in the same quotes, if one still closes it: doubled (YAML, SQL,
+# PowerShell, C#), or in the shell's '\'' and '"'"'.
+_DOUBLED = r"'(?:\\'|\"'\")?'(?=[^'\n]*+')"
+_DOUBLED_DQ = r"\"\"(?=[^\"\n]*+\")"
+# What may follow the quote that closes a value of more than one line.
+_AFTER_QUOTE = r"[ \t]*+[,;)}\]]*+[ \t]*+(?:(?:#|//)[^\n]*+)?(?:\r?\n|\Z)"
+# Before a key that starts its line.
+_KEY_HEAD = re.compile(
+    r"(?m:^)[ \t]*+(?:-[ \t]+)?(?:export[ \t]+)?[\"']?[\w.-]{0,64}\Z",
+)
+
+
+def _quoted_rest(quote: str, unit: str) -> Callable[[re.Match[str]], re.Pattern[str]]:
+    """A quoted value's rest: its line and, when the key starts its line (YAML, .env), up to 16
+    more, if a quote at a line end closes it (an unclosed one does not withhold what follows)."""
+    line = "(?:" + unit + ")*+"
+    one = re.compile(line)
+    more = re.compile(line + r"(?:(?:\n" + line + "){1,16}+(?=" + quote + _AFTER_QUOTE + "))?")
+    return lambda m: more if _KEY_HEAD.search(m.string, max(0, m.start() - 128), m.start()) else one
 
 
 def _assignment_rules(
@@ -50,13 +72,15 @@ def _assignment_rules(
             re.compile(
                 key
                 + _LITERAL_PREFIX
-                + r"\"(?!\[REDACTED:[a-z_]+\]\")((?:[^\"\\\n]|"
+                + r"\"(?!\"\"|\[REDACTED:[a-z_]+\]\")((?:[^\"\\\n]|"
                 + _ESCAPE
+                + "|"
+                + _DOUBLED_DQ
                 + r"){1,4096})\"?"
             ),
             check=_not_a_closer,
             group=1,
-            rest=re.compile(r"(?:[^\"\\\n]|" + _ESCAPE + r")*+"),
+            rest=_quoted_rest('"', r"[^\"\\\n]|" + _ESCAPE + "|" + _DOUBLED_DQ),
         ),
         _Rule(
             kind,
@@ -64,13 +88,16 @@ def _assignment_rules(
             re.compile(
                 key
                 + _LITERAL_PREFIX
-                + r"'(?!\[REDACTED:[a-z_]+\]')((?:[^'\\\n]|"
+                # Not on Python's three quotes: they have their own rule.
+                + r"'(?!''|\[REDACTED:[a-z_]+\]')((?:[^'\\\n]|"
                 + _ESCAPE
+                + "|"
+                + _DOUBLED
                 + r"){1,4096})'?"
             ),
             check=_not_a_closer,
             group=1,
-            rest=re.compile(r"(?:[^'\\\n]|" + _ESCAPE + r")*+"),
+            rest=_quoted_rest("'", r"[^'\\\n]|" + _ESCAPE + "|" + _DOUBLED),
         ),
         # Python triple quotes ("""x""", '''x'''), which may span lines.
         *(
@@ -107,8 +134,6 @@ def _assignment_rules(
 
 
 _LINE_START = r"(?m:^)[ \t]*(?:-[ \t]+)?(?:export[ \t]+)?[\w.-]{0,64}?"
-# The value runs to a blank, so after redaction only a blank or the end follows the placeholder.
-_LINE_VALUE = r"(?!\\{0,7}[\"'])(?!\[REDACTED:[a-z0-9_]+\](?:\s|$))(\S{4,})"
 # Anywhere else (ENV KEY=..., set KEY=..., -e "KEY=...", `KEY=...`), a '&', ',' or ';' in the
 # value's first 4 characters fails closed: the value runs to whitespace or a quote, unless the
 # separator starts the next field (Password=abc;Database=app) or no 4-character run follows
@@ -118,6 +143,82 @@ _SPLIT_VALUE = (
     r"(?![^\s\"'`]{0,64}?[&,;][\w.-]{1,64}[=:])"
     r"((?=[^\s\"'`]{0,64}?[^\s\"'`&,;=:]{4})[^\s\"'`]{4,})"
 )
+# The password of a connection string (Server=h;Password=a,b c;Database=x) runs to the next ";":
+# ODBC braces ({a;b}) whole, or up to a ";" that a field or the end follows, or up to the closing
+# quote; else one word, since prose may follow.
+# A character of it may be an HTML reference (web.config); &quot; before a separator is a closer.
+_CONN_CHAR = (
+    r"(?:&(?:(?:amp|lt|gt);|(?:quot|apos|#x?\d{2,3});(?![\s,;:}\])<&]|\Z))"
+    r"|[^;\"'\r\n\\]|\\(?!\\{0,6}[\"']))"
+)
+_CONN_PASSWORD = (
+    r"(?m)(?<![\w.-])(?i:password|pwd)[ \t]*+=[ \t]*+"
+    + _REDACTED
+    + r"(\{(?:[^}\"\r\n]|\}\}){1,256}+\}|"
+    + _CONN_CHAR
+    + r"{1,256}+(?=;[ \t]*(?:[A-Za-z][\w. -]{0,31}=|[\r\"'\\]|$)|(?<!\s)\\{0,7}[\"'])|(?:(?!\s)"
+    + _CONN_CHAR
+    + r"){1,256}+)"
+)
+_CONN_KEY = (
+    r"(?i:server|data source|host|addr(?:ess)?|port|uid|user(?: ?id|name)?|database(?:name)?|dbname"
+    r"|dsn|initial catalog|driver|provider|encrypt|trusted_connection"
+    r"|(?:integrated|persist) security(?: info)?)[ \t]*="
+)
+# The value runs to a blank, so after redaction only a blank or the end follows the placeholder,
+# or the other fields of a connection string whose password _CONN_PASSWORD cut. Each must be
+# name=value up to one of _CONN_KEY: a placeholder written before a bare secret hides nothing.
+_LINE_VALUE = (
+    r"(?!\\{0,7}[\"'])(?!\[REDACTED:[a-z0-9_]+\](?:\s|$|;(?:[ \t]*+[A-Za-z][\w. -]{0,31}="
+    r"[^;\"'\r\n]{0,256}+;){0,16}?[ \t]*+" + _CONN_KEY + r"))(\S{4,})"
+)
+_CONN_BEFORE = re.compile(r"(?<![\w-])" + _CONN_KEY + r"[^\"'\r\n]*;[ \t]*\Z")
+_CONN_AFTER = re.compile(r"[^\"'\r\n]*?;[ \t]*" + _CONN_KEY)
+_HTML_REF_END = re.compile(r"&(?:amp|lt|gt|quot|apos|#\w{2,7})\Z")
+_SEPARATOR = re.compile(r"[\s,&;]")
+_NEXT_FIELD = re.compile(r"[\s,&;][\w.-]{1,64}[ \t]*[=:]")
+_FIRST_WORD = re.compile(_NOT_LITERAL + r"([^\s,&;]*+)")
+
+
+def _first_word_holds(m: re.Match[str], group: int) -> bool:
+    """The value's first word is one the assignment rules redact, so a rule for the whole value
+    lengthens a finding and makes none of prose ("password=None crashes the form"). A word too
+    short for them counts if a digit follows."""
+    first = _FIRST_WORD.match(m.string, m.start(group), m.end(group))
+    if first is None:
+        return False
+    if len(first.group(1)) < 4:
+        return re.search(r"\d", m.group(group)) is not None
+    return _holds_value(first)
+
+
+def _split_password(m: re.Match[str]) -> bool:
+    """A connection string's password with a separator inside (the assignment rules stop there):
+    another field of the same ";" list names a server, user or database."""
+    value, s, end = m.group(1), m.string, m.end(1)
+    if not _SEPARATOR.search(value.rstrip(" \t,&")):
+        return False
+    # password=x, user=y, and "&amp;" in HTML, whose decoded view has its own match.
+    if value[0] != "{" and _NEXT_FIELD.search(value) or _HTML_REF_END.search(value):
+        return False
+    listed = _CONN_BEFORE.search(s, max(0, m.start() - 256), m.start()) or _CONN_AFTER.match(
+        s, end, end + 256
+    )
+    return listed is not None and _first_word_holds(m, 1) and _holds_value(m)
+
+
+def _split_argument(m: re.Match[str]) -> bool:
+    """A quoted NAME=value whose value holds a separator, and is not a list of fields."""
+    value = m.group(2)
+    return (
+        _SEPARATOR.search(value) is not None
+        and not re.match(r"\\{0,7}[\"']", value)
+        and not _REFERENCE.match(value)
+        and not _NEXT_FIELD.search(value)
+        and _first_word_holds(m, 2)
+    )
+
+
 # A value that is a call or a fallback expression carries its literal later on the line:
 # os.environ.get("X", "lit"), getenv("X") or "lit", process.env.X || "lit", new String("lit"),
 # ConvertTo-SecureString "lit". The value runs to the last literal or closing bracket before ";"
@@ -201,6 +302,29 @@ def _yaml_block(indicator: str, indent: str = "") -> str:
 
 
 _YAML_BLOCK = _yaml_block(r"[|>][1-9+-]{0,2}")
+
+# A heredoc (HCL, Ruby, PHP, Perl, the shell's $(cat <<'EOF'): <<EOT, <<-EOT, <<~EOT.chomp,
+# <<<'EOT', then up to 256 lines (group 3) to the one that is the word alone. With no such line
+# (a text cut short) the value is the next 16.
+_HEREDOC_END = r"[ \t]*+\2[;,)\"\]]*+[ \t]*+(?:\r?\n|\Z)"
+
+
+def _heredoc(name: str) -> re.Pattern[str]:
+    return re.compile(
+        name
+        + _ESC_QUOTE
+        + r"[ \t]*+(?:[:?]?=>?|:)[ \t]*+(?:\\{0,7}[\"']?\$\([ \t]*+cat[ \t]++)?"
+        + r"<<<?[-~]?([\"']?)([A-Za-z_]\w{0,63}+)\1[^\r\n]*+\r?\n(?:[ \t]*+\r?\n)*+[ \t]*+"
+        + _REDACTED
+        + "((?=\\S)(?!"
+        + _HEREDOC_END
+        + r")[^\r\n]*+(?:(?:\r?\n(?!"
+        + _HEREDOC_END
+        + r")[^\r\n]*+){0,255}+(?=\r?\n"
+        + _HEREDOC_END
+        + r")|(?:(?:\r?\n)++[^\r\n]++){0,15}+))"
+    )
+
 
 _URL_QUOTE = r"[\"'<>`](?![\s,:;}\])]|$)"
 # A field list's flag word under a credential label (Password:\n- required), not a value.

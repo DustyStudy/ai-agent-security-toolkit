@@ -219,6 +219,19 @@ def test_manifest_only_narrows():
         CapabilityManifest.from_dict({"tools": []})
 
 
+@pytest.mark.parametrize("value", [False, 0, "", []])
+def test_a_falsy_manifest_entry_is_an_error_not_a_grant(value):
+    with pytest.raises(PolicyError, match="manifest.tools.send_mail must be a mapping"):
+        CapabilityManifest.from_dict({"agent": "bot", "tools": {"send_mail": value}})
+
+
+@pytest.mark.parametrize("tools", [{"send_mail": None}, {"send_mail": {}}, ["send_mail"]])
+def test_a_blank_manifest_entry_still_grants(tools):
+    assert set(CapabilityManifest.from_dict({"agent": "bot", "tools": tools}).tools) == {
+        "send_mail"
+    }
+
+
 def test_manifest_can_add_approval():
     policy = Policy.from_dict({"tools": TOOLS})
     m = CapabilityManifest.from_dict(

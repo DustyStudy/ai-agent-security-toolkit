@@ -497,6 +497,65 @@ def mark_taint(state_dir: str | Path, session_id: str, source: str) -> None:
         raise
 
 
+@contextmanager
+def pending_scan(state_dir: str | Path, session_id: str, limit_s: float) -> Iterator[None]:
+    """Mark a tool result as being scanned: a hook killed in the block (Claude Code's own hook
+    timeout, while a regex keeps the watchdog from running) cannot taint the session itself.
+
+    One file per scan, locked while its process lives and dated when it should be done, so
+    :func:`_scan_died` can tell a dead or late scan from one a parallel hook is still running.
+    Made and removed under the state lock, which its readers hold, so none sees it half made.
+    Left in place, as taint, if the block raises.
+    """
+    state_dir = Path(state_dir)
+    path = _state_file(state_dir, session_id).with_suffix(f".{uuid.uuid4().hex}.pending")
+    lock = state_dir / ".lock"
+    with _locked(lock):
+        fh = open_write(path, PRIVATE, exclusive=True, binary=True)
+        _try_lock(fh.fileno())
+        due = time.time() + limit_s
+        os.utime(path, (due, due))
+    with fh:
+        yield
+        with _locked(lock):
+            fh.close()  # first: Windows does not delete an open file
+            path.unlink()
+
+
+def _try_lock(fd: int) -> bool:
+    """Lock ``fd`` without waiting; False if another process holds the lock."""
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (BlockingIOError, PermissionError):
+        return False
+    return True
+
+
+def _scan_died(state_dir: Path, session_id: str) -> bool:
+    """Whether a scan of ``session_id`` ended before it was done, or is past its deadline.
+    Called under the state lock. A mark that cannot be read counts."""
+    for path in state_dir.glob(f"{_state_file(state_dir, session_id).stem}.*.pending"):
+        try:
+            if path.lstat().st_mtime < time.time():
+                return True
+            fd = os.open(path, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
+        except OSError:
+            return True
+        try:
+            if _try_lock(fd):
+                return True
+        finally:
+            os.close(fd)
+    return False
+
+
 def _tell_taint(client: Any, session_id: str, source: str) -> bool:
     """Taint ``session_id`` at the PDP; whether the PDP answered (and so recorded it)."""
     answer = client.check(
@@ -690,7 +749,7 @@ def handle(
         if sessions is not None:
             return sessions.load(sid)
         session = load_session(path, sid)
-        if os.path.lexists(_taint_marker(path.parent, sid)):
+        if os.path.lexists(_taint_marker(state_dir, sid)) or _scan_died(state_dir, sid):
             session.mark_untrusted("a tool result that was not checked")
         return session
 

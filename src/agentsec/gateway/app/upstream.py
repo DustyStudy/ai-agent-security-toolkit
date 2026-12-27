@@ -256,7 +256,8 @@ def http_stream_transport(
         with _open(req, timeout, deadline) as resp:
             if resp.status != 200:
                 raise UpstreamError(f"upstream returned HTTP {resp.status}")
-            total, buf, data = 0, b"", []
+            total, data = 0, []
+            unfinished, cr = bytearray(), False  # the line so far, and whether a CR follows it
             while True:
                 deadline.check()
                 chunk = resp.read1(65536)
@@ -266,16 +267,23 @@ def http_stream_transport(
                 if not chunk:
                     if deadline.expired:  # the watchdog's EOF, not the upstream's
                         raise TimeoutError
-                    if not buf.endswith(b"\r"):
+                    if not cr:
                         # A cut connection must not pass for a finished answer.
                         raise UpstreamError("upstream stream ended without [DONE]")
                     chunk = b"\n"  # the CR kept below ended the last line (not counted)
-                buf += chunk
+                if cr:
+                    chunk = b"\r" + chunk
                 # SSE lines end in CRLF, CR or LF. A final CR may be half a CRLF: keep it.
-                keep = b"\r" if buf.endswith(b"\r") else b""
-                head = buf[:-1] if keep else buf
-                *lines, rest = head.replace(b"\r\n", b"\n").replace(b"\r", b"\n").split(b"\n")
-                buf = rest + keep
+                cr = chunk.endswith(b"\r")
+                head = chunk[:-1] if cr else chunk
+                # Only the new chunk is scanned: the upstream picks its size, and a long line in
+                # small chunks must not cost a scan of the whole line for each.
+                first, *more = head.replace(b"\r\n", b"\n").replace(b"\r", b"\n").split(b"\n")
+                unfinished += first
+                if not more:
+                    continue
+                lines = [bytes(unfinished), *more[:-1]]
+                unfinished = bytearray(more[-1])
                 for line in lines:
                     if line.startswith(b"data:"):
                         value = line[5:]

@@ -11,13 +11,14 @@ import hashlib
 import inspect
 import json
 import math
+import os
 import threading
 import time
 import uuid
 import warnings
 from collections import Counter, deque
 from collections.abc import Awaitable, Callable, Iterator, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, cast
 
@@ -55,6 +56,9 @@ class Decision:
     dlp_matches: tuple[DlpMatch, ...] = field(default=(), compare=False, hash=False, repr=False)
     # Monitor profile: allowed, but ``reasons`` would have blocked it (or asked a human).
     would_block: bool = False
+    # The resolved ``type: path`` arguments when a policy hook, policy check or approver is shown
+    # the call: the tool must get these same paths. None: nobody outside the guard judges it.
+    judged_paths: dict[str, str] | None = field(default=None, compare=False, hash=False, repr=False)
 
     @property
     def allowed(self) -> bool:
@@ -460,7 +464,22 @@ class ToolGuard:
 
     def _evaluate(self, call: ToolCall, session: Session) -> Decision:
         decision = self._builtin_evaluate(call, session)
-        if not self.policy_checks or decision.verdict == Verdict.DENY:
+        if decision.verdict == Verdict.DENY:
+            return decision
+        if self._judged(decision):
+            args = self.policy.tools[call.name].args
+            paths: dict[str, str] = {}
+            renamed: list[str] = []
+            for arg, value in call.arguments.items():
+                if arg in args and args[arg].type == "path":
+                    errors, paths[arg] = check_path(value, args[arg], judged=True)
+                    renamed += [f"argument {arg!r}: {err}" for err in errors]
+            if renamed:
+                return Decision(
+                    Verdict.DENY, call.name, tuple(renamed), dlp_matches=decision.dlp_matches
+                )
+            decision = replace(decision, judged_paths=paths)
+        if not self.policy_checks:
             return decision
         ctx = CheckContext(
             self.policy,
@@ -487,13 +506,18 @@ class ToolGuard:
                 return Decision(Verdict.DENY, call.name, msgs, dlp_matches=decision.dlp_matches)
             asks.extend(msgs)
         if asks:
-            return Decision(
-                Verdict.APPROVE,
-                call.name,
-                decision.reasons + tuple(asks),
-                dlp_matches=decision.dlp_matches,
+            return replace(
+                decision, verdict=Verdict.APPROVE, reasons=decision.reasons + tuple(asks)
             )
         return decision
+
+    def _judged(self, decision: Decision) -> bool:
+        """Whether a policy hook, policy check or approver is shown the call."""
+        return bool(
+            self.policy_hook is not None
+            or self.policy_checks
+            or (self.approver is not None and decision.verdict == Verdict.APPROVE)
+        )
 
     def _builtin_evaluate(self, call: ToolCall, session: Session) -> Decision:
         """:meth:`evaluate` without the URL checks that need DNS (see :meth:`_dns_checked`).
@@ -1146,7 +1170,9 @@ class ToolGuard:
             return Decision(Verdict.DENY, call.name, (*decision.reasons, "no approver configured"))
         self._audit("approval", session, tool=call.name, approved=approved)
         if approved:
-            return Decision(Verdict.ALLOW, call.name, decision.reasons)
+            return Decision(
+                Verdict.ALLOW, call.name, decision.reasons, judged_paths=decision.judged_paths
+            )
         return Decision(Verdict.DENY, call.name, (*decision.reasons, "approval refused"))
 
     def _commit(self, call: ToolCall, session: Session, decision: Decision) -> Decision:
@@ -1213,6 +1239,8 @@ class ToolGuard:
         for record in decision.egress:
             self._audit("egress_blocked", session, **record)
         self._audit_decision(call, session, decision)
+        # For _pin_paths, on the call itself: an adapter that pins cannot forget to pass it.
+        object.__setattr__(call, "_judged_paths", decision.judged_paths)
         return decision
 
     def _audit_decision(self, call: ToolCall, session: Session, decision: Decision) -> None:
@@ -1321,8 +1349,11 @@ class ToolGuard:
         after authorization (say, while an approver waited) could escape the roots or reach a
         denied file. A race on the components of the resolved path itself remains; see
         docs/SANDBOX.md. The call stays counted against its limits when this refuses it.
+        When a policy hook, policy check or approver was shown the call, the path must also
+        still resolve to what it did then. ``call`` is the object :meth:`authorize` allowed.
         """
         args = dict(call.arguments)
+        judged: dict[str, str] | None = getattr(call, "_judged_paths", None)
         for name, arg_rule in rule.args.items():
             value = args.get(name)
             if arg_rule.type != "path" or not isinstance(value, str):
@@ -1331,6 +1362,10 @@ class ToolGuard:
             errors = check_arg(value, arg_rule, resolver=self._resolver)
             path_errors, resolved = check_path(value, arg_rule)
             errors += path_errors
+            if judged is not None and os.path.normcase(judged.get(name, "")) != os.path.normcase(
+                resolved
+            ):
+                errors.append("not the path the policy hook, policy check or approver judged")
             if errors:
                 reasons = tuple(
                     f"argument {name!r} changed after authorization: {e}" for e in errors
@@ -1339,11 +1374,11 @@ class ToolGuard:
                     monitored = Decision(Verdict.ALLOW, call.name, reasons, would_block=True)
                     self._audit_decision(call, session, monitored)
                     continue  # the tool gets the argument as the model wrote it
-                decision = Decision(Verdict.DENY, call.name, reasons)
-                self._audit_decision(call, session, decision)
+                refused = Decision(Verdict.DENY, call.name, reasons)
+                self._audit_decision(call, session, refused)
                 if session.plan is not None:  # the tool never ran: give its plan step back
                     session.plan.release(call.name, call.arguments)
-                raise ToolDenied(decision)
+                raise ToolDenied(refused)
             args[name] = resolved
         return ToolCall(name=call.name, arguments=args, id=call.id)
 

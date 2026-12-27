@@ -105,7 +105,7 @@ Content has two modes, set per policy (`stream_mode` accepts only `buffer` and `
 | Mode | Behaviour | Guarantee | Cost |
 |---|---|---|---|
 | `buffer` (**default**) | Collect the whole response, validate, then send it as SSE chunks | Same as non-streaming | Time to first token equals the full generation time |
-| `holdback` | Release text only once it is more than `holdback_chars` (default 256) behind the generation head. Also hold everything after an unclosed `[`, `![`, `<` or a code fence. Run validators over the held window plus the released tail on each chunk | Secrets and links shorter than the window are redacted before release | Adds ~window of latency; validators run repeatedly (bounded by window size) |
+| `holdback` | Release text only once it is more than `holdback_chars` (default 256) behind the generation head. Also hold everything after an unclosed `[`, `![`, `<`, backtick or code fence. Run validators over the held window plus the released tail on each chunk | Secrets and links shorter than the window are redacted before release | Adds ~window of latency; validators run repeatedly (bounded by window size) |
 
 What happens to a secret mid-stream:
 

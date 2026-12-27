@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import sys
 import textwrap
 
 import pytest
@@ -491,6 +492,8 @@ def test_serve_caps_connections_and_bounds_shutdown(tmp_path, monkeypatch):
     serve(write_config(tmp_path, extra=IDENTITY_OK))
     assert seen["limit_concurrency"] == 1000 and seen["timeout_graceful_shutdown"] == 30
     assert seen["http"].__name__ == "HeaderTimeoutProtocol" and seen["ws"] == "none"
+    windows = sys.platform == "win32"
+    assert seen["loop"] == ("agentsec.gateway:windows_loop" if windows else "auto")
     with pytest.raises(ConfigError, match="positive"):
         write_config(tmp_path, extra="limits: {max_connections: 0}\n")
 

@@ -1,6 +1,7 @@
 # Allowlist: the image is built from these and nothing else in the working tree.
 *
 !pyproject.toml
+!setup.py
 !README.md
 !LICENSE
 !src

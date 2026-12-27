@@ -404,11 +404,11 @@ audit = AuditLogger(TeeSink(FileSink("audit.jsonl"), BackgroundSink(SyslogSink("
 
 The queue is in memory (100,000 records) and a restart loses it. Add `journal="audit.jsonl", cursor="audit.jsonl.siem.cursor"` to read the backlog from the audit file instead and resume after a restart, at least once. The cursor's folder must be writable: until there is a cursor on disk, a restart skips the records that wait (`BackgroundSink.open_cursor` writes it at start, or raises). The gateway does this from config (`audit.siem`, see [GATEWAY.md](GATEWAY.md#siem-export)).
 
-Every CEF value is escaped and bounded, so attacker-influenced text cannot forge a field or start a new event. A failing SIEM sink does not interrupt the agent or break the chain. Details are in the [production guide](PRODUCTION.md#audit-trail). The CEF output has not been ingested by a specific SIEM product.
+Every CEF value is escaped and bounded, so attacker-influenced text cannot forge a field or start a new event. A failing SIEM sink does not interrupt the agent or break the chain. Details are in the [production guide](PRODUCTION.md#audit-trail). CEF and OCSF files, not a live feed, were [ingested into OpenSearch](evidence/siem/README.md) with agentsec 0.26.0; Splunk, Sentinel and other products were not tried.
 
 ## 4. Framework crosswalk
 
-The OWASP LLM Top 10, OWASP Agentic Top 10, MITRE ATLAS, NIST AI RMF, ISO/IEC 42001 and EU AI Act mappings are one hand-maintained page, [threat-model/frameworks.md](threat-model/frameworks.md), written for 1.0. Each row says what is mitigated, what is partly covered and what is not.
+The OWASP LLM Top 10, OWASP Agentic Top 10, MITRE ATLAS, NIST AI RMF, ISO/IEC 42001 and EU AI Act mappings are one hand-maintained page, [threat-model/frameworks.md](threat-model/frameworks.md), written for 1.0. Each row says what is mitigated, what is partly covered and what is not. The audit log is mapped to NIST SP 800-53 AU-2 to AU-12 in [threat-model/nist-800-53-au.md](threat-model/nist-800-53-au.md).
 
 ## 5. Put a gateway in front of local models and MCP servers (preview)
 

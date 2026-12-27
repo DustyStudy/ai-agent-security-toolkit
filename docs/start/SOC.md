@@ -6,7 +6,7 @@ You receive agentsec's records and need to trust them, alert on them and investi
 
 - **Audit log.** JSON lines, one per decision, in a hash chain under an HMAC key, with signed checkpoints that can be anchored to S3 Object Lock, a WORM directory or Sigstore Rekor. Verify it: `agentsec audit verify audit.jsonl --key file:...`. Guide: [AUDIT.md](../AUDIT.md).
 - **Export.** CEF, OCSF and OpenTelemetry GenAI, plus syslog over TLS and an HTTP SIEM sink; the gateway's feeds resume after a restart, at least once (drop duplicates by `seq` and `hash`). Details: [REFERENCE.md](../REFERENCE.md) and [GATEWAY.md#siem-export](../GATEWAY.md#siem-export). CEF and OCSF files, not a live feed, were ingested into OpenSearch and queried ([evidence](../evidence/siem/README.md)); Splunk and Sentinel were not tried.
-- **Reason codes.** Every decision carries an action (`allow`, `log`, `ask`, `block`), a reason code and a risk score, so you can alert on a code rather than on message text.
+- **Reason codes.** Every decision carries an action (`allow`, `log`, `ask`, `block`), a risk score and, unless it is an allow, a reason code, so you can alert on a code rather than on message text.
 - **Metrics.** The gateway and the PDP expose Prometheus `/metrics`; Grafana and alert-rule examples are in `examples/grafana`.
 
 ## Triage notes

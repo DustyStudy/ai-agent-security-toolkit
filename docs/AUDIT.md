@@ -244,7 +244,7 @@ Both are whole numbers of bytes, 65536 or more. Anything else stops the start. T
 |---|---|
 | Under 128 MiB free on the log's disk, or 80% of the total limit used | One warning in the `agentsec.audit` log, and the metric `agentsec_gateway_audit_storage_low` (gateway) or `agentsec_audit_storage_low` (PDP) goes to 1. LiteLLM has the log line only. Nothing is refused yet |
 | Under 16 MiB free (a fixed reserve), or under 64 KiB left of the total limit (a tenth of it, for one under 640 KiB) | The gateway's `/readyz` answers 503 `audit_unwritable` and LiteLLM does not start. Records that still fit are written |
-| The record does not fit | The write raises and what reached the file is cut off again. The caller fails closed: the gateway answers 503, the hook blocks, the PDP answers 500, which its clients treat as a deny |
+| The record does not fit | The write raises and what reached the file is cut off again. The caller fails closed: the gateway answers 503, the hook blocks, the PDP answers 500, which its clients treat as a deny (403 on the Envoy path) |
 
 The disk is looked at every 10 seconds while records are written, or sooner when 16 MiB were written since. A scrape or `/readyz` probe of the gateway looks at once. The PDP's gauge changes only when a record is written.
 

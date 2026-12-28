@@ -13,6 +13,7 @@ import pytest
 from agentsec.middleware.audit import AuditLogger, MemorySink
 from agentsec.middleware.dlp import DEFAULT_DLP
 from agentsec.middleware.redact import redact_text
+from agentsec.middleware.validators import OutputGuard
 from tests.timing import cpu_budget
 
 # Fake secrets, joined at runtime.
@@ -323,6 +324,24 @@ def test_a_reference_at_the_end_of_a_value_goes_with_it() -> None:
 )
 def test_a_string_after_a_label_string_is_cut(text: str) -> None:
     _hidden(text)
+
+
+@pytest.mark.parametrize("depth", [1, 2])
+@pytest.mark.parametrize(
+    "text",
+    [
+        f'print("{PW}:", "{S}")',
+        f'print(\n\t"{PW}:",\r\n    b"{S}",\n)',
+        f'x = "{PW}=" + \\\n  user + "{S}"',
+        f'x = "{PW}=" "{S}"',
+        f'{PW}="$(cat <<< "{S}")"',
+    ],
+)
+def test_code_in_a_json_string_is_read_the_same(text: str, depth: int) -> None:
+    for _ in range(depth):
+        text = json.dumps({"text": text})
+    _hidden(text)
+    assert S1 not in (OutputGuard.default().process(text).text or "")
 
 
 @pytest.mark.parametrize(

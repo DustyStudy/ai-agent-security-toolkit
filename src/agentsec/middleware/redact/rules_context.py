@@ -126,10 +126,11 @@ def _xml_named(tags: str, name: str, value: str) -> re.Pattern[str]:
 
 
 # print("password:", "x"), "password=" + user + salt + "x": the end of the label's string, up to 3
-# names, then a string of one word (group 3).
-_CODE_GAP = r"(?:\\\r?\n|\s)*+"
+# names, then a string of one word (group 3). It may stand in a JSON string, its quotes and line
+# breaks escaped.
+_CODE_GAP = r"(?:\\{1,7}(?:\r?\n|[nrt])|\s)*+"
 _LABEL_THEN_STRING = (
-    r"[ \t]*+[:=][ \t]*+([\"'])"
+    r"[ \t]*+[:=][ \t]*+(\\{0,7}[\"'])"
     + _CODE_GAP
     + r"(?:[,+]"
     + _CODE_GAP
@@ -137,7 +138,7 @@ _LABEL_THEN_STRING = (
     + _CODE_GAP
     + "[,+]"
     + _CODE_GAP
-    + r"){0,3}+)?(?:[bfruBFRU]{1,2}(?=[\"']))?([\"'])"
+    + r"){0,3}+)?(?:[bfruBFRU]{1,2}(?=\\{0,7}[\"']))?(\\{0,7}[\"'])"
     + _REDACTED
     + r"([^\s\"'\\]{8,256}+)(?=\2)"
 )
@@ -672,7 +673,7 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
             # The shell's here-string: read NAME <<< x, NAME=$(cat <<< x).
             *_assignment_rules(
                 kind,
-                f"(?:{_READ}{name}|{name}=[\"']?(?:\\$\\(|`)[ \\t]*+cat)[ \\t]*+<<<[ \\t]*+"
+                f"(?:{_READ}{name}|{name}={_ESC_QUOTE}(?:\\$\\(|`)[ \\t]*+cat)[ \\t]*+<<<[ \\t]*+"
                 + _NOT_VARIABLES,
                 _holds_value,
                 comma=True,

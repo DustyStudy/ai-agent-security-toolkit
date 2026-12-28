@@ -12,7 +12,8 @@ or swapped letters, a word split by a tab or line break, or an instruction split
 or tool results. Hidden HTML is read when hidden by its own attributes, <template>, a comment or
 a title, also inside JSON strings; not when a <style> rule, size, colour or position tricks hide
 it, when the hiding attribute starts more than 2,000 characters into its tag, or in alt and
-aria-label values; tests in
+aria-label values. A hidden element with no end tag is read as hidden to the end of the text,
+although a browser ends some (<li>, <td>, <p>) at the next one; tests in
 ``tests/test_unicode_evasion.py`` assert each of those misses. It is useful for logging, alerting and cheap early rejection of lazy attacks. The
 controls that actually contain a successful injection are the ones that do not
 depend on recognising it: least-privilege tool policy, taint tracking, output

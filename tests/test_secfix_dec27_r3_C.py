@@ -173,3 +173,40 @@ def test_a_heredoc_with_only_its_opener_escaped_is_hidden(head: str) -> None:
 
 def test_an_escaped_heredoc_with_no_label_is_kept() -> None:
     _kept(html.escape("cat <<EOT\nplain words here\nand more\nEOT\n") * 3)
+
+
+# --- The shell's <<< with a command ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        f"read -r {PW} <<< $(echo {S})",
+        f"read -r {PW} <<< $(echo '{S}')",
+        f'read -r {PW} <<< "$(echo "{S}")"',
+        f'read -r {PW} <<< "$(cat <<< {S})"',
+        f"read -r {PW} <<< $(cat <<< '{S}')",
+        f'read -r {PW} <<< "$(base64 -d <<< "{S}")"',
+        f"read -r {PW} <<< $(echo {S} | (tr a b))",
+        f"{PW}=$(base64 -d <<< {S})",
+        f'{PW}="$(base64 -d <<< {S})"',
+        f"{PW}=`base64 -d <<< '{S}'`",
+    ],
+)
+def test_a_literal_in_a_command_behind_a_here_string_is_hidden(command: str) -> None:
+    _hidden(command + "\n")
+    _hidden(json.dumps({"o": f"cd /srv\n{command}\n"}))
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        f"read -r {PW} <<< $(cat /run/x)",
+        f'read -r {PW} <<< $(echo "$CREDS" | cut -d: -f2)',
+        f'read -r user {PW} <<< "$(echo "$CREDS" | tr : " ")"',
+        f'read -r {PW} <<< "$(base64 -d <<< "$ENC")"',
+    ],
+)
+def test_a_here_string_of_a_command_s_output_is_kept(command: str) -> None:
+    _kept(command + "\n")
+    _kept(json.dumps({"o": f"cd /srv\n{command}\n"}))

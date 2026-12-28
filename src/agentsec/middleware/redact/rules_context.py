@@ -188,10 +188,14 @@ _NO_LITERAL = (
     r"(?:" + _PARAMETER + r"|(?<=[ \t])-[neE]{1,3}(?=[ \t])|%[-\d.]*+[sbqd]|\\{1,8}[nrt0]"
     r"|\\{0,7}(?:\"|'(?!\$))|[ \t:,/@-])*+(?:2?>|[|;&)`<\n]|\Z)"
 )
-_COMMAND_CHAR = r"(?!(?:\b(?:echo|printf)\b|<<)(?!" + _NO_LITERAL + "))[^()]"
+_COMMAND_CHAR = r"(?!(?:\b(?:echo|printf)\b|<<<?)(?!" + _NO_LITERAL + "))[^()]"
 _COMMAND = f"(?:{_COMMAND_CHAR}){{0,1024}}+"
 for _ in range(2):  # parentheses in it: awk '{print($1)}', jq 'map(select(.a))'
     _COMMAND = rf"(?:{_COMMAND_CHAR}|\({_COMMAND}\)){{0,1024}}+"
+# A command's text up to its closing bracket, with brackets in it.
+_ANY_COMMAND = r"[^()\n]{0,1024}+"
+for _ in range(2):
+    _ANY_COMMAND = rf"(?:[^()\n]|\({_ANY_COMMAND}\)){{0,1024}}+"
 _VARIABLE = rf"(?:{_PARAMETER}|`(?:(?!`){_COMMAND_CHAR}){{1,256}}+`|\$\({_COMMAND}\))"
 _VARIABLES = rf"(?:{_VARIABLE}|{_BRACED}:?[-=+](?:{_VARIABLE})?\}}|[ \t:;,/@|-](?=[$`]))++"
 _NOT_VARIABLES = (
@@ -693,11 +697,30 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
                 check=_secret_word,
                 group=3,
             ),
-            # The shell's here-string: read NAME <<< x, NAME=$(cat <<< x).
+            # A command with a literal in it: read NAME <<< $(echo x), "$(cat <<< "x")".
+            _Rule(
+                kind,
+                "secret",
+                re.compile(
+                    _READ
+                    + name
+                    + _READ_MORE
+                    + r"[ \t]*+<<<[ \t]*+"
+                    + _NOT_VARIABLES
+                    + r"\\{0,7}\"?\$\(("
+                    + _ANY_COMMAND
+                    + r")\)"
+                ),
+                group=1,
+            ),
+            # The shell's here-string: read NAME <<< x, NAME=$(base64 -d <<< x).
             *_assignment_rules(
                 kind,
-                f"(?:{_READ}{name}{_READ_MORE}|{name}={_ESC_QUOTE}(?:\\$\\(|`)[ \\t]*+cat)[ \\t]*+<<<[ \\t]*+"
-                + _NOT_VARIABLES,
+                f"(?:{_READ}{name}{_READ_MORE}|{name}={_ESC_QUOTE}"
+                r"(?:\$\(|`)[^()`<\n\"']{0,128}+)[ \t]*+<<<[ \t]*+"
+                + _NOT_VARIABLES
+                # The rule above reads a command, whole.
+                + r"(?!\$\()",
                 _holds_value,
                 comma=True,
             ),

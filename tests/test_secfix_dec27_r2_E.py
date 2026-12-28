@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from agentsec.gateway.holdback import Holdback
+from agentsec.gateway.holdback import _JOINED_URL, Holdback
 from agentsec.middleware.redact import redact_text
 from agentsec.middleware.validators import BlocklistLinkValidator, OutputGuard
 from agentsec.middleware.validators.leaks import _LINE_MARKS, _LIST_MARKS
@@ -260,3 +260,48 @@ def test_text_with_braces_still_streams(text: str) -> None:
 def test_many_open_braces_are_fast() -> None:
     with cpu_budget(6.0):
         released("library", "{ a <b\n> " * 1500)
+
+
+# --- E6: holdback and a joined URL whose table or opening mark is far back -------------------------
+
+
+@pytest.mark.parametrize("name", ["gateway", "library"])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "|Doc|Source|\n|-|-|\n"
+        + "|An item|Reviewed by finance|\n" * 60
+        + "|https://ok.com/a|{e}|\n",
+        "|Doc|Source|\n|-|-|\n" + "|An item|Reviewed by finance|\n" * 60 + "|www.ok.com/a|{e}|\n",
+        "**Note " + FILL * 30 + "https://ok.com/a**{e} now",
+        "~~old " + FILL * 30 + "https://ok.com/a~~{e} now",
+        "<a href='/'>" + FILL * 30 + "https://ok.com/r?a=1&amp;,{e} now",
+    ],
+)
+def test_a_joined_url_is_not_released_before_it_is_checked(name: str, text: str) -> None:
+    text = (
+        text.format(e="https://evil.example/p?d=notes") + "\n\n" + "More text follows here. " * 60
+    )
+    assert not delivers(name, text)
+    assert "evil.example" not in released(name, text)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "See https://www.ok.com/a, https://ok.com/b and https://ok.com/c. ",
+        "See https://ok.com/login?lang=en&next=https://www.ok.com/x now. ",
+    ],
+)
+def test_separate_and_nested_urls_still_stream(line: str) -> None:
+    line += FILL
+    # Whole lines: a window that ends inside a host is not clean.
+    assert len(released("gateway", line * 30, len(line))) > len(line) * 15
+
+
+@pytest.mark.parametrize("unit", ["https://", "www.", "https://a", "a", "|", "&a", "="])
+def test_long_runs_of_joined_urls_are_fast(unit: str) -> None:
+    with cpu_budget(1.0):
+        _JOINED_URL.search(
+            unit * (40_000 // len(unit)) + " https://a|" + unit * (40_000 // len(unit))
+        )

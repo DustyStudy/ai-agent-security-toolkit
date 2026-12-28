@@ -10,8 +10,8 @@ A code span is released whole, and a backtick with no closer is held to the end 
 paragraph (see _code_cut). A line with right-to-left letters is released whole (_bidi_cut).
 
 Markup a reading of the checks may drop is no context (see _markup). Once the window is not
-clean, is read in a way _markup does not model, holds a CSS fetch (``url(``, ``@import``, ``image-set(``) or
-a ``<style`` tag, or the held text grows past ``8 * hold``, nothing more is
+clean, is read in a way _markup does not model, holds a CSS fetch (``url(``, ``@import``, ``image-set(``),
+a ``<style`` tag or two URLs joined by a mark, or the held text grows past ``8 * hold``, nothing more is
 released: the rest goes out after the final check of the full text, as in buffer mode. A
 secret longer than the window, or a rule that needs the whole text, can still only be caught
 by that final check; the gateway then ends the stream with an error (see app.py).
@@ -241,6 +241,15 @@ def _context(text: str) -> str:
 # number of zeros) pads the opener itself ("url(") apart, past what one window can decode.
 # Python-Markdown drops the backslash of "url\(" in an attribute list.
 _CSS_FETCH = re.compile(r"(?:url|image-set)\\*+\(|@import|<style", re.IGNORECASE)
+# A URL that runs into another behind a "|", a mark or a character reference: whether a client ends
+# the first there can hang on a table row, an opening mark or an open <a> any distance back
+# (validators.urls._end_marks). Behind any other text ("?u=https://x") the window tells.
+_JOINED_URL = re.compile(
+    r"""START(?:(?!START|END)[^\x00-\x20<>"')\]])*+END(?:(?!START)[^\x00-\x20<>"')\]])*+START""".replace(
+        "START", r"(?:https?://|www\.)"
+    ).replace("END", r"(?:[|*_~^$]|==|\+\+|&#?\w{1,31};)"),
+    re.IGNORECASE,
+)
 # A value-first name/value pair ("value": x, ..., "name": "DB_PASSWORD") is redacted only once
 # its name arrives, which can be far past the window: a value key sends the rest to the final check.
 _VALUE_KEY = re.compile(
@@ -836,6 +845,7 @@ class Holdback:
             or checked.violations
             or checked.text != window
             or _CSS_FETCH.search(css_decoded(window))
+            or _JOINED_URL.search(window)
             or _value_first(window)
             or _open_value(window)
             or _ref_padding(window)
@@ -858,8 +868,8 @@ class Holdback:
             return ""
         self._line = line[-8192:]
         if self._lists:
-            _, end, last = _list_lines(out).rpartition("\n")
-            self._brace = "{" in last or (self._brace and not end)
+            _, newline, last = _list_lines(out).rpartition("\n")
+            self._brace = "{" in last or (self._brace and not newline)
         self._pending = self._pending[limit:]
         self._base += limit
         del self._seen[: bisect_left(self._seen, self._base)]

@@ -1676,14 +1676,14 @@ def _b64_runs(runs: re.Pattern[str], sep: re.Pattern[str], text: str) -> dict[st
         blob = m[0]
         if len(blob) < 16:
             continue
-        out[blob] = None
+        out[blob.rstrip("=")] = None  # "x==" and, where "=\n" was undone, "x=" are one
         for _ in range(2):
             last = sep.split(blob)[-1]
             # Its last 160 characters: the words after a blob spoil no more than its end.
             blob = blob[: -len(last)].rstrip(" \t\r\n.,;|\u00a0-")[-160:]
             if len(blob) < 16 or not _AFTER_BLOB.fullmatch(last):
                 break
-            out[blob] = None
+            out[blob.rstrip("=")] = None
     return out
 
 

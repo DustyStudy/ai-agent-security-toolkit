@@ -32,6 +32,7 @@ import itertools
 import json
 import logging
 import time
+import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, MutableMapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -84,7 +85,7 @@ MAX_TOOLS = 1000  # tools one upstream may list, across pages
 MAX_PAGES = 20  # tools/list pages fetched from one upstream
 LISTING_S = 30.0  # to wait for an upstream, to connect and list: it delays the others' tools
 LISTING_TRIES = 3  # listings a call makes when other requests' failures close its connection
-MAX_BLOCKS = MAX_RESULT_BLOCKS # content blocks in one tool result, as MAX_EXTRA_PARTS
+MAX_BLOCKS = MAX_RESULT_BLOCKS  # content blocks in one tool result, as MAX_EXTRA_PARTS
 # What a withheld result's first reason starts with -> its reason code.
 _RESULT_CODES = (
     ("binary resource", "output.unscannable"),
@@ -283,7 +284,10 @@ class _State:
     last_used: float
     clients: dict[tuple[Rev, str], GuardedMCPClient] = field(default_factory=dict)
     connections: dict[tuple[Rev, str], _Connection] = field(default_factory=dict)
-    locks: dict[tuple[Rev, str], asyncio.Lock] = field(default_factory=dict)
+    # Weak: a lock goes once no request holds it or waits for it, and never before.
+    locks: weakref.WeakValueDictionary[tuple[Rev, str], asyncio.Lock] = field(
+        default_factory=weakref.WeakValueDictionary
+    )
     # The clients whose upstream was listed whole: a call lists one that is not here first.
     listed: set[tuple[Rev, str]] = field(default_factory=set)
     # Tools the last listing of every upstream under these rules withheld for an instruction
@@ -331,7 +335,6 @@ class _State:
         rules would each close the other's for ever."""
         for key in [k for k, c in self.connections.items() if k[0] != rev and not c._calls]:
             self.drop(key)
-            self.locks.pop(key, None)
 
     def close(self) -> None:
         for key in list(self.connections):

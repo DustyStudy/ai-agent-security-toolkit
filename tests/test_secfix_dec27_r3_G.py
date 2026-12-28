@@ -148,6 +148,42 @@ def test_requests_under_two_sets_of_rules_do_not_cut_each_other_off(held):
     run_async(main())
 
 
+def test_a_waiting_request_and_a_later_one_share_one_connection(held):
+    """Other rules closed the idle client while a request waited for its turn: that request and
+    the next one both connected, and nothing could close the connection that lost."""
+
+    async def main():
+        state, key = await open_docs(held)
+        docs_only(state)
+        held.answer.set()
+        connect = held.gw._connector
+
+        @contextlib.asynccontextmanager
+        async def slow(*args):
+            await asyncio.sleep(0.05)
+            async with connect(*args) as client:
+                yield client
+
+        state.listed.clear()
+        lock = state.locks.setdefault(key, asyncio.Lock())
+        async with lock:
+            first = asyncio.create_task(call_only(held, "docs__search", q="a"))
+            while not lock._waiters:
+                await asyncio.sleep(0.01)
+            assert await call_only(held, "docs__search", "r2", q="b") == "results for b"
+            assert key not in state.connections
+            held.gw._connector = slow
+            second = asyncio.create_task(call_only(held, "docs__search", q="c"))
+            await asyncio.sleep(0.02)
+        assert await asyncio.gather(first, second) == ["results for a", "results for c"]
+        await asyncio.sleep(0.05)
+        assert held.ups.opened - len(held.closed) == len(state.connections)
+        del lock
+        assert not state.locks  # none stays behind for rules that are gone
+
+    run_async(main())
+
+
 def test_a_call_whose_listings_keep_losing_their_client_gives_up(held, monkeypatch):
     async def main():
         state, key = await open_docs(held)

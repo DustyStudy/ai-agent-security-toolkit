@@ -438,13 +438,17 @@ def test_a_second_request_never_cuts_off_a_running_call(g, monkeypatch, second):
                 await g.gw._list_tools(ctx(g.cfg, g.rules, rev=rev), None)
         # The next call gets a new connection, and the slow one still has its own.
         assert await call_only(g, "docs__search", rev, q="c") == "results for c"
-        assert first not in g.gw._states["alice"].connections.values()
+        kept = first in g.gw._states["alice"].connections.values()
+        assert kept == ("new rules" in second)  # requests under two sets of rules share a state
         await asyncio.sleep(0.05)
         assert not slow.done() and "docs" not in closed
         release.set()
         assert await slow == "results for slow"
-        await asyncio.wait_for(first._task, 5)  # closed with its last call
-        assert closed.count("docs") == 1 and not any(g.gw._calling.values())
+        if kept:  # it closes when the next rules connect, with that of "r2"
+            assert await call_only(g, "docs__search", "r3", q="d") == "results for d"
+        await asyncio.wait_for(first._task, 5)  # else closed with its last call
+        await asyncio.sleep(0.05)
+        assert closed.count("docs") == 1 + kept and not any(g.gw._calling.values())
 
     run_async(main())
 

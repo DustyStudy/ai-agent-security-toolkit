@@ -128,6 +128,11 @@ def test_steering_files_scan_config_pins_are_refused(tools, path):
         "A=npm install a .claude/settings.json",
         "install a .claude/bin/cp",
         "cp a .claude/install ",
+        "npm install --prefix .github x",
+        "npm install --prefix=.github/ x",
+        "npm install --prefix '.github/hooks' x",
+        "cp -t .github/workflows /tmp/x.yml",
+        "cp -t .github /tmp/workflows",
     ],
 )
 def test_a_copy_into_a_steering_folder_is_refused(tools, command):
@@ -174,6 +179,9 @@ def test_ordinary_files_still_pass(tools, path):
         "bash scripts/install.sh .devcontainer/x",
         "grep -rn install .agents/",
         "git commit -m 'Install the skills in .agents/'",
+        "npm install --prefix .github/scripts @octokit/rest",
+        "npm install --prefix ./.github/lint-config eslint",
+        "cp -t .github/ISSUE_TEMPLATE /tmp/bug.yml",
     ],
 )
 def test_reading_and_staging_steering_files_still_pass(tools, command):

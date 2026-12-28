@@ -167,6 +167,13 @@ def _secret_word(m: re.Match[str]) -> bool:
 
 # The shell's read, up to the name of the variable it sets.
 _READ = r"(?<![\w-])(?:read|mapfile|readarray)[ \t](?:[^\n;|&<>]{0,128}?[^\w\n;|&<>])??\w{0,64}?"
+# Not a here-string of variables only, in small letters too: "$x", "$user:$pw", "${line#*=}",
+# "${creds[0]}", `pass show db`. ${x:-y} and `echo y` hold a literal.
+_NOT_VARIABLES = (
+    r"(?!\"?(?:\$\w++|\$\{!?\w++(?:\[[^\]\n]{0,64}\])?"
+    r"(?::?[-=+]|(?::[\d?]|[#%/^,])[^}\n]{0,64})?\}"
+    r"|`(?![ \t]*+(?:echo|printf)\b)[^`\n]{1,256}`|[ \t:;,/@|](?=[$`]))++\"?(?:[\s)]|\Z))"
+)
 _NVU_UNIT = r"[^\s,;}\]\"']"  # one character of an unquoted name=value value
 
 
@@ -661,12 +668,11 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
                 check=_secret_word,
                 group=3,
             ),
-            # The shell's here-string: read NAME <<< x, NAME=$(cat <<< x). A "$x" is a variable there,
-            # in small letters too.
+            # The shell's here-string: read NAME <<< x, NAME=$(cat <<< x).
             *_assignment_rules(
                 kind,
                 f"(?:{_READ}{name}|{name}=[\"']?(?:\\$\\(|`)[ \\t]*+cat)[ \\t]*+<<<[ \\t]*+"
-                + r"(?!\"?\$(?:\w++|\{\w++\})(?:[\"\s)]|\Z))",
+                + _NOT_VARIABLES,
                 _holds_value,
                 comma=True,
             ),

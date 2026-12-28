@@ -394,10 +394,9 @@ def _tag_view(text: str, escapes: bool) -> tuple[str, list[int], list[int]] | No
         return None
     esc = _ESC if escapes or (hidden and "\\u003c" in text.lower()) else _HTML_REF
     shown, starts, ends = _esc_decoded(text, range(len(text)), esc)
-    if INLINE_TAG.search(shown) is None:
-        return None
     drawn, origin = _folded(shown, _scan_fold_char, TAG_RUN)
-    assert origin is not None  # TAG_RUN always maps
+    if INLINE_TAG.search(shown) is None or origin is None:
+        return None
     return drawn, [starts[i] for i in origin], [ends[i] for i in origin]
 
 

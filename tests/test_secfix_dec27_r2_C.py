@@ -179,6 +179,42 @@ def test_phps_heredoc_is_still_cut() -> None:
     assert _hidden(f"${PW} = <<<EOT\n{S}\n{T}\nEOT;\n$x = 1;\n").endswith("$x = 1;\n")
 
 
+@pytest.mark.parametrize(
+    "word",
+    [
+        '"${creds[0]}"',
+        '"${line#*=}"',
+        '"${cred%%:*}"',
+        '"${DB_PASS:-}"',
+        '"${creds:?unset}"',
+        '"${pair/:/ }"',
+        '"${!name}"',
+        "${x:0:8}",
+        '"$user1:$pw"',
+        '"$DB_USER ${DB_PASS}"',
+        "`pass show db1`",
+        '"`pass show db1`"',
+    ],
+)
+def test_a_here_string_of_a_variable_stays(word: str) -> None:
+    _hidden_nothing(f"read -r user {PW} <<< {word}\necho one\n")
+
+
+@pytest.mark.parametrize(
+    "word",
+    [
+        f'"${{DB_PASS:-{S}}}"',
+        f'"${{DB_PASS-{S}}}"',
+        f'"$user1:{S}"',
+        f'"{S}:$user1"',
+        f"'${S}'",
+        f'"${{x}}{S}"',
+    ],
+)
+def test_a_here_string_with_a_literal_is_cut(word: str) -> None:
+    _hidden(f"read -r user {PW} <<< {word}\necho one\n")
+
+
 # --- Highlighted HTML -----------------------------------------------------------------------------
 
 

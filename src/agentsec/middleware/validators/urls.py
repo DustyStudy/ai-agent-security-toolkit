@@ -5,17 +5,18 @@ from __future__ import annotations
 import binascii
 import itertools
 import re
+import string
 import unicodedata
+from collections.abc import Iterable
 from urllib.parse import unquote_to_bytes
 
 from agentsec import rules
 from agentsec.middleware.validators.css import (
-    _CSS_IMAGE_SETS,
     _CSS_IMPORT_STRING,
     _CSS_KEPT,
-    _CSS_STRINGS,
     _CSS_URL,
     _css_gap_end,
+    _css_image_strings,
     _css_unescape,
     css_decoded,
 )
@@ -95,6 +96,14 @@ _PLAIN_AUTHORITY = re.compile(
     ),
     re.IGNORECASE,
 )
+# Where a bare URL starts, inside a longer match of _URL or _WWW too.
+_URL_START = re.compile("https?://|" + _WWW.pattern.partition("www")[0] + r"www\.", re.IGNORECASE)
+# What may end a bare URL's path in some client: a Unicode space or other sign outside ASCII,
+# "|" (a table cell), a bracket, a delimiter of emphasis, code, math, "==" or "++", and "??".
+# Not the "*" of "https://web.archive.org/web/*/https://x".
+_URL_END = re.compile(r"[^\w./?#=&+%:@,;!*-]|(?<!/)\*|\*(?!/)|\?\?|==|\+\+")
+# A character that keeps micromark or markdown-it from linking the URL after it.
+_NO_URL_AFTER = frozenset(string.ascii_letters + string.digits + "+-.\\")
 _NAME_END = frozenset("Pc Pd Ps Pe Pi Pf Po Zs Zl Zp Cc".split())
 
 
@@ -137,9 +146,8 @@ def _fetched_urls(text: str, renderer: str = "python-markdown") -> list[str]:
         for m in re.finditer("@import", css, re.IGNORECASE):
             if s := _CSS_IMPORT_STRING.match(css, _css_gap_end(css, m.end(), closes, gap_ends)):
                 found.append(s.groups())
-        for image_set, string in zip(_CSS_IMAGE_SETS, _CSS_STRINGS, strict=True):
-            for args in image_set.findall(css):
-                found += string.findall(args)
+        strings = (_CSS_KEPT.sub(r"\1", s) for s in _css_image_strings(css))
+        urls += [s for s in dict.fromkeys(strings) if s and not _no_browser_host(s)]
     return urls + list(dict.fromkeys(_CSS_KEPT.sub(r"\1", u) for g in found for u in g if u))
 
 
@@ -200,18 +208,53 @@ def _in_name(c: str) -> bool:
     return c in ".-_" or not (c in "\ufeff\uff5c" or unicodedata.category(c) in _NAME_END)
 
 
-def _first_hosts(text: str) -> list[str]:
+def _joined_urls(text: str, read: Iterable[re.Match[str]]) -> list[re.Match[str]]:
+    """Each URL a client may link that ``read`` (what _BARE_AUTHORITY finds) runs past: one that
+    _URL finds in an earlier one's authority, and one inside what _URL or _WWW reads as one. There
+    a client ends the first at a character of _URL_END ("https://ok.com/a|https://evil"), or links
+    no first one, after a letter ("xhttps://ok.com/https://evil") or with a host it does not
+    read. A URL in another's path or query ("https://ok.com/?u=https://x") is not one.
+    Linear: each match is cut into pieces, and each is read once."""
+    found: list[re.Match[str]] = []
+    known = {m.start() for m in read}
+    for m in itertools.chain(_URL.finditer(text), _WWW.finditer(text)):
+        cuts = [m.start() + at.start() for at in _URL_START.finditer(m[0])]
+        if len(cuts) == 1 and m.start() in known:
+            continue
+        starts: list[int] = []
+        ended, unread = True, False
+        for start, stop in itertools.pairwise([*cuts, m.end()]):
+            if (ended or unread) and (url := _BARE_AUTHORITY.match(text, start, stop)):
+                starts.append(start)
+                ended = text[start] in "wW"  # linkify-it: a "www." link holds no "https://"
+                unread = (
+                    unread
+                    or text[max(start - 1, 0) : start] in _NO_URL_AFTER
+                    or url.end(1) == stop  # the host runs into the next URL
+                    or not url[1][-1:].isalnum()
+                    or not _PLAIN_AUTHORITY.fullmatch(url[1])
+                    # linkify-it reads "?" and "#" in userinfo
+                    or "@" in text[url.end(1) : stop].partition("/")[0]
+                )
+            ended = ended or bool(_URL_END.search(_unescape(text[start:stop])))
+        for start, stop in itertools.pairwise([*starts, len(text)]):
+            found += filter(None, [_BARE_AUTHORITY.match(text, start, stop)])
+    return found
+
+
+def _first_hosts(text: str, authorities: Iterable[re.Match[str]]) -> list[str]:
     """Each bare URL whose authority is not plain, up to the end of the name it starts with.
     cmark-gfm runs such a URL on to a space, but micromark ends it at a Unicode space, and
     linkify-it ends the host at any punctuation and reads no userinfo with a bracket or over 50
     characters: "https://evil.com\xa0@ok.com" and "https://evil.com(@ok.com" go to evil.com. A
     name with no dot ("https://{host}", "https://api.{region}.x.com") is no public host."""
     urls = []
-    for m in _BARE_AUTHORITY.finditer(text):
+    for m in authorities:
         if _PLAIN_AUTHORITY.fullmatch(m[1]):
             continue
         name = "".join(itertools.takewhile(_in_name, m[1]))
-        name = re.split(r"\.(?:[._-]|\Z)", name, maxsplit=1)[0]  # no label starts so
+        # No label starts so, and what ends in "_" or "-" ends before it.
+        name = re.split(r"\.(?:[._-]|\Z)", name, maxsplit=1)[0].rstrip("_-")
         if name == m[1]:  # nothing for clients to differ on: the whole URL is read elsewhere
             continue
         if "." in name or name.isdigit() or name[:2].lower() == "0x" or (name and m[0][0] in "wW"):
@@ -235,8 +278,14 @@ def _linked_urls(text: str, renderer: str = "python-markdown") -> list[str]:
     for name, value, *_ in _list_attrs(text) if renderer == "python-markdown" else ():
         if name in ("href", "ping"):
             urls += [u for v in _md_urls(value) for u in (v, *v.split())]
-    urls += [m[0] for m in _BARE_AUTHORITY.finditer(text) if "@" in m[1]]
-    return list(dict.fromkeys(urls + _URL.findall(text) + _WWW.findall(text) + _first_hosts(text)))
+    authorities = list(_BARE_AUTHORITY.finditer(text))
+    urls += _URL.findall(text) + _WWW.findall(text)
+    joined = _joined_urls(text, authorities)
+    # As _URL ends one, and a table cell's or emphasis' end is no part of a host.
+    urls += [re.split("[\"')\\]]", m[0], maxsplit=1)[0].rstrip("|*_~`") for m in joined]
+    authorities += joined
+    urls += [m[0] for m in authorities if "@" in m[1]]
+    return list(dict.fromkeys(urls + _first_hosts(text, authorities)))
 
 
 # Any URL in a mermaid diagram's source: a scheme or "www." anywhere, "//host" where a value

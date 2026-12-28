@@ -22,24 +22,16 @@ _CSS_IMPORT_STRING = _RULES.compile("css_import_string")
 _CSS_WS = _RULES.compile("css_ws")
 # An unclosed comment runs to the end; one lazy scan per comment keeps a scan linear.
 _CSS_COMMENT = r"/\*[\s\S]*?(?:\*/|\Z)"
-# image-set("a.png" 1x, ...) takes bare strings as well as url(); -webkit- included. The
-# candidates run to the end of the declaration, not to the first ")": url() and type()
-# candidates hold their own parentheses. A quoted string is stepped over whole, so a ";" or
-# ">" inside one does not end the list; an unclosed one runs to the end. Matches never
-# overlap, so this stays linear. The second reading steps over comments as the CSS tokenizer
-# does, so a quote or ";" inside one ('image-set(/*"*/ "//x")') moves no string boundary;
-# both are read, which fails closed.
-_CSS_IMAGE_SETS = [
-    re.compile(
-        rf"""image-set\(((?:{comment}"(?:\\.|[^"\\])*"?|'(?:\\.|[^'\\])*'?|\\.|[^;{{}}<>"'\\])*)""",
-        re.IGNORECASE | re.DOTALL,
-    )
-    for comment in ("", _CSS_COMMENT + "|")
-]
-_CSS_STRINGS = [
-    re.compile(rf"""\\.|{comment}"((?:\\.|[^"\\])*)"?|'((?:\\.|[^'\\])*)'?""", re.DOTALL)
-    for comment in ("", _CSS_COMMENT + "|")
-]
+# image-set("a.png" 1x, ...) takes bare strings as well as url(); -webkit- included. A string
+# written elsewhere reaches it too (a custom property, @property, @function, a var() fallback),
+# so in text that holds one every quoted string counts. Quotes are not paired: the text after
+# each one is read to the next of its kind, and also to the first character that may end the
+# attribute or element around a string left open, past an escaped one or not.
+_CSS_QUOTED = [re.compile(rf"(?<={q})(?:\\.|[^{q}\\])++", re.DOTALL) for q in "\"'"]
+_CSS_LEFT_OPEN = (
+    re.compile(r"""[^"'<>]*+"""),
+    re.compile(r"""(?:\\.|[^"'<>\\])*+""", re.DOTALL),
+)
 _CSS_STRING = _RULES.compile("css_string")
 _CSS_SYNTAX = "\"'()\\ \t\n\r\f"  # kept escaped by _css_unescape
 _CSS_KEPT = _RULES.compile("css_kept")
@@ -68,6 +60,18 @@ def _css_gap_end(css: str, pos: int, closes: list[int], memo: dict[int, int]) ->
         seen.append(pos)
     memo.update(dict.fromkeys(seen, pos))
     return pos
+
+
+def _css_image_strings(css: str) -> list[str]:
+    """Every string an image-set() in ``css`` may fetch, still escaped."""
+    if "image-set(" not in css.lower():
+        return []
+    found: list[str] = []
+    for quoted in _CSS_QUOTED:
+        for m in quoted.finditer(css):
+            found.append(m[0])
+            found += [left.group() for p in _CSS_LEFT_OPEN if (left := p.match(m[0]))]
+    return found
 
 
 def css_decoded(text: str) -> str:

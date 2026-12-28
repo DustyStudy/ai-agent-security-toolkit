@@ -9,6 +9,7 @@ in a definition list (md_ref_def) and let tag_attr read an attribute right after
 value (tests/test_secfix_dec25_detect.py). 1.3.0 skips control characters before a definition's
 destination (md_ref_def): Python-Markdown keeps them and a browser strips them; and reads any
 character but a space after a backslash in one, as markdown-it does.
+1.4.0 reads "www." after a run of "_" (www, bare_authority): GFM links it.
 """
 
 from __future__ import annotations
@@ -135,11 +136,16 @@ FROZEN = [
     ("urls", "_NO_HOST", "(?<![a-z0-9+.-])(?:[a-z][a-z0-9+.-]*+:)?[/\\\\]*+", 34),
     ("urls", "_URL", "https?://[^\\x00-\\x20<>\\\"')\\]]+", 34),
     ("urls", "_AUTOLINK", "<([a-z][a-z0-9+.-]{1,31}:[^\\x00-\\x20<>]*)>", 34),
-    ("urls", "_WWW", "(?<![\\w.@/-])www\\.[^\\x00-\\x20<>\\\"')\\]]+", 34),
+    (
+        "urls",
+        "_WWW",
+        "(?=w)(?:(?<![\\w.@/-])|(?<=(?<![\\w/])_)|(?<=(?<![\\w/])__)|(?<=___))www\\.[^\\x00-\\x20<>\\\"')\\]]+",
+        34,
+    ),
     (
         "urls",
         "_BARE_AUTHORITY",
-        "(?:https?://|(?<![\\w.@/-])www\\.)([^\\x00-\\x20<>/?#]*)(?:[/?#][^\\x00-\\x20<>\\\"')\\]]*)?",
+        "(?:https?://|(?=w)(?:(?<![\\w.@/-])|(?<=(?<![\\w/])_)|(?<=(?<![\\w/])__)|(?<=___))www\\.)([^\\x00-\\x20<>/?#]*)(?:[/?#][^\\x00-\\x20<>\\\"')\\]]*)?",
         34,
     ),
     ("urls", "_DATA_URL", "data:([^,]*),", 34),
@@ -188,7 +194,7 @@ FROZEN = [
 
 def test_every_rule_compiles_and_the_count_is_pinned() -> None:
     ruleset = rules.load("detection", "validators")
-    assert ruleset.ruleset_version == "1.3.0"
+    assert ruleset.ruleset_version == "1.4.0"
     assert len(ruleset.rules) == EXPECTED_RULES == len(FROZEN)
     for rule in ruleset.rules:
         assert isinstance(rule.compile(), re.Pattern), rule.id

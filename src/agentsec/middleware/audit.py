@@ -52,6 +52,9 @@ from typing import IO, Any, Protocol, TextIO, TypeVar
 
 from agentsec import _files, metrics
 from agentsec.middleware.redact import (
+    CREDENTIAL_LABEL as _CREDENTIAL_LABEL,
+)
+from agentsec.middleware.redact import (
     DEFAULT_MAX_SCAN_CHARS,
     _folded,
     find_sensitive,
@@ -65,8 +68,10 @@ from agentsec.middleware.redact import (
     Rule as _Rule,
 )
 from agentsec.middleware.redact.fold import _FOLD_RUN, ANY_CONTROL, _scan_fold_char
-from agentsec.middleware.redact.formats import _URL_QUOTE
+from agentsec.middleware.redact.formats import _URL_QUOTE, HEREDOC_OPEN
+from agentsec.middleware.redact.fragments import _ESC_QUOTE
 from agentsec.middleware.redact.scan import _join_runs
+from agentsec.middleware.redact.views import _ESC, _PCT, _esc_char
 from agentsec.types import REASON_CODE, ranked_by_data
 
 _LOG = logging.getLogger("agentsec.audit")
@@ -834,6 +839,91 @@ def _closed(raw: str) -> Iterator[tuple[str, str]]:
         if quote not in tail and written.search(raw) and _hinted(_LABEL_HINT, raw):
             for end in _VALUE_ENDS:
                 yield head, quote + end
+    words = _open_heredocs(raw)
+    if words is None:
+        yield "", ""  # keep nothing
+    elif words:
+        # A \r\n in JSON (or &#13;&#10;, %0D%0A) cut in its second half would leave a \r in a line,
+        # which no rule reads.
+        head = _SPLIT_REF.sub("", _SPLIT_ESCAPE.sub("", raw))
+        yield head, "".join(f"\n{word}" for word in words) + "\n" + _REF_TAIL
+
+
+_HEREDOC_LINES = 256  # what a heredoc rule reads up to the closing word (formats._heredoc)
+_HEREDOC_WORD = re.compile(HEREDOC_OPEN)
+# One under a credential name, as the rules read it. The opener is only looked at, as its word
+# may be the name of the next one (password = <<secret = <<EOT).
+_HEREDOC_SECRET = re.compile(rf"{_CREDENTIAL_LABEL}{_ESC_QUOTE}[ \t]*+(?={HEREDOC_OPEN})")
+# A line that may be the end of one, as formats._HEREDOC_END reads it.
+_HEREDOC_LAST = re.compile(r"(?m)^[ \t]*+([A-Za-z_]\w{0,63}+)[;,)\"\]]*+[ \t]*+\r?$")
+_NOT_BLANK = re.compile(r"(?m)^(?![ \t]*+\r?$)")
+# A percent escape or an HTML character reference (or a double-encoded one) the cut split.
+_SPLIT_REF = re.compile(r"(?:%(?:25)?[0-9A-Fa-f]?|&(?:(?i:amp);)?(?:#?\w{0,8})?)\Z")
+# The rules decode these only near one (views._windows). Written after the closing words, so that
+# the text up to them is read decoded, as it is when the next one is past the cut.
+_REF_TAIL = "&lt;%41"
+
+
+def _pct_char(m: re.Match[str]) -> str:
+    return chr(int(m[0][1:], 16))
+
+
+def _ref_char(m: re.Match[str]) -> str:
+    return _esc_char(m) or m[0]
+
+
+def _ref_views(view: str) -> Iterator[str]:
+    """``view``, and it with its percent escapes, or its JSON escapes and HTML references,
+    decoded once and twice, as views._pct_windows and _esc_windows decode them."""
+    yield view
+    if "%" in view and (once := _PCT.sub(_pct_char, view)) != view:
+        yield from (once, _PCT.sub(_pct_char, once))
+    if ("&" in view or "\\" in view) and (once := _ESC.sub(_ref_char, view)) != view:
+        yield from (once, _ESC.sub(_ref_char, once))
+
+
+def _open_heredocs(raw: str) -> list[str] | None:
+    """The word of each heredoc assigned to a credential name in ``raw`` (a cut text) that no
+    line after it closes: the cut may have dropped that line. In the views the rules read: as
+    written, folded, without its control characters, each of those as _ref_views decodes it, and
+    all that with its escapes decoded (as _redact_escaped decodes them). In the order to write
+    them after ``raw``, one a line: the one with the most lines first, so that each comes within
+    the lines its rule reads. None if one does not."""
+    found: dict[str, int] = {}  # its lines so far
+    level = raw
+    for _ in range(4):
+        runs = [_FOLD_RUN, *(_join_runs(level) if ANY_CONTROL.search(level) else ())]
+        folds = [_folded(level, _scan_fold_char, run)[0] for run in runs]
+        shown = dict.fromkeys((level, *folds))
+        for view in dict.fromkeys(v for text in shown for v in _ref_views(text)):
+            # Most text has none: two cheap tests before the names are looked for.
+            if _HEREDOC_WORD.search(view) is None or _LABEL_HINT.search(view) is None:
+                continue
+            opened = [(m[2], m.end(2)) for m in _HEREDOC_SECRET.finditer(view)]
+            if not opened:
+                continue
+            closed = {m[1]: m.start() for m in _HEREDOC_LAST.finditer(view)}
+            lines = [m.start() for m in _NOT_BLANK.finditer(view)]  # a value starts at one
+            breaks = [i for i, ch in enumerate(view) if ch == "\n"]
+            for word, at in opened:
+                if closed.get(word, -1) >= at:
+                    continue
+                first = bisect.bisect_left(lines, at)
+                size = 0
+                if first < len(lines):
+                    size = len(breaks) - bisect.bisect_left(breaks, lines[first]) + 1
+                # One more: the last line may be the start of the word. Any longer one is not
+                # read to its end in a text that is not cut either.
+                if size <= _HEREDOC_LINES + 1:
+                    found[word] = max(size, found.get(word, 0))
+        decoded = _REPR_ESCAPE.sub(_unescape, level) if "\\" in level else level
+        if decoded == level:
+            break
+        level = decoded
+    words = sorted(found, key=found.__getitem__, reverse=True)
+    if any(found[word] + n > _HEREDOC_LINES for n, word in enumerate(words)):
+        return None
+    return words
 
 
 class _RecordFullError(Exception):
@@ -938,6 +1028,10 @@ def _unique_keys(items: Iterable[tuple[str, Any]]) -> dict[str, Any]:
     return out
 
 
+class _Writer:
+    """One AuditLogger and its bind() copies, which share it: alive while any of them is."""
+
+
 @dataclass
 class _ChainHead:
     seq: int = 0
@@ -947,6 +1041,20 @@ class _ChainHead:
     secret: bytes | None = None
     kid: str | None = None
     ts: Any = None  # the last record's ts: a new process's anchoring cadence starts from it
+    sink: Any = None  # held if _HEADS knows it by id(), which must not be used again meanwhile
+    # Those that hold the head to its key. What only keeps it alive (a retry of a block no anchor
+    # took, the PDP between two requests) does not.
+    writers: weakref.WeakSet[_Writer] = field(default_factory=weakref.WeakSet)
+
+    def checkpoint(self, replica_id: str | None = None) -> dict[str, Any]:
+        with self.lock:
+            cp: dict[str, Any] = {"seq": self.seq - 1, "hash": self.prev_hash}
+            kid = self.kid  # read with seq and hash: a rotation changes all three
+        if replica_id is not None:
+            cp["replica_id"] = replica_id
+        if kid is not None:
+            cp["key_id"] = kid
+        return cp
 
 
 # Chain heads shared by every logger on one file in this process; an entry goes away with
@@ -1262,18 +1370,17 @@ class AuditLogger:
         # their records interleave into a single chain instead of forking it. A sink with no
         # file behind it (memory, stream, callback) is shared by object: two loggers on one
         # such sink each started at seq 0 and wrote two interleaved chains that never verify.
-        # The id cannot be reused while the head lives, because every logger holding the
-        # head also holds the sink.
-        key = getattr(sink, "chain_key", None) or f"sink-object:{id(sink)}"
+        # The id cannot be reused while the head lives, because the head holds the sink.
+        path_key = getattr(sink, "chain_key", None)
+        key = path_key or f"sink-object:{id(sink)}"
         with _HEADS_LOCK:
             head = _HEADS.get(key)
-            shared = head is not None
             if head is None:
-                head = _ChainHead()
+                head = _ChainHead(sink=None if path_key else sink)
                 _HEADS[key] = head
         with head.lock:
             new_kid = key_id(chain_key) if chain_key is not None else None
-            if shared and head.kid != new_kid:
+            if head.writers and head.kid != new_kid:
                 # Another live logger writes this chain under another key (or none): taking
                 # the head would silently re-key or un-key what that logger writes.
                 raise ValueError(
@@ -1320,6 +1427,8 @@ class AuditLogger:
             head.ts = last.get("ts") if last else None
             head.secret = chain_key
             head.kid = new_kid
+            self._writer = _Writer()
+            head.writers.add(self._writer)
         self._head = head
 
     # -- public API --------------------------------------------------------
@@ -1539,18 +1648,8 @@ class AuditLogger:
     def checkpoint(self) -> dict[str, Any]:
         """Latest chain head. Anchor this outside the agent host's write reach
         (:mod:`agentsec.middleware.anchor` signs and anchors it automatically)."""
-        with self._head.lock:
-            cp: dict[str, Any] = {
-                "seq": self._head.seq - 1,
-                "hash": self._head.prev_hash,
-                "session_id": self._clean_key(self.session_id),
-            }
-            kid = self._head.kid  # read with seq and hash: a rotation changes all three
-        if self.replica_id is not None:
-            cp["replica_id"] = self._clean_key(self.replica_id)
-        if kid is not None:
-            cp["key_id"] = kid
-        return cp
+        replica = None if self.replica_id is None else self._clean_key(self.replica_id)
+        return {**self._head.checkpoint(replica), "session_id": self._clean_key(self.session_id)}
 
     # -- internals ---------------------------------------------------------
     def _clean_list(self, values: Iterable[Any], keep: bool) -> list[Any]:

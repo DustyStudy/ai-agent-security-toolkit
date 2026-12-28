@@ -33,6 +33,7 @@ import weakref
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Protocol
 
 from agentsec import _aws, _files, metrics
@@ -580,6 +581,8 @@ class Anchoring:
         self._started: float | None = None  # when the turn in progress began
         self._handed: set[str] = set()  # the kinds of work a thread of _later does now
         self._block = (0, -1)  # _begun and _seen when the last block came
+        # Of the last block no anchor covers: its chain head (weakly held) and replica id
+        self._pending: tuple[Callable[[], Any], str | None] = (lambda: None, None)
         # By position in ``anchors``: the last checkpoint it took, and its last put
         self._stored: dict[int, dict[str, Any]] = {}
         self._puts: dict[int, threading.Thread] = {}
@@ -780,13 +783,16 @@ class Anchoring:
 
     def _anchor_block(self, logger: Any, since: int, seq: int) -> bool:
         ok = self._put_block(logger, since)
+        if self._covers(seq):
+            return ok
+        pending = weakref.ref(logger._head), logger.checkpoint().get("replica_id")
         with self._lock:
-            retry = not self._covers(seq) and "retry" not in self._handed
+            # Also for a retry that runs: the head it waited for may be gone.
+            self._pending = pending
+            retry = "retry" not in self._handed
         if retry:
             _LOG.error("audit block (up to seq %d) not anchored yet: trying again", seq)
-            self._later(
-                "retry", self._retry(weakref.ref(logger)), lambda: not self._covers(self._block[1])
-            )
+            self._later("retry", self._retry, self._retry_again)
         return ok
 
     def _covers(self, seq: int) -> bool:
@@ -797,18 +803,20 @@ class Anchoring:
             if not isinstance(a, RekorAnchor)
         )
 
-    def _retry(self, ref: Callable[[], Any]) -> Callable[[], bool]:
-        """Work for ``_later``: wait, then anchor if no other thread did. It ends with the logger,
-        or an outage would leave a thread for every short-lived one."""
+    def _retry(self) -> bool:
+        """Work for ``_later``: wait, then anchor if no other thread did."""
+        time.sleep(min(self.interval_s, RETRY_S))
+        with self._lock:
+            ref, replica = self._pending
+        head = ref()
+        if head is not None and self.retry_due():
+            self.anchor(SimpleNamespace(checkpoint=lambda: head.checkpoint(replica)))
+        return True
 
-        def work() -> bool:
-            time.sleep(min(self.interval_s, RETRY_S))
-            logger = ref()
-            if logger is not None and self.retry_due():
-                self.anchor(logger)
-            return logger is not None
-
-        return work
+    def _retry_again(self) -> bool:
+        """The retry ends with the last logger on the chain, not with the one that logged the block
+        (made for one request, say), or an outage would leave a thread for every dead chain."""
+        return not self._covers(self._block[1]) and self._pending[0]() is not None
 
     def _put_block(self, logger: Any, since: int) -> bool:
         if not self._working() or self._stalled():

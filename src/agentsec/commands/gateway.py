@@ -179,7 +179,9 @@ def cmd_egress(args: argparse.Namespace) -> int:
             out = sign_feed(args.file, resolve_secret(args.key).encode(), args.name)
             print(f"signed: {out}")
         else:
-            if args.public_key:
+            if args.public_key is not None:
+                if not args.public_key.strip():  # read as left out, it would skip the check
+                    raise ValueError("--public-key is empty (an unset variable?)")
                 with open(args.public_key, "rb") as fh:
                     key = load_public_key(fh.read())
                 data, _ = verify_feed(args.file, args.name, key, time.time())

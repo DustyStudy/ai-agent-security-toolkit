@@ -306,6 +306,10 @@ _YAML_BLOCK = _yaml_block(r"[|>][1-9+-]{0,2}")
 # A heredoc (HCL, Ruby, PHP, Perl, the shell's $(cat <<'EOF'): <<EOT, <<-EOT, <<~EOT.chomp,
 # <<<'EOT', then up to 256 lines (group 3) to the one that is the word alone. With no such line
 # (a text cut short) the value is the next 16.
+HEREDOC_OPEN = (
+    r"(?:[:?]?=>?|:)[ \t]*+(?:\\{0,7}[\"']?\$\([ \t]*+cat[ \t]++)?"
+    r"<<<?[-~]?([\"']?)([A-Za-z_]\w{0,63}+)\1"
+)
 _HEREDOC_END = r"[ \t]*+\2[;,)\"\]]*+[ \t]*+(?:\r?\n|\Z)"
 
 
@@ -313,8 +317,9 @@ def _heredoc(name: str) -> re.Pattern[str]:
     return re.compile(
         name
         + _ESC_QUOTE
-        + r"[ \t]*+(?:[:?]?=>?|:)[ \t]*+(?:\\{0,7}[\"']?\$\([ \t]*+cat[ \t]++)?"
-        + r"<<<?[-~]?([\"']?)([A-Za-z_]\w{0,63}+)\1[^\r\n]*+\r?\n(?:[ \t]*+\r?\n)*+[ \t]*+"
+        + r"[ \t]*+"
+        + HEREDOC_OPEN
+        + r"[^\r\n]*+\r?\n(?:[ \t]*+\r?\n)*+[ \t]*+"
         + _REDACTED
         + "((?=\\S)(?!"
         + _HEREDOC_END

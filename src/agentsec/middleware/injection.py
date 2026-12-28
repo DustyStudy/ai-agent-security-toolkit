@@ -1574,8 +1574,8 @@ def _texts_of(raw: bytes, swapped: bool = False) -> list[str]:
     if len(t) < len(view) and _CONTROL_WORDS.search(view):
         out += _readable(_uncontrolled(_CONTROL_GAP.sub(" ", view)), swapped)
     if len(raw) >= 16 and raw[1::2].count(0) >= 0.75 * (len(raw) // 2):
-        wide = _uncontrolled(raw.decode("utf-16-le", errors="replace"))
-        if _wordy(wide):
+        wide = _uncontrolled(raw.decode("utf-16-le", errors="replace")).lstrip("\ufeff")
+        if len(wide) >= 16 and _BAD not in wide or _wordy(wide):
             out.append(wide)
     return _readings(out) if _BAD in view else list(dict.fromkeys(out))
 
@@ -1677,7 +1677,7 @@ def _b64_texts(run: str, sep: re.Pattern[str], swapped: bool = False) -> list[st
         cuts = [
             c
             for c in starts_at
-            if raw[c - 1 : c + 1] == b"}{" or (c >= 8 and _binary(raw[max(0, c - 16) : c]))
+            if raw[c - 1 : c + 2] == b'}{"' or (c >= 8 and _binary(raw[max(0, c - 16) : c]))
         ]
         whole = b"\n".join(raw[a:b] for a, b in itertools.pairwise([0, *cuts, len(raw)]))
         if k == 0:
@@ -1685,6 +1685,8 @@ def _b64_texts(run: str, sep: re.Pattern[str], swapped: bool = False) -> list[st
         elif clean:  # the run is text as it stands: other alignments give junk, with bad bytes
             raws = [r for r in raws if not _junk(r)]
             if _junk(whole):
+                if not raws:
+                    continue
                 whole = b""
         texts = [t for r in raws for t in _texts_of(r, swapped)]
         if not (clean or plain):
@@ -1692,10 +1694,8 @@ def _b64_texts(run: str, sep: re.Pattern[str], swapped: bool = False) -> list[st
             heads = [0, *lines[:8]] if k == 0 else lines[:8]
             tries = (_mostly_text(raw[(p - k) // 4 * 3 :]) for p in heads if (p - k) % 4 == 0)
             texts += next(filter(None, tries), [])
-        # Most of those start a line of the whole too, and are not read twice.
         rest = _texts_of(whole, swapped)
-        lined = "\n".join(["", *rest])
-        texts = [t for t in texts if "\n" + t not in lined] + rest
+        texts = _not_in(texts, rest) + rest
         out += _prose_in(texts) if swapped else texts
     return out
 
@@ -1718,7 +1718,8 @@ def _prose_in(texts: list[str]) -> list[str]:
     out: list[str] = []
     for t in texts:
         norm = InjectionScanner.normalize(t)
-        if _prose(norm):
+        # Chinese and Japanese have no blanks: chance gives no eight characters of two or more bytes.
+        if _prose(norm) or (len(t) >= 8 and len(t.encode()) >= 2 * len(t)):
             out.append(t)
         else:
             out += (w for v in (t, norm) for w in _WORD_RUN.findall(v) if len(w) >= 16)
@@ -2051,7 +2052,8 @@ class InjectionScanner:
             result.truncated |= cut
         views: tuple[str | None, ...] = (text, *self._decoded(text))
         views += (*norms, *(_translate(_MARKUP.sub("", n), _EMPHASIS) for n in norms))
-        layer = "\n".join(t for t in dict.fromkeys(views) if t)
+        # "#" is in no blob: one that ends a view does not run on into the next.
+        layer = "\n#\n".join(t for t in dict.fromkeys(views) if t)
         for depth in range(_DECODE_DEPTH):
             # ROT13 only on the text as given: the second layer's ROT13 would undo the first's.
             if not (texts := _decode_layer(layer, rot13=depth == 0)):

@@ -377,14 +377,19 @@ _NO_CODE_LINE = re.compile(
 _MAGIC = re.compile(
     r"^([ \t]*+)((?:[^\n=!%#]{1,256}+=[ \t]*+)?)[!%]((?:[^\n\\]|\\[\s\S]|\\)*+)", re.M
 )
-_TIMED = re.compile(
-    r"(?<![\w%)\]}])%{1,2}(?:time|timeit|prun|lprun|memit|mprun)\b(?:[ \t]++-\w++(?:[ \t]*+\d++)?+)*+"
+_TIMED_NAMES = r"%{1,2}(?:time|timeit|prun|lprun|memit|mprun|debug)\b"
+_OPTION = (
+    r"[ \t]*+(?<![^ \t])--?[a-zA-Z][\w-]*+(?:=[^ \t\n]*+|[ \t]*+\d++(?![^ \t\n]))?+(?![^\"' \t\n])"
 )
+_TIMED = re.compile(rf"(?<![\w%)\]}}]){_TIMED_NAMES}[ \t]*+(?:(?:{_OPTION})++[ \t]*+([^\n]*+))?+")
+_OPTIONS = re.compile(rf"(?:{_OPTION}|[ \t]*+{_TIMED_NAMES})*+[ \t]*+")
+_OPTION_VALUE = re.compile(r"""(?:"[^"\n]*+"|'[^'\n]*+'|[^ \t\n]++)(?![^ \t\n])""")
+_OPTIONS_MAX = 16  # options with a value read per line
 _HELP = re.compile(r"^([ \t]*+)(?:\?[^\n]*+|[\w.*%= \t]*+\?{1,2}[ \t]*+)$", re.M)
 _AUTOCALL = re.compile(r"^([ \t]*+)[,;]([^\W\d][\w.]*+)[ \t][^\n]*+", re.M)
 _BRACED = re.compile(r"\{([^{}\n]{1,512})\}")  # Python in a shell line
 # Syntax of Python 3.14 and 3.15: except A, B:, t"...", lazy import.
-_EXCEPT = re.compile(r"^([ \t]*+except\*?)[ \t]++([^\n:()'\"]*,[^\n:'\"]*):", re.M)
+_EXCEPT = re.compile(r"^([ \t]*+except\*?)[ \t]++([^\n:()'\",]*+,[^\n:'\"]*+):", re.M)
 _TEMPLATE = re.compile(r"(?<![\w'\"])(?:t(r?)|(r)t)(?=['\"])", re.I)
 _LAZY = re.compile(r"^([ \t]*+)lazy[ \t]++(?=(?:from|import)\b)", re.M)
 # The prompts of a pasted session. "In [1]: x" is Python too (an annotation), but not what runs.
@@ -422,12 +427,17 @@ _VALUE = re.compile(
 )
 # Calls that take a member by a name in a string, of the object they are called on or given.
 _TAKERS = frozenset(
-    {"get", "pop", "setdefault", "getitem", "getattr_static", "__getitem__", "__getattribute__"}
+    "get pop setdefault getitem getattr_static __getitem__ __getattribute__ __getattr__".split()
 )
 _KEY = re.compile(r"[\w.:/-]{1,128}")  # a string that may name a member, not prose
 _GETTERS = frozenset({"attrgetter", "itemgetter", "methodcaller", "resolve_name"})
-# Builtins that neither keep nor return what they are given.
+# Methods of a list, set or dict that give back nothing it holds.
+_FILLERS = frozenset(
+    {"append", "extend", "insert", "add", "update", "remove", "discard", "index", "count"}
+)
+# Builtins that neither keep nor return what they are given (_TEXT: but for a string's text).
 _INERT = frozenset({"print", "len", "str", "repr", "isinstance", "bool", "id", "hash"})
+_TEXT = frozenset({"str", "repr"})
 # A Python block anywhere (smolagents finds "```py" mid-line, after a 4-backtick opener too);
 # from the first backtick of a run only, so a long run costs one try.
 _ANY_FENCE = re.compile(r"(?<!`)`{3,}([^\n`]*)\n")
@@ -738,6 +748,12 @@ _LOOSE_BRACED = re.compile(r"\\(?:u\{([0-9a-fA-F]{1,6})\}|N\{([^{}]{1,128})\})")
 _LOOSE_JOIN = re.compile(r"\\[\n\r\u2028\u2029]")  # a string that goes on on the next line
 _LOOSE_PREFIX = re.compile(r"\(*[bfru]{1,2}", re.I)  # of a Python string
 _LOOSE_QUOTES = "\"'`()+\u201c\u201d\u2018\u2019"
+# A comment (from the last "/*" before its end), and what else may stand in or around a string.
+_LOOSE_COMMENT = re.compile(r"/\*(?:[^*/]|\*(?!/)|/(?!\*))*+\*/")
+_LOOSE_LINE = re.compile(r"(?://|\#)[^\n]*+")
+_LOOSE_PREFIXED = re.compile(r"(?<!\w)[bfru]{1,2}(?=[\"'])", re.I)
+_LOOSE_FILL = re.compile(r"[\\\"'`()+\u201c\u201d\u2018\u2019]|(?<!\w)\s|\s(?!\w)")
+_LOOSE_PAIR = re.compile(rf"(?:{'|'.join(_NAME_KEYS)}):([^{{}}\[\]:,]{{1,128}})")
 _LOOSE_NEAR = 4096  # characters read from an object the token pass has skipped
 # Arguments a text about the format leaves out: {"name": "shell", "arguments": {...}}.
 _LEFT_OUT = re.compile(r"\s*+(?:\{\s*+(?:\.{3}|\u2026)\s*+\}|(?:\.{3}|\u2026)\s*+[,}])")
@@ -780,6 +796,17 @@ def _loose_word(tokens: list[str]) -> str:
             continue
         out.append(_LOOSE_BRACED.sub(_unbrace, tok.strip(_LOOSE_QUOTES)))
     return "".join(out)
+
+
+def _loose_names(text: str) -> Iterator[str]:
+    """What stands under a name key in ``text``, by its punctuation alone: with its comments, without
+    them, and without line comments too (a "//" or "/*" may be in a string); a letter before a
+    string may be its prefix or a string of its own."""
+    bare = _LOOSE_COMMENT.sub("", text)
+    for view in dict.fromkeys((text, bare, _LOOSE_LINE.sub("", bare))):
+        for one in dict.fromkeys((view, _LOOSE_PREFIXED.sub("", view))):
+            for m in _LOOSE_PAIR.finditer(_LOOSE_FILL.sub("", one)):
+                yield m.group(1)
 
 
 def _lenient_calls(
@@ -909,10 +936,15 @@ def _lenient_calls(
             near += 1
             if near > 2 * _JSON_STARTS:
                 # Too many to read one by one: a known name under a name key is refused.
-                rest = _ANY_NAME_KEY.finditer(text, at)
-                out.update(
-                    {_BROKEN: None} if any(call(m.start(), m.group(1), True) for m in rest) else {}
-                )
+                tick()
+                rest, begin = [], at
+                for block, skip in zip(blocks, code, strict=True):
+                    if skip and block[1] > begin:
+                        rest.append(text[begin : block[0]])
+                        begin = block[1]
+                rest.append(text[begin:])
+                if any(call(at, n, True) for n in _loose_names(",".join(rest))):
+                    out[_BROKEN] = None
                 break
             read(at, min(at + _LOOSE_NEAR, len(text)))
     return list(out)
@@ -1034,13 +1066,37 @@ def _views(src: str) -> list[tuple[str, bool]]:
     for text in dict.fromkeys(texts):
         text = _EXCEPT.sub(r"\1 (\2):", text)
         text = _LAZY.sub(r"\1", _TEMPLATE.sub(r"f\1\2", text))
-        notebook = _TIMED.sub("", text)
+        notebook = _TIMED.sub(_timed_line, text)
         notebook = _HELP.sub(r"\1pass", _MAGIC.sub(_shell_line, notebook))
         notebook = _AUTOCALL.sub(r"\1\2(0)", notebook)
         if notebook != text:
             out.append((text, False))
         out.append((notebook, True))
     return [] if out == [(src, True)] else out
+
+
+def _timed_line(m: re.Match[str]) -> str:
+    """What a timing magic runs: the line after its options. Which of them take a value depends on
+    the magic (``-s cumulative``), so a word after one is its value when the line is Python only
+    without it. Such a word that could be code is kept by its names."""
+    line = rest = m.group(1) or ""
+    kept = ""
+    for _ in range(_OPTIONS_MAX):
+        if _parses(rest):
+            return kept + rest
+        value = _OPTION_VALUE.match(rest)
+        if value is None:
+            return line
+        if "(" in value.group() or "[" in value.group():
+            names = [n for n in _IDENT.findall(value.group()) if not keyword.iskeyword(n)]
+            kept += f"({', '.join(names)}); " if names else ""
+        after = _OPTIONS.match(rest, value.end())
+        end = after.end() if after else value.end()
+        more = rest[value.end() : end].strip()
+        rest = rest[end:]
+        if not more:  # no other option: what is left is the code, or nothing is
+            return kept + rest if rest and _parses(rest) else line
+    return "eval(_)"  # too many to read: refused
 
 
 def _shell_line(m: re.Match[str]) -> str:
@@ -1267,6 +1323,7 @@ def _tree_calls(
     hot = flow.holds(_TOOLS) if flow else frozenset[int]()
     lookups = flow.holds(*_LOOKUP) if flow else frozenset[int]()
     keys = flow.holds(_KEYS) if hot and flow else frozenset[int]()
+    same = flow.same if flow else set[str]()
     module = module or _reaches_main(nodes) or flow is not None and flow.main
     namespace = namespace or module or aliased
     taken: set[str] = set()  # tools taken as a value: each is reported once
@@ -1302,7 +1359,7 @@ def _tree_calls(
                 if not (direct and isinstance(node, ast.Attribute)):
                     yield key, _UNPARSED
             elif hot:
-                yield from _taken(node, hot, keys, value_ok)
+                yield from _taken(node, hot, keys, same, value_ok)
         if ref is not None and ref not in taken and id(node) not in called and value_ok(ref):
             if id(node) not in bound()[0]:
                 taken.add(ref)
@@ -1338,7 +1395,7 @@ def _member(node: ast.AST) -> tuple[str, ast.expr | None]:
     if isinstance(node, ast.Subscript):
         key, held = node.slice, node.value
     elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.args:
-        if node.func.attr in ("get", "pop", "__getitem__", "__getattribute__"):
+        if node.func.attr in ("get", "pop", "__getitem__", "__getattribute__", "__getattr__"):
             key, held = node.args[0], node.func.value
     if isinstance(key, ast.Constant) and isinstance(key.value, str) and _KEY.fullmatch(key.value):
         return key.value, held
@@ -1346,18 +1403,22 @@ def _member(node: ast.AST) -> tuple[str, ast.expr | None]:
 
 
 def _taken(
-    node: ast.AST, hot: frozenset[int], keys: frozenset[int], value_ok: Callable[[str], bool]
+    node: ast.AST,
+    hot: frozenset[int],
+    keys: frozenset[int],
+    same: set[str],
+    value_ok: Callable[[str], bool],
 ) -> list[tuple[str, Any]]:
     """A member of the tools (``hot``) taken by a string that may be a tool's name (``keys``) or
     is put together from constants: ``tools[k]``, ``dict.get(tools, k)``, ``map(tools.get, [k])``,
-    ``itemgetter(k)``, a ``match`` pattern."""
+    ``itemgetter(k)``, a ``match`` pattern. ``same``: other names of the tools object itself."""
 
     def built(key: ast.expr) -> bool:
         if not isinstance(key, ast.BinOp | ast.JoinedStr | ast.Call | ast.Subscript | ast.IfExp):
             return False
         inner = list(ast.walk(key))
         texts = any(isinstance(n, ast.Constant) and isinstance(n.value, str) for n in inner)
-        return texts and not any(isinstance(n, ast.Name) for n in inner)
+        return texts and not any(isinstance(n, ast.Name) and n.id not in _TEXT for n in inner)
 
     if isinstance(node, ast.Match) and id(node.subject) in hot:
         names: list[Any] = []
@@ -1374,8 +1435,10 @@ def _taken(
         args = [*node.args, *(k.value for k in node.keywords)]
         held = node.func.value if isinstance(node.func, ast.Attribute) else None
         name, passed = _tail(node.func), {_tail(a) for a in args}
-        # Any method of the tools object itself, but not a tool's own call: tools.search(q="...").
-        own = isinstance(held, ast.Name) and held.id.casefold() in _CODE_NS and id(held) in hot
+        # Any method of the tools object itself, but not a tool's own call: tools.search(q="..."),
+        # nor one that fills a list: tools.append(Tool(name="search")).
+        own = isinstance(held, ast.Name) and _same(held.id, same) and id(held) in hot
+        own = own and name not in _FILLERS
         takes = name in _TAKERS or passed & (_TAKERS | {"getattr"})
         if (
             name in _GETTERS
@@ -1388,6 +1451,10 @@ def _taken(
         elif isinstance(node.func, ast.Call) and any(id(x) in hot for x in args):
             given = node.func.args  # getter(k)(tools), whatever the getter is called
     return [_BROKEN] if any(id(k) in keys or built(k) for k in given) else []
+
+
+def _same(name: str, same: set[str]) -> bool:
+    return name in same or name.casefold() in _CODE_NS
 
 
 def _is_library(module: str) -> bool:
@@ -1499,10 +1566,12 @@ class _Flow:
         self.nodes, self.bound, self.ok, self.tick = nodes, bound, ok, tick
         self.value_ok = value_ok
         self.edges: dict[str | int, list[str | int]] = {}
+        self.texts: dict[str | int, str | int] = {}  # str(x), and where it goes (_KEYS only)
         self.own: set[str] = set()  # the code's modules that may hold the tools as a member
         self.builtins = False  # the code names the builtins module
         self.names: set[str] = set()  # every name the code binds
         self.made: set[str] = set()  # those it does not import
+        self.same: set[str] = set()  # other names of the tools object itself: t = tools
         self.path = False  # a string that may be the tools' module
         self.tools: set[int] = set()  # calls that import the tools
         for node in nodes:
@@ -1553,8 +1622,15 @@ class _Flow:
                     self._link(a.name, name)
                 if _holds_tools(f"{source}.{a.name}" if source else a.name):
                     self._link(_TOOLS, name)
+                    whole = not source and (a.asname or "." not in a.name)
+                    if whole or a.name.casefold() in _CODE_NS:
+                        self.same.add(name)
                 elif not _is_library(source or a.name):
                     self.own.add(name)
+        elif isinstance(node, ast.Assign | ast.AnnAssign | ast.NamedExpr):
+            if isinstance(node.value, ast.Name) and _same(node.value.id, self.same):
+                to = node.targets if isinstance(node, ast.Assign) else [node.target]
+                self.same.update(t.id for t in to if isinstance(t, ast.Name))
         elif isinstance(node, ast.Name):
             self.builtins = self.builtins or node.id in ("builtins", "__builtins__")
             if not isinstance(node.ctx, ast.Load):
@@ -1605,6 +1681,8 @@ class _Flow:
             if not self._inert(node):
                 to = _stored(getattr(node.func, "value", None), *node.args)
                 self._link(here, site, _PARAMS, *to)
+            elif _tail(node.func) in _TEXT:
+                self.texts[here] = site
             if (
                 _tail(node.func) == "getattr"
                 and _tail(node.args[0] if node.args else node) in self.own
@@ -1640,7 +1718,9 @@ class _Flow:
         found: set[str | int] = set(seeds)
         todo: list[str | int] = list(seeds)
         while todo:
-            for b in self.edges.get(todo.pop(), ()):
+            a = todo.pop()
+            text = [self.texts[a]] if _KEYS in seeds and self.texts.get(a) else []
+            for b in (*self.edges.get(a, ()), *text):
                 if b not in found:
                     found.add(b)
                     todo.append(b)
@@ -1654,8 +1734,11 @@ class _Flow:
         names = self._reach(*seeds)
         hot = set(self.tools) if _TOOLS in seeds else set()
         for node in reversed(self.nodes):  # a node after its children
-            if isinstance(node, ast.stmt) or isinstance(node, ast.Call) and self._inert(node):
+            if isinstance(node, ast.stmt):
                 continue
+            if isinstance(node, ast.Call) and self._inert(node):
+                if _KEYS not in seeds or _tail(node.func) not in _TEXT:
+                    continue
             parts: Iterable[ast.AST] = ast.iter_child_nodes(node)
             if isinstance(node, ast.Call) and not self._result(node):
                 parts = [*node.args, *node.keywords]
@@ -1719,9 +1802,14 @@ def _looked_up(
                     return [_BROKEN]  # exec reads them in the encoding they name
                 src = src.decode("utf-8", "replace")
             # A string run as code may call a tool; getattr(args, "data") only takes a value.
-            run = isinstance(node, ast.Call) and getattr(node.func, "id", "") != "getattr"
+            by = _tail(node.func) if isinstance(node, ast.Call) else "getattr"
+            run = by != "getattr"
             ok = known.ok if run else known.value_ok
-            out += [(w, _UNPARSED) for w in _IDENT.findall(src) if ok(w)][:MAX_OPENERS]
+            words = _IDENT.findall(src)
+            out += [(w, _UNPARSED) for w in words if ok(w)][:MAX_OPENERS]
+            # eval("tools"), exec("import tools as t"): the object, under names not followed.
+            if run and by != "__import__" and any(map(_holds_tools, words)):
+                out.append(_BROKEN)
     return out
 
 
@@ -1740,8 +1828,10 @@ def _renamed_lookup(
     if renamed and (coded or args and not any(isinstance(t, str) for t in texts)):
         return [_BROKEN]  # a name or code built at run time
     ok = known.ok if renamed else known.value_ok
-    named = [w for t in texts if isinstance(t, str) for w in _IDENT.findall(t) if ok(w)]
-    return [(w, _UNPARSED) for w in named][:MAX_OPENERS]
+    words = [w for t in texts if isinstance(t, str) for w in _IDENT.findall(t)]
+    if renamed and any(map(_holds_tools, words)):
+        return [_BROKEN]  # e("tools")
+    return [(w, _UNPARSED) for w in words if ok(w)][:MAX_OPENERS]
 
 
 def _receiver(node: ast.AST) -> str:
@@ -1852,8 +1942,12 @@ def _variables(
     own: set[int] = set()
     # del takes a variable back: the name may reach the tool again. A name a function declares
     # global or nonlocal is the module's (or outer) binding. An except name is gone after it.
+    # An import from a module that is no library may bring the tool back: the names it lists, or,
+    # for a star one, any bound before it (wherever, if it is in a loop or a branch).
     never: set[str] = set()
     gone: set[str] = set()
+    star = (0, 0)
+    top = set(map(id, tree.body))
     for x in every:
         if isinstance(x, ast.Name) and isinstance(x.ctx, ast.Del):
             never.add(x.id)
@@ -1861,6 +1955,23 @@ def _variables(
             never.update(x.names)
         elif isinstance(x, ast.ExceptHandler) and x.name:
             gone.add(x.name)
+        elif isinstance(x, ast.Import | ast.ImportFrom):
+            source = ""
+            if isinstance(x, ast.ImportFrom):
+                source = "." * bool(x.level) + (x.module or "")
+            for item in x.names:
+                if _is_library(source or item.name):
+                    continue
+                if item.name == "*":
+                    star = max(star, (x.lineno, x.col_offset) if id(x) in top else (sys.maxsize, 0))
+                never.add(item.asname or item.name.partition(".")[0])
+    defs = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+    for y in every if star > (0, 0) else ():
+        if isinstance(y, (ast.Name, ast.alias, *defs)) and (y.lineno, y.col_offset) < star:
+            if isinstance(y, ast.Name):
+                never.update([y.id] if isinstance(y.ctx, ast.Store) else [])
+            else:
+                never.add(getattr(y, "asname", None) or y.name.partition(".")[0])
     after, tried = _bindings(every, tick)
     bound: dict[tuple[str, bool], int] = {}  # how many open scopes bind each name
     trail: list[tuple[str, bool]] = []

@@ -132,6 +132,10 @@ def _served_models(data: Mapping[str, Any]) -> list[Any]:
 
 
 _WORD = re.compile(r"[\w.-]{1,128}")
+# The ASCII in a word of a script that puts no space around a name, or a suffix on it (Chinese,
+# Japanese, Korean). Not next to a Latin letter ("r\u00e9sum\u00e9").
+_LATIN = r"\u00aa-\u024f\u0300-\u036f\u1e00-\u1eff"
+_ASCII_WORD = re.compile(rf"(?<![A-Za-z0-9_.\-{_LATIN}])[A-Za-z0-9_.-]{{1,128}}+(?![{_LATIN}])")
 # Where a system text writes a word as a tool's name, not as a word of a sentence. Linear: each
 # run is bounded or possessive.
 _AS_TOOL = (
@@ -190,6 +194,10 @@ _FILE = re.compile(
 _SHAPED_NAME = re.compile(r"[^\W_]_+[^\W_]|[a-z][A-Z]|\d")  # run_shell, runShell, shell2
 
 
+def _words(text: str) -> list[str]:
+    return _WORD.findall(text) + ([] if text.isascii() else _ASCII_WORD.findall(text))
+
+
 def _spellings(words: Iterable[str], parts: bool = True) -> set[str]:
     """``words``, and each (with ``parts``, also what stands between its dots) without the punctuation of its sentence ("call run_shell.", "Use
     _run_shell_", "run_shell.Then"). A new single letter ("e.g.") is no name."""
@@ -214,10 +222,10 @@ def _system_words(data: Mapping[str, Any]) -> tuple[set[str], set[str]]:
         node = stack.pop()
         if isinstance(node, str):
             node = node.replace("\\_", "_").replace("\r\n", "\n")  # Markdown's escape
-            words.update(_WORD.findall(node))
+            words.update(_words(node))
             for pattern in _AS_TOOL:
                 for m in pattern.finditer(node):
-                    tools.update(_WORD.findall(m.group(1)))
+                    tools.update(_words(m.group(1)))
             for table in _TABLE.finditer(node):
                 head = node[max(0, table.start() - 200) : table.start()]
                 if _ABOUT_TOOLS.search(head + table.group().partition("\n")[0]):

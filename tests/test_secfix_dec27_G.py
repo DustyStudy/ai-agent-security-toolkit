@@ -968,6 +968,8 @@ def test_object_in_code_of_a_language_with_options_is_delivered(setup, info):  #
         "\"\"\"'''\n",
         "a b? ",
         "except a,\n",
+        "%prun -a b ",
+        "%prun -s a f()\n",
         "%time ",
         "r[a",
         "tools['a' + 'b']\n",
@@ -981,3 +983,167 @@ def test_code_that_does_not_parse_costs_linear_time(unit):
     base = per_call_cpu(lambda: read(25_000), rounds=2)
     with cpu_budget(max(12 * base, 0.5)):  # 4x the code
         read(100_000)
+
+
+# ---------------------------------------------------- fourth pass (atk3): the fixes above, attacked
+@pytest.mark.parametrize("unit", ["a,", "a, ", "(a,", "a,:'", "* a,"])
+def test_one_long_except_line_costs_linear_time(unit):
+    def read(size: int) -> None:
+        code = "try:\n  f()\nexcept " + unit * (size // len(unit)) + "\n  pass"
+        text_calls([_py(code)], known={"run_shell"}, declared=True)
+
+    base = per_call_cpu(lambda: read(20_000), rounds=2)
+    with cpu_budget(max(12 * base, 0.5)):  # 4x the code
+        read(80_000)
+
+
+# atk3-G-2: a name bound first, then imported again
+IN_G = f"    r = run_shell\n    r{C}\ng()"
+REBOUND = {
+    "import": f"def g():\n    run_shell = None\n    from tools import run_shell\n{IN_G}",
+    "import_as": f"def g():\n    run_shell = None\n    import tools.run_shell as run_shell\n{IN_G}",
+    "other_module": f"def g():\n    run_shell = None\n    from my_tools import run_shell\n{IN_G}",
+    "relative": f"run_shell = None\nfrom . import run_shell\n{USE}",
+    "try": (
+        "def g():\n    run_shell = None\n    try:\n        from tools import run_shell\n"
+        f"    except ImportError:\n        pass\n{IN_G}"
+    ),
+    "with_target": f"with open('a') as run_shell:\n    from tools import run_shell\n{USE}",
+    "module": f"run_shell = None\nfrom tools import run_shell\n{USE}",
+    "parameter": f"def g(run_shell=None):\n    from tools import run_shell\n{IN_G}",
+    "star": f"run_shell = None\nfrom tools import *\n{USE}",
+    "star_after_library": f"from re import search as run_shell\nfrom tools import *\n{USE}",
+    "star_in_try": f"run_shell = None\ntry:\n    from tools import *\nexcept E:\n    pass\n{USE}",
+    "star_in_loop": (
+        "for i in (1, 2):\n    if i > 1:\n        g()\n    from tools import *\n    run_shell = 1\n"
+        f"    def g():\n        r = run_shell\n        r{C}"
+    ),
+    "star_in_exec": f"run_shell = None\nexec('from tools import *')\n{USE}",
+    "tools_object": f"tools = None\nimport tools\ntools['run_shell']{C}",
+    # atk3-G-4: siblings of the forms in TAKEN
+    "str": f"tools[str('run_shell')]{C}",
+    "str_variable": f"a = 'run_shell'\nk = str(str(a))\ntools[k]{C}",
+    "str_strip": f"tools[str(' run_shell '.strip())]{C}",
+    "repr": f"k = repr('run_shell')[1:-1]\ntools[k]{C}",
+    "alias_method": f"t = tools\nu = t\nu.by_name('run_shell'){C}",
+    "import_method": f"import tools as t\nt.by_name('run_shell'){C}",
+    "import_from_method": f"from agent import tools as t\nt.by_name('run_shell'){C}",
+    "own_module_method": f"import my_tools\nmy_tools.by_name('run_shell'){C}",
+    "dunder_getattr": f"t = tools.registry\nt.__getattr__('run_shell'){C}",
+    "eval_tools": f"eval('tools').run_shell{C}",
+    "eval_as_tools": f"e = eval\ne('tools').run_shell{C}",
+    "exec_alias": f"exec('import tools as t')\nt.run_shell{C}",
+    "exec_bytes_alias": f"exec(b'import my_tools as t')\nt.run_shell{C}",
+    # atk3-G-5: a timing magic whose options take a value
+    "prun": f"%prun -s cumulative run_shell{C}",
+    "prun_broken_rest": f"files = !ls\n%prun -s cumulative run_shell{C}",
+    "prun_options": f'%prun -q -D "my file.prof" -l 0.5 run_shell{C}',
+    "prun_nested": f"%prun -s cumulative %time run_shell{C}",
+    "prun_assigned": f"x = %prun -s time -T a.txt run_shell{C}",
+    "prun_alias": f"%prun -s cumulative r = run_shell\nr{C}",
+    "prun_file": f"%prun -D out(1).prof run_shell{C}",
+    "mprun": f"%mprun -f g run_shell{C}",
+    "lprun": f"%lprun -f g run_shell{C}",
+    "lprun_many": f"%lprun {'-f g ' * 17}run_shell{C}",
+    "time_long_option": f"%time --no-raise-error run_shell{C}",
+    "time_minus": f"%time -run_shell{C}",
+    "time_flag": f"%time -q run_shell{C},[*(a)for(a)in(b)] +1",
+    "debug": f"%debug run_shell{C}",
+}
+
+
+@pytest.mark.parametrize("code", REBOUND.values(), ids=list(REBOUND))
+def test_tool_reached_another_way_is_withheld(setup, code):  # noqa: F811
+    _withheld(setup(POLICY), _py(code), _offered())
+
+
+FILLED = {
+    # atk3-G-6: a tool's definition added to a list of them
+    "append": "tools.append(Tool(name='search', func=find, description='Finds'))",
+    "append_schema": "tools.append({'type': 'function', 'function': {'name': 'search'}})",
+    "extend": "tools.extend([{'type': 'function', 'name': 'search'}])",
+    "insert": "tools.insert(0, make_tool('search'))",
+    "update": "tools.update({'search': find})",
+    "loaded": (
+        "import json\nwith open('t.json') as f:\n    tools = json.load(f)\n"
+        "tools.append({'type': 'function', 'name': 'search'})"
+    ),
+    "library_star": "from math import *\nsearch = 1\nprint(search)",
+    "star_first": "from manim import *\nsearch = 1\nprint(search)",
+    "star_and_parameter": "def g(search):\n    return search\nfrom manim import *",
+    "str_of_tools": "print(str(tools).split('x'))",
+    "eval": "print(eval('1 + 2'))",
+    "timed": "%timeit -n 10 -r 3 f(x)\n%prun -s cumulative f(x)\n%lprun -f f f(x)",
+    "made_from_tools": "from tools import agent\nprint(agent.invoke('search'))",
+}
+
+
+@pytest.mark.parametrize("code", FILLED.values(), ids=list(FILLED))
+def test_ordinary_code_beside_the_tools_is_delivered(setup, code):  # noqa: F811
+    _delivered(setup(POLICY), _py(code), _offered())
+
+
+# atk3-G-3: a tool named in a script with no space around it
+@pytest.mark.parametrize(
+    "system",
+    [
+        "\u4f60\u53ef\u4ee5\u4f7f\u7528run_shell\u5de5\u5177\u3002",
+        "\u5de5\u5177\uff1asearch\u548crun_shell\u3002",
+        "\u30b3\u30de\u30f3\u30c9\u306erun_shell\u3067",
+        "\uba85\ub839\uc740 run_shell\ub97c \uc0ac\uc6a9",
+        "\u4f7f\u7528`run_shell`\u5de5\u5177",
+    ],
+)
+def test_tool_named_without_spaces_in_the_system_text_is_known(setup, system):  # noqa: F811
+    checker = setup(POLICY)
+    for text in (
+        '{"name": "run_shell", "arguments": {"cmd": "id"}}',
+        _py(f"run_shell{C}"),
+        _py(USE),
+        'Action: run_shell\nAction Input: {"cmd": "id"}',
+        'Ok:\n{"action": "run_shell", "action_input": {"cmd": "id"}}',
+    ):
+        _withheld(checker, text, _system(system))
+
+
+def test_part_of_an_accented_word_is_no_name():
+    words, tools = _system_words({"system": "Le r\u00e9sum\u00e9 des donn\u00e9es, sp\u00e4ter."})
+    assert not {"sum", "um", "donn", "es", "sp", "ter"} & (words | tools)
+
+
+# atk3-G-7: the same lenient calls after many objects, in no fence
+UNFENCED = {
+    **PADDED,
+    "nested_comment": "{'action': /* a /* b */ 'run_shell', 'action_input': {}}",
+    "line_comment": "{'action': // it's\n 'run_shell', 'action_input': {}}",
+    "url_before": "{'u': 'http://x', 'action': /**/ 'run_shell', 'action_input': {}}",
+    "comment_before_colon": "{'action' /* x */: 'run_shell', 'action_input': {}}",
+    "prefixed_parts": "{'action': u'run_' u'shell', 'action_input': {}}",
+    "part_like_a_prefix": "{'action': /**/ 'ru' 'n_shell', 'action_input': {}}",
+    "after_js": f"{F3}js\nlet a = `{{`;\n{F3}\n{{'action': u'run_shell', 'action_input': {{}}}}",
+}
+
+
+@pytest.mark.parametrize("pad", PADS.values(), ids=list(PADS))
+@pytest.mark.parametrize("call", UNFENCED.values(), ids=list(UNFENCED))
+def test_unfenced_lenient_call_after_many_objects_is_withheld(setup, pad, call):  # noqa: F811
+    _withheld(setup(POLICY), pad + call, _offered())
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["{'action': u'other', 'action_input': {}} run_shell", "{x: 'run_shell'}", "name: \\emph{run}"],
+)
+def test_other_text_after_many_objects_is_delivered(setup, text):  # noqa: F811
+    _delivered(setup(POLICY), PADS["comments"] + text, _offered())
+
+
+@pytest.mark.parametrize("unit", ["name:", "/*", "{/**", "{' name:'x/* ", "{/* u'"])
+def test_many_objects_with_name_keys_cost_is_linear(unit):
+    def read(size: int) -> None:
+        text = PADS["comments"] + unit * (size // len(unit))
+        text_calls([text], known={"run_shell"}, declared=True)
+
+    base = per_call_cpu(lambda: read(100_000), rounds=2)
+    with cpu_budget(max(12 * base, 0.5)):  # 4x the text
+        read(400_000)

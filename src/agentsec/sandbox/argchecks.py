@@ -58,14 +58,14 @@ _HOST_ARG = re.compile(
     re.IGNORECASE,
 )
 _TARGET_ARG = re.compile(
-    _HOST_ARG.pattern[:-2] + r"|link|links|target|location|src|site|dest|destination|proxy"
-    r"|callback|redirect|remotes?|origin|repos?|repositor(?:y|ies))$",
+    _HOST_ARG.pattern[:-2] + r"|(?:link|target|location|src|site|dest|destination|callback"
+    r"|redirect|remote|origin|repo)s?|prox(?:y|ies)|repositor(?:y|ies))$",
     re.IGNORECASE,
 )
 # An argument of a fetch tool that says what to fetch (not where to save it: dest, output).
 _SOURCE_ARG = re.compile(
-    r"(?:^|[_\-.])(?:links?|targets?|location|src|site|page|proxy|callback|redirect|remotes?|origin"
-    r"|repos?|repositor(?:y|ies))$",
+    r"(?:^|[_\-.])(?:(?:link|target|location|src|site|page|callback|redirect|remote|origin|repo)s?"
+    r"|prox(?:y|ies)|repositor(?:y|ies))$",
     re.IGNORECASE,
 )
 # A tool that fetches whatever it is given: every argument is a target.

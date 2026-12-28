@@ -253,6 +253,21 @@ def test_a_remote_with_a_user_is_judged_under_any_target_name():
     assert _refused("clone", "target", "git@10.0.0.5:org/x")
 
 
+@pytest.mark.parametrize("arg", ["targets", "destinations", "sites", "locations", "proxies"])
+def test_a_plural_target_name_is_a_target_name(arg):
+    assert _refused("deploy", arg, f"deploy@{INTERNAL}:/srv/app")
+    assert _refused("deploy", arg, [f"deploy@{INTERNAL}:/srv/app"])
+    assert _refused("deploy", "options", {arg: {"web": f"deploy@{INTERNAL}:/srv/app"}})
+    assert _passes("deploy", arg, ["app.internal:create_app", "d@web.example.com:/srv", "10.4"])
+    assert _passes("deploy", "options", {arg: ["eu-west-1", "src/app.py"], "note": "see x"})
+
+
+@pytest.mark.parametrize("arg", ["sites", "pages", "locations"])
+def test_a_fetch_tool_reads_a_plural_source_as_hosts(arg):
+    assert _refused("crawl", arg, [f"{INTERNAL}/x"])
+    assert _passes("crawl", arg, ["a.example.com/x", "1-5", "10.4"])
+
+
 @pytest.mark.parametrize(
     ("arg", "value"),
     [

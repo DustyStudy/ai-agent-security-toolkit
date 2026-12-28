@@ -198,6 +198,7 @@ def holds_target(arg: str, value: Any, depth: int = 0) -> bool:
 
 # "address" also names a mail address: "ops@corp.local" there is no host with userinfo.
 _ADDRESS_ARG = re.compile(r"(?:^|[_\-.])(?:address(?:es)?|addrs?)$", re.IGNORECASE)
+_PLURAL = re.compile(r"[^s]s$", re.I)  # hosts, not address
 _MAILBOX = re.compile(r"[^@/]*+(?:@[^@/?#\\:]*+)++", re.S)
 # An IAM member ("user:alice@corp.local"): a principal for a tool that is a fetch tool only by
 # the word "request" (request_access), a user and password for any other (curl, http_request).
@@ -260,8 +261,9 @@ def host_texts(
     is one too: under a host-named argument or nested key, alone or in a list, also in a JSON
     string. With each, whether only an internal *name* counts (:func:`bare_host_reasons`): for
     what a fetch tool is told to fetch under a wider name (``curl(target=...)``), and for the
-    values right below a mapping in such an argument (``hosts={"primary": ...}``: ``placed``),
-    where a deeper mapping is a record of its own, and for an scp-form remote
+    values right below a mapping in a plural one (``hosts={"primary": ...}``: ``placed``), where
+    a deeper mapping is a record of its own, as one under a singular name is
+    (``server={"command": ...}``), and for an scp-form remote
     (``clone(repository="git@host:x")``). A number is read as text. A mapping in an
     argument named as content (``data={"server": ...}``) is data, as its JSON string is. A list in
     a string is read as a whole and host by host, which ``budget`` pays (see HOST_BUDGET)."""
@@ -304,7 +306,7 @@ def host_texts(
         if is_content_arg(arg):
             return
         for k, v in value.items():
-            below = place and not is_content_arg(str(k))
+            below = place and _PLURAL.search(name) is not None and not is_content_arg(str(k))
             yield from host_texts(tool, str(k), v, None, depth + 1, budget=budget, placed=below)
     elif isinstance(value, list | tuple | set | frozenset):
         for v in value:
@@ -912,7 +914,8 @@ def bare_host_reasons(
     for h in dict.fromkeys(s for host in hosts for s in (host, _decoded_host(host))):
         if url := _bare_host(h):
             name = re.split(r"[/?#\\]", url[7:], maxsplit=1)[0].strip().lower()
-            if names_only and name != "localhost" and not re.search(r"[.:]", name):
+            # Nor ".env.local": no host starts with a dot.
+            if names_only and name != "localhost" and not re.search(r"^[^.]+[.:]", name):
                 continue
         elif h != v and re.match(_URL_START, h, re.I):
             url = h  # a scheme that a glob completes: "http{:/}/host"

@@ -67,7 +67,7 @@ from agentsec.middleware.redact import (
 from agentsec.middleware.redact import (
     Rule as _Rule,
 )
-from agentsec.middleware.redact.fold import _FOLD_RUN, _scan_fold_char
+from agentsec.middleware.redact.fold import _FOLD_RUN, INLINE_TAG, TAG_RUN, _scan_fold_char
 from agentsec.middleware.redact.formats import _URL_QUOTE, HEREDOC_OPEN
 from agentsec.middleware.redact.fragments import _ESC_QUOTE
 from agentsec.middleware.redact.scan import _join_runs
@@ -878,12 +878,17 @@ def _ref_char(m: re.Match[str]) -> str:
 
 def _ref_views(view: str) -> Iterator[str]:
     """``view``, and it with its percent escapes, or its JSON escapes and HTML references,
-    decoded once and twice, as views._pct_windows and _esc_windows decode them."""
+    decoded once and twice, as views._pct_windows and _esc_windows decode them. The last two also
+    without the inline tags that shows, as scan._tag_view reads them."""
     yield view
     if "%" in view and (once := _PCT.sub(_pct_char, view)) != view:
         yield from (once, _PCT.sub(_pct_char, once))
     if ("&" in view or "\\" in view) and (once := _ESC.sub(_ref_char, view)) != view:
-        yield from (once, _ESC.sub(_ref_char, once))
+        for shown in (once, _ESC.sub(_ref_char, once)):
+            yield shown
+            if INLINE_TAG.search(shown):
+                drawn = _folded(shown, _scan_fold_char, TAG_RUN)[0]
+                yield from (drawn, _ESC.sub(_ref_char, drawn))
 
 
 def _open_heredocs(raw: str) -> list[str] | None:

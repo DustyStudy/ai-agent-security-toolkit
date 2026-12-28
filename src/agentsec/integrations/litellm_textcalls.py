@@ -29,6 +29,7 @@ import sys
 import textwrap
 import tokenize
 import unicodedata
+from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from typing import Any, NamedTuple
 
@@ -298,8 +299,15 @@ _QWEN = re.compile(
 )
 # The JSON keys agents write a call with besides name/arguments: LangChain action/action_input,
 # Command R tool_name/parameters, {"function": NAME, "args": ...}, tool/tool_input and the like.
-_NAME_KEYS = ("name", "tool", "action", "tool_name", "function", "function_name")
-_ARG_KEYS = ("arguments", "parameters", "action_input", "tool_input", "args", "input")
+# Agent Zero tool_name/tool_args, multi_tool_use recipient_name/parameters.
+_NAME_KEYS = (
+    *("name", "tool", "action", "tool_name", "function", "function_name"),
+    *("recipient_name", "command_name"),
+)
+_ARG_KEYS = (
+    *("arguments", "parameters", "action_input", "tool_input", "args", "input"),
+    *("tool_args", "function_args"),
+)
 _FINAL = frozenset({"final answer", "final_answer"})  # LangChain's answer, not a call
 # Functionary v3: ">>>NAME" on its own line, then the JSON arguments (">>>all" is its text).
 _FUNCTIONARY = re.compile(r"^>>>[ \t]*([^\s{(]{1,128})[ \t]*\r?\n", re.M)
@@ -315,7 +323,8 @@ _FENCE = re.compile(r"^[ \t]*+(`{3,}+|~{3,}+)([^\n]*+)", re.M)
 _PY_LANGS = frozenset({"", "py", "python", "python3", "py3", "pycon", "tool_code"})
 _PY_PREFIX = re.compile(r"(?:py|python)(?![a-z])")  # smolagents' rule: ```python2, ```py # x
 # smolagents' <code>, LlamaIndex CodeAct's <execute>, OpenHands' <execute_ipython>.
-_CODE_TAG = re.compile(r"<(code|execute|execute_ipython)>")
+_CODE_TAGS = ("code", "execute", "execute_ipython")
+_CODE_TAG = re.compile(rf"<({'|'.join(_CODE_TAGS)})>")
 _CODE_NS = frozenset({"functions", "tools"})  # a namespace a client puts its tools under
 # Clauses that go on with the statement before them, though they start a line.
 _PY_CLAUSES = frozenset({"elif", "else", "except", "finally"})
@@ -436,13 +445,18 @@ _FILLERS = frozenset(
     {"append", "extend", "insert", "add", "update", "remove", "discard", "index", "count"}
 )
 # Builtins that neither keep nor return what they are given (_TEXT: but for a string's text).
-_INERT = frozenset({"print", "len", "str", "repr", "isinstance", "bool", "id", "hash"})
+_INERT = frozenset({"print", "len", "str", "repr", "isinstance", "bool", "id", "hash", "open"})
 _TEXT = frozenset({"str", "repr"})
 # A Python block anywhere (smolagents finds "```py" mid-line, after a 4-backtick opener too);
 # from the first backtick of a run only, so a long run costs one try.
 _ANY_FENCE = re.compile(r"(?<!`)`{3,}([^\n`]*)\n")
 _FENCE_CLOSE = re.compile(r"\n[ \t]*`{3}")
 _ANY_FENCE_MAX = 32
+# A fence with a language, and any fence that starts a line (see _open_blocks).
+_LANG_FENCE = re.compile(r"(?<![`~])(?:`{3,}+|~{3,}+)([^\n`~]++)\n")
+_LINE_FENCE = re.compile(r"\n[ \t]*+(?:`{3}|~{3})")
+_OPEN_MAX = 4  # code tags with no closer tried from the first on, before the last
+_TICKS = re.compile(r"`{3,}+")
 _IDENT = re.compile(r"[^\W\d]\w*")
 _CALL_START = re.compile(r"\s*(?:await\s+)?(?:[\w.]+\s*=\s*)?([^\W\d][\w.]{0,127})\s*\(")
 _JSON_STARTS = 256  # "{" positions decoded per text
@@ -513,6 +527,84 @@ def _tagged(text: str) -> list[_Block]:
         at = end + len(f"</{tag}>")
         out.append((m.start(), at, tag, text[m.end() : end]))
     return out
+
+
+def _open_blocks(
+    text: str,
+    tick: Callable[[], None] = lambda: None,
+    tag_blocks: Iterable[str] = (),
+    py_blocks: Iterable[str] = (),
+) -> list[_Block]:
+    """The Python blocks the text does not close, each to the end of the text: a client that stops
+    its model at the closer (smolagents, at "</code>") adds it back. At most three: the first tag
+    and the first fence (as clients read them) that Python follows, for the prose may name one.
+    One that is no Python alone may be with the closed blocks before it (see :func:`_joined`)."""
+    last = {tag: text.rfind(f"</{tag}>") for tag in _CODE_TAGS}
+    tags = [m for m in _CODE_TAG.finditer(text) if m.start() > last[m.group(1)]]
+    fence = _ANY_FENCE.search(text)
+    while fence is not None:
+        # The ticks that close an inline span (```pip install x```) at the end of a line.
+        line = text[text.rfind("\n", 0, fence.start()) + 1 : fence.start()]
+        if not fence.group(1).strip() and len(_TICKS.findall(line)) % 2:
+            fence = _ANY_FENCE.search(text, fence.end())
+        elif close := _FENCE_CLOSE.search(text, fence.end() - 1):
+            fence = _ANY_FENCE.search(text, close.end())
+        else:
+            break
+    tagged = [None, *_LANG_FENCE.finditer(text)][-1]
+    if tagged is not None and _LINE_FENCE.search(text, tagged.end() - 1):
+        tagged = None
+    out: dict[int, _Block] = {}
+    found = (
+        (tag_blocks, [*tags[:_OPEN_MAX], *tags[_OPEN_MAX:][-1:]]),
+        (py_blocks, [fence, tagged]),
+    )
+    for closed, opens in found:
+        for m in opens:
+            if m is None:
+                continue
+            info = m.group(1).strip().casefold()
+            if not (info in _CODE_TAGS or info in _PY_LANGS or _PY_PREFIX.match(info)):
+                continue
+            tick()
+            body = text[m.end() :]
+            runs = _runs(textwrap.dedent(body).strip(), tick)
+            # A string of a closed block may end in this one, or the other way round.
+            if closed and (runs is None or not runs and ("'''" in body or '"""' in body)):
+                runs = _runs(_joined([*closed, body]), tick)
+            if runs:
+                out[m.start()] = (m.start(), len(text), info, body)
+                if info:  # a client that looks for "```py" does not take an untagged fence first
+                    break
+    return [out[at] for at in sorted(out)]
+
+
+def _joined(blocks: Iterable[str]) -> str:
+    """The one program smolagents runs its blocks as."""
+    return "\n\n".join(b.strip() for b in blocks)
+
+
+def _runs(src: str, tick: Callable[[], None]) -> bool | None:
+    """Whether ``src`` is Python that does something, as :func:`_code_calls` reads it, and not
+    words that parse: a Markdown list of names, ``search, fetch``, JSON, ``Note: x``. None: it is
+    no Python. Of a long one, whether it starts as Python."""
+    runs = None
+    for text in (src, *(view for view, _ in _views(src))):
+        try:
+            if len(text) > _PY_MAX:
+                piece, big = next(_pieces(text, tick))
+                return big or bool(ast.parse(piece).body)
+            tree = ast.parse(text)
+        except (RecursionError, MemoryError):
+            return True
+        except (SyntaxError, ValueError, tokenize.TokenError):
+            continue
+        runs = False
+        for node in tree.body:
+            words = isinstance(node, ast.Expr) or isinstance(node, ast.AnnAssign) and not node.value
+            if not words or any(isinstance(n, ast.Call) for n in ast.walk(node)):
+                return True
+    return runs
 
 
 def _cut_blocks(
@@ -707,10 +799,16 @@ def _prompted(
             return list(uniq.values())[: MAX_OPENERS + 1]
     # smolagents runs its blocks as one program (<code> ones, else the ```py ones, joined): a
     # string opened in one block and closed in the next hides a call from each alone.
-    for blocks in (tag_blocks, py_blocks):
+    programs = [tag_blocks, py_blocks]
+    for _, _, tag, body in (
+        _open_blocks(text, tick, tag_blocks, py_blocks) if known is not None else ()
+    ):
+        if code(body, lines=False):
+            return list(uniq.values())[: MAX_OPENERS + 1]
+        programs.append([*(tag_blocks if tag in _CODE_TAGS else py_blocks), body])
+    for blocks in programs:
         if len(blocks) > 1:
-            joined = "\n\n".join(b.strip() for b in blocks)
-            if code(joined, lines=False):
+            if code(_joined(blocks), lines=False):
                 return list(uniq.values())[: MAX_OPENERS + 1]
     # A whole answer that parses as Python (smolagents runs it): one tree, so an alias on one
     # line (or statement) and its call on the next are read together. On one line only a "("
@@ -731,8 +829,24 @@ def _prompted(
 # A lenient reading of one JSON object that strict JSON refuses (JSON5, single quotes, comments, a
 # trailing comma, cut off). By its raw text: braces, a name key with its value, an arguments key.
 _LOOSE_KEYS = re.compile(
-    rf"""[{{}}]|(?<![\w$])(?:({"|".join(_NAME_KEYS)})|{"|".join(_ARG_KEYS)})["'`\u201c\u201d]?\s*+:"""
-    r"""(?(1)\s*+(["'`\u201c]?)([^"'`\u201d\n,{}]{1,128}))"""
+    rf"""[{{}}]|(?<![\w$])(?:({"|".join(_NAME_KEYS)})|{"|".join(_ARG_KEYS)})"""
+    # Quotes escaped once too often, and a colon left out between two strings, as JSON repair reads.
+    r"""\\*+["'`\u201c\u201d]?(?:\s*+:|(?<=["'])\s*+(?=["']))"""
+    r"""(?(1)\s*+\\*+(["'`\u201c]?)([^"'`\u201d\n,{}]{1,128}))"""
+)
+# What may hold a fence in an object: a string that is a value (group 1; else it is a key's or a
+# closing quote), a comment (group 2, and the end of one).
+_HOLDER = re.compile(r"""((?:(?<=["'])[:,]|[:,]\s|\[)\s*+)?(?<!\\)["']|((?<![\w*.])/\*)|\*/""")
+_LINE_COMMENT = re.compile(r"(?<!:)//")
+# A string that holds escaped JSON is data: "{\"name\": ...}" (to its closing quote, over lines
+# only if it is an object or a list, or "payload={...}", or a command's option, python -c "...";
+# a shell's $(jq . <<< "$Q") may be in it), '{\"name\": ...}'.
+_JSON_TEXT = re.compile(
+    r"""(?<!\\)(?:"(?:\w++=)?\s*+[\[{](?:\$\([^(){}\[\]]*+\)|[^"\\]|\\.)*+(?<=[\]}\n])"|"""
+    r"""'\s*+[\[{](?:[^'\\]|\\.)*+(?<=[\]}\n])'"""
+    r"""|(?<!\S)--?[a-zA-Z][\w-]{0,31}+[ =]"(?:\$\([^(){}\[\]]*+\)|[^"\\]|\\.)*+"(?!\w)"""
+    r"""|"(?:[^"\\\n]|\\.)*+")""",
+    re.S,
 )
 # By its tokens: a string (to its line's end if unclosed), a comment, punctuation, a bare word.
 _LOOSE_TOKEN = re.compile(
@@ -839,6 +953,7 @@ def _lenient_calls(
     out: dict[tuple[str, Any], None] = {}
     blocks = _fenced(text)
     begins = [b[0] for b in blocks]
+    fenced = [True] * len(blocks)
     other = [b[2].strip().casefold() not in _JSON_LANGS for b in blocks]
     code = [
         m is not None and m.group(1).casefold() in _CODE_LANGS and not _OBJECT_BODY.match(b[3])
@@ -850,8 +965,33 @@ def _lenient_calls(
         k = bisect.bisect_right(begins, at) - 1
         return k >= 0 and at < blocks[k][1] and which[k]
 
+    # Per block, where the strings and comments start that are open at its fence.
+    held: list[list[int]] = []
+    opened = {"'": -1, '"': -1, "/": -1}
+    marks = _HOLDER.finditer(text)
+    mark = next(marks, None) if blocks else None
+    for begin in begins:
+        while mark and mark.end() <= begin:
+            kind = "/" if "*" in mark.group() else mark.group()[-1]
+            opened[kind] = mark.end() if mark.group(1) or mark.group(2) else -1
+            mark = next(marks, None)
+        line = _LINE_COMMENT.search(text, text.rfind("\n", 0, max(begin - 1, 0)) + 1, begin)
+        held.append([p for p in (*opened.values(), line.end() if line else -1) if p >= 0])
+
+    def foreign(at: int, key: int) -> bool:
+        """A key in a block of code, or in a block that an object opened before it goes on into: a
+        brace in the prose, then code or YAML. But not if the fence is in a string or a comment of
+        that object."""
+        if inside(at, fenced) or not inside(key, fenced):
+            return inside(key, code)
+        return all(p < at for p in held[bisect.bisect_right(begins, key) - 1])
+
+    def in_string_of(at: int, brace: int) -> bool:  # one that holds the next fence too
+        k = bisect.bisect_right(begins, brace)
+        return k < len(held) and any(at < p <= brace for p in held[k])
+
     def call(at: int, name: str, quoted: bool) -> tuple[str, Any] | None:
-        name = name.strip()
+        name = name.strip().rstrip("\\")  # of an escaped closing quote
         if "\\" in name:
             return _BROKEN  # an escape readers take differently
         norm = _norm(name)
@@ -863,16 +1003,26 @@ def _lenient_calls(
             return None
         return name, _UNPARSED
 
+    data = [m.span() for m in _JSON_TEXT.finditer(text)] if "\\" in text else []
+
+    def in_string(at: int) -> bool:
+        k = bisect.bisect_right(data, (at, len(text))) - 1
+        return k >= 0 and at < data[k][1]
+
     # Open objects: where each starts, the call it names, whether it has an arguments key.
     stack: list[tuple[int, list[tuple[str, Any]], list[bool]]] = []
     for m in _LOOSE_KEYS.finditer(text, first):
         if m.group() == "{":
-            stack.append((m.start(), [], []))
+            # In a string of an open object (a thought with `run() {`) it opens none of its own.
+            same = stack and in_string_of(stack[-1][0], m.start())
+            stack.append(stack[-1] if same else (m.start(), [], []))
         elif m.group() == "}":
             if stack:
                 stack.pop()
-        elif stack and stack[-1][0] in broken and not inside(m.start(), code):
+        elif stack and stack[-1][0] in broken and not foreign(stack[-1][0], m.start()):
             at, names, args = stack[-1]
+            if "\\" in m.group().partition(":")[0] and in_string(m.start()):  # an escaped key
+                continue
             if m.group(1) is None:
                 args += [] if _LEFT_OUT.match(text, m.end()) else [True]
             elif found := call(at, m.group(3), bool(m.group(2))):
@@ -899,7 +1049,7 @@ def _lenient_calls(
                 last.append(tok)
                 continue
             at, names, args = stack[-1]
-            here = at in broken and not inside(m.start(), code)
+            here = at in broken and not foreign(at, m.start())
             if tok == ":":
                 key = _loose_word(last).replace("\\", "") if here else ""
                 if key in _ARG_KEYS and not _LEFT_OUT.match(text, end):
@@ -1328,10 +1478,10 @@ def _tree_calls(
     namespace = namespace or module or aliased
     taken: set[str] = set()  # tools taken as a value: each is reported once
 
-    def on_tools(node: ast.expr) -> bool:
-        """An object that may hold the tools."""
+    def on_tools(node: ast.expr, key: str) -> bool:
+        """An object that may hold the tools under ``key``."""
         if id(node) in hot or not aliased:
-            return id(node) in hot
+            return id(node) in hot and not (flow and flow.own_method(node, key, hot))
         root = _root(node)
         return root is None or root.id.casefold() not in _CODE_NS or id(root) not in bound()[0]
 
@@ -1355,7 +1505,7 @@ def _tree_calls(
             # tools.run_shell(...) itself is read below.
             key, held = _member(node)
             direct = isinstance(held, ast.Name) and held.id.casefold() in _CODE_NS
-            if held is not None and value_ok(key) and on_tools(held):
+            if held is not None and value_ok(key) and on_tools(held, key):
                 if not (direct and isinstance(node, ast.Attribute)):
                     yield key, _UNPARSED
             elif hot:
@@ -1371,6 +1521,11 @@ def _tree_calls(
         if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
             name = f"{node.func.value.id}.{node.func.attr}"
         if name is not None and (known.every or ok(name)):
+            # A variable, or a member of a library's module: from re import search; search(...).
+            var = node.func.value if isinstance(node.func, ast.Attribute) else node.func
+            if not known.every and not aliased and id(var) in bound()[0] and id(var) not in hot:
+                if var is node.func or flow and _tail(var) in flow.library:
+                    continue
             # A plain word of the system text is the function the code defined by that name.
             if not value_ok(name) and not known.every and id(node.func) in bound()[1]:
                 continue
@@ -1533,6 +1688,11 @@ def _tail(node: ast.AST) -> str:
     return node.attr if isinstance(node, ast.Attribute) else getattr(node, "id", "")
 
 
+def _called(node: ast.AST | None) -> str:
+    """The plain name ``node`` calls, or ""."""
+    return getattr(node.func, "id", "") if isinstance(node, ast.Call) else ""
+
+
 def _stored(*targets: ast.AST | None) -> Iterator[str]:
     """The names that hold what is stored in ``targets``: ``x``, ``t`` of ``self.t``, ``d`` of
     ``d["k"]``."""
@@ -1552,7 +1712,8 @@ class _Flow:
     a graph from each name (a variable's or a member's) to the names a statement using it stores
     in. No order, scope or type is followed, so a name that ever holds it always may. An object
     given to a call may reach every parameter the code declares, the call's receiver and its
-    other arguments. One pass over the code and one over the graph."""
+    other arguments, but for a file the code opened or a library's module. One pass over the code
+    and one over the graph."""
 
     def __init__(
         self,
@@ -1570,13 +1731,25 @@ class _Flow:
         self.own: set[str] = set()  # the code's modules that may hold the tools as a member
         self.builtins = False  # the code names the builtins module
         self.names: set[str] = set()  # every name the code binds
-        self.made: set[str] = set()  # those it does not import
+        self.made: Counter[str] = Counter()  # those it does not import, how many times
+        self.opened: Counter[str] = Counter()  # those bound to open(...), how many times
+        self.modules: set[str] = set()  # libraries imported as a whole
+        self.members: set[str] = set()  # names imported in another way
+        self.library: set[str] = set()  # names imported from libraries only
+        # What a method with a tool's name is given goes to its object: (object, method) by call.
+        self.fed: dict[str | int, tuple[str, str]] = {}
+        self.direct: set[str | int] = set()  # what the tools reach in another way
+        self.feeds: dict[str, set[str]] = {}  # the methods that gave an object the tools
         self.same: set[str] = set()  # other names of the tools object itself: t = tools
         self.path = False  # a string that may be the tools' module
         self.tools: set[int] = set()  # calls that import the tools
         for node in nodes:
             self._declare(node)
-        self.names |= self.made
+        files = {n for n, times in self.opened.items() if times == self.made[n]} - self.names
+        self.modules -= self.members | self.made.keys()
+        self.library -= self.made.keys()
+        self.names.update(self.made)
+        self.files = set() if "open" in self.names else files
         calls: list[tuple[ast.Call, int]] = []
         # A node, and the statement, call or definition it is read for (0: none).
         todo: list[tuple[ast.AST, int]] = [(tree, 0)]
@@ -1617,7 +1790,11 @@ class _Flow:
             for a in node.names:
                 name = a.asname or (a.name if source else a.name.partition(".")[0])
                 self.names.add(name)
+                whole_library = not source and _is_library(a.name)
+                (self.modules if whole_library else self.members).add(name)
                 self.builtins = self.builtins or "builtins" in (source, a.name)
+                if _is_library(source or a.name):
+                    self.library.add(name)
                 if source in ("builtins", "importlib"):
                     self._link(a.name, name)
                 if _holds_tools(f"{source}.{a.name}" if source else a.name):
@@ -1631,20 +1808,26 @@ class _Flow:
             if isinstance(node.value, ast.Name) and _same(node.value.id, self.same):
                 to = node.targets if isinstance(node, ast.Assign) else [node.target]
                 self.same.update(t.id for t in to if isinstance(t, ast.Name))
+            if _called(node.value) == "open":
+                to = node.targets if isinstance(node, ast.Assign) else [node.target]
+                self.opened.update(t.id for t in to if isinstance(t, ast.Name))
+        elif isinstance(node, ast.withitem):
+            if _called(node.context_expr) == "open" and isinstance(node.optional_vars, ast.Name):
+                self.opened[node.optional_vars.id] += 1
         elif isinstance(node, ast.Name):
             self.builtins = self.builtins or node.id in ("builtins", "__builtins__")
             if not isinstance(node.ctx, ast.Load):
-                self.made.add(node.id)
+                self.made[node.id] += 1
         elif isinstance(node, ast.arg):
-            self.made.add(node.arg)
+            self.made[node.arg] += 1
             self._link(_PARAMS, node.arg)
         elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
-            self.made.add(node.name)
+            self.made[node.name] += 1
         elif isinstance(node, ast.ExceptHandler) and node.name:
-            self.made.add(node.name)
+            self.made[node.name] += 1
             self._link(_RAISED, node.name)
         elif isinstance(node, ast.MatchAs | ast.MatchStar) and node.name:
-            self.made.add(node.name)
+            self.made[node.name] += 1
         elif isinstance(node, ast.Constant):
             self.path = self.path or self._module(node)
 
@@ -1674,13 +1857,38 @@ class _Flow:
         name = _tail(call.func)
         return name not in _LOOKUP and (name in self.made or not (name and self.ok(name)))
 
+    def _given(self, call: ast.Call) -> Iterator[str]:
+        """The receiver and the arguments of a call, which may keep what it is given."""
+        func = call.func
+        if not isinstance(func, ast.Attribute) or "setattr" in func.attr:
+            yield from _stored(getattr(func, "value", None), *call.args)
+            return
+        # A file keeps text only (json.dump(result, fh)), a library's module nothing.
+        yield from _stored(*(a for a in call.args if getattr(a, "id", "") not in self.files))
+        held = func.value
+        if isinstance(held, ast.Name) and (held.id in self.files or held.id in self.modules):
+            return
+        if isinstance(held, ast.Name | ast.Attribute) and self.value_ok(func.attr):
+            self.fed[id(call)] = _tail(held), func.attr
+        else:
+            yield from _stored(held)
+
+    def own_method(self, held: ast.expr, name: str, hot: frozenset[int]) -> bool:
+        """Whether ``held`` may be the tools only because ``held.name(...)`` was given (what came
+        from) them: then ``name`` is a method of its own (``index.search(result.text)``)."""
+        inner = held.value if isinstance(held, ast.Attribute) else None
+        if inner is None and not isinstance(held, ast.Name) or id(inner) in hot:
+            return False
+        var = _tail(held)
+        fed = self.feeds.get(var) == {name} and var not in self.direct
+        return fed and self._name(held) != _TOOLS
+
     def _parts(self, node: ast.AST, site: int) -> list[tuple[ast.AST, int]]:
         """What is in ``node``, each part with what it is read for, and where that goes."""
         here = id(node)
         if isinstance(node, ast.Call):
             if not self._inert(node):
-                to = _stored(getattr(node.func, "value", None), *node.args)
-                self._link(here, site, _PARAMS, *to)
+                self._link(here, site, _PARAMS, *self._given(node))
             elif _tail(node.func) in _TEXT:
                 self.texts[here] = site
             if (
@@ -1720,7 +1928,8 @@ class _Flow:
         while todo:
             a = todo.pop()
             text = [self.texts[a]] if _KEYS in seeds and self.texts.get(a) else []
-            for b in (*self.edges.get(a, ()), *text):
+            fed = [self.fed[a][0]] if a in self.fed else []
+            for b in (*self.edges.get(a, ()), *text, *fed):
                 if b not in found:
                     found.add(b)
                     todo.append(b)
@@ -1733,6 +1942,10 @@ class _Flow:
         self.tick()
         names = self._reach(*seeds)
         hot = set(self.tools) if _TOOLS in seeds else set()
+        if _TOOLS in seeds:
+            self.direct = {b for a in names for b in self.edges.get(a, ())}
+            for var, method in (self.fed[a] for a in names if a in self.fed):
+                self.feeds.setdefault(var, set()).add(method)
         for node in reversed(self.nodes):  # a node after its children
             if isinstance(node, ast.stmt):
                 continue
@@ -2077,7 +2290,8 @@ def without_code(text: str) -> str:
         return True
 
     text = _cut_blocks(text, _fenced(text), code)
-    return _cut_blocks(text, _tagged(text), code)
+    text = _cut_blocks(text, _tagged(text), code)
+    return _cut_blocks(text, _open_blocks(text), code)
 
 
 def _llama4(stripped: str) -> list[tuple[str, Any]]:

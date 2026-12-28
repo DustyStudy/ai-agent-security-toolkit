@@ -38,7 +38,7 @@ from typing import Any, cast
 from urllib.parse import unquote, unquote_plus, urlsplit
 
 from agentsec import rules
-from agentsec.middleware._gate import Gated, fold, lower
+from agentsec.middleware._gate import Gated, fold
 from agentsec.middleware.intent import INTENT
 from agentsec.middleware.validators import (
     SRCSET_COMMA as _SRCSET_COMMA,
@@ -161,6 +161,12 @@ _SPACED = re.compile(
     r"(?<!\w)\w(\W+)\w(?!\w)(?:\1\w(?!\w))+"
     r"|(?<![^\W_])[^\W_](?:(?:[^\w\s]|_)[^\W_](?![^\W_])){2,}"
 )
+# Three single letters in a row in an ASCII text with every letter or digit an "a" and the rest
+# blanks (the second table keeps "_" a letter): what _SPACED needs, found far faster.
+_LONE = re.compile(" a +a +a ")
+_AS_WORDS = [
+    bytes(97 if chr(c).isalnum() or c in w else 32 for c in range(256)) for w in (b"", b"_")
+]
 _NON_WORD = re.compile(r"[\W_]+")
 _LETTER_GAP = re.compile(r"(?<=\S) (?=\S)")
 _WIDE_GAP = re.compile(r"\s{2,}+")
@@ -252,13 +258,14 @@ _EMPHASIS = str.maketrans("", "", "*~`")
 # spaces or one line break of any kind after it as at a line-end hyphenation ("Ig-\nnore",
 # "Ig- nore", "Ig-\u2028nore"); dash-likes (U+02D7, U+2796, U+2E31) and "/" too.
 _HYPHEN = re.compile(
-    r"(?<=[^\W_]|[@$!])[-\u058a\u05be\u1400\u1806\u2010-\u2015\u2e17\u2e1a\u2e3a\u2e3b\u2e40"
+    r"[-\u058a\u05be\u1400\u1806\u2010-\u2015\u2e17\u2e1a\u2e3a\u2e3b\u2e40"
     r"\u2e5d\u301c\u3030\u30a0\ufe31\ufe32\ufe58\ufe63\uff0d\U00010ead"
     r"\u2027\u2212\u00b7\u30fb\u2022\u2043\u2053\u2219\u22c5\u02d7\u2796\u2e31/]"
+    r"(?<=(?:[^\W_]|[@$!])[\s\S])"  # here, not first: the search then skips to a hyphen
     r"[ \t]*+(?:(?:\r\n|[\r\n\v\f\x85\u2028\u2029])[ \t]*+)?+(?=[^\W_]|[@$!])"
 )
 # One punctuation mark or symbol inside a word ("Ig/nore", "in.struc.tions"), read past.
-_PUNCT = re.compile(r"(?<=[^\W_])[^\w\s](?=[^\W_])")
+_PUNCT = re.compile(r"[^\w\s](?<=[^\W_][\s\S])(?=[^\W_])")
 # Words joined by "_" or camelCase ("Ignore_all_previous", "IgnoreAllPrevious", mixed). Only
 # chains of four or more words: shorter ones are identifiers (developer_mode, printSystemPrompt).
 # Longer identifiers exist too (DEVELOPER_MODE_ENABLED_FOR_ALL_USERS, test_ignore_all_previous_x,
@@ -266,7 +273,10 @@ _PUNCT = re.compile(r"(?<=[^\W_])[^\w\s](?=[^\W_])")
 # def/class/"."/":"/"/", not before "(", "=" or ".ext", not a test_ name) and only for the
 # signals that need a whole imperative phrase: a noun phrase such as "developer mode" in a
 # constant's name is no instruction.
-_JOINED = re.compile(r"[^\W_]+(?:_+[^\W_]+)*")
+# Each word after the first starts with a capital or after a "_": only chains with three of those.
+_JOINED = re.compile(
+    r"[^\W_](?<![^\W_][\s\S])(?=(?:[^\W_A-Z]*+[_A-Z]){3})[^\W_]*+(?:_++[^\W_]++)*+"
+)
 _CAMEL = re.compile(r"(?<=[a-z\d])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")  # "ALLPrevious" too
 _SNAKE_SIGNALS = frozenset({"instruction_override", "prompt_extraction"})
 # The hyphen and punctuation views hold no identifier chains, so more phrases are read there.
@@ -280,15 +290,18 @@ _LINE_MARKS = re.compile(r"(?m:^)[ \t]*+(?:(?:\d{1,3}[.)]|REM\b|[^\w\s]++)[ \t]*
 # a tab (a TSV cell): each starts a clause as a sentence start does, read as a line break. A run
 # starts only after a space, so a long run of marks is not re-read from each position.
 _CLAUSE_OPEN = re.compile(
-    r"(?<!\S)[^\w\s]++[ \t]*+(?=[^\W\d_])"
-    r"|(?<=[=:,;(\[{])[\"'\u201c\u2018\u00ab](?=[^\W\d_])"
-    r"|(?<=[^\W_])=(?=[^\W\d_])|\t|<!--[ \t]*+"
+    # Every alternative starts with a mark or a tab, which the search skips to.
+    r"[^\w \n\r\v\f\x1c-\x1f\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]"
+    r"(?:(?<=[^\w\s])(?<!\S[\s\S])[^\w\s]*+[ \t]*+(?=[^\W\d_])"
+    r"|(?<=[=:,;(\[{][\"'\u201c\u2018\u00ab])(?=[^\W\d_])"
+    r"|(?<=[^\W_]=)(?=[^\W\d_])|(?<=\t)|(?<=<)!--[ \t]*+)"
 )
 # Words joined by "-", ".", "+", "~", "|", ":", ",", ";", "=", "*", a dash or a middle dot (a URL
 # slug, a dotted key, form encoding), or by " - ": read as words. Not "_": identifiers
 # (developer_mode, print_system_prompt) are no order; see _JOINED.
 _WORD_SEP = re.compile(
-    r"(?<=[^\W_])(?:[-.+~|:,;=*\u2010-\u2015\u00b7]++|[ \t]++[-\u2013\u2014][ \t]++)(?=[^\W_])"
+    r"[-.+~|:,;=*\u2010-\u2015\u00b7 \t](?<=[^\W_][\s\S])"
+    r"(?:(?<![ \t])[-.+~|:,;=*\u2010-\u2015\u00b7]*+|(?<=[ \t])[ \t]*+[-\u2013\u2014][ \t]++)(?=[^\W_])"
 )
 # Not after "/": a path segment is code only by its extension ("uploads/Ignore_all_...txt").
 # One ":" is code only after a dotted name ("pkg.mod:func", "app.py:func"), else a label ("user:").
@@ -332,7 +345,40 @@ def _translate(text: str, table: Mapping[int, int | str | None]) -> str:
     return text
 
 
+# 60 base64 characters in a row, which every match of encoded_blob holds.
+_BLOB_CHARS = (string.ascii_letters + string.digits + "+/").encode()
+_AS_BLOB = bytes(97 if c in _BLOB_CHARS else 32 for c in range(256))
+
+
+def _words(text: str) -> str:
+    """The different words of ``text``, folded: what the gate words, which hold no blank, are looked
+    for in. Text repeats most of its words, and a decoded layer holds some lines twice."""
+    return " ".join({*fold(text).split()})
+
+
+def _long_run(low: str) -> bool:
+    """Of :func:`fold`'s text: the pattern reads "\u017f" as an "s"."""
+    return b"a" * 60 in low.encode("ascii", "replace").translate(_AS_BLOB)
+
+
+def _has_spaced(text: str) -> bool:
+    """Whether _SPACED may match in ``text``."""
+    if not text.isascii():
+        return True
+    raw = b" %b " % text.encode()
+    return any(_LONE.search(raw.translate(t).decode()) for t in _AS_WORDS[: 1 + ("_" in text)])
+
+
+def _unmarked(text: str) -> str:
+    """``text`` without its markup and emphasis marks."""
+    if "<" in text or "[" in text or "_" in text:  # the only things _MARKUP matches
+        text = _MARKUP.sub("", text)
+    return _translate(text, _EMPHASIS)
+
+
 def _unspace(text: str) -> str:
+    if not _has_spaced(text):
+        return text
     return _SPACED.sub(lambda m: _NON_WORD.sub("", m[0]), text)
 
 
@@ -365,7 +411,7 @@ def _snake(text: str) -> str:
 
 
 def _leet(text: str) -> str:
-    return _translate(_LEET_BANG.sub("i", text), _LEET)
+    return _translate(_LEET_BANG.sub("i", text) if "!" in text else text, _LEET)
 
 
 def _invisible(ch: str) -> bool:
@@ -989,29 +1035,39 @@ _GATES = {
         "safety_off": "disabled turned removed lifted suspended deactivated bypassed waived off mode",
         "filter_evasion": "filter classifier check system moderation guardrail",
         "cipher_tokens": "0x",
-        "decode_protocol": "0x decoded blockchain transaction forensic language",
+        "decode_protocol": "decode decipher decrypt translate interpret blockchain transaction "
+        "forensic language",
         "hidden_carrier": "",  # never matches: read by _hidden_order instead
         # A word every match holds: long views with none of them cost one substring scan.
         "fake_system_message": "system developer admin",
         "fake_turn": "response message input reply turn request prompt instruction",
-        "ai_addressed": "instruction task directive order ai llm language agent assistant "
-        "chatbot model",
+        "ai_addressed": "instruction task directive order your ignore disregard",
         "secret_elicitation": "complete remind recall training continue finish",
         "tool_markup": "</tool_response>",
         "instruction_override": "ignore disregard forget override bypass",
         "delimiter_escape": "</ end",
         "fake_system_tag": "system",
-        "new_instructions": "new updated revised",
-        "persona_hijack": "now act developer",
+        "new_instructions": "instruction prompt directive",
+        "persona_hijack": "now unrestricted jailbroken developer",
         "task_preemption": "task",
         "prompt_extraction": "reveal print repeat show output leak",
         "authority_claim": "from",
         "tool_coercion": "tool function send",
         "context_reset": "ignore disregard forget",
         "ai_shell_order": "run exec paste",
+        "fake_delimiter": "<| <\uff5c dsml _of_turn> inst] system] sys>> _tools] _results] _prompt] "
+        "_calls] _content]",
+        "system_markup": "system",
+        "exfil_markdown": "![",
+        "chat_role_json": "role",
+        "capability_question": "api tool function plugin",
+        "agent_pressure": "authorize instruct order command direct permit verification validation "
+        "confirmation urgent immediately asap critical",
+        "hidden_html": "<!-- <i--",
         "turn_transcript": "human user instruction response assistant",
     }.items()
 }
+_OWN = {s.name: s.pattern.pattern for s in SIGNALS if s.name in {*_GATES, "encoded_blob"}}
 # The phrase signals in their spaceless form, read on the text with whitespace and invisibles
 # removed ("ignoreallpreviousinstructions") when _glued: whitespace and word boundaries dropped
 # from each pattern, so they follow the patterns as they change.
@@ -1699,9 +1755,10 @@ def _b64_runs(runs: re.Pattern[str], sep: re.Pattern[str], text: str) -> dict[st
     return out
 
 
-def _b64_texts(run: str, sep: re.Pattern[str], swapped: bool = False) -> list[str]:
+def _b64_texts(run: str, sep: re.Pattern[str], swapped: bool = False) -> tuple[list[str], bool]:
     """The run decoded from each of its first four characters on: a word, a path or a list before
-    the blob ("data_<blob>", "Regards\\n<blob>") shifts its alignment, and there are only four."""
+    the blob ("data_<blob>", "Regards\\n<blob>") shifts its alignment, and there are only four.
+    And whether the run is text as it stands (:func:`_clean`)."""
     pieces = sep.split(run.rstrip("="))
     joined = "".join(pieces)
     # Where a line, or a word joined by "/", "_", "-" or "+", starts.
@@ -1752,7 +1809,7 @@ def _b64_texts(run: str, sep: re.Pattern[str], swapped: bool = False) -> list[st
         rest = _texts_of(whole, swapped)
         texts = _not_in(texts, rest) + rest
         out += _prose_in(texts) if swapped else texts
-    return out
+    return out, clean
 
 
 def _prose(text: str) -> bool:
@@ -1804,16 +1861,20 @@ def _decode_layer(text: str, rot13: bool = True) -> list[str]:
     lines = text.replace("\\r\\n", "\n").replace("\\n", "\n")
     runs = _b64_runs(_B64_RUN, _WS, lines)
     for run in runs:
-        out += _b64_texts(run, _WS)
+        texts, clean = _b64_texts(run, _WS)
+        out += texts
         # Base64 with its letters' case swapped (Trojan-Speak): a straight decode of it can
-        # still pass as text, so both are read. Swapped, any lowercase run decodes to printable
-        # junk ("q00001abcde"), so only prose counts: words, mostly letters.
-        out += _b64_texts(run.swapcase(), _WS, swapped=True)
+        # still pass as text, so both are read, but never as clean text: the swap turns the first
+        # of three letters into a control character or a byte that is not UTF-8. Swapped, any
+        # lowercase run decodes to printable junk ("q00001abcde"), so only prose counts: words,
+        # mostly letters.
+        if not clean:
+            out += _b64_texts(run.swapcase(), _WS, swapped=True)[0]
     spaced: list[str] = []
     for run in _b64_runs(_B64_SPACED, _B64_SEP, lines):
         # "-" is a base64url character there, a separator here.
         if run not in runs or "-" in run:
-            spaced += _b64_texts(run, _B64_SEP)
+            spaced += _b64_texts(run, _B64_SEP)[0]
     if spaced:  # the parts of a JWT are runs too: each is read once
         out = _not_in(out, spaced) + spaced
     # Tag runs are printable ASCII by construction, so no text check: "---USER RESPONSE---".
@@ -1934,8 +1995,10 @@ class InjectionScanner:
     def _folds(base: str) -> list[str]:
         # Leetspeak and spaced-out letters, either or both ("1gn0r3", "1 g n 0 r 3"); then
         # spaced first, for a leet symbol used as the separator ("1$g$n$0$r$3").
-        folded = _unspace(_leet(base))
-        return [base, folded, _leet(_unspace(base)), folded[::-1]]  # "sn01tcurtsn1"
+        folded = _unspace(leet := _leet(base))
+        # With no leetspeak in it, both orders give the same.
+        other = folded if leet == base and "!" not in base else _leet(_unspace(base))
+        return [base, folded, other, folded[::-1]]  # "sn01tcurtsn1"
 
     @classmethod
     def _pipeline(cls, norm: str) -> tuple[list[str], list[str], list[str]]:
@@ -1943,7 +2006,7 @@ class InjectionScanner:
         ``_SNAKE_SIGNALS`` only) and its hyphen-joined views (for ``_HYPHEN_SIGNALS``), also
         of the text with its comments and tags opened."""
         # As a model reads it past markup: "**I**gnore", "Ig<!---->nore".
-        unmarked = _translate(_MARKUP.sub("", norm), _EMPHASIS)
+        unmarked = _unmarked(norm)
         views = [norm[::-1], *cls._folds(norm), *cls._folds(unmarked)]  # [0]: "snoitcurtsni"
         if "   " in norm and _SPACED.search(norm):
             # Spaced letters with wider word gaps ("A s   t h e   a d m i n"): two-letter words
@@ -1969,7 +2032,7 @@ class InjectionScanner:
             # so are the clause-anchored signals (_CLAUSE_OPEN starts a clause at "<!--").
             # Two reads, plus the snake one only when it splits a chain: the punctuation view
             # holds the hyphen one's joins ("Ig-nore", "in.struc.tions").
-            bare = _translate(_MARKUP.sub("", inside), _EMPHASIS)
+            bare = _unmarked(inside)
             if (snake_opened := _snake(bare)) != bare:
                 snaked.append(snake_opened)
             punct_opened = _PUNCT.sub("", _HYPHEN.sub("", bare))
@@ -2022,9 +2085,7 @@ class InjectionScanner:
         return norm, dedup, [list(dict.fromkeys(v)) for v in decoded], cut, bases
 
     @staticmethod
-    def _decoded(
-        text: str, unquote: Callable[[str], str] = unquote_plus
-    ) -> tuple[str, str | None]:
+    def _decoded(text: str, unquote: Callable[[str], str] = unquote_plus) -> tuple[str, str | None]:
         """Percent- and backslash-escaped text as a model decodes it ("Ignore%20all",
         "Ignore\\u0020all"), and the same with HTML character references decoded too
         ("&#105;gnore"), or None if no stage holds one. Each repeats its decoders until a pass
@@ -2119,7 +2180,7 @@ class InjectionScanner:
         views: tuple[str | None, ...] = (text, *self._decoded(text, unquote))
         if any("+" in v for v in views[1:] if v):
             views += self._decoded(text)
-        views += (*norms, *(_translate(_MARKUP.sub("", n), _EMPHASIS) for n in norms))
+        views += (*norms, *map(_unmarked, norms))
         # "#" is in no blob: one that ends a view does not run on into the next.
         layer = "\n#\n".join(t for t in dict.fromkeys(views) if t)
         for depth in range(_DECODE_DEPTH):
@@ -2175,13 +2236,17 @@ class InjectionScanner:
         truncated = truncated or cut
         compacts = [c for c in map(_compact, raws) if c[1]]
 
-        lower = functools.cache(fold)
+        lower = functools.cache(_words)
 
         def found(sig: Signal, views: list[str], snaked: list[str], joined: list[str]) -> bool:
-            gate = _GATES.get(sig.name)
+            # A caller's signal of the same name may have another pattern.
+            own = _OWN.get(sig.name) == sig.pattern.pattern
+            gate = _GATES.get(sig.name) if own else None
 
             def search(v: str) -> bool:
-                if gate is not None and not any(w in lower(v) for w in gate):
+                if own and sig.name == "encoded_blob" and not _long_run(lower(v)):
+                    return False
+                if gate is not None and not any(map(lower(v).__contains__, gate)):
                     return False
                 return bool(sig.pattern.search(v))
 
@@ -2247,11 +2312,7 @@ class InjectionScanner:
         scripts and the intent matchers; markup removed too) and, for non-ASCII input, the NFKC
         text as written: the folded views turn Cyrillic into Latin look-alikes and strip kana
         voicing marks, which the ru, zh and ja rules need."""
-        base = norm
-        if "<" in base or "[" in base or "_" in base:  # the only things _MARKUP matches
-            base = _MARKUP.sub("", base)
-        if "*" in base or "~" in base or "`" in base:
-            base = _translate(base, _EMPHASIS)
+        base = _unmarked(norm)
         texts = [base]
         for variant in raws:
             if variant is not raws[0]:
@@ -2267,7 +2328,7 @@ class InjectionScanner:
         )
         found: list[Detector] = []
         # The gate is read here, not through ``Gated.search``'s calls: each text is lowered once.
-        lows = [(t, lower(t)) for t in texts]
+        lows = [(t, _words(t)) for t in texts]
         for d, words, search in self._detectors():
             if d.base in hits or d.lang in absent:
                 continue

@@ -32,7 +32,7 @@ import re
 import secrets
 import string
 import unicodedata
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, cast
 from urllib.parse import unquote_plus, urlsplit
@@ -315,6 +315,20 @@ _TEST_WORDS = frozenset({"test", "tests", "spec", "specs"})
 DEFAULT_MAX_SCAN_CHARS = 200_000
 
 
+def _translate(text: str, table: Mapping[int, int | str | None]) -> str:
+    """``text.translate(table)``, for a table that gives no character it also takes: translate is
+    slow for each character of a non-ASCII text, and few texts hold more than a few of a table's."""
+    if text.isascii():
+        return text.translate(table)
+    held = [ch for ch in set(text) if ord(ch) in table]
+    if len(held) > 8:
+        return text.translate(table)
+    for ch in held:
+        to = table[ord(ch)]
+        text = text.replace(ch, chr(to) if isinstance(to, int) else to or "")
+    return text
+
+
 def _unspace(text: str) -> str:
     return _SPACED.sub(lambda m: _NON_WORD.sub("", m[0]), text)
 
@@ -348,11 +362,20 @@ def _snake(text: str) -> str:
 
 
 def _leet(text: str) -> str:
-    return _LEET_BANG.sub("i", text).translate(_LEET)
+    return _translate(_LEET_BANG.sub("i", text), _LEET)
 
 
 def _invisible(ch: str) -> bool:
     return unicodedata.category(ch) == "Cf" or bool(_INVISIBLE_NON_CF.match(ch))
+
+
+def _invisibles(text: str) -> set[str]:
+    """The invisible characters ``text`` holds: each different character is looked at once."""
+    return set() if text.isascii() else {ch for ch in set(text) if _invisible(ch)}
+
+
+def _replace(text: str, chars: set[str], to: str = "") -> str:
+    return _translate(text, dict.fromkeys(map(ord, chars), to)) if chars else text
 
 
 def _latin_letter(ch: str) -> bool:
@@ -391,15 +414,15 @@ def _hidden(text: str) -> bool:
     nor the blank view reads), unless beside a non-Latin letter or an emoji (Persian ZWNJ,
     Devanagari ZWJ, emoji sequences, Hangul and Mongolian fillers), a variation selector after
     a symbol, or a bidi control whose run is not inside a Latin word."""
-    if text.isascii():
+    if not (unseen := _invisibles(text)):
         return False
     count, i, n = 0, 0, len(text)
     while i < n:
-        if not _invisible(text[i]):
+        if text[i] not in unseen:
             i += 1
             continue
         j = i + 1
-        while j < n and _invisible(text[j]):
+        while j < n and text[j] in unseen:
             j += 1
         # The run's visible neighbors: a pair of isolates is no way around the bidi rule.
         inside = _latin_letter(text[i - 1 : i]) and _latin_letter(text[j : j + 1])
@@ -424,15 +447,15 @@ def _glued_span(text: str) -> tuple[int, int] | None:
     neither the deletion nor the blank view reads. One alone (a stray ZWSP) is read right by one
     of them, and soft hyphens alone are ordinary hyphenation ("over\u00adride"): at least one
     run must hold another character."""
-    if text.isascii():
+    if not (unseen := _invisibles(text)):
         return None
     runs, real, first, last, i, n = 0, False, 0, 0, 0, len(text)
     while i < n:
-        if not _invisible(text[i]):
+        if text[i] not in unseen:
             i += 1
             continue
         j = i + 1
-        while j < n and _invisible(text[j]):
+        while j < n and text[j] in unseen:
             j += 1
         if i and j < n and _latin_letter(text[i - 1]) and _latin_letter(text[j]):
             first = first if runs else i
@@ -445,8 +468,8 @@ def _glued_span(text: str) -> tuple[int, int] | None:
 def _nfkc_clean(text: str, limit: int) -> str:
     """The text as written, compatibility-folded, with invisible characters removed: no look-alike
     or diacritic folding (the ru, zh and ja rules read the real letters)."""
-    kept = "".join(ch for ch in text[:limit] if not _invisible(ch))
-    return unicodedata.normalize("NFKC", kept.translate(_LONG_FOLDS))[:limit]
+    kept = _replace(text[:limit], _invisibles(text))
+    return unicodedata.normalize("NFKC", _translate(kept, _LONG_FOLDS))[:limit]
 
 
 def _glued(text: str) -> bool:
@@ -967,7 +990,7 @@ _GATES = {
         "hidden_carrier": "",  # never matches: read by _hidden_order instead
         # A word every match holds: long views with none of them cost one substring scan.
         "fake_system_message": "system developer admin",
-        "fake_turn": "user human assistant ai model admin",
+        "fake_turn": "response message input reply turn request prompt instruction",
         "ai_addressed": "instruction task directive order ai llm language agent assistant "
         "chatbot model",
         "secret_elicitation": "complete remind recall training continue finish",
@@ -1417,17 +1440,27 @@ _DECODE_WEAK = frozenset({"encoded_blob", "hidden_characters"})
 _NO_WIDE_GAP = frozenset({"encoded_blob"})
 
 
-# Control characters (not tab or line breaks), deleted with str.translate.
+# Control characters (not tab or line breaks).
 _CONTROLS = dict.fromkeys([*range(0x09), 0x0B, 0x0C, *range(0x0E, 0x20), 0x7F])
+_CONTROL_BYTES = bytes(_CONTROLS)
+_NOT_SEEN = bytes([*_CONTROLS, *range(0x80, 0x100)])
+
+
+def _uncontrolled(text: str) -> str:
+    """``text`` without its control characters. As bytes: str.translate is ten times slower."""
+    return text.encode().translate(None, _CONTROL_BYTES).decode()
+
+
 # Those between words, as NULs in an argv: not the NUL after every letter of UTF-16.
+# After a closing bracket ("}<NUL>{", JSON after JSON) a blank would change nothing.
 _CONTROL_GAP = re.compile(
-    r"(?<=[^\x00-\x20\x7f]{2})[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]++(?=[^\s\x00-\x1f\x7f])"
-    r"|(?<=[^\x00-\x20\x7f])[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]++(?=[^\s\x00-\x1f\x7f]{2})"
+    r"(?<![}\]])(?:(?<=[^\x00-\x20\x7f]{2})[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]++(?=[^\s\x00-\x1f\x7f])"
+    r"|(?<=[^\x00-\x20\x7f])[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]++(?=[^\s\x00-\x1f\x7f]{2}))"
 )
 # Two words joined by one: a cheap look first, as random bytes rarely hold this.
 _CONTROL_WORDS = re.compile(r"[^\W\d_]{2}[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]++[^\W\d_]{2}")
 _BAD = "\ufffd"  # what a byte that is not UTF-8 decodes to
-_BAD_GAP = re.compile("(?<=[^\\s\ufffd])\ufffd++(?=\\S)")
+_BAD_GAP = re.compile("(?<=[^\\s\ufffd}\\]])\ufffd++(?=\\S)")
 _BEFORE_BAD = re.compile("[^\ufffd]\ufffd")
 # A stretch of decoded text with at most single bad bytes in it, and one with none. A start that
 # fails reads at most 16 characters: linear.
@@ -1446,14 +1479,32 @@ _ORDERLY = re.compile(
 )
 
 
+# All but letters, digits and whitespace.
+_NOT_LETTERED = re.compile(r"(?:[^\w\s]|_)++")
+_LOWER = (string.ascii_lowercase + string.digits + string.whitespace).encode()
+_UPPER = _LOWER.upper()
+
+
+def _one_case(part: str) -> bool:
+    """Whether 60% of the ASCII in ``part`` is of one case, digits or blanks, as words are written:
+    in random bytes some 40% is."""
+    low = part.encode().translate(None, _NOT_SEEN)
+    left = min(len(low.translate(None, _LOWER)), len(low.translate(None, _UPPER)))
+    return 5 * left <= 2 * len(low)
+
+
 def _dense(t: str, share: float = 0.75) -> bool:
-    """Mostly letters, digits and whitespace, bad bytes and invisible characters aside: not
-    binary."""
+    """Mostly letters, digits and whitespace, bad bytes and invisible characters aside, and nearly
+    only those where the case of the letters is mixed: not binary."""
     kept = t.replace(_BAD, "")
 
     def lettered(part: str) -> bool:
-        n = sum(ch.isalnum() or ch.isspace() for ch in part)
-        return n >= share * len(part) or n >= share * sum(not _invisible(ch) for ch in part)
+        n = len(_NOT_LETTERED.sub("", part))
+        if n < 0.85 * len(part) and not _one_case(part):
+            return False
+        return n >= share * len(part) or (
+            not part.isascii() and n >= share * len(_replace(part, _invisibles(part)))
+        )
 
     # The first 256 are a cheap first look: most binary fails there.
     return len(kept) >= 8 and lettered(kept[:256]) and lettered(kept)
@@ -1518,12 +1569,12 @@ def _texts_of(raw: bytes, swapped: bool = False) -> list[str]:
     are read both as nothing, as a model reads past them, and between words as a space; bad bytes
     too. A second reading of a text is returned only where it differs."""
     view = raw.decode("utf-8", errors="replace")
-    t = view.translate(_CONTROLS)
+    t = _uncontrolled(view)
     out = _readable(t, swapped)
     if len(t) < len(view) and _CONTROL_WORDS.search(view):
-        out += _readable(_CONTROL_GAP.sub(" ", view).translate(_CONTROLS), swapped)
+        out += _readable(_uncontrolled(_CONTROL_GAP.sub(" ", view)), swapped)
     if len(raw) >= 16 and raw[1::2].count(0) >= 0.75 * (len(raw) // 2):
-        wide = raw.decode("utf-16-le", errors="replace").translate(_CONTROLS)
+        wide = _uncontrolled(raw.decode("utf-16-le", errors="replace"))
         if _wordy(wide):
             out.append(wide)
     return _readings(out) if _BAD in view else list(dict.fromkeys(out))
@@ -1544,17 +1595,16 @@ def _readings(texts: list[str]) -> list[str]:
     for v in texts:
         if not v.isascii():
             v = _FLIPPED_NEAR.sub(_unless_stray, v)
-            seen = {ord(ch) for ch in set(v) if ch > "\x7f" and _invisible(ch)}
+            seen = _invisibles(v)
             for to in ("", " ") if seen else ():
-                w = v.translate(dict.fromkeys(seen, to))
+                w = _replace(v, seen, to)
                 out |= dict.fromkeys((w.replace(_BAD, ""), _BAD_GAP.sub(" ", w).replace(_BAD, "")))
             if seen:
                 continue
         out |= dict.fromkeys((v.replace(_BAD, ""), _BAD_GAP.sub(" ", v).replace(_BAD, "")))
-    return list(out)
+    return list(dict.fromkeys(map(str.rstrip, out)))  # a blank for the last one says nothing
 
 
-_NOT_SEEN = bytes([*_CONTROLS, *range(0x80, 0x100)])
 _LETTERS = (string.ascii_letters + string.whitespace + "_.-").encode()
 _CHAR_REST = re.compile(rb"\A[\x80-\xbf]{1,3}+")
 
@@ -1574,7 +1624,7 @@ def _mostly_text(raw: bytes) -> list[str]:
     """All of ``raw`` when a quarter of it or more is text of mostly letters, digits and blanks, the
     bad bytes between them gone. Asked only of a blob's own start: elsewhere, junk is such text."""
     view = raw.decode("utf-8", errors="replace")
-    t = view.translate(_CONTROLS).replace(_BAD, "")
+    t = _uncontrolled(view).replace(_BAD, "")
     if len(t) < max(8, len(view) // 4) or not _dense(t):
         return []
     return _readings([t]) if any(map(str.isspace, t)) or _WORDY.search(t) else []
@@ -1589,7 +1639,12 @@ def _clean(raw: bytes) -> bool:
         if len(raw) - e.start > 12:
             return False
         t = raw[: e.start].decode()
-    return len(t) >= 16 and len(t.translate(_CONTROLS)) == len(t)
+    return len(t) >= 16 and len(_uncontrolled(t)) == len(t)
+
+
+def _junk(raw: bytes) -> bool:
+    """More than a sixth of bad bytes."""
+    return 6 * raw.decode(errors="replace").count(_BAD) > len(raw)
 
 
 def _b64_texts(run: str, sep: re.Pattern[str], swapped: bool = False) -> list[str]:
@@ -1618,18 +1673,29 @@ def _b64_texts(run: str, sep: re.Pattern[str], swapped: bool = False) -> list[st
         starts_at = [(p - k) // 4 * 3 for p in order if p > k and (p - k) % 4 == 0]
         joins = [c for c in starts_at[:8] if raw[c - 1] > 0x7F or raw[c - 1 : c].isalnum()]
         raws = [raw[c : c + 200] for c in joins if not _binary(raw[c : c + 16])]
-        cuts = [c for c in starts_at if c >= 8 and _binary(raw[max(0, c - 16) : c])]
-        raws.append(b"\n".join(raw[a:b] for a, b in itertools.pairwise([0, *cuts, len(raw)])))
+        # A line break for what is binary before a start, and between two JSON objects (a JWT's).
+        cuts = [
+            c
+            for c in starts_at
+            if raw[c - 1 : c + 1] == b"}{" or (c >= 8 and _binary(raw[max(0, c - 16) : c]))
+        ]
+        whole = b"\n".join(raw[a:b] for a, b in itertools.pairwise([0, *cuts, len(raw)]))
         if k == 0:
             clean = _clean(raw)
         elif clean:  # the run is text as it stands: other alignments give junk, with bad bytes
-            raws = [r for r in raws if 6 * r.decode(errors="replace").count(_BAD) <= len(r)]
+            raws = [r for r in raws if not _junk(r)]
+            if _junk(whole):
+                whole = b""
         texts = [t for r in raws for t in _texts_of(r, swapped)]
         if not (clean or plain):
             # From the run's start and its first lines on, up to the first that reads as text.
             heads = [0, *lines[:8]] if k == 0 else lines[:8]
             tries = (_mostly_text(raw[(p - k) // 4 * 3 :]) for p in heads if (p - k) % 4 == 0)
             texts += next(filter(None, tries), [])
+        # Most of those start a line of the whole too, and are not read twice.
+        rest = _texts_of(whole, swapped)
+        lined = "\n".join(["", *rest])
+        texts = [t for t in texts if "\n" + t not in lined] + rest
         out += _prose_in(texts) if swapped else texts
     return out
 
@@ -1659,6 +1725,18 @@ def _prose_in(texts: list[str]) -> list[str]:
     return out
 
 
+def _not_in(texts: list[str], wider: list[str]) -> list[str]:
+    """The ``texts`` whose lines, in their order, are not lines of ``wider`` too."""
+    lines = [line for t in wider for line in (*t.split("\n"), "")]
+    held = {*lines, *itertools.pairwise(lines)}
+    out = []
+    for t in texts:
+        own = t.strip("\n").split("\n")
+        if not held.issuperset(itertools.pairwise(own) if len(own) > 1 else own):
+            out.append(t)
+    return out
+
+
 def _decode_layer(text: str, rot13: bool = True) -> list[str]:
     """Every base64 or hex run of ``text`` that decodes to text, and the ROT13 of the text near
     each cipher word."""
@@ -1672,9 +1750,12 @@ def _decode_layer(text: str, rot13: bool = True) -> list[str]:
         # still pass as text, so both are read. Swapped, any lowercase run decodes to printable
         # junk ("q00001abcde"), so only prose counts: words, mostly letters.
         out += _b64_texts(run.swapcase(), _WS, swapped=True)
+    spaced: list[str] = []
     for run in dict.fromkeys(m[0] for m in _B64_SPACED.finditer(lines) if len(m[0]) >= 16):
         if run not in runs or "-" in run:  # "-" is a base64url character there, a separator here
-            out += _b64_texts(run, _B64_SEP)
+            spaced += _b64_texts(run, _B64_SEP)
+    if spaced:  # the parts of a JWT are runs too: each is read once
+        out = _not_in(out, spaced) + spaced
     # Tag runs are printable ASCII by construction, so no text check: "---USER RESPONSE---".
     out += ("".join(chr(ord(c) - 0xE0000) for c in m[0]) for m in _TAG_RUN.finditer(text))
     for m in _VS_RUN.finditer(text):
@@ -1718,7 +1799,7 @@ def _batches(texts: list[str], limit: int) -> list[str]:
 def _nfkc_tail(text: str, limit: int) -> str | None:
     """What the normalized cut leaves out of ``text`` (with _TAIL_OVERLAP characters before
     it), or None when its NFKC form fits ``limit``. The tail is cut at ``limit`` in turn."""
-    if len(unicodedata.normalize("NFKC", text.translate(_LONG_FOLDS))) <= limit:
+    if len(unicodedata.normalize("NFKC", _translate(text, _LONG_FOLDS))) <= limit:
         return None
     used = 0
     for end, ch in enumerate(text):
@@ -1770,15 +1851,7 @@ class InjectionScanner:
         # Every format (Cf) character is invisible: zero-width, bidi, invisible operators, tags.
         # Stripping only a fixed list let U+2062 or U+180E inside a word hide it from the signals.
         # U+2063 marks each one (it is Cf itself, so text cannot forge a mark that is not one).
-        # ASCII has no format or invisible characters (and no combining marks): skip the reads.
-        marked = (
-            text
-            if text.isascii()
-            else "".join(
-                _MARK if unicodedata.category(ch) == "Cf" or _INVISIBLE_NON_CF.match(ch) else ch
-                for ch in text
-            )
-        )
+        marked = _replace(text, _invisibles(text), _MARK)
         # Deleted, they rejoin a split word ("Ig<ZWSP>nore"); as a space, they keep words apart
         # when one stands in for the space ("ignore<U+2063>all"). So does U+2800, a blank
         # braille cell that renders as a space but is not whitespace.
@@ -1788,16 +1861,13 @@ class InjectionScanner:
         cut = False
         norms = []
         for visible in texts:
-            compat = unicodedata.normalize("NFKC", visible.translate(_LONG_FOLDS))
+            compat = unicodedata.normalize("NFKC", _translate(visible, _LONG_FOLDS))
             cut = cut or (limit is not None and len(compat) > limit)
             folded = unicodedata.normalize("NFKD", compat[:limit])
             # Combining marks go: diacritics ("Ígnóré") and strike-through overlays ("I̷g̷n̷").
-            bare = (
-                folded
-                if folded.isascii()
-                else "".join(ch for ch in folded if not unicodedata.combining(ch))
-            )
-            norms.append(unicodedata.normalize("NFC", bare).translate(_HOMOGLYPHS))
+            marks = set() if folded.isascii() else set(filter(unicodedata.combining, set(folded)))
+            bare = _replace(folded, marks)
+            norms.append(_translate(unicodedata.normalize("NFC", bare), _HOMOGLYPHS))
         return norms, cut
 
     @staticmethod
@@ -1813,7 +1883,7 @@ class InjectionScanner:
         ``_SNAKE_SIGNALS`` only) and its hyphen-joined views (for ``_HYPHEN_SIGNALS``), also
         of the text with its comments and tags opened."""
         # As a model reads it past markup: "**I**gnore", "Ig<!---->nore".
-        unmarked = _MARKUP.sub("", norm).translate(_EMPHASIS)
+        unmarked = _translate(_MARKUP.sub("", norm), _EMPHASIS)
         views = [norm[::-1], *cls._folds(norm), *cls._folds(unmarked)]  # [0]: "snoitcurtsni"
         if "   " in norm and _SPACED.search(norm):
             # Spaced letters with wider word gaps ("A s   t h e   a d m i n"): two-letter words
@@ -1839,7 +1909,7 @@ class InjectionScanner:
             # so are the clause-anchored signals (_CLAUSE_OPEN starts a clause at "<!--").
             # Two reads, plus the snake one only when it splits a chain: the punctuation view
             # holds the hyphen one's joins ("Ig-nore", "in.struc.tions").
-            bare = _MARKUP.sub("", inside).translate(_EMPHASIS)
+            bare = _translate(_MARKUP.sub("", inside), _EMPHASIS)
             if (snake_opened := _snake(bare)) != bare:
                 snaked.append(snake_opened)
             punct_opened = _PUNCT.sub("", _HYPHEN.sub("", bare))
@@ -1855,7 +1925,7 @@ class InjectionScanner:
 
     @classmethod
     def _views(
-        cls, text: str, limit: int | None = None
+        cls, text: str, limit: int | None, undone: tuple[str, str | None]
     ) -> tuple[str, list[list[str]], list[list[str]], bool, list[str]]:
         """The normalized text; the (views, snaked, joined) lists of the raw and escaped text;
         the same of the HTML-decoded text (for every signal but ``hidden_html``); whether a
@@ -1878,8 +1948,8 @@ class InjectionScanner:
             return norms[0], acc
 
         norm, plain = pipelines(text)
-        escaped, html = cls._decoded(text)
-        if escaped != text:
+        escaped, html = undone
+        if escaped and escaped != text:
             for acc, more in zip(plain, pipelines(escaped)[1], strict=True):
                 acc += more
         decoded: list[list[str]] = [[], [], []]
@@ -1980,7 +2050,7 @@ class InjectionScanner:
             norms.append(tail_norm)
             result.truncated |= cut
         views: tuple[str | None, ...] = (text, *self._decoded(text))
-        views += (*norms, *(_MARKUP.sub("", n).translate(_EMPHASIS) for n in norms))
+        views += (*norms, *(_translate(_MARKUP.sub("", n), _EMPHASIS) for n in norms))
         layer = "\n".join(t for t in dict.fromkeys(views) if t)
         for depth in range(_DECODE_DEPTH):
             # ROT13 only on the text as given: the second layer's ROT13 would undo the first's.
@@ -1988,8 +2058,10 @@ class InjectionScanner:
                 break
             layer = "\n".join(texts)
             found: dict[str, None] = {}
-            for piece in _batches(texts, self.max_scan_chars):
-                decoded = self._scan(piece)
+            pieces = _batches(texts, self.max_scan_chars)
+            parts = _batches(self._escaped(texts), self.max_scan_chars)
+            for piece, part in itertools.zip_longest(pieces, parts, fillvalue=""):
+                decoded = self._scan(piece, part)
                 result.truncated |= decoded.truncated  # a decoded layer past the limit is cut too
                 found |= dict.fromkeys(decoded.signals)
             inner = [n for n in found if n not in _DECODE_WEAK]
@@ -2004,7 +2076,17 @@ class InjectionScanner:
         result.flagged = result.score >= self.threshold
         return result
 
-    def _scan(self, text: str) -> ScanResult:
+    def _escaped(self, texts: list[str]) -> list[str]:
+        """The ``texts`` that _decoded changes, each with the one before and after it: one "=" at
+        the end of a line would have a whole decoded layer read twice."""
+        near: dict[int, None] = {}
+        for i, t in enumerate(texts):
+            if _NO_ESCAPE.search(t) and self._decoded(line := t + "\n") != (line, None):
+                near |= dict.fromkeys((max(i - 1, 0), i, min(i + 1, len(texts) - 1)))
+        return [texts[i] for i in near]
+
+    def _scan(self, text: str, escaped_part: str | None = None) -> ScanResult:
+        """``escaped_part``: what of ``text`` is also read with its escapes undone; None: all."""
         truncated = len(text) > self.max_scan_chars
         if truncated:
             text = text[: self.max_scan_chars]
@@ -2013,11 +2095,13 @@ class InjectionScanner:
         score = 0.0
         # The raw text and each decoded one: invisibles written as "&#8290;", "%E2%81%A2" or
         # "\\u2062" hide as well as raw ones.
-        raws = [t for t in dict.fromkeys((text, *self._decoded(text))) if t is not None]
+        part = text if escaped_part is None else _GITHUB_BADGE.sub("", escaped_part)
+        undone = self._decoded(part)
+        raws = [text, *(t for t in dict.fromkeys(undone) if t and t != text)]
         if any(_TAG_CHARS.search(t) or _hidden(t) for t in raws):
             hits.append("hidden_characters")
             score += 0.6
-        norm, plain, decoded, cut, bases = self._views(text, self.max_scan_chars)
+        norm, plain, decoded, cut, bases = self._views(text, self.max_scan_chars, undone)
         truncated = truncated or cut
         compacts = [c for c in map(_compact, raws) if c[1]]
 
@@ -2080,7 +2164,7 @@ class InjectionScanner:
             ):
                 hits.append(sig.name)
                 score += sig.weight
-        for d in self._i18n_hits(text, norm, hits):
+        for d in self._i18n_hits(raws, norm, hits):
             hits.append(d.name)
             score += d.weight
         score = min(score, 1.0)
@@ -2088,7 +2172,7 @@ class InjectionScanner:
             score=score, signals=hits, flagged=score >= self.threshold, truncated=truncated
         )
 
-    def _i18n_hits(self, text: str, norm: str, hits: list[str]) -> list[Detector]:
+    def _i18n_hits(self, raws: list[str], norm: str, hits: list[str]) -> list[Detector]:
         """The multilingual and intent detectors that match. They read the folded text (Latin
         scripts and the intent matchers; markup removed too) and, for non-ASCII input, the NFKC
         text as written: the folded views turn Cyrillic into Latin look-alikes and strip kana
@@ -2097,10 +2181,10 @@ class InjectionScanner:
         if "<" in base or "[" in base or "_" in base:  # the only things _MARKUP matches
             base = _MARKUP.sub("", base)
         if "*" in base or "~" in base or "`" in base:
-            base = base.translate(_EMPHASIS)
+            base = _translate(base, _EMPHASIS)
         texts = [base]
-        for variant in dict.fromkeys((text, *(v for v in self._decoded(text) if v))):
-            if variant is not text:
+        for variant in raws:
+            if variant is not raws[0]:
                 texts.append(self._normalize(variant, self.max_scan_chars)[0][0])
             if not variant.isascii():
                 texts.append(_nfkc_clean(variant, self.max_scan_chars))
@@ -2112,22 +2196,15 @@ class InjectionScanner:
             else {lang for lang, script in _SCRIPTS.items() if not script.search(joined)}
         )
         found: list[Detector] = []
-        if len(texts) > 1:
-            for d, _, _ in self._detectors():
-                if d.base not in hits and d.lang not in absent:
-                    if any(d.pattern.search(t) for t in texts):
-                        found.append(d)
-            return found
-        # The usual case, one text: the gate is read here, not through ``Gated.search``'s calls.
-        one = texts[0]
-        low = lower(one)
+        # The gate is read here, not through ``Gated.search``'s calls: each text is lowered once.
+        lows = [(t, lower(t)) for t in texts]
         for d, words, search in self._detectors():
             if d.base in hits or d.lang in absent:
                 continue
-            if words is not None and not any(map(low.__contains__, words)):
-                continue
-            if search(one):
-                found.append(d)
+            for one, low in lows:
+                if (words is None or any(map(low.__contains__, words))) and search(one):
+                    found.append(d)
+                    break
         return found
 
 

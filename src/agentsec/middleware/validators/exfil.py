@@ -329,9 +329,11 @@ class EgressAllowlistValidator(ExfilLinkValidator):
         # "(see https://ok.com/docs)." in prose: the ")." is not part of the link. Trimmed
         # only after a path, where it cannot reach the host: "https://ok.com)" in an href goes
         # to the host "ok.com)", so a host-final tail is never trimmed (fails closed: a bare
-        # "(https://ok.com)" in prose is removed too).
+        # "(https://ok.com)" in prose is removed too), but for a closing code mark, in no host.
         trimmed = url.rstrip(_PROSE_TAIL + _EMPHASIS_TAIL)
-        if bad and trimmed != url and _has_path(trimmed) and not super()._bad_hosts(trimmed):
+        if not _has_path(trimmed):
+            trimmed = url.removesuffix(".").rstrip("`")
+        if bad and trimmed != url and not super()._bad_hosts(trimmed):
             return []
         return bad
 

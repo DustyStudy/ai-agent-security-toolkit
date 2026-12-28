@@ -324,7 +324,7 @@ def _windows(
 # A string with an escaped line break or tab (a file or a command's output in JSON or a repr) that
 # names a credential, up to its end or the text's.
 _LINES_STRING = re.compile(
-    r"(?<![^\s:,\[{(=])(?:\"((?:[^\"\\\n]|\\.)*+)(?:\"|\Z)|'((?:[^'\\\n]|\\.)*+)(?:'|\Z))"
+    r"(?<![^\s:,\[{(=])(?:\"((?:[^\"\\\n]|\\.)*+)(?:\"|\\?\Z)|'((?:[^'\\\n]|\\.)*+)(?:'|\\?\Z))"
 )
 _LINES_BREAK = re.compile(r"\\[nt]")
 _LINES_LABELS = ("pass", "pw", "key", "secret", "token", "cred", "sig", "auth", "cookie")

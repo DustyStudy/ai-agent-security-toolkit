@@ -522,7 +522,7 @@ _HERE_STRING = (r"@()([\"'])[ \t]*+", r"[ \t]*+\2@")
 # What stands between the name and it: =, += or = (, and the cmdlet that encrypts it.
 HERE_STRING_OP = (
     r"[ \t]*+\+?=[ \t]*+\(?[ \t]*+"
-    r"(?i:ConvertTo-SecureString(?:[ \t]++-[a-z]{1,16}+){0,4}+[ \t]++)?"
+    r"(?i:ConvertTo-SecureString(?:[ \t]++-[a-z]{1,16}+){0,4}+[ \t:]++)?"
 )
 
 

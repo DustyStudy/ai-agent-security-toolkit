@@ -107,6 +107,13 @@ def test_a_string_with_lines_keeps_what_is_beside_a_secret() -> None:
     _kept(json.dumps({"path": "C:\\new\\tokens\\readme.txt", "log": "a\tb\n"}))
 
 
+def test_a_string_cut_before_its_end_is_read() -> None:
+    text = json.dumps({"o": f"id,{PW}\n1,{S}\nmore\n"})
+    end = text.index("more")
+    for cut in (end, end - 1, end + 2):  # after an escape, inside it, after it
+        _hidden(text[:cut])
+
+
 def test_many_strings_with_lines_are_read_in_linear_time() -> None:
     unit = f'{{"m": "{PW}\\n"}}, '
     with cpu_budget(3):
@@ -128,6 +135,7 @@ def _logged(text: str) -> str:
         "= ConvertTo-SecureString @Q\n{}\nQ@ -AsPlainText -Force",
         "= ConvertTo-SecureString -String @Q\n{}\nQ@ -AsPlainText",
         "= convertto-securestring -AsPlainText -Force @Q\n{}\nQ@",
+        "= ConvertTo-SecureString -String:@Q\n{}\nQ@ -Force",
         "= (@Q\n{}\nQ@)",
         "= (ConvertTo-SecureString @Q\n{}\nQ@ -AsPlainText -Force)",
         "+= @Q\n{}\nQ@",

@@ -164,7 +164,7 @@ def test_apostrophe_denies_a_folder_not_known_behind_any_program(repos, tool, li
         ("Bash", "set -- commit -am x; git ${@}"),
         ("Bash", "echo commit -am x | xargs git"),
         ("Bash", "echo commit -am x | xargs -n 9 /usr/bin/git; ls"),
-        ("Bash", "$(which git | head -1) commit -am x"),
+        ("Bash", "$(which git | tr -d x | head -1) commit -am x"),
         ("Bash", '"$(realpath "$(which git)")" commit -am x'),
         ("Bash", 'set -- commit -am x; git -C . -c a.b=c --no-pager "$@"'),
         ("Bash", "echo commit -am x | xargs git 2>&1"),

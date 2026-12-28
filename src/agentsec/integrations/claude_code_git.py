@@ -602,7 +602,7 @@ _Q = r"""["'\\]*"""  # quotes and escapes inside a word: g''it, c\ommit
 # Also $(which git | head -1), `which git` and PowerShell's (gcm git)[0].Source, up to their end.
 _GIT_WORD = re.compile(
     rf"(?<![\w.-])(?i:g{_Q}i{_Q}t(?:{_Q}\.exe)?){_Q}"
-    rf"(?:[ \t]*(?:\|[^\n;&|()`]*+)?[)`](?:\[\d+\])?(?:\.\w+)?{_Q})*(?=[ \t<>&-])"
+    rf"(?:[ \t]*(?:\|[^\n;&|()`]*+){{0,4}}[)`](?:\[\d+\])?(?:\.\w+)?{_Q})*(?=[ \t<>&-])"
 )
 # git "$@", git -c a=b "$@", and a git with no word after it, whose arguments xargs may give.
 _GIT_ARGS = re.compile(

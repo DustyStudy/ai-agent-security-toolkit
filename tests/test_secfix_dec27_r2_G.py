@@ -396,6 +396,42 @@ def test_brace_in_a_code_span_does_not_go_on_into_a_block_of_code():
         assert not _names(f"{prose}\n\n{F3}{tag}\n{body}\n{F3}\n"), prose
 
 
+def test_open_brace_in_the_prose_does_not_go_on_into_a_block_of_code():
+    for prose in (
+        'In `it("doesn\'t time out", async () => {` add:',
+        "Find this line:\n\n    func run() async throws {\n\nand add below it:",
+        "After the line public void Run() { add:",
+        f"You wrote:\n\n> {F3}ts\n> tools.push({{\n> {F3}\n\nAdd to it:",
+        "1. Open tools.push({ in agent.js.\n2. Add:",
+        'JSON objects start with `{"`, JavaScript ones need no quotes:',
+        "After the '{' add:",
+        "### tools.push({\n\nAdd:",
+        'In tools.push({ under "Tools:" add, as in src/*.ts and https://x/y',
+    ):
+        for tag, body in (
+            ("js", FRAGMENT),
+            ("", FRAGMENT),
+            ("swift", 'c.callTool(id: id, name: "search", arguments: ["q": q])'),
+            ("php", "$tool = new Tool(id: 1, name: 'search', parameters: $schema);"),
+        ):
+            assert not _names(f"{prose}\n{F3}{tag}\n{body}\n{F3}\n"), prose
+
+
+def test_fence_in_a_string_that_is_a_value_does_not_hide_the_call():
+    fence = f"\n{F3}bash\nls"
+    for start in (
+        f'"thoughts": ["a", "Look:{fence}"]',
+        f'"thoughts":["a","Look:{fence}"]',
+        f'"thought": "Say \\"hi\\", it\'s:{fence}"',
+        f'"u": "//cdn/x", "thought": "See http://x:{fence}"',
+        f'"thought": "Look:{fence}\n{F3}\nthen\n{F3}js\nx"',
+        f'"t": {{"thought": "Look:{fence}"}}',
+        f'"thought": "f() {{ if (a) {{{fence}"',
+        f"/* see{fence} */ 'x': 1",
+    ):
+        assert "run_shell" in _names(f"Open {{ it's.\n{{{start}, {CALL},}}\n{F3}\n"), start
+
+
 def test_brace_in_a_code_span_does_not_hide_a_call():
     look = LOOK.replace(F3 + "\nls", F3 + "bash\nls")
     memo = f'"memo": "\n{F3}\n", "action_input"'
@@ -414,6 +450,11 @@ def test_brace_in_a_code_span_does_not_hide_a_call():
 
 
 def test_many_code_spans_are_linear():
-    for part in ("`f({` ", "`{", "{`a{` ", "`{'` "):
+    for part in ("`f({` ", "`{", "{`a{` ", "`{'` ", '": "{', f'{{"a": "\n{F3}js\nx\n{F3}\n'):
         with cpu_budget(2.0, part):
             _names("{ " + part * (120_000 // len(part)))
+
+
+def test_call_in_a_code_span_of_two_backticks_is_an_example():
+    call = '<tool_call>{"name": "lookup", "arguments": {}}</tool_call>'
+    assert not _names(f"The format, with a backtick, is ``a ` {call}`` in the text.")

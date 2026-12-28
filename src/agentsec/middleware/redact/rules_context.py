@@ -85,6 +85,7 @@ from agentsec.middleware.redact.rule import (
 )
 from agentsec.middleware.redact.values import (
     _REFERENCE,
+    _fstring_literal,
     _holds_value,
     _not_a_reference,
     _not_mysql_client,
@@ -121,6 +122,38 @@ def _xml_named(tags: str, name: str, value: str) -> re.Pattern[str]:
         + r"\1[^<>]{0,256}(?<!/)>"
         + _XML_BREAK
         + value
+    )
+
+
+# print("password:", "x"), "password=" + user + salt + "x": the end of the label's string, up to 3
+# names, then a string of one word (group 3).
+_CODE_GAP = r"(?:\\\r?\n|\s)*+"
+_LABEL_THEN_STRING = (
+    r"[ \t]*+[:=][ \t]*+([\"'])"
+    + _CODE_GAP
+    + r"(?:[,+]"
+    + _CODE_GAP
+    + r"(?:[\w.]{1,64}+(?:\(\))?"
+    + _CODE_GAP
+    + "[,+]"
+    + _CODE_GAP
+    + r"){0,3}+)?(?:[bfruBFRU]{1,2}(?=[\"']))?([\"'])"
+    + _REDACTED
+    + r"([^\s\"'\\]{8,256}+)(?=\2)"
+)
+# Words with a number (api_key2, col-md-12, loginForm1, https://example.org/a1).
+_NUMBERED_WORDS = re.compile(r"[a-z]*+\d{0,4}+[a-z]*+(?:[._/:-][a-z]*+\d{0,4}+[a-z]*+)*+", re.I)
+
+
+def _secret_word(m: re.Match[str]) -> bool:
+    """The string after a label's looks like a secret: it has a letter and a digit, and is no
+    name, path or format."""
+    value = m[3]
+    return (
+        re.search(r"\d", value) is not None
+        and re.search(r"[A-Za-z]", value) is not None
+        and _NUMBERED_WORDS.fullmatch(value) is None
+        and _fstring_literal(m, 3)
     )
 
 
@@ -613,6 +646,13 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
         )
         for rule in (
             _Rule(kind, "secret", re.compile(name + _ESC_QUOTE + _YAML_BLOCK), group=2),
+            _Rule(
+                kind,
+                "secret",
+                re.compile(name + _LABEL_THEN_STRING),
+                check=_secret_word,
+                group=3,
+            ),
             # The shell's here-string: read NAME <<< x, NAME=$(cat <<< x). A "$x" is a variable there,
             # in small letters too.
             *_assignment_rules(

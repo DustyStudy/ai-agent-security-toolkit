@@ -5,11 +5,14 @@ from __future__ import annotations
 import pytest
 
 from agentsec.gateway.holdback import _JOINED_URL, Holdback
+from agentsec.middleware.dlp import DEFAULT_DLP
 from agentsec.middleware.redact import redact_text
 from agentsec.middleware.validators import BlocklistLinkValidator, OutputGuard
 from agentsec.middleware.validators.exfil import _shown_urls
 from agentsec.middleware.validators.leaks import _LINE_MARKS, _LIST_MARKS
 from agentsec.sandbox.blocklist import Blocklist
+from agentsec.sandbox.guard import ToolCall, ToolGuard
+from agentsec.sandbox.policy import Policy
 from tests.conftest import fake_github_token
 from tests.timing import cpu_budget
 
@@ -280,6 +283,53 @@ def test_a_secret_after_a_label_in_marks_is_redacted(mark: str, label: str, shap
     result = GUARDS["gateway"].process(text)
     assert result.allowed
     assert SECRET not in result.text
+
+
+PHRASE = "correct horse battery staple"
+ARGS = ToolGuard(Policy.from_dict({"tools": {"write_file": {"allow_extra_args": True}}}))
+
+
+def writes(text: str) -> bool:
+    return ARGS.authorize(ToolCall("write_file", {"path": "README.md", "content": text})).allowed
+
+
+@pytest.mark.parametrize("label", ["`--password`", "**--password**", "`mysql -p`", "--password"])
+@pytest.mark.parametrize("value", ["`{}`", "``{}``", "**{}**", "_{}_", "`it's {}`.", "**`{}`**"])
+def test_a_passphrase_in_marks_is_redacted_whole(label: str, value: str) -> None:
+    text = f"Log in with {label} {value.format(PHRASE)} now, then `ls -a`."
+    shown = redact_text(text)[0]
+    assert shown == GUARDS["gateway"].process(text).text
+    assert shown.startswith(f"Log in with {label} [REDACTED:cli_credential]")
+    assert shown.endswith(" now, then `ls -a`.")
+    assert "staple" not in shown
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "The `--password` option reads from the terminal.",
+        "Pass the `--token` flag to authenticate, or **--token** alone.",
+        "Add an `Authorization: Bearer` header to the request.",
+        "An `Authorization: Bearer`\ncredential is read once.",
+        "Run `mysql -p` interactively to be prompted.",
+        "The `--api-key` command-line flag; `--password` (or `-p`) prompts.",
+        "`--password` **must** be set.",
+    ],
+)
+def test_documentation_that_names_a_flag_may_be_written(text: str) -> None:
+    assert writes(text)
+    assert DEFAULT_DLP.scan(text, "tool_results").text == text
+
+
+@pytest.mark.parametrize("label", ["`--password`", "`Authorization: Bearer`", "**--token**"])
+@pytest.mark.parametrize("value", ["{}", "`{}`", "**{}**"])
+@pytest.mark.parametrize("secret", [SECRET, "hunter22", "Hunter-two"])
+def test_a_secret_after_a_marked_flag_may_not_be_written(
+    label: str, value: str, secret: str
+) -> None:
+    text = f"Use {label} {value.format(secret)} here"
+    assert not writes(text)
+    assert secret not in DEFAULT_DLP.scan(text, "tool_results").text
 
 
 @pytest.mark.parametrize(

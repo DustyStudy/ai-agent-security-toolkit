@@ -464,7 +464,8 @@ class DlpPolicy:
             rank=lambda f: self._rank(text, f, surface, tool, today, spent),
             # Per finding, before the merge: "token=$ghp_..." is a reference-shaped assignment
             # around a real token, and the token must survive it.
-            skip=lambda f: _is_reference(text, f),
+            # In an answer prose is redacted: its recheck also reads the text without the marks.
+            skip=lambda f: _is_reference(text, f) or (surface != "output" and _is_prose(text, f)),
             # The unfolded text too: folding glues a key to a letter after a zero-width space,
             # or turns a trailing superscript into a digit, and the value's end guard fails.
             raw=True,
@@ -1140,6 +1141,20 @@ def _is_reference(text: str, f: Finding) -> bool:
     # A value after a flag in Markdown can hold the marks around it, and a sentence's end.
     marked = value.lstrip("*`").rstrip("*`.:)")
     return bool(_REFERENCE.fullmatch(value) or _REFERENCE.fullmatch(marked))
+
+
+# "The `--password` option", "an `Authorization: Bearer` header": a plain word after the mark that
+# closes a flag or a scheme is prose. shortcut: a password that is one is missed there.
+_PROSE_WORD = re.compile(r"[(*]*[a-z]{1,20}(?:[-/][a-z]{1,20})?[*.,;:!?)]*")
+_CLOSED_MARK = re.compile(r"[*`]\s+\Z")
+
+
+def _is_prose(text: str, f: Finding) -> bool:
+    return (
+        f.kind in ("cli_credential", "authorization_header")
+        and _PROSE_WORD.fullmatch(text, f.start, f.end) is not None
+        and _CLOSED_MARK.search(text, max(f.start - 8, 0), f.start) is not None
+    )
 
 
 def ssn_labelled(node: Any) -> Iterator[tuple[tuple[Any, ...], str]]:

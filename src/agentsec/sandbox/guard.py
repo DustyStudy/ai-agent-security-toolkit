@@ -700,6 +700,7 @@ class ToolGuard:
         # Policy-wide checks scoped to fetch targets; the tool's own entry is not scoped.
         scoped = set(self.policy.arg_checks_targets_only) - set(rule.arg_checks)
         out: list[tuple[str, str]] = []
+        budget = [argchecks.HOST_BUDGET]  # for the whole call
         for arg_name, value in call.arguments.items():
             declared = rule.args.get(arg_name)
             kind = declared.type if declared is not None else "any"
@@ -729,6 +730,7 @@ class ToolGuard:
                                 text,
                                 skip_start=own_url_checked and not is_key,
                                 prose=argchecks.is_content_arg(str(arg_name)),
+                                budget=budget,
                             )
                             if why:
                                 hit[check] = "; ".join(why[:3])
@@ -739,9 +741,11 @@ class ToolGuard:
                 if "ssrf" in active and "ssrf" not in hit and not own_url_checked:
                     # A host by its argument's name: a value without a scheme is one too.
                     for text, names_only in argchecks.host_texts(
-                        str(call.name), str(arg_name), value, declared_type
+                        str(call.name), str(arg_name), value, declared_type, budget=budget
                     ):
-                        if why := argchecks.bare_host_reasons(text, names_only=names_only):
+                        if why := argchecks.bare_host_reasons(
+                            text, names_only=names_only, budget=budget
+                        ):
                             hit["ssrf"] = "; ".join(why[:3])
                             break
             except argchecks.Unreadable as exc:

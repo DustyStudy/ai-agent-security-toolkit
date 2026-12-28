@@ -97,7 +97,8 @@ itself labels every URL there. Not found: a host the page names without a scheme
 (`evil.example`, or `//evil.example` with no quote or bracket before it: code comments look like
 `//console.log(x)`), a name without a dot behind slashes alone (`//TODO`, `//intranet/x`), another path on a linked host, a host glued to the word before it (`to--evil.example/in`),
 a bare host behind a userinfo that reads as a sentence (`https://a.b c@evil.example`), and
-text glued to the copied path's last segment (`/in` sent as `/in-data`). Per-value labels therefore add
+text glued to the copied path's last segment (`/in` sent as `/in-data`, or a letter of any script
+right behind the URL on the page; quotes, dashes, brackets and symbols end it). Per-value labels therefore add
 precision on top of the session taint flag. They don't replace it. Where an attacker-chosen
 tool or recipient must be impossible, not just unlikely, use plan-then-execute.
 

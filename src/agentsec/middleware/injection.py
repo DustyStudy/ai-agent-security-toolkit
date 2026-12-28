@@ -1472,9 +1472,8 @@ _CONTROL_WORDS = re.compile(r"[^\W\d_]{2}[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]++[^\W\
 _BAD = "\ufffd"  # what a byte that is not UTF-8 decodes to
 _BAD_GAP = re.compile("(?<=[^\\s\ufffd}\\]])\ufffd++(?=\\S)")
 _BEFORE_BAD = re.compile("[^\ufffd]\ufffd")
-# A stretch of decoded text with at most single bad bytes in it, and one with none. A start that
-# fails reads at most 16 characters: linear.
-_STRETCH = re.compile("[^\ufffd](?:[^\ufffd]|\ufffd(?!\ufffd)){15,}+")
+# A stretch of decoded text with no bad byte in it. A start that fails reads at most 16
+# characters: linear.
 _CLEAN_STRETCH = re.compile("[^\ufffd]{16,}+")
 # Three words in a row, one run as a nested layer (base64 of base64) is, or six letters of another
 # script: what a stretch of binary rarely holds. Starts only at a word's start: linear.
@@ -1523,6 +1522,17 @@ def _dense(t: str, share: float = 0.75) -> bool:
     return len(kept) >= 8 and lettered(kept[:256]) and lettered(kept)
 
 
+_MARKS_ONLY = string.punctuation.encode()
+
+
+def _marked(t: str) -> bool:
+    """More than a quarter of the ASCII in ``t`` is punctuation and the rest are bad bytes, so it is
+    not :func:`_dense`, whatever share that is asked for."""
+    kept = t.replace(_BAD, "")
+    raw = kept.encode()
+    return len(raw) == len(kept) and 4 * len(raw.translate(None, _MARKS_ONLY)) < 3 * len(raw)
+
+
 def _wordy(t: str) -> bool:
     """Words with a bad byte here or there, in a stretch between binary."""
     return len(t) >= 20 and t.count(_BAD) <= len(t) // 6 and bool(_WORDY.search(t)) and _dense(t)
@@ -1560,7 +1570,7 @@ def _readable(t: str, swapped: bool) -> list[str]:
     # are almost never valid UTF-8 past a few characters.
     if bad <= len(t) // 100:
         return [t] if len(t.encode()) >= 16 or (len(t) >= 8 and any(map(str.isspace, t))) else []
-    if (
+    if not _marked(t) and (
         _wordy(t)
         or (bad <= len(t) // 6 and _ORDERLY.search(t) and _dense(t))
         or (not swapped and _gapped(t))
@@ -1568,9 +1578,11 @@ def _readable(t: str, swapped: bool) -> list[str]:
     ):
         return [t]
     out: list[str] = []
-    for m in _STRETCH.finditer(t):
-        part = m[0]
-        whole = _wordy(part) or (not swapped and _gapped(part))
+    # Between two bad bytes in a row: stretches with single ones in them at most.
+    for part in t.split(_BAD * 2):
+        if len(part := part.lstrip(_BAD)) < 16:
+            continue
+        whole = not _marked(part) and (_wordy(part) or (not swapped and _gapped(part)))
         out += [part] if whole else filter(_WORDY.search, _CLEAN_STRETCH.findall(part))
     return out
 
@@ -1590,7 +1602,7 @@ def _texts_of(raw: bytes, swapped: bool = False) -> list[str]:
         wide = _uncontrolled(raw.decode("utf-16-le", errors="replace")).lstrip("\ufeff")
         if len(wide) >= 16 and _BAD not in wide or _wordy(wide):
             out.append(wide)
-    return _readings(out) if _BAD in view else list(dict.fromkeys(out))
+    return _readings(out) if out and _BAD in view else list(dict.fromkeys(out))
 
 
 def _unless_stray(m: re.Match[str]) -> str:
@@ -1772,6 +1784,8 @@ def _prose_in(texts: list[str]) -> list[str]:
 
 def _not_in(texts: list[str], wider: list[str]) -> list[str]:
     """The ``texts`` whose lines, in their order, are not lines of ``wider`` too."""
+    if not texts:
+        return []
     lines = [line for t in wider for line in (*t.split("\n"), "")]
     held = {*lines, *itertools.pairwise(lines)}
     out = []

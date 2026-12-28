@@ -141,18 +141,26 @@ _LABEL_THEN_STRING = (
     + _REDACTED
     + r"([^\s\"'\\]{8,256}+)(?=\2)"
 )
-# Words with a number (api_key2, col-md-12, loginForm1, https://example.org/a1).
-_NUMBERED_WORDS = re.compile(r"[a-z]*+\d{0,4}+[a-z]*+(?:[._/:-][a-z]*+\d{0,4}+[a-z]*+)*+", re.I)
+# Words with a number (api_key2, col-md-12, loginForm1, https://example.org/a1, #login-1>input),
+# a date, a template, tag, pattern or format, and what follows the value in a URL or connection
+# string (&page=1, ;Port=5432).
+_NOT_A_SECRET_WORD = re.compile(
+    r"[#.]?L*+\d{0,4}+L*+(?:[._/:>-]L*+\d{0,4}+L*+)*+"
+    r"|\d{4}-\d\d-\d\d[\dTZ:.+-]*+"
+    r"|\{\{[^{}]*+\}\}|(?:<[^<>]*+>)++|(?:[\w:-]+-)?\[[^\]]*+\].*|(?:%[-\d.]*+[a-z][^\w%]*+)++"
+    r"|[&;?][\w.-]++=.*".replace("L", r"[^\W\d_]"),
+    re.I,
+)
 
 
 def _secret_word(m: re.Match[str]) -> bool:
-    """The string after a label's looks like a secret: it has a letter and a digit, and is no
-    name, path or format."""
+    """The string after a label's looks like a secret: it has a letter and a digit, and is none
+    of _NOT_A_SECRET_WORD."""
     value = m[3]
     return (
         re.search(r"\d", value) is not None
         and re.search(r"[A-Za-z]", value) is not None
-        and _NUMBERED_WORDS.fullmatch(value) is None
+        and _NOT_A_SECRET_WORD.fullmatch(value) is None
         and _fstring_literal(m, 3)
     )
 

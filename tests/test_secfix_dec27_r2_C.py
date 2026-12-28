@@ -306,6 +306,37 @@ def test_a_plain_string_after_a_label_stays(text: str) -> None:
     assert redact_text(text)[0] == text
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        f'row("{PW}:", "2026-12-01T10:00")',
+        f'row("{PW}:", "{{{{user1.pw}}}}")',
+        f'row("{PW}:", "<%=user1%>")',
+        f'require("{PW}:", "[A-Z0-9]{{8,}}")',
+        f'page.fill("{PW}:", "#login-1>input")',
+        f'printf("{PW}:", "%-10s|%5d")',
+        f'field("{PW}:", "w-[120px]")',
+        f'row("{PW}:", "R\u00e9initialiser1")',
+    ],
+)
+def test_a_date_template_or_pattern_after_a_label_stays(text: str) -> None:
+    _hidden_nothing(text)
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        "&useSSL=false&connectTimeout=3000",
+        "&page=1&limit=50",
+        ";Port=5432;",
+        "&next=/home?tab=2",
+        "</td></tr><h3>",
+    ],
+)
+def test_the_constant_end_of_a_built_url_stays(tail: str) -> None:
+    assert redact_text(f'u = "{PW}=" + pw + "{tail}"')[0].endswith(f'"{tail}"')
+
+
 # --- The audit log --------------------------------------------------------------------------------
 
 

@@ -119,7 +119,7 @@ def test_apostrophe_does_not_open_what_cannot_be_checked(repos, line, reason):
 @pytest.mark.parametrize(
     "tool, command",
     [
-        ("Bash", "$(which git) commit -am x"),
+        ("Bash", "$( which git ) commit -am x"),
         ("Bash", '"$(command -v git)" -C . commit -am x'),
         ("Bash", "`which git` commit -am x"),
         ("Bash", "bash -c 'git \"$@\"' _ commit -am x"),

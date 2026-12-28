@@ -601,7 +601,7 @@ _MAX_GIT_WORDS = 500  # past it the rest is not read, which counts as a commit
 _Q = r"""["'\\]*"""  # quotes and escapes inside a word: g''it, c\ommit
 # Also $(which git), `which git` and PowerShell's (gcm git).Source, up to their end.
 _GIT_WORD = re.compile(
-    rf"(?<![\w.-])(?i:g{_Q}i{_Q}t(?:{_Q}\.exe)?){_Q}(?:[)`](?:\.\w+)?{_Q})?(?=[ \t<>&-])"
+    rf"(?<![\w.-])(?i:g{_Q}i{_Q}t(?:{_Q}\.exe)?){_Q}(?:[ \t]*[)`](?:\.\w+)?{_Q})?(?=[ \t<>&-])"
 )
 # git "$@", and a command that ends in git, whose arguments xargs may give.
 _GIT_ARGS = re.compile(r"(?i)(?<![\w.-])git(?:\.exe)?[ \t]+\$\{?[@*]")

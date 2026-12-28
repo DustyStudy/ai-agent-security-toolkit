@@ -8,6 +8,7 @@ import os
 import re
 import sys
 from collections.abc import (
+    Iterable,
     Mapping,
     Sequence,
 )
@@ -130,22 +131,65 @@ def _served_models(data: Mapping[str, Any]) -> list[Any]:
     return models or [{"model": model, "api_base": data.get("api_base")}]
 
 
-def _system_words(data: Mapping[str, Any]) -> set[str]:
-    """The words (as tool names are written) of a request's system and developer text. Not the
-    user's: every word a user writes would become a tool name and withhold ordinary answers."""
+_WORD = re.compile(r"[\w.-]{1,128}")
+# Where a system text writes a word as a tool's name, not as a word of a sentence. Linear: each
+# run is bounded or possessive.
+_AS_TOOL = (
+    re.compile(r"(?<![\w.-])([\w.-]{1,128}+)\("),  # shell(cmd)
+    re.compile(r"(?<!`)`([\w.-]{1,128}+)"),  # `shell`, `shell <cmd>`
+    re.compile("[\"'*\u201c\u2018]([\\w.-]{1,128}+)(?=[\"'*\u201d\u2019])"),  # "shell", **shell**
+    # An item of a list: "- shell: runs", "1. shell - runs", "shell".
+    re.compile(
+        r"^[ \t]*+(?:(?:[-*+\u2022#]{1,8}|\d{1,4}[.)])[ \t]*+)?([\w.-]{1,128}+)[ \t]*+"
+        r"(?:$|:(?=[ \t]*+\S)|->|[-\u2013\u2014][ \t])",
+        re.M,
+    ),
+    # "Tools: browse, shell", "tools such as browse and shell"
+    re.compile(
+        r"\b(?:tool|function)s?\b(?:[^\n.:]{0,64}:|\s{1,8}(?:such as|like|including|named|called))"
+        r"\s*+([^\n]*)",
+        re.I,
+    ),
+    re.compile(r"(?<![\w.-])([\w.-]{1,128}+)[ \t]{1,8}(?:tool|function)s?\b", re.I),  # shell tool
+    re.compile(r"\b(?:call|invoke|tool|function)[ \t]{1,8}(?:the[ \t])?([\w.-]{1,128})", re.I),
+)
+_SHAPED_NAME = re.compile(r"[^\W_]_+[^\W_]|[a-z][A-Z]|\d")  # run_shell, runShell, shell2
+
+
+def _spellings(words: Iterable[str]) -> set[str]:
+    """``words``, and each without the punctuation of its sentence ("call run_shell.", "Use
+    _run_shell_", "run_shell.Then"). A new single letter ("e.g.") is no name."""
+    out: set[str] = set()
+    for word in words:
+        out.add(word)
+        pieces = {word, *word.split(".")}
+        out.update(p for p in (piece.strip("._-") for piece in pieces) if len(p) > 1)
+    return out
+
+
+def _system_words(data: Mapping[str, Any]) -> tuple[set[str], set[str]]:
+    """The words (as tool names are written) of a request's system and developer text, and those
+    of them it writes as a tool's name (:data:`_AS_TOOL`), not only as prose. Not the user's:
+    every word a user writes would become a tool name and withhold ordinary answers."""
     items = [m for k in ("messages", "input") if isinstance(data.get(k), list) for m in data[k]]
     stack = [data.get("system"), data.get("instructions")]
     stack += [m for m in items if isinstance(m, dict) and m.get("role") in ("system", "developer")]
     words: set[str] = set()
+    tools: set[str] = set()
     while stack:
         node = stack.pop()
         if isinstance(node, str):
-            words.update(re.findall(r"[\w.-]{1,128}", node))
+            node = node.replace("\\_", "_")  # Markdown's escape
+            words.update(_WORD.findall(node))
+            for pattern in _AS_TOOL:
+                for m in pattern.finditer(node):
+                    tools.update(_WORD.findall(m.group(1)))
         elif isinstance(node, dict):
             stack += node.values()
         elif isinstance(node, list):
             stack += node
-    return words
+    tools.update(filter(_SHAPED_NAME.search, words))
+    return _spellings(words), _spellings(tools)
 
 
 _USER_DEF_KEYS = frozenset({"parameters", "arguments", "description"})

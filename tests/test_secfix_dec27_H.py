@@ -5,8 +5,10 @@ from __future__ import annotations
 import gc
 import io
 import json
+import os
 import random
 import time
+import weakref
 
 import pytest
 
@@ -19,10 +21,10 @@ from agentsec.middleware.anchor import (
     sign_checkpoint,
 )
 from agentsec.middleware.audit import (
-    MAX_OPEN_HEREDOCS,
     AuditLogger,
     FileSink,
     MemorySink,
+    _env_anchoring,
     _open_heredocs,
     verify_file,
 )
@@ -104,6 +106,13 @@ def pdp(tmp_path, monkeypatch):
     return engine, path
 
 
+def _other_key(tmp_path, monkeypatch, name):
+    key = tmp_path / name
+    key.write_text(os.urandom(32).hex())
+    monkeypatch.setenv("AGENTSEC_AUDIT_KEY", f"file:{key}")
+    return bytes.fromhex(key.read_text())
+
+
 CALL = {"tool": "search", "arguments": {}, "session_id": "s"}
 
 
@@ -113,7 +122,7 @@ def test_a_pdp_deny_in_an_outage_is_anchored_without_a_later_request(tmp_path, p
     worm.write_text("down")  # a file where the directory should be
     assert engine.check_tool_call("ci", {**CALL, "tool": "rm"})["action"] == "block"
     gc.collect()
-    anchoring = engine._last_log.anchoring
+    anchoring = _env_anchoring(FileSink(path).chain_key)
     time.sleep(0.2)
     worm.unlink()
     _until_done(anchoring)
@@ -134,7 +143,71 @@ def test_an_idle_pdp_still_reads_the_end_of_its_log_for_each_request(pdp):
     assert result.ok and result.records_checked == len(path.read_bytes().splitlines())
 
 
+def test_an_idle_pdp_takes_a_rotated_key(tmp_path, pdp, monkeypatch):
+    engine, path = pdp
+    old = _other_key(tmp_path, monkeypatch, "k1")
+    engine.check_tool_call("ci", CALL)
+    other = path.with_name("copy.jsonl")  # as audit-rotate in a process of its own
+    other.write_bytes(path.read_bytes())
+    new = _other_key(tmp_path, monkeypatch, "k2")
+    AuditLogger(FileSink(other), chain_key=old, anchoring=None).rotate_key(new)
+    path.write_bytes(other.read_bytes())
+    assert engine.check_tool_call("ci", CALL)["action"] == "allow"
+    assert verify_file(path, keys=[old, new]).status == "keyed"
+    monkeypatch.setenv("AGENTSEC_AUDIT_KEY", "none")  # still no downgrade
+    with pytest.raises(RuntimeError, match="keyed"):
+        engine.check_tool_call("ci", CALL)
+
+
+def test_an_idle_pdp_starts_a_keyed_log_when_the_unkeyed_one_is_moved_aside(
+    tmp_path, pdp, monkeypatch
+):
+    engine, path = pdp
+    monkeypatch.delenv("AGENTSEC_AUDIT_KEY", raising=False)
+    monkeypatch.setenv("AGENTSEC_STATE_DIR", str(tmp_path / "keys"))
+    AuditLogger(FileSink(path), chain_key=None, anchoring=None).log("old")
+    engine.check_tool_call("ci", CALL)
+    path.rename(tmp_path / "old.jsonl")
+    assert engine.check_tool_call("ci", CALL)["action"] == "allow"
+    assert "key_id" in json.loads(path.read_text().splitlines()[-1])
+
+
+def test_a_live_logger_still_holds_the_log_to_its_key(tmp_path, pdp, monkeypatch):
+    """Such as the one `pdp serve` keeps from its start."""
+    engine, path = pdp
+    _other_key(tmp_path, monkeypatch, "k1")
+    serve = AuditLogger(FileSink(path))
+    engine.check_tool_call("ci", CALL)
+    _other_key(tmp_path, monkeypatch, "k2")
+    with pytest.raises(RuntimeError, match="different chain_key"):
+        engine.check_tool_call("ci", CALL)
+    assert serve.checkpoint()["seq"] >= 0
+
+
+def test_a_live_chain_head_keeps_its_sink():
+    """A sink with no file is known by its id(), which must not be used again meanwhile."""
+    sink = MemorySink()
+    head, gone = AuditLogger(sink)._head, weakref.ref(sink)
+    del sink
+    gc.collect()
+    assert gone() is not None
+    del head
+    gc.collect()
+    assert gone() is None
+
+
 # ------------------------------------------------------------------------ H3: blank options
+
+
+@pytest.mark.parametrize("blank", ["", " "])
+def test_check_feed_refuses_a_blank_public_key(tmp_path, capsys, blank):
+    feed = tmp_path / "feed.txt"
+    feed.write_text("evil.example\n")
+    check = ["egress", "check-feed", str(feed), "--kind", "domain", "--name", "n"]
+    assert main([*check, "--public-key", blank]) == 1
+    out = capsys.readouterr()
+    assert "--public-key is empty" in out.err and not out.out
+    assert main(check) == 0  # left out: the format only, as before
 
 
 @pytest.fixture
@@ -280,6 +353,20 @@ HEREDOCS = {
     "after others": "a = <<A\nx\nA\nb = <<EOT\ny\nEOT\n" + f"{NAME} = <<EOT\n{BODY}\nEOT\n",
     "another word in it": f"{NAME} = <<EOT\nb = <<B\n{BODY}\nB\nEOT\n",
     "two open": f"x = <<A\n{NAME} = <<EOT\n{BODY}\nEOT\nA\n",
+    "zero-width": f"{NAME} = <\u200b<\u200bEOT\n{BODY}\nEOT\n",
+    "fullwidth": f"{NAME} = \uff1c\uff1cEOT\n{BODY}\nEOT\n",
+    "greek letter": f"{NAME} = <<\u0395OT\n{BODY}\n\u0395OT\n",
+    "coloured =": f"{NAME} \x1b[38;5;203m=\x1b[39m <<EOT\n{BODY}\nEOT\n",
+    "coloured word": f"{NAME} = \x1b[32m<<EOT\x1b[0m\n{BODY}\nEOT\n",
+    "coloured name": f"client_\x1b[1msec\x1b[0mret = <<\x1b[32mEOT\x1b[0m\n{BODY}\nEOT\n",
+    "coloured cat": f"export SIGNING_KEY=$(\x1b[32mcat\x1b[0m <<EOF\n{BODY}\nEOF\n)\n",
+    "coloured lines": f"{NAME} = <<EOT\n"
+    + "".join(f"\x1b[32m{line}\x1b[0m\n" for line in LINES)
+    + "EOT\n",
+    "bell": f"{NAME} = <<\x07EOT\n{BODY}\nEOT\n",
+    "backspace": f"{NAME} = <\x08<EOT\n{BODY}\nEOT\n",
+    "file separator": f"{NAME} = <<\x1cEOT\n{BODY}\nEOT\n",
+    "8-bit colour": f"{NAME} = \x9b32m<<EOT\x9b0m\n{BODY}\nEOT\n",
     "after a script": "echo hi\n" * 50 + f"{NAME} = <<EOT\n{BODY}\nEOT\n",
 }
 
@@ -294,9 +381,52 @@ def test_a_heredoc_secret_closed_past_the_cut_leaves_no_line(text):
     assert _shown({"note": text}) == 0
 
 
-def test_too_many_open_heredocs_keep_nothing():
-    decoys = "".join(f"a = <<W{i}\n" for i in range(MAX_OPEN_HEREDOCS))
+@pytest.mark.parametrize("before", [0, 1, 20, 36, 37, 38, 39, 40, 41, 60, 100, 300])
+@pytest.mark.parametrize("blank", [0, 40])
+def test_a_long_heredoc_after_other_open_ones_leaves_no_line(before, blank):
+    """The rule reads 256 lines: a word written after the text must come within them."""
+    short = ["".join(RND.choices(ALNUM, k=36)) for _ in range(240)]
+    decoys = "".join(f"a{i} = <<W{i}\n" for i in range(before))
+    text = decoys + f"{NAME} = <<EOT\n" + "\n" * blank + "\n".join(short) + "\nEOT\n"
+    for value in (text, json.dumps({"c": text})):
+        shown = json.dumps(_output(value))
+        assert not [line for line in short if line[:20] in shown]
+
+
+@pytest.mark.parametrize("levels", [1, 2])
+def test_a_heredoc_with_crlf_in_json_cut_between_the_two_leaves_no_line(levels):
+    ends = set()
+    for pad in range(90):
+        text = "#" * pad + "\n" + HEREDOCS["crlf"]
+        for _ in range(levels):
+            text = json.dumps({"c": text})
+        if text[:8096].endswith(("\\", "\\r")):
+            ends.add(text[8088:8096].lstrip(ALNUM))
+            assert _shown(text) == 0
+    assert "\\" * levels + "r\\" in ends
+
+
+@pytest.mark.parametrize("tail", ["", "E", "EO"])
+def test_a_heredoc_of_256_lines_cut_at_its_word_leaves_no_line(tail):
+    short = ["".join(RND.choices(ALNUM, k=25)) for _ in range(256)]
+    head = f"{NAME} = <<EOT\n" + "\n".join(short) + "\n"
+    pad = 8096 - len(head) - len(tail)
+    text = "#" * (pad - 1) + "\n" + head + "EOT\n" + "x\n" * 400
+    assert text[:8096].endswith("\n" + tail)
+    shown = json.dumps(_output(text))
+    assert not [line for line in short if line[:20] in shown]
+
+
+def test_open_heredocs_on_one_line_keep_nothing_when_their_words_do_not_fit():
+    decoys = "".join(f"a = <<W{i} " for i in range(200)) + "\n"
+    assert _open_heredocs(decoys + "x\n" * 40)
     assert _output(decoys + HEREDOCS["hcl"])["truncated"] == ""
+
+
+def test_open_heredocs_puts_the_longest_first():
+    assert _open_heredocs("a = <<A\n1\nb = <<B\n2\na = <<A\n") == ["A", "B"]
+    gone = "a = <<A\n" + "x\n" * 300  # read to its end by no rule, cut or not
+    assert _open_heredocs(gone + "b = <<B\nx\na = <<A\n") == ["B", "A"]
 
 
 @pytest.mark.parametrize(
@@ -319,7 +449,11 @@ def test_open_heredocs_reads_the_end_as_the_rule_does():
     assert _open_heredocs("a = <<A\nx\nA\na = <<A\nAB\nA b\n") == ["A"]
 
 
-@pytest.mark.parametrize("unit", ["=<<A\n", "=<<A", "= ", "<", "A\n", " \t", "=$(cat ", "\\\\"])
+@pytest.mark.parametrize(
+    "unit",
+    ["=<<A\n", "=<<A", "= ", "<", "A\n", " \t", "=$(cat ", "\\\\"]
+    + ["\n", "=<<A \x1b[1m", "\u0395=<<A\n", "\x1b]"],
+)
 def test_open_heredocs_is_linear(unit):
     def cost(n):
         text = unit * (n // len(unit))

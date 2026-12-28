@@ -835,37 +835,58 @@ def _closed(raw: str) -> Iterator[tuple[str, str]]:
             for end in _VALUE_ENDS:
                 yield head, quote + end
     words = _open_heredocs(raw)
-    if len(words) > MAX_OPEN_HEREDOCS:
+    if words is None:
         yield "", ""  # keep nothing
-    elif words and _hinted(_LABEL_HINT, raw):
-        yield raw, "".join(f"\n{word}" for word in words) + "\n"
+    elif words:
+        # A \r\n in JSON cut in its second half would leave a \r in a line, which no rule reads.
+        head = _SPLIT_ESCAPE.sub("", raw)
+        yield head, "".join(f"\n{word}" for word in words) + "\n"
 
 
-# A heredoc rule reads up to 256 lines: with more words than this after a cut text (one line
-# each, so that a heredoc that ends in it is read to its word) it could miss its own.
-MAX_OPEN_HEREDOCS = 64
+_HEREDOC_LINES = 256  # what a heredoc rule reads up to the closing word (formats._heredoc)
 _HEREDOC_WORD = re.compile(HEREDOC_OPEN)
 # A line that may be the end of one, as formats._HEREDOC_END reads it.
 _HEREDOC_LAST = re.compile(r"(?m)^[ \t]*+([A-Za-z_]\w{0,63}+)[;,)\"\]]*+[ \t]*+\r?$")
+_NOT_BLANK = re.compile(r"(?m)^(?![ \t]*+\r?$)")
 
 
-def _open_heredocs(raw: str) -> list[str]:
+def _open_heredocs(raw: str) -> list[str] | None:
     """The word of each heredoc assigned in ``raw`` (a cut text) that no line after it closes:
-    the cut may have dropped that line. As written, folded, and with its escapes decoded (as
-    _redact_escaped decodes them)."""
-    out: dict[str, None] = {}
+    the cut may have dropped that line. In the views the rules read: as written, folded, without
+    its control characters, and each of those with its escapes decoded (as _redact_escaped
+    decodes them). In the order to write them after ``raw``, one a line: the one with the most
+    lines first, so that each comes within the lines its rule reads. None if one does not."""
+    found: dict[str, int] = {}  # its lines so far
     level = raw
     for _ in range(4):
-        for view in dict.fromkeys((level, fold(level))):
-            opened = {m[2]: m.end() for m in _HEREDOC_WORD.finditer(view)}
-            if opened:
-                closed = {m[1]: m.start() for m in _HEREDOC_LAST.finditer(view)}
-                out.update((w, None) for w, at in opened.items() if closed.get(w, -1) < at)
+        runs = [_FOLD_RUN, *(_join_runs(level) if ANY_CONTROL.search(level) else ())]
+        folds = [_folded(level, _scan_fold_char, run)[0] for run in runs]
+        for view in dict.fromkeys((level, *folds)):
+            opened = [(m[2], m.end()) for m in _HEREDOC_WORD.finditer(view)]
+            if not opened:
+                continue
+            closed = {m[1]: m.start() for m in _HEREDOC_LAST.finditer(view)}
+            lines = [m.start() for m in _NOT_BLANK.finditer(view)]  # a value starts at one
+            breaks = [i for i, ch in enumerate(view) if ch == "\n"]
+            for word, at in opened:
+                if closed.get(word, -1) >= at:
+                    continue
+                first = bisect.bisect_left(lines, at)
+                size = 0
+                if first < len(lines):
+                    size = len(breaks) - bisect.bisect_left(breaks, lines[first]) + 1
+                # One more: the last line may be the start of the word. Any longer one is not
+                # read to its end in a text that is not cut either.
+                if size <= _HEREDOC_LINES + 1:
+                    found[word] = max(size, found.get(word, 0))
         decoded = _REPR_ESCAPE.sub(_unescape, level) if "\\" in level else level
         if decoded == level:
             break
         level = decoded
-    return list(out)
+    words = sorted(found, key=found.__getitem__, reverse=True)
+    if any(found[word] + n > _HEREDOC_LINES for n, word in enumerate(words)):
+        return None
+    return words
 
 
 class _RecordFullError(Exception):
@@ -970,6 +991,10 @@ def _unique_keys(items: Iterable[tuple[str, Any]]) -> dict[str, Any]:
     return out
 
 
+class _Writer:
+    """One AuditLogger and its bind() copies, which share it: alive while any of them is."""
+
+
 @dataclass
 class _ChainHead:
     seq: int = 0
@@ -980,6 +1005,9 @@ class _ChainHead:
     kid: str | None = None
     ts: Any = None  # the last record's ts: a new process's anchoring cadence starts from it
     sink: Any = None  # held if _HEADS knows it by id(), which must not be used again meanwhile
+    # Those that hold the head to its key. What only keeps it alive (a retry of a block no anchor
+    # took, the PDP between two requests) does not.
+    writers: weakref.WeakSet[_Writer] = field(default_factory=weakref.WeakSet)
 
     def checkpoint(self, replica_id: str | None = None) -> dict[str, Any]:
         with self.lock:
@@ -1310,13 +1338,12 @@ class AuditLogger:
         key = path_key or f"sink-object:{id(sink)}"
         with _HEADS_LOCK:
             head = _HEADS.get(key)
-            shared = head is not None
             if head is None:
                 head = _ChainHead(sink=None if path_key else sink)
                 _HEADS[key] = head
         with head.lock:
             new_kid = key_id(chain_key) if chain_key is not None else None
-            if shared and head.kid != new_kid:
+            if head.writers and head.kid != new_kid:
                 # Another live logger writes this chain under another key (or none): taking
                 # the head would silently re-key or un-key what that logger writes.
                 raise ValueError(
@@ -1363,6 +1390,8 @@ class AuditLogger:
             head.ts = last.get("ts") if last else None
             head.secret = chain_key
             head.kid = new_kid
+            self._writer = _Writer()
+            head.writers.add(self._writer)
         self._head = head
 
     # -- public API --------------------------------------------------------

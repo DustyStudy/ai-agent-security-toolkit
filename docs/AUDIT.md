@@ -149,8 +149,8 @@ blocks wait and an ERROR says so: one background thread tries again every `INTER
 whichever is less, until they are anchored, also when no record or probe follows. That thread does not
 keep the process alive: a process that ends during the outage leaves them unanchored, unless the
 shutdown call below reaches an anchor. It also ends once no logger on that file is left in the process
-(the PDP keeps one, and loggers made with `bind()` share the first one's chain): if you make a logger
-per call, keep one alive.
+(the PDP keeps the chain between requests, and loggers made with `bind()` share the first one's): if
+you make a logger per call, keep one alive.
 
 Which calls wait for an upload:
 
@@ -314,7 +314,8 @@ characters in one unbroken run of token characters (a large base64 blob), or the
 blank, slash or closing quote after a `scheme://host:port` (a comma-joined broker list, a long query
 string). A quoted value under a credential name (over several lines, a CSV cell, a cookie) that is
 still open at the cut ends the preview too, and so does a heredoc under one (`client_secret = <<EOT`).
-More than 64 heredocs open at the cut leave no preview. `sha256` and `length` are not affected. Not
+There is no preview if so many heredocs are open at the cut that a rule could not read each to its end
+within 256 lines. `sha256` and `length` are not affected. Not
 covered: a value longer than that, with blanks in it, whose name comes only after it
 (`"value": "...", "name": "DB_PASSWORD"`), as the cut drops the name; and what the redaction rules
 do not read in a text that is not cut either: a quoted value past its first 16 further lines (table
@@ -415,5 +416,5 @@ Some requests are refused in monitor mode too, and their records are `block` the
   `execute_tool {gen_ai.tool.name}` spans with `gen_ai.operation.name`, `gen_ai.tool.name`,
   `gen_ai.tool.call.id`, `gen_ai.agent.id`, `gen_ai.conversation.id`; decisions go in `agentsec.*`
   attributes; a block sets span status ERROR. Only ids, names and decision scalars are exported,
-  never prompt, output or argument content. A record whose `ts` OTLP cannot hold (before 1970, after
-2554) gets the time of its export. Needs `opentelemetry-api` plus your SDK/exporter.
+  never prompt, output or argument content. A record whose `ts` OTLP cannot hold (before 1970 or
+  after 2554) gets the time of its export. Needs `opentelemetry-api` plus your SDK/exporter.

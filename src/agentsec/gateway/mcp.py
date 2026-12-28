@@ -48,6 +48,8 @@ from agentsec.integrations.mcp import (
     MAX_RESULT_BLOCKS,
     GuardedMCPClient,
     ToolPins,
+    is_media,
+    record_view,
     split_tool_names,
 )
 from agentsec.integrations.mcp import (
@@ -805,7 +807,8 @@ class McpGateway:
             )
 
             def deliver(raw: Any) -> Any:
-                record = functools.partial(guard.record_result, name, raw, state.session)
+                seen = record_view(raw)
+                record = functools.partial(guard.record_result, name, seen, state.session)
                 return self._screen(raw, caller.gp, name, log, record)
 
             self._calling[upstream].append(client)
@@ -1048,13 +1051,8 @@ def _scannable(result: Any) -> tuple[list[str], str, bool]:
     for block in dump["content"]:
         if block["type"] in {"image", "audio"}:
             block.pop("data", None)  # media passes unscanned, like a data: image on the model path
-            # Data labelled as something else (text/plain), or media that is text (SVG is XML),
-            # is a client's to read as text.
             mime = block.get("mime_type", block.get("mimeType"))
-            kind = mime.lower().split(";")[0].strip() if isinstance(mime, str) else ""
-            binary = binary or not (
-                kind.startswith(f"{block['type']}/") and "xml" not in kind and "text" not in kind
-            )
+            binary = binary or not is_media(block["type"], mime)
         elif "blob" in block.get("resource", {}):
             del block["resource"]["blob"]
             binary = True

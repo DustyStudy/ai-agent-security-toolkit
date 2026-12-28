@@ -531,6 +531,41 @@ class ToolPins:
 # ------------------------------------------------------------------------------- client
 
 
+def is_media(kind: str, mime: Any) -> bool:
+    """Whether a ``kind`` block (``image`` or ``audio``) of this MIME type is that. Data labelled
+    as something else (text/plain), or media that is text (SVG is XML), is a client's to read as
+    text."""
+    m = mime.lower().split(";")[0].strip() if isinstance(mime, str) else ""
+    return m.startswith(f"{kind}/") and "xml" not in m and "text" not in m
+
+
+MEDIA_CHARS = 1024  # of the base64 of one image or audio block, for the data-flow checks
+MAX_MEDIA_CHARS = 65_536  # the same for all of them in one result
+
+
+def record_view(result: Any) -> Any:
+    """``result`` as the data-flow checks record it: only the start of each image's and audio
+    clip's data. A copy of one in a later call still holds that start, and the whole would be a
+    fingerprint for every two characters: one screenshot would fill a session's budget, and
+    every later sink call would be refused."""
+    blocks = _get(result, "content", default=None)
+    if not isinstance(blocks, list) or not hasattr(result, "model_copy"):
+        return result
+    media = {
+        i
+        for i, b in enumerate(blocks)
+        if (kind := getattr(b, "type", None)) in ("image", "audio")
+        and is_media(kind, _get(b, "mime_type", "mimeType"))
+        and isinstance(getattr(b, "data", None), str)
+    }
+    keep = min(MEDIA_CHARS, MAX_MEDIA_CHARS // max(len(media), 1))
+    content = [
+        b.model_copy(update={"data": b.data[:keep]}) if i in media else b
+        for i, b in enumerate(blocks)
+    ]
+    return result.model_copy(update={"content": content})
+
+
 class GuardedMCPClient:
     """An MCP client whose tool listing and tool calls pass through a :class:`ToolGuard`.
 
@@ -664,8 +699,9 @@ class GuardedMCPClient:
 
         ``refuse``: the caller's own reason to deny the call (see :meth:`ToolGuard.authorize`).
         ``deliver``: called with the raw result, off the event loop, for what to return instead.
-        It then calls :meth:`ToolGuard.record_result` itself, unless it withholds the result:
-        what nobody reads must not refuse the session's later calls.
+        It then calls :meth:`ToolGuard.record_result` with its :func:`record_view` itself,
+        unless it withholds the result: what nobody reads must not refuse the session's later
+        calls.
         """
         if name in self._blocked:
             reason = f"tool definition failed a check ({self._blocked[name]})"
@@ -695,7 +731,9 @@ class GuardedMCPClient:
             result = raw = await self._client.call_tool(name, args, **kwargs)
             # The raw result: the audit copy below is redacted, which would hide the values.
             if deliver is None:
-                await asyncio.to_thread(self._guard.record_result, name, raw, self._session)
+                await asyncio.to_thread(
+                    self._guard.record_result, name, record_view(raw), self._session
+                )
             else:
                 result = await asyncio.to_thread(deliver, raw)
             # The guard's tool_result record gets this copy; the caller gets the result itself.

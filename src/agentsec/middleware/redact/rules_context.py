@@ -169,11 +169,12 @@ def _secret_word(m: re.Match[str]) -> bool:
 _READ = r"(?<![\w-])(?:read|mapfile|readarray)[ \t](?:[^\n;|&<>]{0,128}?[^\w\n;|&<>])??\w{0,64}?"
 # Not a here-string of variables only, in small letters too: "$x", "$user:$pw", "${line#*=}",
 # "${creds[0]}", `pass show db`. ${x:-y} and `echo y` hold a literal.
-_NOT_VARIABLES = (
-    r"(?!\"?(?:\$\w++|\$\{!?\w++(?:\[[^\]\n]{0,64}\])?"
+_VARIABLES = (
+    r"(?:\$\w++|\$\{!?\w++(?:\[[^\]\n]{0,64}\])?"
     r"(?::?[-=+]|(?::[\d?]|[#%/^,])[^}\n]{0,64})?\}"
-    r"|`(?![ \t]*+(?:echo|printf)\b)[^`\n]{1,256}`|[ \t:;,/@|](?=[$`]))++\"?(?:[\s)]|\Z))"
+    r"|`(?![ \t]*+(?:echo|printf)\b)[^`\n]{1,256}`|[ \t:;,/@|](?=[$`]))++"
 )
+_NOT_VARIABLES = rf"(?!\"{_VARIABLES}(?:\"|\Z)|{_VARIABLES}(?:[\s)]|\Z))"
 _NVU_UNIT = r"[^\s,;}\]\"']"  # one character of an unquoted name=value value
 
 

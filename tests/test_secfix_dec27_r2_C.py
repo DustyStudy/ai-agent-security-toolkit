@@ -206,6 +206,7 @@ def test_a_here_string_of_a_variable_stays(word: str) -> None:
         f'"${{DB_PASS:-{S}}}"',
         f'"${{DB_PASS-{S}}}"',
         f'"$user1:{S}"',
+        f'"$user1 {S}"',
         f'"{S}:$user1"',
         f"'${S}'",
         f'"${{x}}{S}"',

@@ -91,6 +91,11 @@ def test_a_version_or_number_in_a_path_is_no_address(value):
         "https://ok.example/10.0.0.5/x",
         "https://ok.example/http://127.1/x",
         "https://ok.example//127.1/x",
+        "https://ok.example/redirect//127.1/x",
+        "https://ok.example/redirect//2852039166/latest/meta-data/",
+        "https://ok.example/redirect/%2F127.1/x",
+        "https://ok.example/redirect/\\127.1/x",
+        "https://ok.example/redirect//u@127.1/x",
         "http://127.1/x",
         "http://2130706433/x",
         "http:///127.1/x",
@@ -126,7 +131,9 @@ def test_a_slash_in_another_word_makes_no_package_of_a_user(text):
     assert _codes("run", "command", text)[0] == "arg.ssrf"
 
 
-@pytest.mark.parametrize("unit", ["a@1.2/", "1.2/", "/a@1.2/", "@1.2/", "1.2.3.4/", "/1.2:", "1."])
+@pytest.mark.parametrize(
+    "unit", ["a@1.2/", "1.2/", "/a@1.2/", "@1.2/", "x//1.2/", "1.2.3.4/", "/1.2:", "1."]
+)
 def test_addresses_cost_linear_time(unit):
     text = (unit * 199_000)[:199_000]
     start = time.process_time()

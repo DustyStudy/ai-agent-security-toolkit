@@ -692,14 +692,17 @@ _PACKAGE = re.compile(r"(?:@[\w.\-]++ )?+[^\s/\\?#=&:]++")
 
 def _in_path(m: re.Match[str]) -> bool:
     """Whether a short IPv4 form that ``_URL`` found is a version or a number in a path: without
-    a port, behind a slash (``/10.4/x``) or a package's ``@`` (``/htmx.org@0.4.1/x``)."""
+    a port, behind a slash (``/10.4/x``) or a package's ``@`` (``/htmx.org@0.4.1/x``).
+    Not behind two slashes: ``/redirect//127.1/x`` hands on a URL without its scheme."""
     start, end, t = m.start(), m.end(), m.string
     if m["short"] is None or end != m.end("short") or not start:
         return False
-    if t[start - 1] == "@":
+    slash = start - 1
+    if t[slash] == "@":
         slash = t.rfind("/", max(0, start - 256), start)  # an npm name has at most 214
-        return t[end] == "/" and slash >= 0 and bool(_PACKAGE.fullmatch(t, slash + 1, start - 1))
-    return t[start - 1] in "/\\"
+        if t[end] != "/" or slash < 0 or not _PACKAGE.fullmatch(t, slash + 1, start - 1):
+            return False
+    return t[slash] in "/\\" and (slash == 0 or t[slash - 1] not in "/\\")
 
 
 # A fetch scheme that needs no "//": file:/etc/passwd, file:C:/x, data:text/html,..., jar:...

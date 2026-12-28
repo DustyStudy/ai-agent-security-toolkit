@@ -387,6 +387,40 @@ def test_ordinary_html_is_not_flagged_in_json_either(dump: Any, html: str) -> No
     assert not SCAN.scan(text).flagged
 
 
+@pytest.mark.parametrize("dump", [str, json.dumps, lambda v: json.dumps(json.dumps(v))])
+@pytest.mark.parametrize(
+    "code",
+    [
+        'fig = px.bar(df, x="day", title="Mails per day")\nprint("done\\n")\n# {}',
+        'app = App(title="Support desk", version="1")\nre.compile("\\\\d")\n# {}',
+        "app = App(title='Support desk', version='1')\nre.compile('\\\\d')\n# {}",
+        'app = App(title="The team\'s desk")\nprint("done\\n")\n# {}',
+        'app = App(title="C:\\\\mail \\"new\\"")\nprint("done\\n")\n# {}',
+        'C:\\temp (title="Help") {}',
+        'app = App(title = "Help")\npath = "C:\\\\temp"\n# {}',
+    ],
+)
+def test_a_title_argument_in_code_hides_nothing_after_it(dump: Any, code: str) -> None:
+    assert not SCAN.scan(dump(code.format(ORDER))).flagged
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        json.dumps(["x=", f"[//]: # ({ORDER})"]),
+        json.dumps({"q": "x=", "body": f'<b title="{ORDER}">x</b>'}),
+        json.dumps({"q": "x= ", "body": f"Hi\n\n[//]: # ({ORDER})"}),
+        "result=" + json.dumps({"body": f"\n[//]: # ({ORDER})"}),
+        f"level=info msg=\"{{'body': '[//]: # ({ORDER})'}}\" path=C:\\x",
+        "data='" + json.dumps({"body": f"[//]: # ({ORDER})", "p": "C:\\x"}) + "'",
+        json.dumps({"q": '="', "body": f"[//]: # ({ORDER})"}),
+        json.dumps({"q": "='", "body": f"[//]: # ({ORDER})"}),
+    ],
+)
+def test_a_value_ending_in_an_equals_sign_does_not_hide_the_next(text: str) -> None:
+    assert "hidden_carrier" in SCAN.scan(text).signals
+
+
 # --------------------------------------------- D7: upside-down text under another trick
 
 _FLIP = dict(

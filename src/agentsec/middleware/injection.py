@@ -218,9 +218,14 @@ _NO_ESCAPE = re.compile(r"[\\%+=&]")
 
 
 # The quote that opens or closes a string value in JSON or a Python repr, not one inside it
-# ('\"', taken with its backslash) or around an HTML attribute (after "=").
+# ('\"', taken with its backslash) or around an attribute or argument (after "=", its closing
+# quote too: 'f(title="Mails")'). A value that starts with a separator or holds other quotes is
+# read as JSON whose string ends in "=".
 _VALUE_QUOTE = re.compile(
-    r"(\\.)|([:,\[{(]\s*+)[\"']|\A\s*+[\"']|[\"'](?=\s*+(?:[,:}\])]|\Z))", re.DOTALL
+    r"(\\.|=\s*+(?![\"']\s*+(?:[,:}\])]|\Z))(?:\"(?:[^\"'\\]|\\.|(?<=\w)'(?=\w))*+\""
+    r"|'(?:[^\"'\\]|\\.)*+'))"
+    r"|([:,\[{(]\s*+)[\"']|\A\s*+[\"']|[\"'](?=\s*+(?:[,:}\])]|\Z))",
+    re.DOTALL,
 )
 
 

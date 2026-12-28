@@ -403,8 +403,8 @@ def _first_hosts(text: str, authorities: Iterable[re.Match[str]]) -> list[str]:
         if _PLAIN_AUTHORITY.fullmatch(m[1]):
             continue
         name = "".join(itertools.takewhile(_in_name, m[1]))
-        # No label starts so, and what ends in "_" or "-" ends before it.
-        name = re.split(r"\.(?:[._-]|\Z)", name, maxsplit=1)[0].rstrip("_-")
+        # No label starts so, and what ends in "_", "-" or a code mark ends before it.
+        name = re.split(r"\.(?:[._-]|\Z)", name, maxsplit=1)[0].rstrip("_-`")
         if name == m[1]:  # nothing for clients to differ on: the whole URL is read elsewhere
             continue
         if "." in name or name.isdigit() or name[:2].lower() == "0x" or (name and m[0][0] in "wW"):
@@ -431,7 +431,7 @@ def _linked_urls(text: str, renderer: str = "python-markdown") -> list[str]:
     authorities = list(_BARE_AUTHORITY.finditer(text))
     # Emphasis or a code span that closes right after a host is no part of it: "__www.ok.com__".
     urls += [
-        u if re.search("[/?#]", u.partition("//")[2] or u) else u.rstrip("*_~`.,:;!?")
+        u if re.search(r"[/#]|\?.", u.partition("//")[2] or u) else u.rstrip("*_~`.,:;!?")
         for u in _URL.findall(text) + _WWW.findall(text)
     ]
     joined = _joined_urls(text, authorities)

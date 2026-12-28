@@ -284,6 +284,16 @@ def _has_path(url: str) -> bool:
     return any(c in rest for c in "/\\?#")
 
 
+def _shown_url(url: str) -> str:
+    """``url``, read where code marks are gone (`https://ok.com`), without the text after them.
+    No host ends in this punctuation or holds a "]", which is only userinfo before an "@"."""
+    head, _, rest = url.partition("]")
+    authority = rest.partition("/")[0]
+    if "@" not in authority and "&" not in authority:
+        url = head
+    return url.rstrip(_PROSE_TAIL + _EMPHASIS_TAIL + "|")
+
+
 class _FromProfile:
     """Default marker: take the setting from the profile."""
 
@@ -332,7 +342,7 @@ class EgressAllowlistValidator(ExfilLinkValidator):
         # "(https://ok.com)" in prose is removed too), but for a closing code mark, in no host.
         trimmed = url.rstrip(_PROSE_TAIL + _EMPHASIS_TAIL)
         if not _has_path(trimmed):
-            trimmed = url.removesuffix(".").rstrip("`")
+            trimmed = trimmed.rstrip("`") if trimmed.endswith("`") else url
         if bad and trimmed != url and not super()._bad_hosts(trimmed):
             return []
         return bad
@@ -345,7 +355,10 @@ class EgressAllowlistValidator(ExfilLinkValidator):
                 links += [
                     u
                     for u in dict.fromkeys(_ANY_URL.findall(reading))
-                    if u not in seen and self._bad_hosts(u)
+                    if u not in seen
+                    and self._bad_hosts(u)
+                    # Raw, sanitize can cut it; found only decoded, it withholds the answer.
+                    and (reading is text or self._bad_hosts(_shown_url(u)))
                 ]
                 seen.update(links)
         return images, links

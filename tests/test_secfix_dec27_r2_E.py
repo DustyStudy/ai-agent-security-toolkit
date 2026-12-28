@@ -48,6 +48,30 @@ def test_an_allowed_host_in_inline_code_is_delivered(name: str, code: str) -> No
     assert GUARDS[name].process(text).text == text
 
 
+@EACH_GUARD
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Set the base URL to `https://ok.com`, then retry.",
+        "The default is **`https://ok.com`** for all; *`https://ok.com`*, too.",
+        "Use the API (`https://ok.com`). Or (`www.ok.com`) and retry.",
+        "Set `OPENAI_BASE_URL=https://ok.com`; restart it!",
+        "Is it `https://ok.com`? It is `https://ok.com`!",
+        "See [`https://ok.com`](https://ok.com/a) and [`https://ok.com`].",
+    ],
+)
+def test_an_allowed_host_in_inline_code_before_punctuation_is_delivered(
+    name: str, text: str
+) -> None:
+    assert GUARDS[name].process(text).text == text
+
+
+def test_a_code_link_to_an_allowed_host_is_not_withheld() -> None:
+    result = GUARDS["egress"].process("See [`https://ok.com`](https://ok.com).")
+    assert result.allowed
+    assert result.text.startswith("See [`https://ok.com`](")
+
+
 @pytest.mark.parametrize("name", ["gateway", "library", "blocklist"])
 def test_a_bare_scheme_in_inline_code_is_delivered(name: str) -> None:
     text = "The URL must start with `https://`."
@@ -63,6 +87,11 @@ def test_a_bare_scheme_in_inline_code_is_delivered(name: str) -> None:
         "See https://ok.com`@evil.example now",
         "See `https://ok.com`@evil.example/p now",
         "See `https://ok.com`.evil.example/p now",
+        "See `https://ok.com`,.evil.example/p now",
+        "See `https://ok.com`)@evil.example/p now",
+        "See `https://ok.com`](@evil.example/p) now",
+        "See https://ok.com&#96;&#93;&#64;evil.example/p now",
+        "See [`https://ok.com`](https://evil.example/p) now",
     ],
 )
 def test_another_host_in_or_after_inline_code_is_removed(name: str, text: str) -> None:

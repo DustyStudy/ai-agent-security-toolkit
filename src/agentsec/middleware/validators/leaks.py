@@ -218,6 +218,13 @@ def _shown(text: str, undrawn: re.Pattern[str], erase: bool) -> tuple[str, list[
     return "".join(out), index
 
 
+# What a renderer drops where a quote or a hard line break goes on: the ">" markers that start a
+# line, and a backslash that ends one. A line end may be written as a string escape (JSON).
+_LINE_MARKS = re.compile(
+    r"(?:(?m:^)|(?<=\r)|(?<!\\)\\++[nr])[ \t]*+(?:>[ \t]*+)++|\\(?=[\r\n])|(?<!\\)\\{3,}+[nr]"
+)
+
+
 class ProtectedStringValidator:
     """Blocks output containing strings that must never leave the system.
 
@@ -333,7 +340,10 @@ class ProtectedStringValidator:
         return [(start, end) for _, start, end in self._found(text, self._protected)]
 
     def check(self, text: str) -> list[Violation]:
-        return _also_decoded(text, self._check)
+        found = _also_decoded(text, self._check)
+        if not found and (joined := _LINE_MARKS.sub(" ", text)) != text:
+            found = _also_decoded(joined, self._check)
+        return found
 
     def _check(self, text: str) -> list[Violation]:
         return [

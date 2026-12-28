@@ -24,18 +24,15 @@ class Finding:
         return text[self.start : self.start + 4] + "…"
 
 
+_LUHN_DOUBLED = (0, 2, 4, 6, 8, 1, 3, 5, 7, 9)  # twice a digit, less 9 when over 9
+
+
 def _luhn_ok(candidate: str) -> bool:
-    digits = [int(c) for c in candidate if c.isdigit()]
+    digits = list(map(int, filter(str.isdigit, candidate)))
     if not 13 <= len(digits) <= 19:
         return False
-    total = 0
-    for i, d in enumerate(reversed(digits)):
-        if i % 2 == 1:
-            d *= 2
-            if d > 9:
-                d -= 9
-        total += d
-    return total % 10 == 0
+    doubled = map(_LUHN_DOUBLED.__getitem__, digits[-2::-2])
+    return (sum(digits[::-2]) + sum(doubled)) % 10 == 0
 
 
 # (first digits, valid lengths) per card network. A Luhn-valid run of digits with no network

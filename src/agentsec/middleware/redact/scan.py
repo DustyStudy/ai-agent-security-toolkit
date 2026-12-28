@@ -531,14 +531,17 @@ def _join_runs(text: str) -> list[re.Pattern[str]]:
     ]
 
 
-def _tag_view(text: str, escapes: bool) -> tuple[str, list[int], list[int]] | None:
+def _tag_view(text: str, escapes: bool) -> tuple[str, list[int], list[int] | None] | None:
     """``text`` as a browser draws it, if it has inline HTML tags: its character references (and
     JSON escapes, with ``escapes`` or where they hide a tag) decoded, then without the tags. With
-    each character's start and end in ``text``."""
+    each character's start and end (None: start + 1) in ``text``."""
     hidden = ESCAPED_TAG.search(text) is not None
     if not hidden and INLINE_TAG.search(text) is None:
         return None
     esc = _ESC if escapes or (hidden and "\\u003c" in text.lower()) else _HTML_REF
+    if esc.search(text) is None:  # nothing to decode
+        drawn, origin = _folded(text, _scan_fold_char, TAG_RUN)
+        return None if origin is None else (drawn, origin, None)
     shown, starts, ends = _esc_decoded(text, range(len(text)), esc)
     drawn, origin = _folded(shown, _scan_fold_char, TAG_RUN)
     if INLINE_TAG.search(shown) is None or origin is None:

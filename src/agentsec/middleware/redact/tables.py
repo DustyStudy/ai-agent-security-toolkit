@@ -202,11 +202,14 @@ def _odd_header(line: str) -> str | None:
     "last, first", more than 4 words), as pandas and R write one: a credential's name is a cell of
     its own. Of two separators, the one that makes more cells."""
     best, most = None, 1
-    if _DATA.search(line):  # an event log's row (time,user,password,ok)
+    kinds = [
+        kind
+        for kind, sep in ((",", ","), (";", ";"), ("tsv", "\t"), ("psv", "|"))
+        if sep in line and ('"' in line or not _PROSE_CELL[kind].search(line))
+    ]
+    if not kinds or _DATA.search(line):  # an event log's row (time,user,password,ok)
         return None
-    for kind, sep in ((",", ","), (";", ";"), ("tsv", "\t"), ("psv", "|")):
-        if sep not in line or ('"' not in line and _PROSE_CELL[kind].search(line)):
-            continue
+    for kind in kinds:
         cells = _table_cells(line, kind, quoted=True)
         if len(cells) - (cells[-1][0] == cells[-1][1]) <= most or not _written(line, kind, cells):
             continue

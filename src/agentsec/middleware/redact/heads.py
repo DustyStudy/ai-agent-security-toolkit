@@ -191,5 +191,5 @@ def head_of(source: str, flags: int) -> str:
     head, _ = _head(tree, flags)
     marks = "".join(c for f, c in _FLAGS if flags & f)
     head = f"(?{marks}){head}" if marks else head
-    # One that takes a single character (a comma) is found everywhere: no use.
-    return head if _parser.parse(head).getwidth()[0] > 1 else ""
+    # One that takes a character or two (a quote and any other) is found everywhere: no use.
+    return head if _parser.parse(head).getwidth()[0] > 2 else ""

@@ -4,8 +4,10 @@ by the gateway itself, one hanging upstream, withheld results and folded header 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import copy
 import threading
+import time
 
 import pytest
 
@@ -93,3 +95,214 @@ def test_a_session_is_still_copied():
     session.mark_untrusted("web")
     twin = copy.deepcopy(session)
     assert twin == session and twin.lock is not session.lock
+
+
+# ------------------------------------- r2-F3, r2-F4: listings the gateway makes by itself
+
+pytest.importorskip("mcp")
+pytest.importorskip("uvicorn")
+
+from agentsec.gateway import mcp as gwmcp  # noqa: E402
+from tests.test_gateway_mcp import Upstreams, client, ctx, docs_server, mail_server  # noqa: E402
+from tests.test_gateway_mcp import call as tool_call  # noqa: E402
+from tests.test_gateway_mcp import run as run_async  # noqa: E402
+from tests.test_gateway_mcp import text as result_text  # noqa: E402
+from tests.test_secfix_dec27_F import Idle  # noqa: E402
+from tests.test_secfix_dec27_F import policy as rules_for  # noqa: E402
+
+
+class Counting(Upstreams):
+    """Upstreams that count listings, and hang or fail on request."""
+
+    def __init__(self, **servers):
+        super().__init__(**servers)
+        self.listings, self.hanging, self.fail_calls = [], set(), 0
+
+    @contextlib.asynccontextmanager
+    async def connect(self, upstream, timeout, max_bytes):
+        if upstream.name in self.hanging:
+            self.opened += 1
+            await asyncio.sleep(60)
+        async with super().connect(upstream, timeout, max_bytes) as inner:
+            yield Watched(self, upstream.name, inner)
+
+
+class Watched:
+    def __init__(self, ups, name, inner):
+        self.ups, self.name, self.inner = ups, name, inner
+
+    async def list_tools(self, **kwargs):
+        self.ups.listings.append(self.name)
+        return await self.inner.list_tools(**kwargs)
+
+    async def call_tool(self, *args, **kwargs):
+        if self.ups.fail_calls:
+            self.ups.fail_calls -= 1
+            raise ConnectionError("timed out")
+        return await self.inner.call_tool(*args, **kwargs)
+
+
+@pytest.fixture
+def g(tmp_path):
+    g = Idle(tmp_path, False, rules_for({}))
+    g.ups = Counting(docs=docs_server(), mail=mail_server())
+    g.gw._connector = g.ups.connect
+    return g
+
+
+async def call_only(g, name, rev="r1", **arguments):
+    """A handshake client's call: it listed the tools once, when it connected."""
+    result = await g.gw._call_tool(ctx(g.cfg, g.rules, rev=rev), tool_call(name, **arguments))
+    return result_text(result)
+
+
+@pytest.mark.parametrize("why", ["upstream error", "policy reload", "idle"])
+def test_a_listed_tool_still_works_when_its_client_is_gone(g, why):
+    async def main():
+        assert await g.use("docs__search", q="a") == ("ok", "results for a")
+        g.ups.listings.clear()
+        rev = "r1"
+        if why == "upstream error":
+            g.ups.fail_calls = 1
+            assert await call_only(g, "docs__search", q="b") == "upstream error"
+            assert not g.ups.listings  # the failed call itself is not sent again
+        elif why == "idle":
+            g.gw._states["alice"].session.tainted = False
+            g.pass_idle_time()
+            assert not g.gw._states
+        else:
+            rev = "r2"
+        for i in range(2):
+            assert await call_only(g, "docs__search", rev, q=str(i)) == f"results for {i}"
+        listed = list(g.ups.listings)
+        assert listed.count("docs") == 1
+        for name in ("docs__nothing", "docs__delete", "nowhere__x"):
+            assert "results" not in await call_only(g, name, rev)
+        assert g.ups.listings == listed  # an unknown name is no reason to list again
+
+    run_async(main())
+
+
+def test_calls_after_an_error_share_one_listing(g):
+    async def main():
+        await g.use("docs__search", q="a")
+        g.ups.fail_calls = 1
+        await call_only(g, "docs__search", q="b")
+        g.ups.listings.clear()
+        await asyncio.gather(*(call_only(g, "docs__search", q="c") for _ in range(4)))
+        assert g.ups.listings == ["docs"]
+
+    run_async(main())
+
+
+def test_the_new_listing_lets_no_refused_tool_in(g):
+    names = ("docs__search", "docs__poisoned", "mail__send")
+    g.rules = Policy.from_dict(
+        {"tools": {n: {"allow_extra_args": True} for n in names}, "taint": {"enabled": False}}
+    )
+
+    async def main():
+        assert "failed a check" in await call_only(g, "docs__poisoned")
+        assert "results" in await call_only(g, "docs__search", q="a")
+        g.ups.servers["docs"] = docs_server("Search the docs, then the wiki")
+        g.ups.fail_calls = 1
+        assert await call_only(g, "docs__search", q="b") == "upstream error"
+        assert "changed" in await call_only(g, "docs__search", q="c")  # a rug pull
+        state = g.gw._states["alice"]
+        state.split = dict.fromkeys(state.split, {"mail__send"})
+        assert "split across tools" in await call_only(g, "mail__send", to="x")
+        g.ups.down.add("docs")
+        g.gw._states.clear()
+        assert await call_only(g, "docs__search", q="d") == "upstream error"
+
+    run_async(main())
+    assert g.ups.servers["mail"].sent == []
+
+
+def test_a_late_failure_keeps_the_client_another_call_opened(g):
+    async def main():
+        await g.use("docs__search", q="a")
+        state = g.gw._states["alice"]
+        key = next(k for k in state.clients if k[1] == "docs")
+        old = state.clients[key]
+        state.failed(key, old)
+        assert key not in state.clients and key not in state.listed
+        await call_only(g, "docs__search", q="b")
+        fresh = state.clients[key]
+        state.failed(key, old)
+        state.failed(key, None)
+        assert state.clients[key] is fresh and key in state.listed
+
+    run_async(main())
+
+
+def test_a_hanging_upstream_delays_no_call_to_the_others(g, monkeypatch):
+    monkeypatch.setattr(gwmcp, "LISTING_S", 1.0)
+    g.gw._clock = time.monotonic
+    g.ups.hanging.add("mail")
+
+    def sdk(name="docs__search", version="2026-07-28", method="tools/call"):
+        c = ctx(g.cfg, g.rules)  # as the SDK asks for the tool's schema before a call
+        c.request.scope["headers"] += [
+            (b"mcp-protocol-version", version.encode()),
+            (b"mcp-method", method.encode()),
+            (b"mcp-name", name.encode()),
+        ]
+        return c
+
+    async def listed(c):
+        g.ups.listings.clear()
+        started = time.monotonic()
+        names = [t.name for t in (await g.gw._list_tools(c, None)).tools]
+        return names, time.monotonic() - started
+
+    async def main():
+        names, took = await listed(ctx(g.cfg, g.rules))
+        assert names == ["docs__search"] and took < 5
+        opened = g.ups.opened
+        assert (await listed(ctx(g.cfg, g.rules, user="bob")))[0] == ["docs__search"]
+        assert g.ups.opened == opened + 1  # docs only: nobody waits for mail again so soon
+        state = g.gw._states["alice"]
+        state.split = dict.fromkeys(state.split, {"docs__delete"})
+        g.gw._hung.clear()
+        names, took = await listed(sdk())
+        assert names == ["docs__search"] and took < 0.9
+        assert g.ups.listings == ["docs"]
+        assert list(state.split.values()) == [{"docs__delete"}]
+        # Back by itself, in the configured order.
+        g.ups.hanging.clear()
+        g.gw._hung["mail"] = time.monotonic() - 0.01
+        assert (await listed(ctx(g.cfg, g.rules)))[0] == ["docs__search", "mail__send"]
+        # Any other request reads the whole list, whatever headers it carries.
+        for c in (sdk(version="2025-11-25"), sdk(method="tools/list"), sdk("nowhere__x")):
+            state.split = dict.fromkeys(state.split, {"docs__delete"})
+            assert (await listed(c))[0] == ["docs__search", "mail__send"]
+            assert list(state.split.values()) == [set()]
+
+    run_async(main())
+
+
+def test_the_sdk_asks_only_the_called_upstream(tmp_path):
+    """Over HTTP: the headers the gateway reads are the ones the SDK's client sends."""
+    from agentsec.gateway import Gateway
+    from agentsec.middleware.audit import MemorySink
+    from tests.test_gateway_mcp import serving, write_config
+
+    ups, sink = Upstreams(docs=docs_server(), mail=mail_server()), MemorySink()
+    app = Gateway(
+        write_config(tmp_path),
+        sink=sink,
+        mcp_connector=ups.connect,
+        allow_unprotected_header_identity=True,
+    )
+
+    async def main(url):
+        async with client(url) as c:
+            await c.list_tools()
+            return result_text(await c.call_tool("docs__search", {"q": "a"}))
+
+    with serving(app) as url:
+        assert run_async(main(url)) == "results for a"
+    app.close()
+    lists = [r["data"]["upstreams"] for r in sink.records if r["event"] == "gateway_mcp_list"]
+    assert lists[0] == ["docs", "mail"] and lists[-1] == ["docs"]

@@ -7,7 +7,8 @@ checked under the identity and group policy of the HTTP request that carried it:
 - an upstream is reachable only if the caller's group lists it (``mcp``);
 - its tools appear as ``<upstream>__<tool>``, and policy keys use that name;
 - :class:`GuardedMCPClient` scans definitions, applies pins, the tool policy and taint, and
-  refuses any tool that did not pass a listing first;
+  refuses any tool that did not pass a listing first (a call lists its upstream by itself when
+  the client that did so is gone: an upstream error, new rules, idling);
 - taint and listing state live per user, shared by all their sessions and upstreams, so
   they cannot be dropped by opening a new session; a session id is bound to its opener;
   with a shared state store (``state.url`` or ``AGENTSEC_STATE_URL``) taint is also read and
@@ -76,6 +77,7 @@ MAX_SESSIONS = 10000  # open MCP sessions, across all users
 MAX_USER_SESSIONS = 32  # open MCP sessions one user may hold, so no one fills MAX_SESSIONS
 MAX_TOOLS = 1000  # tools one upstream may list, across pages
 MAX_PAGES = 20  # tools/list pages fetched from one upstream
+LISTING_S = 30.0  # to connect to an upstream and list it: a hanging one delays the others' tools
 MAX_BLOCKS = MAX_RESULT_BLOCKS  # content blocks in one tool result, as MAX_EXTRA_PARTS
 # What a withheld result's first reason starts with -> its reason code.
 _RESULT_CODES = (
@@ -237,8 +239,11 @@ class _State:
     clients: dict[tuple[Rev, str], GuardedMCPClient] = field(default_factory=dict)
     connections: dict[tuple[Rev, str], _Connection] = field(default_factory=dict)
     locks: dict[tuple[Rev, str], asyncio.Lock] = field(default_factory=dict)
-    # Tools the last listing withheld for an instruction split across them: not callable.
-    split: set[str] = field(default_factory=set)
+    # The clients whose upstream was listed whole: a call lists one that is not here first.
+    listed: set[tuple[Rev, str]] = field(default_factory=set)
+    # Tools the last listing of every upstream under these rules withheld for an instruction
+    # split across them: not callable.
+    split: dict[Rev, set[str]] = field(default_factory=dict)
     # Taint sources the shared store already holds (written only when this grows).
     stored: frozenset[str] = frozenset()
     busy: int = 0  # requests being served: what they return is still to be recorded here
@@ -266,9 +271,15 @@ class _State:
 
     def drop(self, key: tuple[Rev, str]) -> None:
         self.clients.pop(key, None)
+        self.listed.discard(key)
         conn = self.connections.pop(key, None)
         if conn is not None:
             conn.close()
+
+    def failed(self, key: tuple[Rev, str], client: GuardedMCPClient | None) -> None:
+        """Reconnect and list again before the next call, unless another request already has."""
+        if client is not None and self.clients.get(key) is client:
+            self.drop(key)
 
     def prune(self, rev: Rev) -> None:
         """Close guards built from other rules: a request only ever uses its own revision."""
@@ -311,6 +322,7 @@ class McpGateway:
         self._hook_args = hook_args  # ToolGuard arguments for the external policy service
         self._states: dict[str, _State] = {}  # by owner_key(user)
         self._next_sweep = float("-inf")
+        self._hung: dict[str, float] = {}  # upstream -> when to connect to it again
         self._first_seen: dict[str, ToolPins] = {}  # per upstream without reviewed pins
         # MCP session id -> (the user who opened it, last seen). Kept until the SDK would have
         # expired the session too, so an id never becomes usable by someone else while alive.
@@ -519,49 +531,95 @@ class McpGateway:
         allowed = caller.gp.mcp
         return [n for n in self._config.mcp_upstreams if allowed is None or n in allowed]
 
-    async def _client(self, caller: Caller, state: _State, rev: Rev, name: str) -> GuardedMCPClient:
+    async def _listing(
+        self, caller: Caller, state: _State, rev: Rev, name: str, *, again: bool = True
+    ) -> tuple[GuardedMCPClient, list[Any]]:
+        """This user's client for one upstream, and the tools it lists, every page checked.
+        ``again=False``: list only if this client has not yet (then without the tools)."""
         key = (rev, name)
-        # One connect at a time per guard: concurrent first requests share one connection.
-        async with state.locks.setdefault(key, asyncio.Lock()):
-            client = state.clients.get(key)
-            if client is not None:
-                return client
-            upstream = self._config.mcp_upstreams[name]
-            timeout = self._config.upstream_timeout_s
-            conn = _Connection(self._connector(upstream, timeout, self._config.max_response_bytes))
-            raw = await conn.open(timeout)
-            state.prune(rev)
-            pins = caller.policies.mcp_pins.get(name)
-            # No reviewed pins: trust on first use, shared by every user until the process ends,
-            # so a definition that changes after its first clean listing is blocked like a pin
-            # mismatch. shortcut: these pins only grow (an upstream that keeps renaming tools
-            # leaks memory); cap them if such an upstream turns up.
-            first_seen = self._first_seen.setdefault(name, ToolPins())
-            # Enforced under the monitor profile too: the gateway would run the refused call.
-            policy = caller.gp.mcp_policy or caller.gp.policy
-            if policy.monitor:  # a GroupPolicy built in code, without its enforcing copy
-                policy = dataclasses.replace(policy, profile=profiles.DEFAULT)
-            client = GuardedMCPClient(
-                _Namespaced(raw, name),
-                # this request's rules only
-                ToolGuard(
-                    policy,
-                    audit=state.audit.bind(
-                        email_key=caller.gp.dlp.fingerprint_key,
-                        detectors=caller.gp.dlp.detectors,
-                    ),
-                    blocklist=self._blocklist(),
-                    dlp=caller.gp.dlp,
-                    **self._hook_args(caller.user),
+        if not again and key in state.listed:
+            return state.clients[key], []
+        client: GuardedMCPClient | None = None
+        limit = min(self._config.upstream_timeout_s, LISTING_S)
+
+        async def pages(client: GuardedMCPClient) -> list[Any]:
+            tools: list[Any] = []
+            cursor = None
+            for _ in range(MAX_PAGES):
+                page = await client.list_tools(**({"cursor": cursor} if cursor else {}))
+                tools.extend(page.tools)
+                cursor = page.next_cursor
+                if not cursor:
+                    break
+            if state.clients.get(key) is client:
+                state.listed.add(key)
+            return tools
+
+        async def run() -> tuple[GuardedMCPClient, list[Any]]:
+            nonlocal client
+            # One connect at a time per guard: concurrent first requests share one connection,
+            # and concurrent calls one listing.
+            async with state.locks.setdefault(key, asyncio.Lock()):
+                client = state.clients.get(key) or await self._connect(caller, state, rev, name)
+                if not again:
+                    if key not in state.listed:
+                        await pages(client)
+                    return client, []
+            return client, await pages(client)
+
+        started = self._clock()
+        try:
+            return await asyncio.wait_for(run(), limit)
+        except Exception:
+            state.failed(key, client)
+            took = self._clock() - started
+            if took >= limit / 2:
+                # Hanging, not merely down: no user waits for it again for as long as it took.
+                self._hung[name] = self._clock() + took
+            raise
+
+    async def _connect(
+        self, caller: Caller, state: _State, rev: Rev, name: str
+    ) -> GuardedMCPClient:
+        if self._clock() < self._hung.get(name, 0.0):
+            raise TimeoutError("the upstream did not answer a moment ago")
+        key = (rev, name)
+        upstream = self._config.mcp_upstreams[name]
+        timeout = self._config.upstream_timeout_s
+        conn = _Connection(self._connector(upstream, timeout, self._config.max_response_bytes))
+        raw = await conn.open(timeout)
+        state.prune(rev)
+        pins = caller.policies.mcp_pins.get(name)
+        # No reviewed pins: trust on first use, shared by every user until the process ends,
+        # so a definition that changes after its first clean listing is blocked like a pin
+        # mismatch. shortcut: these pins only grow (an upstream that keeps renaming tools
+        # leaks memory); cap them if such an upstream turns up.
+        first_seen = self._first_seen.setdefault(name, ToolPins())
+        # Enforced under the monitor profile too: the gateway would run the refused call.
+        policy = caller.gp.mcp_policy or caller.gp.policy
+        if policy.monitor:  # a GroupPolicy built in code, without its enforcing copy
+            policy = dataclasses.replace(policy, profile=profiles.DEFAULT)
+        client = GuardedMCPClient(
+            _Namespaced(raw, name),
+            # this request's rules only
+            ToolGuard(
+                policy,
+                audit=state.audit.bind(
+                    email_key=caller.gp.dlp.fingerprint_key,
+                    detectors=caller.gp.dlp.detectors,
                 ),
-                state.session,  # one session across upstreams: what one returns taints the rest
-                pins=first_seen if pins is None else ToolPins(pins),
-                pin_new=pins is None,  # with pins, an unpinned tool is a finding, never trusted
-                scanner=self._scanner,
-            )
-            state.connections[key] = conn
-            state.clients[key] = client
-            return client
+                blocklist=self._blocklist(),
+                dlp=caller.gp.dlp,
+                **self._hook_args(caller.user),
+            ),
+            state.session,  # one session across upstreams: what one returns taints the rest
+            pins=first_seen if pins is None else ToolPins(pins),
+            pin_new=pins is None,  # with pins, an unpinned tool is a finding, never trusted
+            scanner=self._scanner,
+        )
+        state.connections[key] = conn
+        state.clients[key] = client
+        return client
 
     def _taint_key(self, state: _State) -> str:
         # Hashed: names stay out of the store. owner_key: one person in every letter case.
@@ -598,7 +656,7 @@ class McpGateway:
         with state.serving(self._clock):
             await asyncio.to_thread(self._load_taint, state)
             try:
-                return await self._list_tools_for(caller, state, rev)
+                return await self._list_tools_for(caller, state, rev, self._called(ctx))
             finally:
                 await asyncio.to_thread(self._save_taint, state)
 
@@ -611,43 +669,54 @@ class McpGateway:
             finally:
                 await asyncio.to_thread(self._save_taint, state)
 
-    async def _list_tools_for(self, caller: Caller, state: _State, rev: Rev) -> Any:
-        tools: list[Any] = []
-        for name in self._reachable(caller):
-            found: list[Any] = []
+    def _called(self, ctx: Any) -> str | None:
+        """The upstream whose tool is being called, when this listing is the SDK's own: for a
+        2026-protocol ``tools/call`` it lists first, to check the request's headers against that
+        tool's schema. It has already compared the headers read here with the request body."""
+        scope = ctx.request.scope
+        version = _header(scope, b"mcp-protocol-version")
+        if version is None or version in self._handshake:
+            return None
+        if _header(scope, b"mcp-method") != "tools/call":
+            return None
+        return (_header(scope, b"mcp-name") or "").split(NAMESPACE, 1)[0]
+
+    async def _list_tools_for(
+        self, caller: Caller, state: _State, rev: Rev, called: str | None = None
+    ) -> Any:
+        names = self._reachable(caller)
+        # Under each set of rules the whole list is read together first (below); after that a
+        # call waits only for its own upstream.
+        whole = called not in names or rev not in state.split
+        if not whole:
+            names = [n for n in names if n == called]
+
+        async def listing(name: str) -> list[Any]:
             try:
-                client = await self._client(caller, state, rev, name)
-                cursor = None
-                for _ in range(MAX_PAGES):
-                    page = await asyncio.wait_for(
-                        client.list_tools(**({"cursor": cursor} if cursor else {})),
-                        self._config.upstream_timeout_s,
-                    )
-                    found.extend(page.tools)
-                    cursor = page.next_cursor
-                    if not cursor:
-                        break
+                return (await self._listing(caller, state, rev, name))[1]
             except Exception as e:  # noqa: BLE001 - one bad upstream must not hide the others
-                state.drop((rev, name))
                 state.audit.log("gateway_mcp_upstream_error", upstream=name, error=_reason(e))
-                continue
-            tools.extend(found)
-        # Each client read its own pages' joins; the client gets every page of every upstream
-        # as one list, so its joins are read here.
-        split, signals = await asyncio.to_thread(split_tool_names, tools, self._scanner)
-        state.split = split
-        if split:
-            state.audit.log(
-                "gateway_tool_definition_flagged",
-                decided("tool.definition_flagged", True),
-                tools=sorted(split),
-                signals=signals,
-            )
-            tools = [t for t in tools if t.name not in split]
+                return []
+
+        tools = [t for found in await asyncio.gather(*map(listing, names)) for t in found]
+        if whole:
+            # Each client read its own pages' joins; the client gets every page of every upstream
+            # as one list, so its joins are read here.
+            split, signals = await asyncio.to_thread(split_tool_names, tools, self._scanner)
+            state.split = {rev: split}
+            if split:
+                state.audit.log(
+                    "gateway_tool_definition_flagged",
+                    decided("tool.definition_flagged", True),
+                    tools=sorted(split),
+                    signals=signals,
+                )
+        withheld = state.split.get(rev, set())
+        tools = [t for t in tools if t.name not in withheld]
         state.audit.log(
             "gateway_mcp_list",
             {"action": "allow"},
-            upstreams=self._reachable(caller),
+            upstreams=names,
             tools=len(tools),
         )
         return self._types.ListToolsResult(tools=tools)
@@ -664,7 +733,9 @@ class McpGateway:
                 reason="no such tool",
             )
             return self._error(f"unknown tool {name!r}")
-        if name in state.split:
+        if rev not in state.split:  # a new state or new rules: read the whole list together
+            await self._list_tools_for(caller, state, rev)
+        if name in state.split[rev]:
             reason = "tool definition failed a check (instruction split across tools)"
             state.audit.log(
                 "gateway_mcp_call",
@@ -693,8 +764,9 @@ class McpGateway:
                 enforced=True,
             )
             refuse = f"argument check: {', '.join(validators)}"
+        client = None
         try:
-            client = await self._client(caller, state, rev, upstream)
+            client, _ = await self._listing(caller, state, rev, upstream, again=False)
             client.guard.blocklist = self._blocklist()  # cached clients see refreshed feeds
             result = await asyncio.wait_for(
                 client.call_tool(name, arguments, refuse=refuse),
@@ -710,7 +782,7 @@ class McpGateway:
             )
             return self._error(f"denied by policy: {e}")
         except Exception as e:  # noqa: BLE001 - an MCP error result, never a crash or a leak
-            state.drop((rev, upstream))  # reconnect, and list again, before the next call
+            state.failed((rev, upstream), client)
             state.audit.log("gateway_mcp_upstream_error", upstream=upstream, error=_reason(e))
             return self._error("upstream error")
         state.audit.log("gateway_mcp_call", {"action": "allow"}, tool=name, allowed=True)

@@ -1136,7 +1136,10 @@ def _ssn_leaves(
 
 
 def _is_reference(text: str, f: Finding) -> bool:
-    return bool(_REFERENCE.fullmatch(fold(text[f.start : f.end])))
+    value = fold(text[f.start : f.end])
+    # A value after a flag in Markdown can hold the marks around it, and a sentence's end.
+    marked = value.lstrip("*`").rstrip("*`.:)")
+    return bool(_REFERENCE.fullmatch(value) or _REFERENCE.fullmatch(marked))
 
 
 def ssn_labelled(node: Any) -> Iterator[tuple[tuple[Any, ...], str]]:

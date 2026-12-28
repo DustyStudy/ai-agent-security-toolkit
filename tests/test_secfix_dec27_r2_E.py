@@ -266,6 +266,25 @@ def test_a_flag_after_a_credential_flag_is_no_value(text: str) -> None:
 @pytest.mark.parametrize(
     "text",
     [
+        "Pass `--token` `$TOKEN` to log in, or `--token $TOKEN`.",
+        "Run `redis-cli -a` `$REDIS_PASS` or `mysql -p` `$PASS`.",
+        "Pass **--token** **${API.token}**: it is read once (`-Password` `$PASS`).",
+        "Set password: `$PASS` first.",
+    ],
+)
+def test_a_marked_variable_after_a_credential_label_is_no_value(text: str) -> None:
+    assert GUARDS["gateway"].process(text).text == text
+
+
+@pytest.mark.parametrize("value", ["`$TOKEN`{s}", "`$uper{s}`", "`{s}$TOKEN`", "`$TOKEN.{s}`"])
+def test_a_marked_value_that_only_looks_like_a_variable_is_redacted(value: str) -> None:
+    result = GUARDS["gateway"].process(f"Pass `--token` {value.format(s=SECRET)} now")
+    assert SECRET not in result.text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
         "`--password` `-{s}`",
         "`--password` `--{s}`",
         "`-Password` `-{s}`",

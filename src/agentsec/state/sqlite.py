@@ -46,6 +46,11 @@ WAL_BACKSTOP_PAGES = 10_000  # about 40 MB of WAL: past it, a commit checkpoints
 # lookup or a purge must not read them. WITHOUT ROWID, as before 1.3, a lookup read each large row
 # it passed on the way to its own.
 _SCHEMA = "CREATE TABLE {} (key TEXT PRIMARY KEY NOT NULL, expires REAL, value BLOB NOT NULL)"
+# Not INSERT OR REPLACE: that takes the old row and its index entry out and puts new ones in.
+_PUT = (
+    "INSERT INTO kv (key, value, expires) VALUES (?, ?, ?) "
+    "ON CONFLICT(key) DO UPDATE SET value = excluded.value, expires = excluded.expires"
+)
 
 
 class SqliteStore:
@@ -131,10 +136,7 @@ class SqliteStore:
         expires = self._expires(ttl)
 
         def run(db: sqlite3.Connection) -> None:
-            db.execute(
-                "INSERT OR REPLACE INTO kv (key, value, expires) VALUES (?, ?, ?)",
-                (self._key(key), bytes(value), expires),
-            )
+            db.execute(_PUT, (self._key(key), bytes(value), expires))
             self._wrote(db)
 
         self._run(run)
@@ -145,9 +147,7 @@ class SqliteStore:
         def run(db: sqlite3.Connection) -> bool:
             # One statement, so atomic: insert, or take over a row only if it has expired.
             cur = db.execute(
-                "INSERT INTO kv (key, value, expires) VALUES (?, ?, ?) "
-                "ON CONFLICT(key) DO UPDATE SET value = excluded.value, "
-                "expires = excluded.expires WHERE kv.expires IS NOT NULL AND kv.expires <= ?",
+                _PUT + " WHERE kv.expires IS NOT NULL AND kv.expires <= ?",
                 (self._key(key), bytes(value), expires, self._now()),
             )
             self._wrote(db)
@@ -177,10 +177,7 @@ class SqliteStore:
                     except ValueError:
                         raise StateError(f"state key {key!r} does not hold an integer") from None
                     deadline = row[1]  # an existing key keeps its window
-                db.execute(
-                    "INSERT OR REPLACE INTO kv (key, value, expires) VALUES (?, ?, ?)",
-                    (k, str(value).encode(), deadline),
-                )
+                db.execute(_PUT, (k, str(value).encode(), deadline))
                 self._wrote(db)
                 db.execute("COMMIT")
             except BaseException:
@@ -196,9 +193,11 @@ class SqliteStore:
 
     def compare_and_delete(self, key: str, expected: bytes) -> bool:
         def run(db: sqlite3.Connection) -> bool:
-            # One statement, so atomic across processes.
+            # One statement, so atomic across processes. Expired, not deleted: a lease is released
+            # after each check and taken again, and an expired row is only rewritten in place.
             cur = db.execute(
-                "DELETE FROM kv WHERE key = ? AND value = ? AND (expires IS NULL OR expires > ?)",
+                "UPDATE kv SET expires = 0 "
+                "WHERE key = ? AND value = ? AND (expires IS NULL OR expires > ?)",
                 (self._key(key), bytes(expected), self._now()),
             )
             return cur.rowcount == 1
@@ -215,8 +214,9 @@ class SqliteStore:
             now = self._now()
             # One statement: written only while the fence row holds fence_value.
             cur = db.execute(
-                "INSERT OR REPLACE INTO kv (key, value, expires) SELECT ?, ?, ? WHERE EXISTS ("
-                "SELECT 1 FROM kv WHERE key = ? AND value = ? AND (expires IS NULL OR expires > ?))",
+                "INSERT INTO kv (key, value, expires) SELECT ?, ?, ? WHERE EXISTS ("
+                "SELECT 1 FROM kv WHERE key = ? AND value = ? AND (expires IS NULL OR expires > ?)) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value, expires = excluded.expires",
                 (
                     self._key(key),
                     bytes(value),

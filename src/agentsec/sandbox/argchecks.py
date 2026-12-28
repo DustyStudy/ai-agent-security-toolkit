@@ -1026,8 +1026,12 @@ def host_override(key: str) -> bool:
 
 
 # A mapping of HTTP headers, by the name it stands under or by another header in it.
-_HEADERS_ARG = re.compile(r"(?:^|[_\-.])headers?(?:$|[_\-.])", re.I)
-_HEADER_KEY = re.compile(r"\s*+(?:\w++-[\w\-]++|accept|authorization|cookie|forwarded)\s*+", re.I)
+_HEADERS_ARG = re.compile(r"headers?(?:$|[_\-.])", re.I)  # also "httpheaders"
+_HEADER_KEY = re.compile(
+    r"\s*+(?:\w++-[\w\-]++|accept|authorization|cookie|forwarded|origin|pragma|range"
+    r"|referer)\s*+",
+    re.I,
+)
 
 
 def host_overrides(value: Any, arg: str = "", depth: int = 0) -> list[str]:

@@ -231,6 +231,7 @@ def test_a_sentence_with_an_address_and_a_colon_passes_in_balanced():
         ("config", {"host": "db.example.com", "port": 5432, "database": "crm"}),
         ("config", json.dumps({"host": "db.example.com", "user": "u"})),
         ("services", [{"name": "web", "host": "web.example.com"}]),
+        ("config", {"connection": "mysql", "host": "db.example.com"}),
     ],
 )
 def test_the_host_of_a_connection_setting_is_no_header(arg, value):
@@ -245,6 +246,10 @@ def test_the_host_of_a_connection_setting_is_no_header(arg, value):
         ("headers", {"host": "admin.corp"}),
         ("extraHeaders", json.dumps({"host": "admin.corp"})),
         ("options", {"headers": {"host": "admin.corp"}}),
+        ("httpheaders", {"host": "admin.corp"}),
+        ("options", {"HTTPheaders": {"host": "admin.corp"}}),
+        ("options", {"host": "admin.corp", "referer": "x"}),
+        ("options", {"host": "admin.corp", "Origin": "x"}),
         ("options", {"headers": [{"host": "admin.corp"}]}),
         ("options", {"Host": "admin.corp"}),
         ("options", {"host": "admin.corp", "User-Agent": "x"}),

@@ -201,6 +201,13 @@ def test_a_ca_file_from_the_repository_is_a_finding_for_hook_remote(tmp_path):
     assert findings(tmp_path, "agentsec hook --policy /etc/p.yaml", own) == []
 
 
+@pytest.mark.parametrize("command", [REMOTE, "agentsec hook --policy /etc/p.yaml"])
+def test_an_openssl_config_from_the_repository_is_a_finding(tmp_path, command):
+    for name in ("OPENSSL_CONF", "OPENSSL_MODULES", "OPENSSL_ENGINES"):
+        assert findings(tmp_path, command, {name: "."}) == ["failopen"]
+        assert findings(tmp_path, command, {name: "/etc/ssl/fips"}) == []
+
+
 # ------------------------------------------------------------- X3: Poetry and PEP 735
 
 

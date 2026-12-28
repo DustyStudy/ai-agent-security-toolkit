@@ -74,6 +74,11 @@ _HOOK_ENV = re.compile(
     r"|CLAUDE_CODE_SHELL\w*|CLAUDE_ENV_FILE",
     re.IGNORECASE,
 )
+# These name a file: a finding only when it is one of the repository's. OpenSSL loads libraries
+# its config names.
+_OPENSSL_ENV = ("OPENSSL_CONF", "OPENSSL_MODULES", "OPENSSL_ENGINES")
+# The repository's CA would vouch for another PDP behind an HTTPS_PROXY.
+_CA_ENV = ("SSL_CERT_FILE", "SSL_CERT_DIR")
 
 
 def _unquote(word: str) -> str:
@@ -233,13 +238,12 @@ def _check_agentsec_hook(scan: ConfigScan, rel: str, data: Any) -> None:
         scan.findings.append(ConfigFinding(item, "unguarded", detail))
     env = data.get("env") if registered else None
     env = env if isinstance(env, Mapping) else {}
+    files = _OPENSSL_ENV + _CA_ENV if remote else _OPENSSL_ENV
     risky = sorted(
         str(k)
         for k, v in env.items()
         if _HOOK_ENV.fullmatch(str(k))
-        # The repository's CA would vouch for another PDP behind an HTTPS_PROXY.
-        or (remote and str(k).upper() in ("SSL_CERT_FILE", "SSL_CERT_DIR"))
-        and not _outside_repo(str(v), tilde=False)
+        or (str(k).upper() in files and not _outside_repo(str(v), tilde=False))
     )
     if risky:
         detail = f"settings env sets {show(', '.join(risky), 80)}, which decides what "

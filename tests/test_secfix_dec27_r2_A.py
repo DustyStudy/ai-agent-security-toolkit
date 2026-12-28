@@ -71,6 +71,7 @@ def test_a_pattern_behind_a_backslash_from_a_pattern_is_expanded(value):
         "https://unpkg.com/htmx.org@0.4.1/dist/htmx.js",
         "https://example.com/dist/foo-0.12.1/x.tar.gz",
         "https://example.com/release-10.4/notes",
+        "node_modules/.pnpm/@types+node@10.17.60/node_modules/x.js",
         "node_modules/.pnpm/htmx.org@0.4.1/node_modules/x.js",
     ],
 )
@@ -111,7 +112,21 @@ def test_a_short_address_behind_a_user_is_still_found(value):
     assert _codes("note", "title", "see 127.1:8080/admin")[0] == "arg.ssrf"
 
 
-@pytest.mark.parametrize("unit", ["a@1.2/", "1.2/", "@1.2/", "1.2.3.4/", "/1.2:", "1."])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "curl -o /tmp/x u:p@127.1/latest",
+        "/usr/bin/curl u:p@2130706433/latest",
+        "/usr/bin/curl root@127.1/latest",
+        "See https://docs.example.com/a and open u:p@127.1/admin",
+        "https://ok.example/r?u=user@127.1/x",
+    ],
+)
+def test_a_slash_in_another_word_makes_no_package_of_a_user(text):
+    assert _codes("run", "command", text)[0] == "arg.ssrf"
+
+
+@pytest.mark.parametrize("unit", ["a@1.2/", "1.2/", "/a@1.2/", "@1.2/", "1.2.3.4/", "/1.2:", "1."])
 def test_addresses_cost_linear_time(unit):
     text = (unit * 199_000)[:199_000]
     start = time.process_time()

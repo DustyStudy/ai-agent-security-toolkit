@@ -670,6 +670,10 @@ _URL = re.compile(
     re.IGNORECASE,
 )
 
+# What stands between a slash and the "@" of a package's version: "htmx.org", "@types+node" (its
+# "+" read as a space in form encoding). Not a query, a user with a password or another word.
+_PACKAGE = re.compile(r"(?:@[\w.\-]++ )?+[^\s/\\?#=&:]++")
+
 
 def _in_path(m: re.Match[str]) -> bool:
     """Whether a short IPv4 form that ``_URL`` found is a version or a number in a path: without
@@ -678,7 +682,8 @@ def _in_path(m: re.Match[str]) -> bool:
     if m["short"] is None or end != m.end("short") or not start:
         return False
     if t[start - 1] == "@":
-        return t[end] == "/" and 0 <= t.find("/") < start
+        slash = t.rfind("/", max(0, start - 256), start)  # an npm name has at most 214
+        return t[end] == "/" and slash >= 0 and bool(_PACKAGE.fullmatch(t, slash + 1, start - 1))
     return t[start - 1] in "/\\"
 
 

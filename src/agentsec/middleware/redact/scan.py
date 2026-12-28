@@ -393,7 +393,7 @@ def _gate(
     at: dict[str | frozenset[str], list[int] | None],
 ) -> Callable[[str, int], re.Match[str] | None] | None:
     """The search to run for a rule on a text lowered to low: None when no match can be there
-    (none of need in low, as ``present`` says), a search of only the start positions when they
+    (none of need in low; ``present``: at least every needed literal in it), or only at the starts if they
     are rare."""
     if need is not None and need.isdisjoint(present):
         return None

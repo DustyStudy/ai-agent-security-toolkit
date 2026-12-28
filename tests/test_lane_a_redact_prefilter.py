@@ -178,7 +178,7 @@ def test_group_anchored_pattern_through_the_filter(source: str, hit: str) -> Non
     text = _filler(hit)
     low = text.translate(redact._LOWER).lower()
     need, heads = redact._analyze(source, pattern.flags)
-    present = frozenset(x for x in need or () if x in low)
+    present = scan._present(low) | {x for x in need or () if x in low}
     search = redact._gate(pattern, need, heads, low, present, {})
     assert search is not None
     m = search(text, 0)

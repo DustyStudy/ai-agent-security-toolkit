@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+import threading
 import types
 from dataclasses import dataclass, field
 from typing import Any
@@ -198,6 +199,66 @@ def test_langgraph_records_a_result_that_is_a_command(run, shape):
     posted = types.SimpleNamespace(content="posted")
     assert call(_req("post", text="hello there"), posted) is posted
     assert call(_req("post", text=row), posted).status == "error"
+
+
+@pytest.mark.parametrize("run", ["wrap", "awrap"])
+def test_langgraph_handoff_does_not_record_the_conversation(run):
+    """A tool with no returns_* flag may copy the user's words, or state that cannot be read,
+    into its Command. Only its own reply is a tool result (dataflow.dlp_results)."""
+    pytest.importorskip("langgraph.types")
+    from langchain_core.messages import HumanMessage, ToolMessage
+    from langgraph.types import Command, Send
+
+    ssn, other = "-".join(["536", "22", "8" + "417"]), "-".join(["536", "22", "8" + "418"])
+    said = [
+        HumanMessage(f"My SSN is {ssn}"),
+        ToolMessage(f"earlier: {ssn}", tool_call_id="t0"),
+        {"role": "user", "content": ssn},
+    ]
+
+    @dataclass
+    class State:
+        messages: list[Any]
+
+    def answers(text: str) -> list[Any]:
+        """Every place a Command can hold the reply, beside the conversation."""
+        msgs = [*said, ToolMessage(text, tool_call_id="t1")]
+        as_dict = {"role": "tool", "content": [{"type": "text", "text": text}]}
+        return [
+            Command(goto="hr", graph=Command.PARENT, update={"messages": msgs}),
+            Command(update={"messages": [*said, {**as_dict, "tool_call_id": "t1"}]}),
+            Command(update={"chat": msgs, "lock": threading.Lock(), "gen": iter([ssn])}),
+            Command(update={"vectors": [[0.5] * 1536] * 100, "messages": msgs}),
+            Command(update=msgs),
+            Command(update=[("note", ssn), ("messages", msgs)]),
+            Command(update=State(msgs)),
+            Command(update={"messages": msgs[-1]}),
+            Command(goto=Send("hr", {"messages": msgs})),
+            Command(goto=["log", Send("hr", State(msgs))], update={"messages": said}),
+            [Command(update={"messages": said}), msgs[-1]],
+            [Command(goto="hr"), Command(update={"messages": msgs})],
+        ]
+
+    tools = {"handoff": {}, "file": {"side_effects": True, "args": {"value": {"type": "string"}}}}
+    guard = ToolGuard(Policy.from_dict({"tools": tools}))
+
+    def call(hooks: Any, req: FakeRequest, result: Any) -> Any:
+        if run == "wrap":
+            return hooks.wrap(req, lambda _req: result)
+
+        async def execute(_req: FakeRequest) -> Any:
+            return result
+
+        return asyncio.run(hooks.awrap(req, execute))
+
+    filed = types.SimpleNamespace(content="filed")
+    for i, (clean, leaking) in enumerate(zip(answers("ok"), answers(other), strict=True)):
+        hooks = langgraph.GuardedToolCalls(guard, Session())
+        assert call(hooks, _req("handoff"), clean) is clean, i
+        assert call(hooks, _req("file", value=ssn), filed) is filed, i
+        assert call(hooks, _req("handoff"), leaking) is leaking, i
+        assert call(hooks, _req("file", value=ssn), filed) is filed, i
+        assert call(hooks, _req("file", value=other), filed).status == "error", i
 
 
 def test_langgraph_real_toolnode():

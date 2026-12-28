@@ -284,14 +284,21 @@ def _has_path(url: str) -> bool:
     return any(c in rest for c in "/\\?#")
 
 
-def _shown_url(url: str) -> str:
-    """``url``, read where code marks are gone (`https://ok.com`), without the text after them.
-    No host ends in this punctuation or holds a "]", which is only userinfo before an "@"."""
-    head, _, rest = url.partition("]")
-    authority = rest.partition("/")[0]
-    if "@" not in authority and "&" not in authority:
-        url = head
-    return url.rstrip(_PROSE_TAIL + _EMPHASIS_TAIL + "|")
+# Where a URL can start in the text after a "]" (linkify reads "//host" too).
+_NEXT_URL = re.compile(r"(?i)https?:[/\\]*|//|(?=www\.)")
+
+
+def _shown_urls(url: str) -> list[str]:
+    """``url``, read where code marks are gone (`https://ok.com`), without the text after them,
+    and the URLs in that text ("[https://ok.com](https://ok.com/a)"). No host ends in this
+    punctuation or holds a "]", which is only userinfo before an "@"."""
+    urls = [url]
+    if not any(c in part.partition("]")[2] for part in url.split("/") for c in "@&"):
+        head, *rest = url.split("]")
+        rest += [after for text in rest for after in text.split(")")[1:]]  # past a link's end
+        starts = ((text, _NEXT_URL.search(text)) for text in rest)
+        urls = [head, *("https://" + text[m.end() :] for text, m in starts if m)]
+    return [u.rstrip(_PROSE_TAIL + _EMPHASIS_TAIL + "|") for u in urls]
 
 
 class _FromProfile:
@@ -358,7 +365,7 @@ class EgressAllowlistValidator(ExfilLinkValidator):
                     if u not in seen
                     and self._bad_hosts(u)
                     # Raw, sanitize can cut it; found only decoded, it withholds the answer.
-                    and (reading is text or self._bad_hosts(_shown_url(u)))
+                    and (reading is text or any(map(self._bad_hosts, _shown_urls(u))))
                 ]
                 seen.update(links)
         return images, links

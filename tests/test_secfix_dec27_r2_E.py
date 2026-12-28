@@ -7,6 +7,7 @@ import pytest
 from agentsec.gateway.holdback import _JOINED_URL, Holdback
 from agentsec.middleware.redact import redact_text
 from agentsec.middleware.validators import BlocklistLinkValidator, OutputGuard
+from agentsec.middleware.validators.exfil import _shown_urls
 from agentsec.middleware.validators.leaks import _LINE_MARKS, _LIST_MARKS
 from agentsec.sandbox.blocklist import Blocklist
 from tests.conftest import fake_github_token
@@ -92,6 +93,33 @@ def test_an_allowed_host_in_code_before_a_tag_does_not_withhold_the_answer() -> 
 def test_a_host_joined_by_a_tag_is_no_link(text: str) -> None:
     result = GUARDS["egress"].process(text)
     assert not (result.allowed and "https" in result.text)
+
+
+@pytest.mark.parametrize(
+    "rest",
+    [
+        "],https&#58;//evil.example/p",
+        "]]https&#58;//evil.example/p]",
+        "]www&#46;evil.example/p",
+        "],//evil.example/p",
+        "],https&#58;//ok.com],https&#58;//evil.example/p",
+        "](https&#58;//ok.com/a?x=1&y=2),https&#58;//evil.example/p",
+    ],
+)
+def test_another_url_behind_an_allowed_one_seen_only_decoded_is_withheld(rest: str) -> None:
+    assert not delivers("egress", f"See https&#58;//ok.com{rest} now")
+
+
+@pytest.mark.parametrize("url", ["https://ok.com/a?x=1&y=2", "https://www.ok.com/a?u=https://b.co"])
+def test_a_code_link_to_an_allowed_url_is_delivered(url: str) -> None:
+    text = f"See [`https://ok.com`]({url})."
+    assert GUARDS["egress"].process(text).text == text
+
+
+def test_long_runs_of_bracketed_urls_are_fast() -> None:
+    with cpu_budget(1.0):
+        for unit in ("]", "https://ok.com](", "/]@", ")]https:"):
+            _shown_urls("https://ok.com" + unit * (100_000 // len(unit)))
 
 
 @pytest.mark.parametrize("name", ["gateway", "library", "blocklist"])

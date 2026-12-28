@@ -31,7 +31,7 @@ import sys
 import threading
 import time
 from collections import Counter
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -252,21 +252,29 @@ class PdpServer(CappedServer):
         tenant = self.engine.tenants.get(caller)
         return (tenant and tenant.requests_per_minute) or self.requests_per_minute
 
-    def admit(self, caller: str, client: str | None = None, calls: int = 1) -> int | None:
-        """Count ``calls`` checks in one request against ``caller``'s quotas: None if admitted
-        (then :meth:`release`), else the seconds to wait. Raises StateError when the store cannot
-        answer. ``client``: count for this client of the caller alone, under the caller's limits;
-        release that name then."""
+    def charge(self, caller: str, client: str | None = None, calls: int = 1) -> int | None:
+        """Count ``calls`` checks against the minute alone, as :meth:`admit` does one."""
+        per_minute = self.per_minute(caller)
+        if per_minute is None:
+            return None
+        now = time.time()
+        key = self._quota_key("rate", client or caller, int(now // 60))
+        if self.engine.store.incr(key, calls, ttl=120) > per_minute:
+            return max(1, 60 - int(now % 60))
+        return None
+
+    def admit(self, caller: str, client: str | None = None) -> int | None:
+        """Count one check against ``caller``'s quotas: None if admitted (then :meth:`release`),
+        else the seconds to wait. Raises StateError when the store cannot answer. ``client``:
+        count for this client of the caller alone, under the caller's limits; release that name
+        then."""
+        wait = self.charge(caller, client)
+        if wait is not None:
+            return wait
         tenant = self.engine.tenants.get(caller)
         concurrent = (tenant and tenant.max_concurrent) or self.caller_concurrent
-        per_minute = self.per_minute(caller)
         counted = client or caller
         store = self.engine.store
-        if per_minute is not None:
-            now = time.time()
-            minute = int(now // 60)
-            if store.incr(self._quota_key("rate", counted, minute), calls, ttl=120) > per_minute:
-                return max(1, 60 - int(now % 60))
         active = self._quota_key("active", counted)
         if store.incr(active, ttl=ACTIVE_TTL_S) > concurrent:
             store.incr(active, -1, ttl=ACTIVE_TTL_S)
@@ -423,7 +431,7 @@ class _Handler(DeadlineHandler):
         raw = self._body()
         if raw is None:
             return
-        if not self._admitted(caller):
+        if not self._within_quota(self.server.admit, caller):
             return
         try:
             scans = method in ("check_input", "check_tool_result")
@@ -463,11 +471,11 @@ class _Handler(DeadlineHandler):
             {"Content-Type": "text/plain; version=0.0.4; charset=utf-8"},
         )
 
-    def _admitted(self, caller: str, client: str | None = None, calls: int = 1) -> bool:
-        """Take a quota slot (:meth:`PdpServer.admit`), or answer 429 (or the 503 of a store
-        that is down) and return False."""
+    def _within_quota(self, take: Callable[..., int | None], *args: Any) -> bool:
+        """``take`` (:meth:`PdpServer.admit` or :meth:`PdpServer.charge`) from a quota, or answer
+        429 (or the 503 of a store that is down) and return False."""
         try:
-            wait = self.server.admit(caller, client, calls)
+            wait = take(*args)
         except StateError:
             self._fail(self._fault(503), "pdp.unavailable", "state store unavailable")
             return False
@@ -522,12 +530,6 @@ class _Handler(DeadlineHandler):
         if [v.strip().lower() for v in encodings] != ["identity"]:  # the upstream would decode it
             self._send(403, decision("block", "pdp.bad_request", ["body has a Content-Encoding"]))
             return
-        try:
-            # Decoded first: json.loads would also read UTF-16 and UTF-32 bytes.
-            message = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_keys)
-        except ValueError:
-            self._send(403, decision("block", "pdp.bad_request", ["body is not UTF-8 JSON"]))
-            return
         # The session is the identity Envoy authenticated, never the client's mcp-session-id:
         # a client that picks a fresh session id would start with no taint and fresh limits.
         # Every client behind one Envoy shares its token, so there is no other identity.
@@ -541,19 +543,13 @@ class _Handler(DeadlineHandler):
             return
         # Everyone behind one Envoy shares its token: one client's share is its identity's.
         client = caller if session is None else f"{caller}\0{session}"
-        messages = message if isinstance(message, list) else [message]
-        calls = sum(isinstance(m, dict) and m.get("method") == "tools/call" for m in messages)
-        limit = self.server.per_minute(caller)
-        if limit is not None and calls > limit:  # no wait would let it in
-            why = f"a batch of {calls} tools/call is over the limit of {limit} a minute"
-            self._send(403, decision("block", "pdp.rate_limited", [why]))
-            return
-        if not self._admitted(caller, client, max(1, calls)):
+        # Before the parse, which takes CPU from every other client: 1 MB of {} costs 0.1 s.
+        if not self._within_quota(self.server.admit, caller, client):
             return
         try:
             with self.server.heavy.slot(client, len(raw)) as mine:
                 if mine:
-                    self._envoy_calls(caller, messages, session)
+                    self._envoy_calls(caller, client, session, raw)
                 else:
                     self._busy()
         except _NoSlot:
@@ -561,7 +557,23 @@ class _Handler(DeadlineHandler):
         finally:
             self.server.release(client)
 
-    def _envoy_calls(self, caller: str, messages: list[Any], session: str | None) -> None:
+    def _envoy_calls(self, caller: str, client: str, session: str | None, raw: bytes) -> None:
+        try:
+            # Decoded first: json.loads would also read UTF-16 and UTF-32 bytes.
+            message = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_keys)
+        except ValueError:
+            self._send(403, decision("block", "pdp.bad_request", ["body is not UTF-8 JSON"]))
+            return
+        messages = message if isinstance(message, list) else [message]
+        calls = sum(isinstance(m, dict) and m.get("method") == "tools/call" for m in messages)
+        limit = self.server.per_minute(caller)
+        if limit is not None and calls > limit:  # no wait would let it in
+            why = f"a batch of {calls} tools/call is over the limit of {limit} a minute"
+            self._send(403, decision("block", "pdp.rate_limited", [why]))
+            return
+        # The request itself was counted as one.
+        if calls > 1 and not self._within_quota(self.server.charge, caller, client, calls - 1):
+            return
         verdicts = []
         for m in messages:
             # Exact key names only: Go's encoding/json (mcp-go and others) also matches "Method"

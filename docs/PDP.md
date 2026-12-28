@@ -207,8 +207,9 @@ remove any copy the client sent with a header-mutation filter placed before `jwt
 
 Quotas and turns for large checks count per identity as well: `--caller-concurrent`,
 `--requests-per-minute`, and a `--tenants` entry for Envoy's caller, are what each identity
-gets. A batch counts as many checks a minute as it holds `tools/call` (at least one); one with
-more than the limit is 403. Nothing limits one Envoy's total but `--max-concurrent` and the two
+gets. A request counts as one check before its body is read as JSON, so one that is then
+refused counts too. A batch counts as many as it holds `tools/call`; one with more than the
+limit is 403. Nothing limits one Envoy's total but `--max-concurrent` and the two
 turns for large checks, and with a per-run claim a client that can get new runs gets new quotas:
 limit that where the claim is issued, or in Envoy.
 

@@ -198,12 +198,12 @@ def test_checks_in_flight_are_counted_per_client(serve):
 
 
 def test_a_batch_costs_as_many_checks_as_it_has_tool_calls(serve, steady_minute):
-    srv = serve(requests_per_minute=4)
-    status, _, raw = req(srv, "POST", MCP, [rpc("lookup", id_=i) for i in range(5)], _as("a"))
+    srv = serve(requests_per_minute=5)
+    status, _, raw = req(srv, "POST", MCP, [rpc("lookup", id_=i) for i in range(6)], _as("a"))
     assert status == 403 and json.loads(raw)["reason_code"] == "pdp.rate_limited"
-    assert "batch of 5" in json.loads(raw)["reasons"][0]  # it could never pass: not a 429
+    assert "batch of 6" in json.loads(raw)["reasons"][0]  # it could never pass: not a 429
     batch = [LISTING, *(rpc("lookup", id_=i) for i in range(3))]
-    assert req(srv, "POST", MCP, batch, _as("a"))[0] == 200  # the refused one cost nothing
+    assert req(srv, "POST", MCP, batch, _as("a"))[0] == 200  # the refused one cost one
     assert req(srv, "POST", MCP, LISTING, _as("a"))[0] == 200  # a request with none costs one
     assert req(srv, "POST", MCP, LISTING, _as("a"))[0] == 429
 

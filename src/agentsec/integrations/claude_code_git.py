@@ -388,10 +388,11 @@ def _change_targets(words: Sequence[str]) -> list[str]:
 
 
 # A folder-change word anywhere in the text (also in a comment, a here-doc, a function
-# body, a script block, a quoted eval), and the words after it up to an operator.
+# body, a script block, a quoted eval; also \cd, "cd" and Module\Set-Location), and the
+# words after it up to an operator.
 _CHDIR_WORD = re.compile(
-    r"(?i)(?<![^\s;&|(){}'\"`])(?:(cd|chdir|pushd|set-location|sl|push-location)"
-    r"(?=[\s.\\/]|$)|(popd|pop-location)(?![\w-]))"
+    r"(?i)(?<![^\s;&|(){}'\"`\\])(?:(['\"]?)(cd|chdir|pushd|set-location|sl|push-location)\1"
+    r"(?=[\s.\\/;&|]|$)|(popd|pop-location)(?![\w-]))"
 )
 _CHDIR_ARG = re.compile(r"""([;&|(){}<>\n`])|"([^"\n]*)"|'([^'\n]*)'|([^\s;&|(){}<>`'"]+)""")
 # A quote in a string in the same quotes: bash -c "cd \"a b\"", bash -c 'cd '\''a b'\'''.
@@ -404,7 +405,8 @@ def _chdir_targets(text: str, tool: str = "Bash") -> tuple[set[str], int, bool, 
     """(the literal folders named after any folder-change word in ``text``, ``~`` for
     none; how many such words; whether one names a folder that cannot be known: ``-``, a
     variable, a subexpression, ``popd``; the folders of the changes that stand where a
-    command can start and name just one, as a shell takes no more: "cd to the app" is prose)."""
+    command can start and name just one, as a shell takes no more: "cd to the app" is prose;
+    "" for one that stands there and names none, or none before a redirection)."""
     if tool == "PowerShell":
         text = text.replace('`"', '"')
     text = _NESTED_QUOTE.sub(r"\1\2", text)
@@ -415,11 +417,11 @@ def _chdir_targets(text: str, tool: str = "Bash") -> tuple[set[str], int, bool, 
     count, unknown = 0, False
     for m in _CHDIR_WORD.finditer(text):
         count += 1
-        if m[2] or count > _MAX_TARGETS * 4:  # past that many: not read, so not followed
+        if m[3] or count > _MAX_TARGETS * 4:  # past that many: not read, so not followed
             unknown = True
             continue
         found = 0
-        words, end = [m[1]], -1  # words: those of the command, quoted parts joined
+        words, end = [m[2]], -1  # words: those of the command, quoted parts joined
         for i, arg in enumerate(_CHDIR_ARG.finditer(text, m.end())):
             if arg[1] is not None or i == 16:  # bounded: the scan stays linear
                 unknown |= arg[1] in ("(", "`") and not found  # Set-Location (Join-Path ..)
@@ -448,9 +450,9 @@ def _chdir_targets(text: str, tool: str = "Bash") -> tuple[set[str], int, bool, 
             targets.add("~")  # cd alone: home
         if words[-1][:1] == "#":
             words.pop()
-        if len(to := _change_targets(words)) == 1:
-            if _starts(text[max(0, m.start() - _REACH_BACK) : m.start()])[0]:
-                entered.add(to[0])
+        to = _change_targets(words) or [""]
+        if len(to) == 1 and _starts(text[max(0, m.start() - _REACH_BACK) : m.start()])[0]:
+            entered.add(to[0])
     return targets | entered, count, unknown, entered
 
 
@@ -1866,7 +1868,8 @@ def _commit_secrets(command: str, cwd: str | None, tool: str) -> list[str]:
         )
     if starts:
         unknown |= any(h.unknown for h in hidden if h.starts)
-        unknown |= any(_VAGUE.search(t) for t in targets)
+        # A cd with no folder may get it from a pipe, or after a redirection.
+        unknown |= "" in entered or any(_VAGUE.search(t) for t in targets)
     reasons = [_UNFOLLOWED] if unknown and strict else []
     # Its message is not known either.
     if unpaired and (kinds := sorted({kind for kind, _ in live_secrets(f"{both}\n{bare}")})):

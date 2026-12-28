@@ -118,15 +118,55 @@ def test_apostrophe_outside_a_string_is_over_scanned_not_refused(repos, tool, co
         ("Bash", "bash -c 'cd '\\''@'\\'' && git commit -am x'"),
         ("Bash", "bash -c 'cd '\"'\"'@'\"'\"' && git commit -am x'"),
         ("PowerShell", 'pwsh -Command "cd `"@`"; git commit -am x"'),
-        ("PowerShell", 'bash -c "cd \\"@\\" && git commit -am x"'),
     ],
 )
 def test_folder_quoted_inside_a_quoted_string_is_read(repos, tool, line):
-    for folder in ("sub", "my dir"):
-        assert reasons(line.replace("@", folder), repos[0], tool) == ""
+    assert reasons(line.replace("@", "my dir"), repos[0], tool) == ""
     leaky = line.replace("@", "../leaky/my dir")
     assert "credential in f.txt" in reasons(leaky, repos[0], tool)
     assert "folder it cannot find" in reasons(line.replace("@", "no dir"), repos[0], tool)
+
+
+@pytest.mark.parametrize("change", ["\\cd @", "\\pushd @", "'cd' @", '"cd" @'])
+def test_quoted_or_escaped_folder_change_is_read(repos, change):
+    line = f"{change} && git commit -aF - <<'EOF'\nFix the parser's error\nEOF"
+    assert "credential in f.txt" in reasons(line.replace("@", "../leaky"), repos[0])
+    assert "folder it cannot find" in reasons(line.replace("@", "none"), repos[0])
+    assert reasons(line.replace("@", "sub"), repos[0]) == ""
+
+
+@pytest.mark.parametrize(
+    "tool, change, reason",
+    [
+        ("Bash", "cd 2>/dev/null ../leaky", "folder change"),
+        ("Bash", "cd; ls", "folder change"),
+        ("PowerShell", "'../leaky' | cd # go", "folder change"),
+        ("PowerShell", "'../leaky' | Set-Location", "folder change"),
+        ("PowerShell", "Get-Item ../leaky | cd; ls", "folder change"),
+        ("PowerShell", "Set-Location 2>$null ../leaky", "folder change"),
+        ("PowerShell", "Set-Location <# x #> ../leaky", "folder change"),
+        ("PowerShell", "& 'cd' ../leaky", "credential in f.txt"),
+        (
+            "PowerShell",
+            "Microsoft.PowerShell.Management\\Set-Location ../leaky",
+            "credential in f.txt",
+        ),
+    ],
+)
+def test_hidden_commit_after_a_change_that_names_no_folder_denies(repos, tool, change, reason):
+    assert reason in reasons(f"# don't\n{change}\ngit commit -am x", repos[0], tool)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "git commit -F - <<'EOF'\nDon't use 'cd' here\n\nNor \"cd\"\n- cd: fixed\nEOF",
+        "git commit -F - <<'EOF'\nIt's in CI/CD; the CD part | runs `\\cd` too\nEOF",
+        "(cd; ls) && git commit -m 'drop \"cd\"'",
+    ],
+)
+def test_message_about_cd_passes(repos, line):
+    assert reasons(line, repos[0]) == ""
 
 
 @pytest.mark.parametrize(

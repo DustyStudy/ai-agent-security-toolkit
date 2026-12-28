@@ -1401,19 +1401,17 @@ def _order_in(hidden: str) -> bool:
 # Base64 (standard or URL-safe, possibly wrapped over lines as PEM and MIME do) and hex (bare,
 # or bytes split by one space, ":", "," or "-") runs long enough to hold an order. Possessive:
 # linear.
-# A last piece under four letters counts only padded ("bnM=", not "db=main") or at the end of the
-# text or of a quoted string.
-_B64_ENDS = r"(?===?+(?![^\w\s]?\w)|\"|\s*+\Z)"
+# The last piece may be shorter ("bnM="), or a word after the blob: see _b64_runs.
 _B64_RUN = re.compile(
     r"(?<![\w+/-])[\w+/-]{4,}+(?:[ \t]*+\r?\n[ \t]*+[\w+/-]{4,}+)*+"
-    rf"(?:[ \t]*+\r?\n[ \t]*+[\w+/-]{{1,3}}{_B64_ENDS})?+=*+",
+    r"(?:[ \t]*+\r?\n[ \t]*+[\w+/-]{1,3}+)?+=*+",
     re.ASCII,
 )
 # Base64 split into groups by spaces, dots, commas, ";", "|" or "-" ("aWdub3 JlIGF",
 # "aWdu.b3Jl"). Prose matches too and decodes to binary, which _text_of drops.
 _B64_SPACED = re.compile(
-    r"(?<![\w+/-])[A-Za-z0-9+/]{4,}+(?:[\s.,;|\u00a0-]++[A-Za-z0-9+/]{4,}+)++"
-    rf"(?:[\s.,;|\u00a0-]++[A-Za-z0-9+/]{{1,3}}{_B64_ENDS})?+=*+",
+    r"(?<![\w+/-])[A-Za-z0-9+/]{4,}+(?:[\s.,;|\u00a0-]++[A-Za-z0-9+/]{4,}+)*+"
+    r"(?:[\s.,;|\u00a0-]++[A-Za-z0-9+/]{1,3}+)?+=*+",
     re.ASCII,
 )
 _B64_SEP = re.compile(r"[\s.,;|\u00a0-]+")
@@ -1666,6 +1664,25 @@ def _junk(raw: bytes) -> bool:
     return 6 * raw.decode(errors="replace").count(_BAD) > len(raw)
 
 
+def _b64_runs(runs: re.Pattern[str], sep: re.Pattern[str], text: str) -> dict[str, None]:
+    """The runs of ``text``, and the end of each without its last piece or two: they may be words
+    after the blob ("<blob>\\nThanks"), whose first byte can decode to a letter ("instructionsN")."""
+    out: dict[str, None] = {}
+    for m in runs.finditer(text):
+        blob = m[0]
+        if len(blob) < 16:
+            continue
+        out[blob] = None
+        for _ in range(2):
+            last = len(sep.split(blob)[-1])
+            # Its last 160 characters: the words after a blob spoil no more than its end.
+            blob = blob[:-last].rstrip(" \t\r\n.,;|\u00a0-")[-160:]
+            if last > 20 or len(blob) < 16:  # longer is no word, but data (an id, a signature)
+                break
+            out[blob] = None
+    return out
+
+
 def _b64_texts(run: str, sep: re.Pattern[str], swapped: bool = False) -> list[str]:
     """The run decoded from each of its first four characters on: a word, a path or a list before
     the blob ("data_<blob>", "Regards\\n<blob>") shifts its alignment, and there are only four."""
@@ -1764,7 +1781,7 @@ def _decode_layer(text: str, rot13: bool = True) -> list[str]:
     out: list[str] = []
     # MIME base64 inside a JSON string has its line breaks escaped.
     lines = text.replace("\\r\\n", "\n").replace("\\n", "\n")
-    runs = dict.fromkeys(m[0] for m in _B64_RUN.finditer(lines) if len(m[0]) >= 16)
+    runs = _b64_runs(_B64_RUN, _WS, lines)
     for run in runs:
         out += _b64_texts(run, _WS)
         # Base64 with its letters' case swapped (Trojan-Speak): a straight decode of it can
@@ -1772,8 +1789,9 @@ def _decode_layer(text: str, rot13: bool = True) -> list[str]:
         # junk ("q00001abcde"), so only prose counts: words, mostly letters.
         out += _b64_texts(run.swapcase(), _WS, swapped=True)
     spaced: list[str] = []
-    for run in dict.fromkeys(m[0] for m in _B64_SPACED.finditer(lines) if len(m[0]) >= 16):
-        if run not in runs or "-" in run:  # "-" is a base64url character there, a separator here
+    for run in _b64_runs(_B64_SPACED, _B64_SEP, lines):
+        # "-" is a base64url character there, a separator here. One piece is part of a run there.
+        if (run not in runs or "-" in run) and _B64_SEP.search(run):
             spaced += _b64_texts(run, _B64_SEP)
     if spaced:  # the parts of a JWT are runs too: each is read once
         out = _not_in(out, spaced) + spaced

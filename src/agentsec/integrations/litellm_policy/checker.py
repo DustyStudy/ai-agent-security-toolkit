@@ -304,7 +304,8 @@ class Checker(_RequestChecks):
         # Offered as the client sent them: the request hook removes tools the policy denies,
         # and a client that declared one still runs a call to it (read from the mark).
         offered = _tool_names(data.get("tools")) | (mark.offered if mark is not None else set())
-        named = {*c.guard.policy.tools, *_system_words(data), *offered}
+        words, as_tools = _system_words(data)
+        named = {*c.guard.policy.tools, *words, *offered}
         # A name only a user turn defines counts in a whole-answer JSON call (the Llama 3.1
         # prompt's reply), not in code: a user pasting a schema then asking for code calling it.
         # Compared as text_calls compares names (_norm), minus every name known otherwise, and
@@ -314,6 +315,11 @@ class Checker(_RequestChecks):
             n for n in map(_norm, _user_tool_defs(data)) if re.fullmatch(r"[\w-]+", n, re.ASCII)
         } - set(map(_norm, named))
         named |= user_defs
+        # "data" in "a helpful data assistant" is also what code calls a variable: known only
+        # where a call names it.
+        prose = set(map(_norm, words)) - set(
+            map(_norm, {*c.guard.policy.tools, *as_tools, *offered, *user_defs})
+        )
         # With the mark, a call counts only under a name the request, policy or system text
         # knows (a JSON data answer is not a call). Without it the hook may have removed
         # denied tools: read calls as before.
@@ -328,12 +334,14 @@ class Checker(_RequestChecks):
             plain = (
                 {
                     _norm(c[0])
-                    for c in text_calls(list(map(without_code, views)), _live, named, declared)
+                    for c in text_calls(
+                        list(map(without_code, views)), _live, named, declared, prose
+                    )
                 }
                 if user_defs and not whole
                 else set()
             )
-            for call in text_calls(views, _live, named, declared):
+            for call in text_calls(views, _live, named, declared, prose):
                 if not whole and _norm(call[0]) in user_defs - plain:
                     continue
                 out.setdefault(json.dumps(call, sort_keys=True, default=str), []).append(call)

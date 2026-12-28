@@ -36,6 +36,7 @@ from agentsec.middleware.redact.views import (
     _ESC,
     _HTML_REF,
     _b64_views,
+    _doubled_views,
     _esc_windows,
     _pct_windows,
     _spaced_views,
@@ -220,8 +221,10 @@ def _prefixes(lits: frozenset[str]) -> frozenset[str]:
 def _builtin_keys() -> list[tuple[re.Pattern[str], tuple[str, int]]]:
     # re.ASCII (and re.UNICODE) change no literal: _RAW_RULES share _RULES' analysis.
     return [
-        (r.pattern, (r.pattern.pattern, r.pattern.flags & ~(re.ASCII | re.UNICODE)))
+        (p, (p.pattern, p.flags & ~(re.ASCII | re.UNICODE)))
         for r in (*_RULES, *_RAW_RULES, _EMAIL)
+        for p in (r.pattern, r.lead)
+        if p is not None
     ]
 
 
@@ -321,6 +324,14 @@ def _search_at(
         if (m := pattern.match(text, spots[j])) is not None:
             return m
     return None
+
+
+def _matches_at(search: Callable[[str, int], re.Match[str] | None] | None, text: str) -> list[int]:
+    """Every position where a match starts, overlaps too."""
+    out: list[int] = []
+    while search is not None and (m := search(text, out[-1] + 1 if out else 0)) is not None:
+        out.append(m.start())
+    return out
 
 
 _SPOT_RATE = 8
@@ -437,6 +448,12 @@ def find_sensitive(
             esc = _ESC if escapes else _HTML_REF
             passes.extend((*view, _SECRET_RULES) for view in _esc_windows(shown, starts, esc))
     if builtin:
+        for shown, starts, stops, _ in tuple(passes):
+            passes.extend((*view, _SECRET_RULES) for view in _doubled_views(shown, starts, stops))
+        for shown, starts in () if escapes else folds:
+            # A JSON string that holds such a string: its doubled quotes are escaped too.
+            for decoded in _esc_windows(shown, starts, _ESC) if '\\"\\"' in shown else ():
+                passes.extend((*view, _SECRET_RULES) for view in _doubled_views(*decoded))
         # A vendor token base64-encoded, or spelled out with a space after every character.
         # shortcut: one decoding round at the run's own alignment; hex, base32 and nested
         # encodings are not read (docs/DETECTION.md).
@@ -469,6 +486,7 @@ def find_sensitive(
             analysis, needed = _analysis_by_id()
             present = frozenset(x for x in needed if x in low)
         at: dict[str, list[int] | None] = {}
+        leads: dict[int, list[int]] = {}
         for rule in rules:
             if rule.category == "pii" and not include_pii:
                 continue
@@ -477,10 +495,17 @@ def find_sensitive(
                 # Most rules stop here on most texts: the per-rule cost is this check.
                 if known[0] is not None and known[0].isdisjoint(present):
                     continue
-                gated = _gate(rule.pattern, *known, low, present, at)
-                if gated is None:
+                if rule.lead is not None:
+                    if (spots := leads.get(id(rule.lead))) is None:
+                        gated = _gate(rule.lead, *analysis[id(rule.lead)], low, present, at)
+                        spots = leads[id(rule.lead)] = _matches_at(gated, scanned)
+                    if not spots:
+                        continue
+                    search = functools.partial(_search_at, rule.pattern, spots)
+                elif (gated := _gate(rule.pattern, *known, low, present, at)) is not None:
+                    search = gated
+                else:
                     continue
-                search = gated
             checkpoint()  # an abandoned check stops here instead of scanning to the end
             pos = 0
             while (m := search(scanned, pos)) is not None:

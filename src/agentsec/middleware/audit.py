@@ -854,8 +854,8 @@ _HEREDOC_WORD = re.compile(HEREDOC_OPEN)
 # One under a credential name, as the rules read it. The opener is only looked at, as its word
 # may be the name of the next one (password = <<secret = <<EOT).
 _HEREDOC_SECRET = re.compile(rf"{_CREDENTIAL_LABEL}{_ESC_QUOTE}[ \t]*+(?={HEREDOC_OPEN})")
-# A line that may be the end of one, as formats._HEREDOC_END reads it.
-_HEREDOC_LAST = re.compile(r"(?m)^[ \t]*+([A-Za-z_]\w{0,63}+)[;,)\"\]]*+[ \t]*+\r?$")
+# A line that may be the end of one, as formats._HEREDOC reads it.
+_HEREDOC_LAST = re.compile(r"(?m)^[ \t]*+([A-Za-z_]\w{0,63}+)[;,)\"`\]]*+[ \t]*+\r?$")
 _NOT_BLANK = re.compile(r"(?m)^(?![ \t]*+\r?$)")
 # A percent escape or an HTML character reference (or a double-encoded one) the cut split.
 _SPLIT_REF = re.compile(r"(?:%(?:25)?[0-9A-Fa-f]?|&(?:(?i:amp);)?(?:#?\w{0,8})?)\Z")

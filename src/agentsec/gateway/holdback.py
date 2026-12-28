@@ -28,29 +28,17 @@ from agentsec.middleware.redact import (
     CREDENTIAL_LABEL as _CREDENTIAL_LABEL,
 )
 from agentsec.middleware.redact import (
-    CSV_HEADER_CELL as _CSV_HEADER_CELL,
-)
-from agentsec.middleware.redact import (
-    DELIM_ROW as _DELIM_ROW,
-)
-from agentsec.middleware.redact import (
     HEADER_LABEL as _HEADER_LABEL,
-)
-from agentsec.middleware.redact import (
-    PSV_HEADER_CELL as _PSV_HEADER_CELL,
-)
-from agentsec.middleware.redact import (
-    RECORD_ROW as _RECORD_ROW,
 )
 from agentsec.middleware.redact import (
     box_ascii,
     fold,
 )
 from agentsec.middleware.redact import (
-    fold_char as _fold_char,
+    credential_header as _credential_header,
 )
 from agentsec.middleware.redact import (
-    table_cells as _table_cells,
+    fold_char as _fold_char,
 )
 from agentsec.middleware.redact.fold import SEQUENCE as _SEQUENCE
 from agentsec.middleware.validators import (
@@ -92,32 +80,6 @@ FENCE = "```"
 _SPACES = re.compile(r"\s+")
 
 
-def _credential_header(line: str, nxt: str) -> bool:
-    """Whether ``line`` heads a table with a credential column, read as redact's
-    _table_findings reads it (``nxt`` is the line after, for a Markdown delimiter row)."""
-    if _RECORD_ROW.fullmatch(line.strip()):  # psql expanded: any line below may name one
-        return True
-    bare = line.rstrip("\r")
-    if "|" in line:
-        if not (
-            _DELIM_ROW.fullmatch(nxt.strip())
-            or all(_PSV_HEADER_CELL.fullmatch(c) for c in bare.strip(" \t|").split("|"))
-        ):
-            return False
-        kind = "md"
-    elif "\t" in line or "," in line or ";" in line:
-        sep = "\t" if "\t" in line else "," if "," in line else ";"
-        parts = bare.split(sep)
-        if parts[-1].strip() == "" and len(parts) > 1:
-            parts.pop()
-        if len(parts) < 2 or not all(_CSV_HEADER_CELL.fullmatch(c) for c in parts):
-            return False
-        kind = "tsv" if sep == "\t" else sep
-    else:
-        return False
-    return any(_HEADER_LABEL.fullmatch(line, a, b) for a, b in _table_cells(line, kind))
-
-
 # Values a rule reads only once closed (or 4096 long), or near a marker that may come later:
 # a window ending inside one, or holding one, flags nothing yet, so the rest waits.
 _OPEN_VALUE = re.compile(
@@ -134,6 +96,15 @@ _OPEN_VALUE = re.compile(
     + _CREDENTIAL_LABEL
     + r")\W{0,8}(?i:</t[dh]>\s*<td|</dt>\s*<dd)"
     r"(?:\s[^<>]{0,256})?>(?:\s|<[^<>]{0,256}>)*+[^\s<]*+\Z"
+    # The same in XML: <name>, <param-name> or a plist's <key>, then the element of the value.
+    r"|(?:(?i:pass\w*|pwd|secret\w*|token)|"
+    + _CREDENTIAL_LABEL
+    + r")\s*+(?i:</(?:(?:param-)?name|key)>)(?:\s|<!--[^<>]{0,256}-->)*+"
+    r"<(?i:(?:param-)?value|string)(?:\s[^<>]{0,128})?>[^<]*+\Z"
+    # A quoted value that starts on the line after its quote, the quote still open.
+    r"|(?:(?i:pass\w*|pwd|secret\w*|token)|"
+    + _CREDENTIAL_LABEL
+    + r")\\{0,7}[\"']?[ \t]*+[:=][ \t]*+(?P<q>[\"'])[ \t]*+\r?\n(?:(?!(?P=q))[^\\]|\\[\s\S])*+\Z"
     # A JWK private member (d p q dp dq qi k): its "kty" may come after the window.
     # (also escaped inside a JSON string: {\"d\": \"...\"}).
     r"|(?:\\{0,7}[\"'](?:d|p|q|dp|dq|qi|k)\\{0,7}[\"']"
@@ -151,6 +122,9 @@ _CRED_OPENER = re.compile(
     r"(?:[ \t][^<>\n]{0,256})?>"
 )
 _CLOSER = re.compile(r"</([\w.:-]+)\s*>")
+
+
+_QUOTE_RUN = re.compile(r"([\"'])\1+")
 
 
 def _open_element(text: str) -> bool:
@@ -822,6 +796,7 @@ class Holdback:
             or _value_first(window)
             or _open_value(window)
             or _ref_padding(window)
+            or self._doubled_secret(window)
         ):
             self.buffering = True  # something to redact or block: the final check decides
             return ""
@@ -867,6 +842,12 @@ class Holdback:
             self.buffering = True
         self._fence_open ^= out.count(FENCE) % 2 == 1
         return out
+
+    def _doubled_secret(self, window: str) -> bool:
+        """Whether ``window`` holds something once its doubled quotes are read as one (JSON in a
+        CSV cell). The quote that opens the string may be long released, so all of them are."""
+        text = _QUOTE_RUN.sub(r"\1", window)
+        return text != window and self._guard.process(text).text != text
 
     @property
     def released(self) -> str:

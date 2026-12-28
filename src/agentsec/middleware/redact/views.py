@@ -170,6 +170,64 @@ def _esc_windows(
     return _windows(text, origin, spans, decode)
 
 
+# A string that opens with one quote (a CSV cell, C#'s @"...", SQL's '...'), up to the next quote
+# that is not doubled, or the text's end, with a doubled one inside. What stands before the quote
+# opens a string and what follows starts one, so the text between two strings is not read.
+_DOUBLED_STRING = tuple(
+    re.compile(
+        rf"{q}(?:(?<![\w{q}\\)\]}}.!?]{q})|(?<=(?<!\w)[NnEeRrBbFfUu]{q}))"
+        rf"(?=(?:{q}{q})*+(?:\s*+[{{\[]|(?!\\\r?\n)[^\s,;:)\]}}|{q}]))([^{q}]*+(?:{q}{q}[^{q}]*+)++)"
+    )
+    for q in "\"'"
+)
+
+
+def _doubled_views(
+    text: str, starts: Sequence[int] | None, ends: Sequence[int] | None
+) -> list[tuple[str, list[int], list[int]]]:
+    """The strings of ``text`` with doubled quotes inside (JSON in a CSV column) read once more
+    with each pair as one quote, one string a line; up to 3 levels, for a CSV in a CSV."""
+    views: list[tuple[str, list[int], list[int]]] = []
+    for q, string in zip("\"'", _DOUBLED_STRING, strict=True):
+        view: tuple[str, Sequence[int], Sequence[int]] = (
+            text,
+            range(len(text)) if starts is None else starts,
+            range(1, len(text) + 1)
+            if starts is None
+            else [i + 1 for i in starts]
+            if ends is None
+            else ends,
+        )
+        for _ in range(3):
+            if q + q not in view[0]:
+                break
+            view = _undoubled(*view, q, string)
+            if view[0]:
+                views.append((view[0], list(view[1]), list(view[2])))
+    return views
+
+
+def _undoubled(
+    text: str, starts: Sequence[int], ends: Sequence[int], q: str, string: re.Pattern[str]
+) -> tuple[str, list[int], list[int]]:
+    out: list[str] = []
+    s: list[int] = []
+    e: list[int] = []
+    for m in string.finditer(text):
+        a, b = m.span(1)
+        while (at := text.find(q + q, a, b)) >= 0:
+            out.append(text[a : at + 1])
+            s.extend(starts[a : at + 1])
+            e.extend(ends[a:at])
+            e.append(ends[at + 1])
+            a = at + 2
+        # A key at one string's end does not read the next string as its value.
+        out.append(text[a:b] + "\n;\n")
+        s.extend((*starts[a:b], *[ends[b - 1]] * 3))
+        e.extend((*ends[a:b], *[ends[b - 1]] * 3))
+    return "".join(out), s, e
+
+
 def _windows(
     text: str,
     origin: list[int] | None,

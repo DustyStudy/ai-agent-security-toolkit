@@ -645,6 +645,7 @@ _DARK = re.compile(r"[*?\[{\0]")
 _DARK_WORD = re.compile(r"(?<![^\s;&|()<>`])[^\s;&|()<>`*?\[{\0]*[*?\[{\0][^\s;&|()<>`]*")
 _DARK_PART = re.compile(r"\{[^{},]*\.\.[^{},]*\}|\[[^\]]*\]|[*?{},\[]|[^*?{},\[]+")
 _DARK_AS = {"*": ".*", "?": ".", "{": "(?:", ",": "|", "}": ")", "[": r"\["}
+_RANGE = r"(?:.|-?\d+)"  # {a..z} gives single characters, {1..5} numbers
 _DARK_SUB = "?"  # a subcommand that may be commit
 
 
@@ -655,10 +656,12 @@ def _may_be(raw: str, name: str) -> bool:
     if not _DARK.search(word):
         return False
     parts = _DARK_PART.findall(word[:200])
-    if "\0" in word or len(word) > 200 or len(parts) > 16:
+    # One long list ({a,b,c,..}.txt) is read in one way only.
+    many = len(parts) > 16 and (word.count("{") > 1 or "*" in word)
+    if "\0" in word or len(word) > 200 or many:
         return True
     pattern = "".join(
-        _DARK_AS.get(p) or (".*" if p[0] == "{" else "." if p[0] == "[" else re.escape(p))
+        _DARK_AS.get(p) or (_RANGE if p[0] == "{" else "." if p[0] == "[" else re.escape(p))
         for p in parts
     )
     try:
@@ -766,18 +769,22 @@ def _starts(before: str) -> tuple[bool | None, bool]:
     return True, False
 
 
-# What foreach runs may not be in its own words: a variable (not one of those git sets for it) or
-# a substitution, and quotes in quotes, which may go on past the end read here. Nor is it when
-# it runs a shell, which reads its input.
-_ELSEWHERE = re.compile(
-    r"""\$(?!\{?(?:name|sm_path|displaypath|sha1|toplevel|path)\b)|`|\\['"]|"'"|'"'"""
-)
+# What foreach runs may not be in its own words: a variable (not one of those git sets for it,
+# unless the line sets it too) or a substitution, and quotes in quotes, which may go on past the
+# end read here. Nor is it when it runs a shell, which reads its input.
+_EACH_NAMES = ("name", "sm_path", "displaypath", "sha1", "toplevel", "path")
+_EACH = rf"(?:{'|'.join(_EACH_NAMES)})\b"
+_ELSEWHERE = re.compile(rf"""\$(?!\{{?{_EACH})|`|\\['"]|"'"|'"'""")
+_EACH_USED = re.compile(rf"(?i)\$\{{?{_EACH}")
+_EACH_NAME = re.compile(rf"(?<![\w$-])(?<!\$\{{){_EACH}")
+_EACH_SET = re.compile(rf"(?i){_EACH_NAME.pattern}|\$\{{?{_EACH}\}}?\s*(?:[-+*/%?:]*=|in\b)")
 
 
-def _each_repository(tail: str) -> tuple[str, bool | None]:
+def _each_repository(tail: str, named: bool = False) -> tuple[str, bool | None]:
     """``foreach`` if ``tail``, the text after a word git, is a ``submodule foreach``,
     ``for-each-repo`` if it is that (both run what follows in other repositories), else "";
-    and whether what follows, up to the end of the command, is a commit (None: not known)."""
+    and whether what follows, up to the end of the command, is a commit (None: not known).
+    ``named``: the line sets a variable of _EACH_NAMES, which it may use here."""
     masked = _QUOTED.sub(lambda q: re.sub(r"[\n;&|]", " ", q[0]), tail)
     end = re.search(r"[\n;&|]", masked)
     own = re.sub(_Q, "", masked[: end.start()] if end else masked)
@@ -805,7 +812,7 @@ def _each_repository(tail: str) -> tuple[str, bool | None]:
         raw = tail[: end.start()] if end else tail
         raw = raw[max(raw.find(kind), 0) :]
         body = own[max(own.find(kind), 0) :]
-        unclear = _ELSEWHERE.search(raw) or _SHELL.search(body)
+        unclear = _ELSEWHERE.search(raw) or (named and "$" in raw) or _SHELL.search(body)
         return kind, commits(at) or (None if unclear else False)
     return ("for-each-repo", commits(other)) if other >= 0 else ("", False)
 
@@ -821,7 +828,12 @@ def _hidden_commits(text: str, tool: str = "Bash") -> list[_Hidden]:
     start there."""
     found: list[_Hidden] = []
     submodules: list[_Hidden] = []
-    repositories = "for-each-repo" in re.sub(_Q, "", text)
+    plain = re.sub(_Q, "", text)
+    repositories = "for-each-repo" in plain
+    named = _EACH_USED.search(plain) is not None and (
+        _EACH_SET.search(plain) is not None
+        or _sets(plain, _EACH_NAME, [n.upper() for n in _EACH_NAMES], tool)
+    )
     darks = (m for m in _DARK_WORD.finditer(text) if _dark_git(m[0]))
     for i, m in enumerate(chain(_GIT_WORD.finditer(text), darks)):
         if i == _MAX_GIT_WORDS:
@@ -837,7 +849,7 @@ def _hidden_commits(text: str, tool: str = "Bash") -> list[_Hidden]:
             if "{" in m[0] and _may_be(m[0], "commit"):
                 sub = _DARK_SUB  # {git,commit,-m,x}
         if sub in (None, "submodule", "for-each-repo", _DARK_SUB):
-            each, commits = _each_repository((m[0] if m.re is _DARK_WORD else "") + tail)
+            each, commits = _each_repository(m[0] * (m.re is _DARK_WORD) + tail, named)
             # The repositories of for-each-repo are named in the config: not known.
             unknown = each == "for-each-repo"
             if each and (commits or (commits is None and not unknown)):
@@ -1225,7 +1237,7 @@ _ENV_KEPT = re.compile(
 )
 # PowerShell commands that take the name of an Env: item in another word, in any order.
 _NEW_ITEM = re.compile(r"(?i)(?<![\w-])(?:New-Item|ni|Rename-Item|rni|ren)(?![\w-])")
-_ENV_DRIVE = re.compile(r"(?i)\bEnv(?:ironment:)?:")
+_ENV_DRIVE = re.compile(r"(?i)(?<![$\w])(?<!\$\{)Env(?:ironment:)?:")  # not $env:X
 _MOVED_WORD = re.compile(rf"(?i)(?<![\w-]){_MOVED}")
 # A quoted string, escaped characters taken along: a blank or ; in it separates nothing.
 _ONE_WORD = re.compile(r"""\\.|'[^']*'|"(?:\\.|[^"\\])*["]""", re.DOTALL)
@@ -1240,10 +1252,17 @@ _SETTER = re.compile(
     r"(?:(?:for|select)[ \t]+[^\s;&|]+"
     r"|(?:export(?![ \t]+-[A-Za-z]*[np])"
     r"|(?:declare|typeset|local|readonly)(?![ \t]+-[A-Za-z]*p)"
-    r"|read|getopts|mapfile|readarray)[ \t][^\n;&|]*|printf[ \t]+-v[^\n;&|]*)"
+    r"|read|getopts|mapfile|readarray|let)[ \t][^\n;&|]*|(?:printf[ \t]+-v|wait[ \t]+-)[^\n;&|]*)"
 )
 # declare -n r=X, after which r=.. sets X.
 _NAMEREF = re.compile(r"\b(?:declare|typeset|local)(?=[ \t])([^=]*)")
+# ((++X)), ((X|=1)), and exec {X}<f, which gives X the number of a file descriptor. Not
+# grep -- X, nor grep X -- f.
+_COUNTS_GIT = re.compile(
+    rf"(?<![\w$])(?<!\$\{{)(?:(?:\+\+\s*|--|[(,]\s*--\s*){_MOVED}"
+    rf"|{_MOVED}{_INDEXED}(?:\s*\+\+|--|\s*--\s*[),]|\s*(?:[-*/%&^|]|<<|>>)=))"
+    rf"|(?<!\$)\{{{_MOVED}{_INDEXED}\}}[<>]"
+)
 _MOVED_NAME = re.compile(rf"(?<![\w$=])(?<!\$\{{){_MOVED}")
 # With CDPATH, cd sub may go to another folder's sub. CDPATH= and CDPATH=. turn that off.
 _CDPATH = re.compile(rf"\bCDPATH{_INDEXED}[+:]?=(?!\.?(?:[\s;&|)]|$))")
@@ -1252,6 +1271,8 @@ _CDPATH_NAME = re.compile(r"(?<![\w$=])(?<!\$\{)CDPATH\b(?!=)")
 _NO_CDPATH = re.compile(r"/|\.\.?(?:/|$)" + (r"|[A-Za-z]:[\\/]" if os.name == "nt" else ""))
 # A name put together with braces, and the = after it: {GIT,X}_DIR=, G{IT_DIR,X}=.
 _BRACED = re.compile(r"(?<![\w{},.\[\]$-])([\w,.\[\]-]*\{[\w{},.\[\]-]*)(\+?=)?")
+# The value in export X=.., declare -a X=(..), which names no variable.
+_VALUE = re.compile(r"(?<!\S)([A-Za-z_]\w*\+?=)(?:\([^()]*\)|\S*)")
 _MAX_BRACED = 64  # past it one of them may be any name
 
 
@@ -1261,22 +1282,35 @@ def _sets(bare: str, name: re.Pattern[str], names: Sequence[str], tool: str) -> 
     if tool == "PowerShell" and not _SHELL.search(bare):
         return False
     setters = []
+    pointed = False  # a nameref whose variable is named elsewhere: r=X; declare -n r; r=..
     for m in _SETTER.finditer(bare):
         setter = re.sub(r"(printf[ \t]+-v)", r"\1 ", m[0])  # also printf -vX
         ref = _NAMEREF.search(setter)
         named = ref is not None and re.search(r"-\w*n", ref[1])
         setters.append(setter.replace("=", " ") if named else setter)
+        if ref is not None and named:
+            words = setter[ref.start(1) :].split()
+            pointed |= any(w[0] != "-" and not re.search(r"=\w", w) for w in words)
     if any(name.search(s) for s in setters):
         return True
+    if pointed and re.search(rf"(?<![\w$])(?<!\$\{{)(?:{'|'.join(names)})\b", bare):
+        return True
     braced = {m[1] for m in _BRACED.finditer(bare) if m[2]}
+    # let X=1,Y takes more names after a value.
+    setters = [s if re.search(r"\blet\b", s) else _VALUE.sub(r"\1", s) for s in setters]
     braced |= {m[1] for s in setters for m in _BRACED.finditer(s)}
-    words = set()
-    for word in braced:
-        while word.count("{") > word.count("}"):  # {GIT_{DIR,X}=a,Y=b}
-            word = word.partition("{")[2]
-        if "{" in word:
-            words.add(word.upper())
-    return len(words) > _MAX_BRACED or any(_may_be(w, n) for w in words for n in names)
+    spelled = {_balanced(word).upper() for word in braced}
+    return len(spelled) > _MAX_BRACED or any(_may_be(w, n) for w in spelled for n in names)
+
+
+def _balanced(word: str) -> str:
+    """``word`` with the braces it lacks, as it was cut at an =: {GIT_{DIR,X}=a,Y=b}."""
+    missing = depth = 0
+    for brace in re.findall("[{}]", word):
+        depth += 1 if brace == "{" else -1
+        if depth < 0:
+            missing, depth = missing + 1, 0
+    return "{" * missing + word + "}" * depth
 
 
 def _one_word(text: str) -> str:
@@ -1288,11 +1322,22 @@ def _one_word(text: str) -> str:
 
 def _names_env_item(text: str) -> bool:
     """Whether a PowerShell command in ``text`` makes or renames an Env: item to a name of
-    _MOVED_NAMES: ni Env: -Value x -Name GIT_DIR, Rename-Item Env:X GIT_DIR."""
-    return any(
-        _NEW_ITEM.search(line) and _ENV_DRIVE.search(line) and _MOVED_WORD.search(line)
-        for line in re.split(r"[\n;|]", _bare(f"{text}\n{_one_word(text)}"))
-    )
+    _MOVED_NAMES: ni Env: -Value x -Name GIT_DIR, Rename-Item Env:X GIT_DIR. Also where a
+    variable, a splat or a pipe gives it the name or the drive that the line spells elsewhere."""
+    text = "\n" + _bare(f"{text}\n{_one_word(text)}")
+    if not _ENV_DRIVE.search(text) or not _MOVED_WORD.search(text):
+        return False
+    pieces = re.split(r"(\|\s*|[\n;])", text)
+    for before, piece in zip(pieces[1::2], pieces[2::2], strict=True):
+        if (item := _NEW_ITEM.search(piece)) is None:
+            continue
+        drive, name = _ENV_DRIVE.search(piece), _MOVED_WORD.search(piece)
+        piped = before[0] == "|" and not piece[: item.start()].strip()
+        if (drive and name) or piped or re.search(r"(?<!\S)@\w", piece):
+            return True
+        if (drive or name) and re.search(r"[$(]", piece):
+            return True
+    return False
 
 
 # ---------------------------------------------------------------- text a line only quotes
@@ -1312,6 +1357,12 @@ _LEX_QUOTED = re.compile(
     r"(?P<lit>(?:[^\"\\$`]|\\.)++)|(?P<word>\$\{[^\s{}'\"\\`$()]*\}|\$(?![({\[]))"
     r"|(?P<open>\$\()(?!\()|(?P<quote>\")",
     re.DOTALL,
+)
+# An array subscript (a[..]=, or [..]= in a=(..)) with more in it than plain characters and
+# quoted text: bash reads it as one piece, in which # and << mean nothing.
+_SUBSCRIPT = re.compile(
+    r"([A-Za-z_]\w*)?\["
+    r"(?!(?:[^\s;&|()<>`'\"\\#\[\]]|'[^'\n]*'|\"[^\"\\$`\n]*\")*+\])"
 )
 # Commands whose arguments and input run nothing: git ones, whose text goes into git, and ones
 # that print or send it. Only plain options: {a,b} or $x may be several words.
@@ -1342,11 +1393,17 @@ _REBINDS = re.compile(
     r"(?![\w./=-])|(?:^|[\n;&|({]|\b(?:then|do|else|if|while|until)[ \t])[ \t]*\.[ \t]"
     r"|\$\{?_(?!\w)|BASH_COMMAND"
 )
-# What can run a message from the file git keeps it in: a shell, or an editor git starts. And the
-# option that writes git's output to a file (also shortened).
+# What can run a message from the file git keeps it in: a shell, an editor git starts, or a hook
+# it is copied to. So also a way to that file: .git, but not a plain other name in it
+# (.git/index.lock). And the option that writes git's output to a file (also shortened).
 _RUNS_KEPT = re.compile(
     r"(?i)(?<![\w.-])(?:(?:ba|da|z|k|a)?sh|pwsh|powershell|cmd|wsl|iex|invoke-expression|xargs)"
-    r"(?:\.exe)?(?![\w./=-])|(?:core|sequence)\.editor|(?:editor|visual)\+?=|EDITMSG"
+    r"(?:\.exe)?(?![\w./=-])|(?:core|sequence)\.editor|(?:editor|visual)\+?="
+    r"|(?:EDIT|MERGE_|SQUASH_)MSG|COMMIT_?E?[*?\[{]|--(?:absolute-)?git-(?:common-)?(?:dir|path)"
+    r"|\$\{?SHELL(?!\w)|(?:^|[\n;&|(])[ \t]*\$(?:0|\{0\})(?=[ \t<])"
+    r"|(?<![\w*}\])-])\.g?i?t?[*?\[{][^\s;&|]{0,99}/"  # .g*/COMMIT_EDITM*
+    r"|(?<![\w-])\.git(?![\w.-])"
+    r"(?![\\/]+(?!hooks|logs|COMMIT)[\w.-]+(?:[\\/][\w.-]+)*(?:[\s;&|)]|\Z))"
 )
 _OUTPUT_FILE = re.compile(r"(?<![\w-])--ou")
 
@@ -1378,11 +1435,12 @@ def _literals(text: str) -> tuple[str, str] | None:
     first those that end up in a git command (a commit message), then also those that echo,
     cat or gh take. None unless it can be read to its end with no doubt, and nothing in it may
     run what git has stored or written to a file."""
-    stack: list[tuple[_Simple, bool]] = []
+    stack: list[tuple[_Simple, bool, bool, bool]] = []
     commands = [here := _Simple(None)]
     spans: list[tuple[int, int, _Simple]] = []
     docs: list[tuple[str, bool, bool, _Simple]] = []  # delimiter, <<-, quoted, its command
     pos, quoted, last = 0, False, None
+    test = array = False  # in [[ ]], whose patterns bash reads as one piece; in a=( )
     while pos < len(text):
         m = (_LEX_QUOTED if quoted else _LEX).match(text, pos)
         if m is None:
@@ -1393,6 +1451,13 @@ def _literals(text: str) -> tuple[str, str] | None:
             return None  # \\ #, $(x)#: no comment, but part of a word
         if docs and (kind in ("open", "close") or (kind == "lit" and "\n" in m[0])):
             return None  # where the here-doc starts depends on the shell's version
+        if test and (kind in ("note", "delim") or m[0] == "("):
+            return None  # [[ a =~ (b|#c) ]]
+        if kind == "word" and not quoted:
+            if (part := _SUBSCRIPT.match(text, m.start())) and (array or part[1]):
+                return None
+            if m[0] == "[[" or (m[0] == "]]" and previous in ("other", "end")):
+                test = m[0] == "[["
         if kind == "lit":
             if here.kind:
                 spans.append((m.start(), pos, here))
@@ -1413,15 +1478,19 @@ def _literals(text: str) -> tuple[str, str] | None:
             docs.append((name, bool(m["tabs"]), name != m["delim"], here if here.kind else _RUNS))
             here.add(" ")
         elif kind == "open":
+            before_it = text[max(m.start() - 1, 0)]
+            if m[0] == "(" and before_it not in "= \t\n;&|(":
+                return None  # a pattern of extglob: @(a|#b)
             here.add("_" if quoted or m[0] == "<(" else m[0])
-            stack.append((here, quoted))
+            stack.append((here, quoted, test, array))
+            test, array = False, m[0] == "(" and before_it == "="
             # Text in a command that may run it is not quoted text for good.
             commands.append(here := _Simple(here if here.kind else _RUNS))
             quoted = False
         elif kind == "close":
             if not stack:
                 return None
-            here, quoted = stack.pop()
+            here, quoted, test, array = stack.pop()
             here.add("_")
         elif kind == "end":
             before, here = here, _Simple(here.parent)
@@ -1681,6 +1750,7 @@ def _commit_secrets(command: str, cwd: str | None, tool: str) -> list[str]:
         )
         is not None
         or _names_env_item(said)
+        or _COUNTS_GIT.search(code) is not None
         or _sets(code, _MOVED_NAME, _MOVED_NAMES, tool)
     )
     if spelled and moves:

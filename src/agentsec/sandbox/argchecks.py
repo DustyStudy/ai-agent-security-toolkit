@@ -264,7 +264,8 @@ def host_texts(
     values right below a mapping in a plural one (``hosts={"primary": ...}``: ``placed``), where
     a deeper mapping is a record of its own, as one under a singular name is
     (``server={"command": ...}``), and for an scp-form remote
-    (``clone(repository="git@host:x")``). A number is read as text. A mapping in an
+    (``clone(repository="git@host:x")``). A number is read as text, unless the policy
+    declares the argument as one (``read_memory(address: integer)``). A mapping in an
     argument named as content (``data={"server": ...}``) is data, as its JSON string is. A list in
     a string is read as a whole and host by host, which ``budget`` pays (see HOST_BUDGET)."""
     if depth > _MAX_DEPTH:
@@ -272,7 +273,11 @@ def host_texts(
     name = _snake(arg)
     host_arg = is_host_arg(arg, declared_type)
     place = host_arg or bool(_SOURCE_ARG.search(name) and _FETCH_TOOL.search(_snake(tool)))
-    if isinstance(value, int | float) and not isinstance(value, bool):
+    if (
+        isinstance(value, int | float)
+        and not isinstance(value, bool)
+        and declared_type not in ("integer", "number")
+    ):
         value = str(value)  # 2130706433 and 127.1 are addresses in a URL too
     if isinstance(value, str):
         if not is_content_arg(arg) and (held := _json(value)) is not None:

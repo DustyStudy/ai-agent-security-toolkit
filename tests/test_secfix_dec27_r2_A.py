@@ -164,6 +164,17 @@ def test_settings_and_numbers_that_are_no_hosts_pass(tool, arg, value):
     assert _passes(tool, arg, value)
 
 
+@pytest.mark.parametrize(
+    ("arg", "kind", "value"), [("address", "integer", 0xE000ED00), ("hosts", "number", 0.5)]
+)
+def test_a_number_declared_as_one_is_no_host(arg, kind, value):
+    policy = {"profile": "strict", "tools": {"read": {"args": {arg: {"type": kind}}}}}
+    decision = ToolGuard(Policy.from_dict(policy), dlp=None).evaluate(
+        ToolCall("read", {arg: value})
+    )
+    assert decision.reason_code is None
+
+
 # ------------------------------------------------------------------ A5: scp-form remotes
 @pytest.mark.parametrize("arg", ["repository", "remote", "src", "url"])
 @pytest.mark.parametrize(

@@ -296,6 +296,7 @@ def test_a_password_field_is_kept(field: str) -> None:
     "text",
     [
         f'<input type="{PW}" value="{S}">',
+        f'<input type="{PW}" name="q" class="wide" value="{S}">',
         f'<input type="{PW}" name="{PW}" value="{S}">',
         f'<param name="{PW}" value="{S}"/>',
         f'<input name="{PW}" value={{{S}}} />',

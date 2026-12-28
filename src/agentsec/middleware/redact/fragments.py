@@ -60,9 +60,10 @@ _TYPED_VALUE = r"(?:[\w.]{1,64}\()?[rRbBuUfF]{0,2}(?=\\{0,7}[\"'`])"
 _TYPED_TAIL = _TYPE + r"[ \t]*:?=[ \t]*" + _TYPED_VALUE
 # Go's var password string = "x" takes a single type word: with more words it is SQL or prose
 # (WHERE token IS NOT NULL AND status = 'active').
-# Nor an HTML field's next attribute (<input type="password" name="q">).
+# In <input type="password" name="q" value="x"> it is value, past the attributes that hold none.
 _GO_TAIL = (
-    r"(?!(?<=[\"'])[ \t]+(?i:name|id|class|type|title|style|label|placeholder|autocomplete)=)"
+    r"(?:(?<=[\"'])[ \t]+(?i:name|id|class|type|title|style|label|placeholder|autocomplete|size"
+    r"|(?:min|max)length|pattern)=\\{0,7}[\"'][^\"'<>\n]{0,256}+[\"']){0,8}+"
     r"[ \t]+[\w.*\[\]]{1,64}[ \t]*=[ \t]*" + _TYPED_VALUE
 )
 # YAML node properties before the scalar: a tag (!!str, !secret) or an anchor (&pw). Only when

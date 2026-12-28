@@ -225,6 +225,42 @@ def test_a_secret_after_a_label_in_marks_is_redacted(mark: str, label: str, shap
     assert SECRET not in result.text
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "| `--password` `-p` | Prompts for it |",
+        "**--token** **-t** sets the API token. Use --password -p here.",
+        "Usage: `login` `--user` `--password` `--host` or `login --password --host`",
+        "Use `--token` `--url` here, or (`--token` `--url`).",
+        "Use `--token` `--url <url>` or **`--token`** **`--url`**, or (--token --url).",
+        "`-Password` `-Credential` are exclusive; so are `redis-cli -a` `--tls`.",
+    ],
+)
+def test_a_flag_after_a_credential_flag_is_no_value(text: str) -> None:
+    assert redact_text(text)[0] == text
+    assert GUARDS["gateway"].process(text).text == text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "`--password` `-{s}`",
+        "`--password` `--{s}`",
+        "`-Password` `-{s}`",
+        "`--password` `-p`.{s}",
+        "--password -ab_.{s}",
+        "--password -ab.{s}",
+        "--password -hunter.",
+        "mysqldump --password --Hunter-two); ls",
+        "**--password** **-abcdefgh**",
+        "`--password` `--Hunter-two`",
+    ],
+)
+def test_a_marked_value_that_starts_with_a_dash_is_redacted(text: str) -> None:
+    assert redact_text(text.format(s=SECRET))[0].count("[REDACTED:cli_credential]") == 1
+    assert SECRET not in redact_text(text.format(s=SECRET))[0]
+
+
 @pytest.mark.parametrize("line", ["{}", "| Header | Example |\n|---|---|\n{}"])
 @pytest.mark.parametrize("mark", ["`", "**", "_", ""])
 def test_a_marked_table_cell_is_redacted_once(line: str, mark: str) -> None:
@@ -236,7 +272,15 @@ def test_a_marked_table_cell_is_redacted_once(line: str, mark: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "unit", ["--password` ", "Authorization: Bearer`", "`", "mysql -p` ", "authorization:** "]
+    "unit",
+    [
+        "--password` ",
+        "--password` `-p",
+        "Authorization: Bearer`",
+        "`",
+        "mysql -p` ",
+        "authorization:** ",
+    ],
 )
 def test_long_runs_of_marked_labels_are_fast(unit: str) -> None:
     with cpu_budget(2.0):

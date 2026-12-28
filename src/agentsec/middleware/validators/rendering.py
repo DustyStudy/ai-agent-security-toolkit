@@ -194,7 +194,8 @@ def _fostered(text: str) -> str:
     text follows on its own line, and a table ends in a break (_TABLE_BREAK), so text after it
     does not join text before it. A table's fostered text is also read joined to its first
     cell's text, on a line of its own ("<table><td>6789</td>123-45-</table>"). Table tags are
-    removed, so a second call changes nothing. Linear: one pass over the tags, each piece of
+    removed; what is left can form a new one ("<<td>td>"), which a browser shows as text, so do
+    not call this on its own output. Linear: one pass over the tags, each piece of
     text appended at most twice."""
     root: list[str] = []
     cells: list[str] = []  # each closed cell's text, read on its own line

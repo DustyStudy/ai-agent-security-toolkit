@@ -1808,7 +1808,9 @@ def _commit_secrets(command: str, cwd: str | None, tool: str) -> list[str]:
         return moved_git
     # Whether a check that cannot be made denies: not for text that only talks about git
     # commit (grep "git commit").
-    starts = unpaired or any(h.starts for h in hidden)
+    if unpaired:  # nor is it known which of them runs
+        hidden = [h._replace(starts=True) for h in hidden]
+    starts = any(h.starts for h in hidden)
     strict = bool(commits) or starts
     if cwd is None:
         return ["git commit: the hook input has no cwd to check it in"] if strict else []

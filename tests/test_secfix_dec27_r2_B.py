@@ -115,6 +115,20 @@ def test_apostrophe_does_not_open_what_cannot_be_checked(repos, line, reason):
     assert reason in reasons(line, repos[0])
 
 
+@pytest.mark.parametrize(
+    "tool, line",
+    [
+        ("PowerShell", "# don't\n$out = git -C $r commit -m x"),
+        ("PowerShell", "$out = git -C $r commit -m @'\nFix the parser's error\n'@"),
+        ("PowerShell", "# don't\n$out = git --git-dir=$d/.git commit -m x"),
+        ("Bash", "# don't\nwinpty git -C $d commit -m x"),
+        ("Bash", "# don't\nretry git -C none commit -m x"),
+    ],
+)
+def test_apostrophe_denies_a_folder_not_known_behind_any_program(repos, tool, line):
+    assert "folder" in reasons(line, repos[0], tool)
+
+
 # ------------------------------------------------- B3: git, or its words, from the shell
 @pytest.mark.parametrize(
     "tool, command",

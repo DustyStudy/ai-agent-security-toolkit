@@ -96,6 +96,11 @@ _URL_VALUE = re.compile(
     r"|[\w.\-]+@[\w.\-\[\]:][\w.\-\[\]]*+:(?:\S.*+)?",
     re.I | re.S,
 )
+# The start of an scp-form remote ("git@host:org/x", also "git@host: x", and "host.name:x"
+# unless a number follows, a port) in a _TARGET_ARG argument.
+_SCP = re.compile(
+    r"[^\s/?#\\:@]++@[^\s/?#\\:@]++:(?!//)|(?:[\w\-]++\.)++[\w\-]++:(?!//)(?=[^\s\d])"
+)
 # What may stand around a URL without stopping a client: control characters and blanks, quotes,
 # brackets, invisible characters.
 _AROUND = (
@@ -162,9 +167,15 @@ def is_fetch_target(tool: str, arg: str, declared_type: str | None) -> bool:
     return is_host_arg(arg, declared_type) or bool(_FETCH_TOOL.search(_snake(tool)))
 
 
+def _remote(arg: str, value: str) -> str | None:
+    """``git@host:`` when ``value`` is an scp-form remote in an argument named as a target."""
+    m = _SCP.match(_url_text(value)) if _TARGET_ARG.search(_snake(arg)) else None
+    return m and m[0]
+
+
 def holds_target(arg: str, value: Any, depth: int = 0) -> bool:
     """Whether an argument's value is a fetch target whatever the names say: a string that is
-    a whole URL (outside an argument named as content, such as ``body``), or a mapping with a
+    a whole URL or an scp-form remote (outside an argument named as content, such as ``body``), or a mapping with a
     target-named key (``options={"url": ...}``). A URL inside longer text is not a target."""
     if depth > _MAX_DEPTH:
         return True  # strings() refuses it too
@@ -173,7 +184,7 @@ def holds_target(arg: str, value: Any, depth: int = 0) -> bool:
             return False
         if (held := _json(value)) is not None:
             return holds_target(arg, held, depth + 1)
-        return bool(_URL_VALUE.fullmatch(_url_text(value)))
+        return bool(_remote(arg, value)) or bool(_URL_VALUE.fullmatch(_url_text(value)))
     if isinstance(value, dict):
         return any(
             isinstance(k, str)
@@ -250,7 +261,8 @@ def host_texts(
     string. With each, whether only an internal *name* counts (:func:`bare_host_reasons`): for
     what a fetch tool is told to fetch under a wider name (``curl(target=...)``), and for the
     values right below a mapping in such an argument (``hosts={"primary": ...}``: ``placed``),
-    where a deeper mapping is a record of its own. A number is read as text. A mapping in an
+    where a deeper mapping is a record of its own, and for an scp-form remote
+    (``clone(repository="git@host:x")``). A number is read as text. A mapping in an
     argument named as content (``data={"server": ...}``) is data, as its JSON string is. A list in
     a string is read as a whole and host by host, which ``budget`` pays (see HOST_BUDGET)."""
     if depth > _MAX_DEPTH:
@@ -266,6 +278,8 @@ def host_texts(
                 tool, arg, held, declared_type, depth + 1, budget=budget, placed=placed
             )
             return
+        if remote := _remote(arg, value):
+            yield remote, True
         if not place and not placed:
             return
         address = host_arg and _ADDRESS_ARG.search(name) is not None

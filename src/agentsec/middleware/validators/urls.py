@@ -9,7 +9,6 @@ import itertools
 import re
 import string
 import unicodedata
-from collections import Counter
 from collections.abc import Callable, Iterable
 from urllib.parse import unquote_to_bytes
 
@@ -65,6 +64,8 @@ _STYLE_END = _RULES.compile("style_end")
 STYLE_END = _STYLE_END
 # What a <style> nested deeper than _CHILD_PASSES reads as: an untrusted fetch with data.
 _NESTED_FETCH = " url(https://nested-style.invalid/?nested=1)"
+# In CSS that applies: a custom property's name, or an escape or markup that may hide one.
+_CUSTOM_PROPERTY = re.compile(r"--|[\\&<]")
 # A srcset comma, written or as a character reference ("&#44;" splits a browser's list too).
 _SRCSET_COMMA = _RULES.compile("srcset_comma")
 SRCSET_COMMA = _SRCSET_COMMA
@@ -102,13 +103,21 @@ _PLAIN_AUTHORITY = re.compile(
 )
 # Where a bare URL starts, inside a longer match of _URL or _WWW too.
 _URL_START = re.compile("https?://|" + _WWW.pattern.partition("www")[0] + r"www\.", re.IGNORECASE)
-# What may end a bare URL's path in some client: a Unicode space or other sign outside ASCII,
-# a code mark, a bracket, a brace whose partner is not in the URL, and "??".
-_URL_END = re.compile(r"[^\w./?#=&+%:@,;!*~$|-]|\?\?")
+# What may end a bare URL's path in some client: a Unicode space or control character, U+FF5C, a
+# code mark, a bracket, a brace whose partner is not in the URL, "??", and dots before a sign
+# (linkify-it). Other signs outside ASCII (accents, vowel signs, dashes, emoji) are part of it.
+_URL_END = re.compile(r"[\s\x7f-\x9f\ufeff\uff5c\"'()<>\[\]\\`{}]|\?\?|\.{2,}+(?![a-zA-Z0-9%/&])")
+# A character reference as markdown decodes it: with its ";". "&notify_url=" holds none.
+_REFERENCE = re.compile(r"&#?\w{1,31};")
 _BRACES = re.compile(r"\{[^{}\s]*+\}")  # "https://ok.com/{id}/x"
-# A mark of emphasis, strikethrough, math, "==" or "++" ends one only with a partner in its
-# paragraph: "~jane", "?$top=5" and "c++" have none.
-_MARK = re.compile(r"\*++|~++|\$++|={2,}+|\+{2,}+")
+# A mark of emphasis, strikethrough, math, superscript, "==" or "++" ends one only with a partner
+# in its paragraph: "~jane", "?$top=5" and "c++" have none.
+_MARK = re.compile(r"\*++|_++|~++|\^++|\$++|={2,}+|\+{2,}+")
+# A plain "**Word**" between spaces: every client pairs the two, so neither is a partner.
+_MARKED_WORDS = re.compile(
+    r"(?<![^ \t\r\n])(\*{1,3}|_{1,3}|~{1,2}|==|\+\+)[^\W_](?:[^\W_]|[ ,.:'-]){0,200}+"
+    r"(?<! )\1(?=[.,:;!?)]?(?:[ \t\r\n]|\Z))"
+)
 # "|" ends one only in a table, which has a delimiter row.
 _DELIMITER_ROW = re.compile(
     r"(?:(?m:^)|(?<=\r))(?=[^\r\n|:]*+[|:])(?=[^\r\n-]*+-)[ \t>|:-]++(?=[\r\n]|\Z)"
@@ -134,14 +143,17 @@ def _fetched_urls(text: str, renderer: str = "python-markdown") -> list[str]:
         # (otherwise N references x M definitions of one label is quadratic).
         used = set().union(*map(_labels, refs))
         urls += dict.fromkeys(u for key in used & definitions.keys() for u in definitions[key])
+    live = [_STYLE_END.split(piece, maxsplit=1)[0] for piece in _STYLE_START.split(text)[1:]]
     for tag_name, name, value in _html_attrs(text):
         urls += _attr_urls(tag_name, name, value)
+        live += [value] * (name == "style")
     listed = _list_attrs(text) if renderer == "python-markdown" else ()
     styles: list[str] = []  # also without the escapes markdown removes ("url\(//x\)")
     for name, value, *_ in listed:
         for v in _md_urls(value):
             urls += _attr_urls("", name, v)
             styles += [css_decoded(v)] * (name == "style")
+            live += [v] * (name == "style")
     # Style attributes are HTML-decoded once, then CSS-decoded, before the URL is read. A
     # <style> element's text is not HTML-decoded at all, so the text is read as written too.
     # In SVG a <style> is foreign content: its comments, CDATA markers and child elements are
@@ -152,7 +164,10 @@ def _fetched_urls(text: str, renderer: str = "python-markdown") -> list[str]:
     readings = (css_decoded(text), _css_unescape(text), foreign, _child_text(text), *styles)
     # The string may be in another reading than the image-set(: a style attribute's own holds only
     # that attribute (Python-Markdown's "image-set\(var(--a) 1x)", with --a set on its parent).
-    image_set = any("image-set(" in css.lower() for css in readings)
+    # Or in another answer on the page, which a custom property here hands its string.
+    image_set = any("image-set(" in css.lower() for css in readings) or any(
+        map(_CUSTOM_PROPERTY.search, live)
+    )
     for css in dict.fromkeys(readings):
         found += _CSS_URL.findall(css)
         closes = [m.start() for m in re.finditer(r"\*/", css)]
@@ -223,39 +238,90 @@ def _in_name(c: str) -> bool:
     return c in ".-_" or not (c in "\ufeff\uff5c" or unicodedata.category(c) in _NAME_END)
 
 
-def _end_marks(text: str) -> Callable[[int, int], bool]:
-    """Whether a client may end the bare URL text[start:stop] at a "|" or a mark (see _MARK).
-    Each paragraph's marks are counted once."""
-    tables = functools.cache(
-        lambda: any(map(_DELIMITER_ROW.search, (text, *_string_levels(text, lines=True))))
-    )
+# marked ends a URL before an open "(" and the signs next to it: a mark there follows no word.
+_OPEN_PAREN = re.compile(r"[?!.,:;*_'\"~)]{0,64}+\(")
+
+
+def _flanks(text: str, m: re.Match[str]) -> tuple[bool, bool]:
+    """Whether the mark ``m`` can open and can close a pair in CommonMark. A sign outside ASCII
+    that is no punctuation counts either way: clients differ on it."""
+    before, after = text[m.start() - 1 : m.start()] or " ", text[m.end() : m.end() + 1] or " "
+
+    def sign(c: str) -> bool:
+        return c in string.punctuation or unicodedata.category(c)[0] == "P"
+
+    word = m[0][0] == "_"  # "a_b" is one word
+    opens = not after.isspace() and not (before.isalnum() and (word or sign(after)))
+    closes = not before.isspace() and not (after.isalnum() and (word or sign(before)))
+    return opens or bool(_OPEN_PAREN.match(text, m.end())), closes
+
+
+def _end_marks(text: str) -> Callable[[int, int, int], bool]:
+    """Whether a client may end the bare URL text[start:stop], part of a longer one that starts
+    at ``first``, at a "|" or a mark (see _MARK). Each paragraph is read once."""
     bounds = functools.cache(
         lambda: [0, *(m.start() for m in _BLANK_LINE.finditer(text)), len(text)]
     )
+    escaped_table = functools.cache(
+        lambda: any(map(_DELIMITER_ROW.search, _string_levels(text, lines=True)))
+    )
+    table = functools.cache(
+        lambda i: bool(_DELIMITER_ROW.search(text, *bounds()[i : i + 2])) or escaped_table()
+    )
+    flat = functools.cache(lambda: _MARKED_WORDS.sub(lambda m: "." * len(m[0]), text))
 
     @functools.cache
-    def marks(i: int) -> Counter[str]:
-        """How often paragraph ``i`` holds each mark. One between spaces is none."""
-        return Counter(
-            m[0][0]
-            for m in _MARK.finditer(text, *bounds()[i : i + 2])
-            if not (text[m.start() - 1 : m.start()] + text[m.end() : m.end() + 1]).isspace()
-        )
+    def marks(i: int) -> tuple[dict[str, int], dict[str, int], dict[str, int]]:
+        """Of each mark in paragraph ``i``: the first that opens a pair with any later one, the
+        first that can open one, and the last that can close one."""
+        loose: dict[str, int] = {}
+        opener: dict[str, int] = {}
+        closer: dict[str, int] = {}
+        span = bounds()[i : i + 2]
+        # Inside a URL that a client links, "~" opens nothing ("https://ok.com/~jane"). An open
+        # "(" may end one (marked).
+        linked = [
+            (m.start(), m.start() + len(m[0].partition("(")[0]))
+            for m in _URL.finditer(text, *span)
+            if m[0].split("/")[2][:1].isalnum()
+        ]
+        for m in _MARK.finditer(flat(), *span):
+            c, at, end = m[0][0], m.start(), m.end()
+            opens, closes = _flanks(text, m)
+            if opens:
+                opener.setdefault(c, at)
+            if closes:
+                closer[c] = at
+            url = bisect.bisect(linked, (at, len(text))) - 1
+            inside = url >= 0 and end < linked[url][1] and text[end].isalnum()
+            if c == "$" or not (text[end : end + 1].isspace() or (c == "~" and inside)):
+                loose.setdefault(c, at)
+        return loose, opener, closer
 
-    def ends(start: int, stop: int) -> bool:
-        if text.find("|", start, stop) != -1 and tables():
+    def ends(first: int, start: int, stop: int) -> bool:
+        i = bisect.bisect_right(bounds(), start) - 1
+        if text.find("|", start, stop) != -1 and table(i):
             return True
-        used = {
-            m[0][0]
-            for m in _MARK.finditer(text, start, stop)
-            # "https://web.archive.org/web/*/https://x"
-            if text[m.start() - 1 : m.end() + 1] != "/*/"
-        }
-        return bool(used) and any(
-            marks(bisect.bisect_right(bounds(), start) - 1)[c] > 1 for c in used
-        )
+        for m in _MARK.finditer(text, start, stop):
+            if text[m.start() - 1 : m.end() + 1] == "/*/":
+                continue  # "https://web.archive.org/web/*/https://x"
+            loose, opener, closer = marks(i)
+            c, at = m[0][0], m.start()
+            if c in "$^~":  # these need no flanks: remark-math's "$", marked's "~"
+                if loose.get(c, first) < first:
+                    return True
+                if c != "~":
+                    continue
+            opens, closes = _flanks(text, m)
+            if (closes and opener.get(c, at) < at) or (opens and closer.get(c, at) > at):
+                return True
+        return False
 
     return ends
+
+
+def _references(text: str) -> str:
+    return _REFERENCE.sub(lambda m: _unescape(m[0]), text)
 
 
 def _joined_urls(text: str, read: Iterable[re.Match[str]]) -> list[re.Match[str]]:
@@ -289,8 +355,9 @@ def _joined_urls(text: str, read: Iterable[re.Match[str]]) -> list[re.Match[str]
                 )
             ended = (
                 ended
-                or end_marks(start, stop)
-                or bool(_URL_END.search(_BRACES.sub("", _unescape(text[start:stop]))))
+                or end_marks(starts[-1] if starts else m.start(), start, stop)
+                # with the first letter of the next URL, which dots may stand before
+                or bool(_URL_END.search(_BRACES.sub("", _references(text[start : stop + 1]))))
             )
         for start, stop in itertools.pairwise([*starts, len(text)]):
             found += filter(None, [_BARE_AUTHORITY.match(text, start, stop)])

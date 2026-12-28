@@ -8,6 +8,7 @@ import base64
 import contextlib
 import copy
 import dataclasses
+import json
 import random
 import threading
 import time
@@ -639,6 +640,51 @@ def test_screenshots_refuse_no_later_call_but_a_copy_of_one(g, flags):
         return {k: (await g.use("mail__send", to=v))[0] for k, v in copies.items()}
 
     assert run_async(main()) == dict.fromkeys(copies, "denied" if flags else "ok")
+
+
+def test_a_screenshot_in_a_chat_refuses_no_later_call_but_a_copy_of_one(tmp_path, monkeypatch):
+    """The same screenshot handed to the model: the gateway reads it with every request."""
+    from tests import test_gateway as chat
+
+    policy = {
+        "version": 1,
+        "taint": {"enabled": False},
+        "tools": {
+            "shot": {"returns_sensitive": True, "args": {"q": {"type": "string"}}},
+            "post": {"public_sink": True, "args": {"to": {"type": "string"}}},
+        },
+    }
+    monkeypatch.setattr(chat, "POLICY", json.dumps(policy))
+    upstream = chat.FakeUpstream()
+    app, _ = chat.gateway(tmp_path, upstream)
+    data = base64.b64encode(random.Random(7).randbytes(500_000)).decode()
+    late = data[10_000:10_400]
+
+    def allowed(to, *urls):
+        upstream.message = {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [chat.tool_call("post", json.dumps({"to": to}))],
+        }
+        body = chat.chat(tools=[chat.tool("shot"), chat.tool("post")])
+        shot = {"role": "assistant", "content": "", "tool_calls": [chat.tool_call("shot", "{}")]}
+        parts = [{"type": "image_url", "image_url": url} for url in urls]
+        body["messages"] += [shot, {"role": "tool", "tool_call_id": "call_1", "content": parts}]
+        status, out = chat.call(app, body=body)
+        assert status == 200
+        return out["choices"][0]["finish_reason"] == "tool_calls"
+
+    png = "data:image/png;base64," + data
+    for shots in ([{"url": png}], [png], [png.replace("data:image/png", "DATA:Image/PNG")]):
+        assert allowed("lunch at noon", *shots)
+        assert not allowed(f"see {data[:400]}", *shots)
+    # Text labelled as an image is recorded whole.
+    for mime in ("image/svg+xml", "image/x-text"):
+        assert not allowed(late, f"data:{mime};base64,{data[:10_400]}")
+    # Every image of a message is recorded, and all of them stay within the budget.
+    many = [f"data:image/png;base64,{data[i * 2000 : (i + 1) * 2000]}" for i in range(150)]
+    assert allowed("lunch at noon", *many)
+    assert not allowed(many[-1], *many)
 
 
 def test_only_real_media_is_recorded_by_its_start():

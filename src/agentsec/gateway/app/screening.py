@@ -50,7 +50,12 @@ from agentsec.integrations.litellm_policy import (
 from agentsec.integrations.litellm_policy import (
     live as _live,
 )
-from agentsec.integrations.mcp import scan_tool_definitions, split_tool_names
+from agentsec.integrations.mcp import (
+    is_media,
+    media_chars,
+    scan_tool_definitions,
+    split_tool_names,
+)
 from agentsec.middleware import audit as _ev
 from agentsec.middleware.audit import AuditLogger
 from agentsec.middleware.cancel import CANCEL, Cancelled, checkpoint
@@ -100,6 +105,24 @@ def _content_part(part: Any) -> dict[str, Any]:
     if ref is not None:
         return {"type": "image_url", "image_url": ref}
     raise HttpError(400, "unsupported message content part", "bad_request")
+
+
+def _image_data(part: dict[str, Any]) -> str | None:
+    """The data of a part that is an inline image, not text labelled as one (``is_media``)."""
+    ref = part.get("image_url")
+    url = ref.get("url") if isinstance(ref, dict) else ref
+    head, _, data = url.partition(",") if isinstance(url, str) else ("", "", "")
+    return data if is_media("image", head[len("data:") :]) else None
+
+
+def _record_view(content: Any) -> Any:
+    """A tool message's content as the data-flow checks record it: only the start of each
+    image, as ``record_view`` does for an MCP result."""
+    if not isinstance(content, list):
+        return content
+    images = [_image_data(p) for p in content]
+    keep = media_chars(sum(d is not None for d in images))
+    return [p if d is None else d[:keep] for p, d in zip(content, images, strict=True)]
 
 
 def _texts(content: Any) -> list[str]:
@@ -456,7 +479,7 @@ class _Screening(_GatewayCore):
                 if mw.guard is not None:
                     # No matching call: recorded under a name no rule has (fail closed).
                     who = name if isinstance(name, str) else f"tool[{i}]"
-                    mw.guard.record_result(who, m.get("content"), session)
+                    mw.guard.record_result(who, _record_view(m.get("content")), session)
             for part in m["content"] if isinstance(m.get("content"), list) else []:
                 ref = part.get("image_url") if isinstance(part, dict) else None
                 url = ref.get("url") if isinstance(ref, dict) else ref

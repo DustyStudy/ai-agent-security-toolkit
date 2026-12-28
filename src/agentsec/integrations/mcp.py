@@ -543,6 +543,11 @@ MEDIA_CHARS = 1024  # of the base64 of one image or audio block, for the data-fl
 MAX_MEDIA_CHARS = 65_536  # the same for all of them in one result
 
 
+def media_chars(count: int) -> int:
+    """How much of each of ``count`` images and audio clips in one result is recorded."""
+    return min(MEDIA_CHARS, MAX_MEDIA_CHARS // max(count, 1))
+
+
 def record_view(result: Any) -> Any:
     """``result`` as the data-flow checks record it: only the start of each image's and audio
     clip's data. A copy of one in a later call still holds that start, and the whole would be a
@@ -558,7 +563,7 @@ def record_view(result: Any) -> Any:
         and is_media(kind, _get(b, "mime_type", "mimeType"))
         and isinstance(getattr(b, "data", None), str)
     }
-    keep = min(MEDIA_CHARS, MAX_MEDIA_CHARS // max(len(media), 1))
+    keep = media_chars(len(media))
     content = [
         b.model_copy(update={"data": b.data[:keep]}) if i in media else b
         for i, b in enumerate(blocks)

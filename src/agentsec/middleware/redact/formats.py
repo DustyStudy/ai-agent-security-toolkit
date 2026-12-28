@@ -28,6 +28,17 @@ _DOUBLED_DQ = r"\"\"(?=[^\"\n]*+\")"
 # What may follow the quote that closes a value of more than one line.
 _AFTER_QUOTE = r"[ \t]*+[,;)}\]]*+[ \t]*+(?:(?:#|//)[^\n]*+)?(?:\r?\n|\Z)"
 _PLACEHOLDER = re.compile(r"\[REDACTED:[a-z0-9_]+\]\s*+")
+# Text whose quotes all pair up. One right after a word (don't) opens nothing, unless the word
+# is a string's prefix (f'x').
+_PAIRED = (
+    r"(?:[^\"'\r\n]|(?:(?<!\w)|(?<=(?<!\w)[bfruBFRU])|(?<=(?<!\w)[bfrBFR]{2}))"
+    r"(?:\"(?:\\.|[^\"\\\r\n])*+\"|'(?:\\.|[^'\\\r\n])*+'))*+"
+)
+_LABEL_CLOSED = re.compile(_PAIRED + r"(?<=[\"'])")
+# One of the next 16 lines holds a quote that closes what an earlier line opened.
+_CLOSED_LATER = re.compile(
+    r"(?:\r?\n|\r)(?:[^\r\n]*+(?:\r?\n|\r)){0,15}?" + _PAIRED + r"[\"'](?!\w)"
+)
 # Before a key that starts its line.
 _KEY_HEAD = re.compile(
     r"(?m:^)[ \t]*+(?:-[ \t]+)?(?:export[ \t]+)?[\"']?[\w.-]{0,64}\Z",
@@ -44,16 +55,20 @@ def _quoted_rest(quote: str, unit: str) -> Callable[[re.Match[str]], re.Pattern[
 
 
 def _quoted_value(quote: str, unit: str) -> dict[str, Any]:
-    """The check and rest of a quoted value. An unclosed one's redaction leaves no quote after the
-    placeholder (print('password:'[REDACTED:x]), so a value that is only that is ours, unless
-    it goes on over the next lines."""
-    rest = _quoted_rest(quote, unit)
+    """The check and rest of a quoted value. In print('password:'[REDACTED:x] the quote closed the
+    label and the redaction took the rest of the line, so that placeholder is ours. After a
+    quote that opened a value, or with a closing quote on a later line, the value goes on."""
 
     def check(m: re.Match[str]) -> bool:
-        ours = _PLACEHOLDER.fullmatch(m[1]) and rest(m).match(m.string, m.end(1)).end() == m.end(1)  # type: ignore[union-attr]
-        return not ours and _not_a_closer(m)
+        if _PLACEHOLDER.fullmatch(m[1]):
+            text, start = m.string, m.start(1)
+            line = max(text.rfind("\n", 0, start), text.rfind("\r", 0, start)) + 1
+            label = _LABEL_CLOSED.fullmatch(text, line, start)
+            if label and not _CLOSED_LATER.match(text, start + len(m[1].rstrip())):
+                return False
+        return _not_a_closer(m)
 
-    return {"check": check, "rest": rest}
+    return {"check": check, "rest": _quoted_rest(quote, unit)}
 
 
 def _assignment_rules(

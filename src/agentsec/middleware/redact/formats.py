@@ -35,9 +35,24 @@ _PAIRED = (
     r"(?:\"(?:\\.|[^\"\\\r\n])*+\"|'(?:\\.|[^'\\\r\n])*+'))*+"
 )
 _LABEL_CLOSED = re.compile(_PAIRED + r"(?<=[\"'])")
-# One of the next 16 lines holds a quote that closes what an earlier line opened.
+# One of the next 16 lines holds a quote (or, before any code fence, a backtick) that closes what an
+# earlier line opened. An apostrophe in a word (it's) closes nothing.
 _CLOSED_LATER = re.compile(
-    r"(?:\r?\n|\r)(?:[^\r\n]*+(?:\r?\n|\r)){0,15}?" + _PAIRED + r"[\"'](?!\w)"
+    r"(?:\r?\n|\r)(?:[^\r\n]*+(?:\r?\n|\r)){0,15}?"
+    + _PAIRED.removesuffix(")*+")
+    + r"|(?<=\w)'(?=\w))*+"
+    + r"(?:[\"'](?!\w)|(?<=\w)\")"
+    r"|(?:(?:\r?\n|\r)[^\r\n`]*+){1,16}+`(?!``)(?:[^\r\n`]*+`[^\r\n`]*+`)*+[^\r\n`]*+(?:[\r\n]|\Z)"
+)
+# The next line with code on it starts with a string, maybe after an operator or a prefix: what
+# print('password:', user,\n 'x') and "password=" +\n "x" go on with. A code fence is none.
+_STRING_NEXT = re.compile(
+    r"(?:\s++|(?:#|//|--)[^\r\n]*+|/\*[^*]*+(?:\*(?!/)[^*]*+)*+\*/){0,64}+"
+    r"[^\w\s\"'`;}]*+[ \t]*+(?:[bfruBFRULN]{1,2}|u8R?)?+(?:[\"']|`(?!``))"
+)
+# A string or a bracket, and what ends the reading: a blank line or a code fence.
+_CODE_TOKEN = re.compile(
+    r"\"(?:\\.|[^\"\\\r\n])*+\"|'(?:\\.|[^'\\\r\n])*+'|`[^`]++`|[()\[\]{}]|\n[ \t]*+\r?\n|```|~~~"
 )
 # Before a key that starts its line.
 _KEY_HEAD = re.compile(
@@ -54,17 +69,40 @@ def _quoted_rest(quote: str, unit: str) -> Callable[[re.Match[str]], re.Pattern[
     return lambda m: more if _KEY_HEAD.search(m.string, max(0, m.start() - 128), m.start()) else one
 
 
+def _call_goes_on(text: str, start: int) -> bool:
+    """Whether the code after ``start`` holds a string and then closes a call or list opened
+    before it: print('password:', user,\\n salt, 'x')."""
+    depth, string = 0, False
+    for token in _CODE_TOKEN.finditer(text, start, start + 2048):
+        c = token[0][0]
+        if c in "\"'`" and token[0] != "```":
+            string = True
+        elif c in "([{":
+            depth += 1
+        elif c in ")]}" and depth:
+            depth -= 1
+        else:
+            return string and c in ")]"
+    return False
+
+
 def _quoted_value(quote: str, unit: str) -> dict[str, Any]:
     """The check and rest of a quoted value. In print('password:'[REDACTED:x] the quote closed the
     label and the redaction took the rest of the line, so that placeholder is ours. After a
-    quote that opened a value, or with a closing quote on a later line, the value goes on."""
+    quote that opened a value, or with a closing quote on a later line, the value goes on, as it
+    may where the next lines hold a string of the same statement."""
 
     def check(m: re.Match[str]) -> bool:
         if _PLACEHOLDER.fullmatch(m[1]):
             text, start = m.string, m.start(1)
             line = max(text.rfind("\n", 0, start), text.rfind("\r", 0, start)) + 1
             label = _LABEL_CLOSED.fullmatch(text, line, start)
-            if label and not _CLOSED_LATER.match(text, start + len(m[1].rstrip())):
+            end = start + len(m[1].rstrip())
+            if label and not (
+                _CLOSED_LATER.match(text, end)
+                or _STRING_NEXT.match(text, end)
+                or _call_goes_on(text, end)
+            ):
                 return False
         return _not_a_closer(m)
 

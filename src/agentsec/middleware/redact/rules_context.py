@@ -170,6 +170,7 @@ def _secret_word(m: re.Match[str]) -> bool:
 
 # The shell's read, up to the name of the variable it sets.
 _READ = r"(?<![\w-])(?:read|mapfile|readarray)[ \t](?:[^\n;|&<>]{0,128}?[^\w\n;|&<>])??\w{0,64}?"
+_READ_MORE = r"(?:[ \t]++[A-Za-z_]\w{0,63}+){0,8}+"  # the names after it
 # Not a here-string of variables only, in small letters too: "$x", "$user:$pw", "${line#*=}",
 # "${creds[0]}", `pass show db`, "${x:-$y}". ${x:-y} and `echo y` hold a literal.
 _VARIABLE = (
@@ -679,7 +680,7 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
             # The shell's here-string: read NAME <<< x, NAME=$(cat <<< x).
             *_assignment_rules(
                 kind,
-                f"(?:{_READ}{name}|{name}={_ESC_QUOTE}(?:\\$\\(|`)[ \\t]*+cat)[ \\t]*+<<<[ \\t]*+"
+                f"(?:{_READ}{name}{_READ_MORE}|{name}={_ESC_QUOTE}(?:\\$\\(|`)[ \\t]*+cat)[ \\t]*+<<<[ \\t]*+"
                 + _NOT_VARIABLES,
                 _holds_value,
                 comma=True,
@@ -696,7 +697,7 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
                     (name + _ESC_QUOTE + _HEREDOC_OP, _HEREDOC),
                     (name + _ESC_QUOTE + r"[ \t]*+=[ \t]*+", _HERE_STRING),
                     # The shell's read NAME <<EOF, mapfile NAME <<EOF.
-                    (_READ + name + r"[ \t]*+(?!<<<)", _HEREDOC),
+                    (_READ + name + _READ_MORE + r"[ \t]*+(?!<<<)", _HEREDOC),
                 )
             ),
         )

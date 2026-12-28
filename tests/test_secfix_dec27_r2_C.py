@@ -154,6 +154,8 @@ def test_a_header_that_looks_like_data_still_heads_its_table(text: str) -> None:
         "read -r DB_PASSWORD <<< {}",
         "read -r DB_PASSWORD <<<{}",
         f"IFS=: read -r user {PW} <<< {{}}",
+        "read -r DB_PASSWORD _ <<< {}",
+        f"read -r user {PW} host port <<< {{}}",
         "DB_PASSWORD=$(cat <<< {} )",
         'DB_PASSWORD="$(cat <<< {} )"',
     ],
@@ -174,6 +176,10 @@ def test_a_here_string_is_cut_and_the_next_lines_stay(line: str, value: str) -> 
 )
 def test_a_here_string_with_no_secret_stays(text: str) -> None:
     assert redact_text(text)[0] == text
+
+
+def test_a_heredoc_read_into_more_names_is_cut() -> None:
+    _hidden(f"read -r {PW} host <<EOF\n{S} db1\nEOF\n")
 
 
 def test_phps_heredoc_is_still_cut() -> None:
@@ -489,6 +495,8 @@ def test_the_text_after_a_closed_here_string_stays() -> None:
         f"a@b,{PW},x:y,",
         f"x, y;{PW};z\n",
         f"read {PW} <<< ",
+        f"read {PW} ",
+        f"read {PW} <<< $a-",
         f"{PW}=$(cat <<< ",
         "<b x",
         "<!-- ",

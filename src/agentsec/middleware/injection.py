@@ -1369,18 +1369,26 @@ _STRETCH = re.compile("[^\ufffd](?:[^\ufffd]|\ufffd(?!\ufffd)){15,}+")
 _CLEAN_STRETCH = re.compile("[^\ufffd]{16,}+")
 # Three words in a row, or one run as a nested layer (base64 of base64) is: what a stretch of
 # binary rarely holds. Starts only at a word's start: linear.
-_WORDY = re.compile(r"(?<![^\W_])[^\W_]{2,}+(?:[\W_]{1,3}+[^\W_]{2,}+){2}|(?<![\w+/-])[\w+/-]{16}")
+_WORDY = re.compile(r"(?<![^\W_])[^\W_]{2,}+(?:[\W_]++[^\W_]{2,}+){2}|(?<![\w+/-])[\w+/-]{16}")
 
 
 def _dense(t: str, share: float = 0.75) -> bool:
-    """Words with a bad byte here or there, mostly letters, digits and whitespace: not binary."""
-    if len(t) < 20 or t.count(_BAD) > len(t) // 6 or not _WORDY.search(t):
-        return False
+    """Mostly letters, digits and whitespace, bad bytes and unprintable characters (zero-width,
+    unassigned) aside: not binary."""
     kept = t.replace(_BAD, "")
-    return all(  # a cheap first look: most binary fails there
-        sum(ch.isalnum() or ch.isspace() for ch in part) >= share * len(part)
-        for part in (kept[:256], kept)
+    return (
+        len(kept) >= 8
+        and all(  # a cheap first look: most binary fails there
+            sum(ch.isalnum() or ch.isspace() for ch in part)
+            >= share * sum(ch.isprintable() or ch.isspace() for ch in part)
+            for part in (kept[:256], kept)
+        )
     )
+
+
+def _wordy(t: str) -> bool:
+    """Words with a bad byte here or there, in a stretch between binary."""
+    return len(t) >= 20 and t.count(_BAD) <= len(t) // 6 and bool(_WORDY.search(t)) and _dense(t)
 
 
 def _texts_of(raw: bytes, swapped: bool = False) -> list[str]:
@@ -1398,23 +1406,28 @@ def _texts_of(raw: bytes, swapped: bool = False) -> list[str]:
         out = [t] if whole else []
         if whole and len(t) < len(view) and sum(map(str.isspace, t)) < len(view) - len(t):
             out.append(view.translate(_CONTROLS_AS_BLANKS))  # NULs between words, as in argv
-    # A bad byte after every letter too, in a short text of nearly only words (case-swapped,
-    # zeros read as that).
-    elif _dense(t) or (
-        not swapped
-        and bad <= 0.75 * len(t) <= 3000
-        and _WORD_RUN.search(kept := t.replace(_BAD, ""))
-        and _dense(kept, 0.9)
+    # Any blank and mostly letters is text: an order may be two words or spaced-out letters. A bad
+    # byte after every letter too, in a short text of nearly only words (case-swapped, zeros read
+    # as that).
+    elif (
+        _wordy(t)
+        or (bad <= len(t) // 6 and any(map(str.isspace, t)) and _dense(t))
+        or (
+            not swapped
+            and bad <= 0.75 * len(t) <= 3000
+            and (_WORD_RUN.search(kept := t.replace(_BAD, "")) or any(map(str.isspace, kept)))
+            and _dense(kept, 0.9)
+        )
     ):
         out = [t]
     else:
         out = []
         for m in _STRETCH.finditer(t):
             part = m[0]
-            out += [part] if _dense(part) else filter(_WORDY.search, _CLEAN_STRETCH.findall(part))
+            out += [part] if _wordy(part) else filter(_WORDY.search, _CLEAN_STRETCH.findall(part))
     if len(raw) >= 16 and raw[1::2].count(0) >= 0.75 * (len(raw) // 2):
         wide = raw.decode("utf-16-le", errors="replace").translate(_CONTROLS)
-        if _dense(wide):
+        if _wordy(wide):
             out.append(wide)
     return list(dict.fromkeys(v.replace(_BAD, gap) for v in out for gap in ("", " ")))
 
@@ -1456,9 +1469,11 @@ def _prose(text: str) -> bool:
     return " " in text and sum(c.isalpha() or c == " " for c in text) >= 0.85 * len(text)
 
 
-# Three or more words in a row.
+# Three or more words in a row; a run of blanks between two counts as one mark.
 _WORD_RUN = re.compile(
-    r"(?<![^\W\d_])[^\W\d_]{2,}+(?:[\W_]{1,3}+(?:[ai][\W_]{1,3}+)?+[^\W\d_]{2,}+){2,}+", re.I
+    r"(?<![^\W\d_])[^\W\d_]{2,}+"
+    r"(?:(?:\s++|[\W_]){1,3}+(?:[ai](?:\s++|[\W_]){1,3}+)?+[^\W\d_]{2,}+){2,}+",
+    re.I,
 )
 
 

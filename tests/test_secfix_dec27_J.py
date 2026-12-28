@@ -111,6 +111,87 @@ def test_the_checkout_path_holds_inside_a_composite_action(tmp_path):
     assert flows(tmp_path / "b", files, checkout(), "uses: ./outer")
 
 
+GATE = "github.actor != 'dependabot[bot]'"
+
+
+def composite(*lines: str) -> str:
+    return "runs:\n  using: composite\n  steps:\n" + "".join(f"    - {s}\n" for s in lines)
+
+
+def gated(uses: str) -> str:
+    return f'{{if: "{GATE}", uses: {uses}}}'
+
+
+@pytest.mark.parametrize("setup", ["./setup", "./setup-claude"])
+@pytest.mark.parametrize(
+    "files",
+    [
+        {"action.yml": composite(checkout(path="src"))},
+        # An agent before the checkout is behind the gate, and does not end the walk.
+        {"action.yml": composite("run: claude -p a", checkout(path="src"))},
+        {
+            "action.yml": composite("uses: ./SETUP/in"),
+            "in/action.yml": composite(checkout(path="src")),
+        },
+        {
+            "action.yml": composite(gated("./SETUP/in"), "run: make"),
+            "in/action.yml": composite("run: codex", checkout(path="src")),
+        },
+    ],
+    ids=["checkout", "agent first", "nested", "nested gate"],
+)
+def test_a_checkout_in_a_gated_local_action_is_recorded(tmp_path, setup, files):
+    held = {f"{setup[2:]}/{n}": t.replace("./SETUP", setup) for n, t in files.items()}
+    held["agent/action.yml"] = ACTION
+    (detail,) = flows(tmp_path / "a", held, checkout(), gated(setup), "uses: ./src/agent")
+    assert "./src/agent -> claude -p" in detail
+    # Only the gated step runs an agent: clean, also with a clean action behind the checkout.
+    held["agent/action.yml"] = CLEAN
+    assert flows(tmp_path / "b", held, checkout(), gated(setup)) == []
+    assert flows(tmp_path / "c", held, checkout(), gated(setup), "uses: ./src/agent") == []
+    # The gate covers that step alone.
+    held["agent/action.yml"] = ACTION
+    assert flows(tmp_path / "d", held, checkout(), gated(setup), "uses: ./agent")
+
+
+def test_a_gated_local_action_that_cannot_be_read_may_check_out_anything(tmp_path):
+    files = {"lint/action.yml": CLEAN, "bad/action.yml": "runs: [", "setup/action.yml": CLEAN}
+    other = checkout(repository="other/x", path="ext")
+    files["foreign/action.yml"] = composite(other)
+    for i, first in enumerate(("./bad", "./foreign")):
+        lines = (checkout(), gated(first))
+        (detail,) = flows(tmp_path / f"a{i}", files, *lines, "uses: ./ext/agent")
+        assert "not checked" in detail
+        assert flows(tmp_path / f"b{i}", files, *lines, "uses: ./lint") == []
+    lines = (checkout(), gated("./setup"), gated('"./a\\0b"'), "uses: ./typo")
+    assert flows(tmp_path / "c", files, *lines) == []
+
+
+def test_many_gated_local_actions_are_capped(tmp_path):
+    files = {
+        "a/action.yml": composite(*["uses: ./b"] * 1000),
+        "b/action.yml": composite(*["uses: ./c"] * 1000),
+    }
+    files["c/action.yml"] = composite(*[checkout(path=f"p{i}") for i in range(1000)])
+    tree(tmp_path, {".github/workflows/t.yml": steps(*[gated("./a")] * 1000), **files})
+    with cpu_budget(20):
+        assert [f.kind for f in scan_workflows(tmp_path)] == ["unparsed"]
+
+
+def test_a_checkout_that_may_not_run_keeps_the_copy_that_is_there(tmp_path):
+    # `src/agent` in the repository runs an agent; the root's `agent`, which the checkout would
+    # put in its place, does not.
+    files = {"src/agent/action.yml": ACTION, "agent/action.yml": CLEAN}
+    files["setup/action.yml"] = composite(checkout(path="src"))
+    sure = checkout(path="src")
+    assert flows(tmp_path / "a", files, checkout(), sure, "uses: ./src/agent") == []
+    fails = "{continue-on-error: true, " + sure[1:]
+    maybe = ("{if: inputs.x, uses: ./setup}", "uses: ./setup", gated("./setup"))
+    for i, step in enumerate((fails, *maybe)):
+        (detail,) = flows(tmp_path / f"b{i}", files, checkout(), step, "uses: ./src/agent")
+        assert "claude -p" in detail
+
+
 @pytest.mark.parametrize(
     "lines",
     [
@@ -598,7 +679,9 @@ def test_a_long_base_60_integer_is_unparsed(tmp_path, value):
         config = scan_config(tmp_path).findings
         compose = scan_vector_dbs(tmp_path)
     assert [f.kind for f in flow] == ["unparsed"]
-    assert (".continue/x.yaml", "unparsed") in {(f.item, f.kind) for f in config}
+    # Refused before it is built, not after: that is a ConstructorError.
+    (detail,) = [f.detail for f in config if (f.item, f.kind) == (".continue/x.yaml", "unparsed")]
+    assert "ConstructorError" in detail
     assert ("compose.yaml", "unparsed") in {(f.item, f.kind) for f in compose}
 
 
@@ -655,6 +738,18 @@ def test_an_agent_in_a_run_block_is_listed(tmp_path, head):
             ("      - run: |", "          codex", "      - run: |", "          aider"),
             [("codex", 7), ("aider", 9)],
         ),
+        # The name is whole only once the YAML is read.
+        (('      - run: "cl\\x61ude -p x"',), [("claude -p x", 6)]),
+        (('      - run: "make\\nclaude -p x"',), None),
+        (('      - run: "make; cla\\', '          ude -p x"'), [("claude -p x", 6)]),
+        (("      - run: >", "          goose", "          run x"), [("goose run x", 7)]),
+        (
+            ("      - run: >", "          make;", "          goose", "          run x"),
+            [("goose run x", 8)],
+        ),
+        (('      - run: "goose\\', "", '          run x"'), [("goose run x", 6)]),
+        (('      - "\\x75ses": "block\\/goose@v1"',), [("block/goose@v1", 6)]),
+        (('      - run: "echo \\x61\\\\"',), []),
         # Not valid YAML: the lines are still read one by one.
         (("      - run: claude -p hi", "   bad: [", "      - x"), [("claude -p hi", 6)]),
     ],

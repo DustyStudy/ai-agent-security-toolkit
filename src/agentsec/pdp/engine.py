@@ -36,6 +36,7 @@ from agentsec.flow.check import ValueLabels
 from agentsec.flow.labels import Label
 from agentsec.integrations.claude_code import BLOCK, handle
 from agentsec.integrations.claude_code_git import prompt_secrets
+from agentsec.integrations.mcp import record_view
 from agentsec.middleware.audit import AuditLogger, FileSink
 from agentsec.middleware.classifier import build_scanner
 from agentsec.middleware.injection import InjectionScanner
@@ -151,10 +152,16 @@ class _ResultLabels(ValueLabels):
         self.found: list[tuple[Label, set[bytes] | None, set[bytes], set[bytes] | None]] = []
 
     def record(
-        self, source: str, value: Any, *, untrusted: bool = True, sensitive: bool = False
+        self,
+        source: str,
+        value: Any,
+        *,
+        untrusted: bool = True,
+        sensitive: bool = False,
+        strict: bool = False,
     ) -> None:
         if untrusted and self.wanted:
-            super().record(source, value)
+            super().record(source, value, strict=strict)
 
     def record_fingerprints(
         self, label: Label, found: set[bytes] | None, windows: set[bytes], urls: set[bytes] | None
@@ -569,7 +576,7 @@ class Engine:
         # result can outlast it.
         fresh = _ResultLabels(bool(rules.label_sinks))
         results = _Results(flow=fresh)
-        ToolGuard(rules.policy).record_result(tool, body["result"], results)
+        ToolGuard(rules.policy).record_result(tool, record_view(body["result"]), results)
         # Taint, as the call does when it is let through: the client may not have had it checked,
         # or the policy may not know the tool (a search the model provider runs).
         rule = rules.policy.tools.get(tool)

@@ -34,7 +34,7 @@ import re
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from agentsec import _files, rules
 from agentsec.middleware.classifier import build_scanner
@@ -548,27 +548,42 @@ def media_chars(count: int) -> int:
     return min(MEDIA_CHARS, MAX_MEDIA_CHARS // max(count, 1))
 
 
+@runtime_checkable
+class _Copies(Protocol):
+    """A pydantic model, as the MCP SDK's results and blocks are."""
+
+    def model_copy(self, *, update: Mapping[str, Any]) -> Any: ...
+
+
+def _with(obj: dict[str, Any] | _Copies, key: str, value: Any) -> Any:
+    if isinstance(obj, dict):
+        return {**obj, key: value}
+    return obj.model_copy(update={key: value})
+
+
 def record_view(result: Any) -> Any:
     """``result`` as the data-flow checks record it: only the start of each image's and audio
     clip's data. A copy of one in a later call still holds that start, and the whole would be a
     fingerprint for every two characters: one screenshot would fill a session's budget, and
-    every later sink call would be refused."""
+    every later sink call would be refused. ``result`` is the SDK's object or its JSON."""
     blocks = _get(result, "content", default=None)
-    if not isinstance(blocks, list) or not hasattr(result, "model_copy"):
+    if not isinstance(blocks, list) or not isinstance(result, dict | _Copies):
         return result
     media = {
         i
         for i, b in enumerate(blocks)
-        if (kind := getattr(b, "type", None)) in ("image", "audio")
-        and is_media(kind, _get(b, "mime_type", "mimeType"))
-        and isinstance(getattr(b, "data", None), str)
+        if isinstance(b, dict | _Copies)
+        and (kind := _get(b, "type", default=None)) in ("image", "audio")
+        and is_media(kind, _get(b, "mimeType", "mime_type"))
+        and isinstance(_get(b, "data", default=None), str)
     }
+    if not media:
+        return result
     keep = media_chars(len(media))
     content = [
-        b.model_copy(update={"data": b.data[:keep]}) if i in media else b
-        for i, b in enumerate(blocks)
+        _with(b, "data", _get(b, "data")[:keep]) if i in media else b for i, b in enumerate(blocks)
     ]
-    return result.model_copy(update={"content": content})
+    return _with(result, "content", content)
 
 
 class GuardedMCPClient:

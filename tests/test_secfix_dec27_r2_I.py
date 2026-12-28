@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import base64
 import json
+import random
 import secrets
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
@@ -448,3 +450,17 @@ def test_a_second_gateway_on_a_live_log_does_not_start(
     err = capsys.readouterr().err
     assert err.startswith("invalid gateway config: audit: another process") and not log.exists()
     assert main(["serve", "--config", str(gateway_config), "--check"]) == 0  # takes no lock
+
+
+def test_a_screenshot_fills_no_budget_and_a_copy_of_it_is_still_known(store, tmp_path):
+    engine = _engine(store, tmp_path)
+    data = base64.b64encode(random.Random(7).randbytes(500_000)).decode()
+    image = {"type": "image", "data": data, "mimeType": "image/png"}
+    for tool in ("fetch", "crm"):
+        _result(engine, {"content": [{"type": "text", "text": "done"}, image, None]}, tool=tool)
+    assert _call(engine, "comment", OWN) == OK
+    assert _call(engine, "comment", {"body": data[:4000]})[0] == "block"
+    # Text labelled as an image is recorded whole.
+    late = {"type": "image", "data": "x " * 1000 + PAGE, "mimeType": "text/plain"}
+    _result(engine, {"content": [late]})
+    assert _call(engine, "comment", COPIED) == ASK

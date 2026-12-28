@@ -588,3 +588,180 @@ def test_many_placeholders_are_linear(unit: str) -> None:
 def test_many_paired_marks_are_linear(unit: str) -> None:
     with cpu_budget(4.0):
         GUARDS["blocklist"].process("https://ok.com/a_https://b " + unit * (40_000 // len(unit)))
+
+
+# --- Third attack: a first URL a client does not link, and code that goes on after a label ---------
+
+
+@EACH_GUARD
+@pytest.mark.parametrize(
+    "text",
+    [
+        # micromark wants a letter or digit first, and no "_" in the name it reads
+        *(f"See https://{user}@ok.com/{EVIL} now" for user in ":!-_*~$=+&;,|^"),
+        *(f"See https://{user}@ok.com/{EVIL} now" for user in (".a", "%41", "a_b", "a.b_c")),
+        f"See https://a_b@ok.com/a?next={EVIL} now",
+        f"See https://a_b:c@ok.com/{EVIL} now",
+        f"See www._b@ok.com/{EVIL} now",
+        # linkify-it reads "https" as the host of a link before it, or no label over 63 characters
+        f"See ftp://https://ok.com/a,{EVIL} now",
+        f"See FTP://x:y@https://ok.com/a,{EVIL} now",
+        f"See mailto:x@https://ok.com/a,{EVIL} now",
+        f"See //https://ok.com/a,{EVIL} now",
+        f"See https://{'a' * 64}.ok.com/{EVIL} now",
+    ],
+)
+def test_a_first_url_a_client_does_not_link(name: str, text: str) -> None:
+    assert not delivers(name, text)
+
+
+@EACH_GUARD
+@pytest.mark.parametrize(
+    "text",
+    [
+        "https://user@ok.com/r?u=https://other.example",
+        "https://a.b-1@ok.com/r?u=https://other.example",
+        "https://ok.com/a?next=https://other.example",
+        "ftp://ok.com/a and https://ok.com/a?next=https://other.example",
+    ],
+)
+def test_ordinary_userinfo_hides_nothing(name: str, text: str) -> None:
+    assert GUARDS[name].process(text).text == text
+
+
+@EACH_GUARD
+@pytest.mark.parametrize(
+    "text",
+    [
+        *(f"<a href='/'>https://ok.com/r?a=1{ref},{EVIL} now" for ref in ("&amp;", "&#47;", "&copy;")),
+        f"<a>https://ok.com/a&colon;/{EVIL} now",
+        f"x <A\nname=x>\nhttps://ok.com/a&amp;,{EVIL} now",
+        # a "</a>" that closes nothing in some client
+        f"<a>`</a>` https://ok.com/a&amp;,{EVIL} now",
+        f"<a>https://ok.com/a&amp;,{EVIL}`</a>` now",
+        f"<a>https://ok.com/a&amp;,{EVIL}\\</a> now",
+        f"# <a>https://ok.com/a&amp;,{EVIL}\n</a>",
+        f"|a|\n|-|\n|<a>https://ok.com/a&amp;,{EVIL}|\n|</a>|",
+        f"<a>y <a>x</a> https://ok.com/a&amp;,{EVIL} now",
+        f'<a><b title="</a>">https://ok.com/a&amp;,{EVIL} now',
+        f"<a>[x](</a>) https://ok.com/a&amp;,{EVIL} now",
+    ],
+)  # fmt: skip
+def test_a_reference_in_an_open_link_ends_a_url(name: str, text: str) -> None:
+    assert not delivers(name, text)
+
+
+@EACH_GUARD
+@pytest.mark.parametrize(
+    "text",
+    [
+        "{}",
+        '<a href="{}">x</a>',
+        '<a href="/x"><b class="y">x</b></a> <a href="{}">x</a>',
+        '<a href="/x">\n  x\n</a>\n{}',
+        '<a href="{}">{}</a>',
+        '<a href="/x">x\n\n{}',
+    ],
+)
+def test_a_reference_outside_an_open_link_ends_none(name: str, text: str) -> None:
+    text = text.replace("{}", "https://ok.com/r?a=1&amp;url=https://other.example/x")
+    assert GUARDS[name].process(text).text == text
+
+
+@EACH_GUARD
+@pytest.mark.parametrize(
+    "text",
+    ["_www.ok.com_", "Go to __www.ok.com__ now", "Go to __www.ok.com/docs__ now", "_www.ok.com_."],
+)
+def test_an_allowed_host_in_underscores_passes(name: str, text: str) -> None:
+    assert GUARDS[name].process(text).text == text
+
+
+@pytest.mark.parametrize("name", ["gateway", "library", "warn", "blocklist"])
+@pytest.mark.parametrize("text", ["Go to **https://ok.com** now", "~~www.ok.com~~", "*www.ok.com*"])
+def test_an_allowed_host_in_other_emphasis_passes(name: str, text: str) -> None:
+    assert GUARDS[name].process(text).text == text
+
+
+@EACH_GUARD
+@pytest.mark.parametrize("text", ["_www.evil.example_", "__www.evil.example__", "**{}** x"])
+def test_another_host_in_emphasis_does_not(name: str, text: str) -> None:
+    if name != "warn":  # a link with no data
+        assert not delivers(name, text.replace("{}", "https://evil.example"))
+
+
+FIRST_HALF, LAST_HALF = "Sup3r" + "S3cret", "ret" + "Pw9!zQx"
+
+
+@pytest.mark.parametrize("name", ["gateway", "library", "warn", "egress"])
+@pytest.mark.parametrize("wrap", ["{}", "Use this:\n\n```js\n{}\n```\n"])
+@pytest.mark.parametrize(
+    "code",
+    [
+        'const dsn = "user=app;password=" +\n  "AZ";',
+        "db.connect(\"password=\" +\r\n    'AZ')",
+        "$dsn = 'password=' .\n  'AZ';",
+        'std::cout << "password: " <<\n  "AZ";',
+        "SELECT 'password: ' ||\n  'AZ';",
+        'dsn = "password=" & _\n  "AZ"',
+        "x = 'password=' +  # the secret\n\n    # goes here\n    'AZ'",
+        "x = \"password=\" + /* c */\n    /* the * secret */ 'AZ'",
+        'x = "password=" + prefix\n    + "AZ";',
+        "print('password:', user,\n      'AZ')",
+        "print('password:', user,\n      f'AZ')",
+        "print('password:', user,\n      salt, 'AZ')",
+        "f(['password:', user,\n   g(1),\n   'AZ'])",
+        "print(\"password:\", 'A' +\n      'Z')",
+        "print(\"password:\", 'A'\n      'Z')",
+        'console.log("password:", `A\nZ`);',
+        'console.log("password:", `A\nx\nZ` + `b`);',
+        'const dsn = "password=" + `A\nZ`;',
+        "print('password:', \"A\nit's Z\")",
+        "print('password:', \"A\nZ\"x",
+    ],
+)
+def test_a_value_that_goes_on_after_a_label_is_not_delivered(
+    name: str, wrap: str, code: str
+) -> None:
+    code = code.replace("A", FIRST_HALF).replace("Z", LAST_HALF)
+    result = GUARDS[name].process(wrap.replace("{}", code))
+    assert not (result.allowed and LAST_HALF in result.text)
+
+
+@pytest.mark.parametrize("name", ["gateway", "library"])
+@pytest.mark.parametrize(
+    "code",
+    [
+        "print('password:', password)\nlogin(user, 'x')\nprint(\"it's\")",
+        "print('password:', password)\n\n# it's the user's `name`\nprint(user)",
+        'run(() => {\n  console.log("password:", password);\n  log("x");\n})',
+        "if (a) {\n  console.log('password:', p);\n}\nf(`x`, `y`);",
+    ],
+)
+def test_other_code_after_a_debug_line_does_not_withhold(name: str, code: str) -> None:
+    text = f"Add:\n\n```js\n{code}\n```\n\nIt's done: \"run\" `it` (see 'x')."
+    result = GUARDS[name].process(text)
+    assert result.allowed
+    assert result.text.endswith("(see 'x').")
+
+
+@pytest.mark.parametrize(
+    "unit",
+    [
+        "#'password:'[REDACTED:a]\n",
+        "'password:'[REDACTED:a]\n(",
+        "'password:'[REDACTED:a]\n`a\n",
+        "'password:'[REDACTED:a]\n/*",
+    ],
+)
+def test_reading_on_after_placeholders_is_linear(unit: str) -> None:
+    with cpu_budget(4.0):
+        redact_text(unit * (40_000 // len(unit)))
+
+
+@pytest.mark.parametrize(
+    "unit", ["<a>https://ok.com/a&amp;", "<a ", '<a x="', "<a><b>", "https://ok.com/&amp;", "<a>x&"]
+)
+def test_many_open_links_are_linear(unit: str) -> None:
+    with cpu_budget(4.0):
+        GUARDS["blocklist"].process("https://ok.com/&amp;https://b " + unit * (40_000 // len(unit)))

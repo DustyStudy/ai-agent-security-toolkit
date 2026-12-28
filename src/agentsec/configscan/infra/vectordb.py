@@ -209,25 +209,39 @@ def _local(base: Path, ref: str, root: Path) -> Path | None:
 
 
 class _TooMuch(ValueError):
-    """Checking one compose file costs more than :data:`_BUDGET`."""
+    """Checking one compose file costs more than :data:`_BUDGET`, or all of them more than
+    :data:`_SCAN_BUDGET`."""
 
 
 # What one compose file may cost to expand, about one unit a character: YAML aliases, extends and
 # ${VAR} repeat one environment, mount list or .env value thousands of times.
 _BUDGET = 2 * MAX_FILE_BYTES
+_SCAN_BUDGET = 10 * _BUDGET  # what all compose files of one scan may cost
 _LOOKUP = 1000  # a path looked up on disk
+_PARSE = 10  # a character of a parsed file that is kept for the rest of the scan
+
+
+class _Shared:
+    """What the compose files of one scan share: a budget, and the files they name, parsed once."""
+
+    def __init__(self) -> None:
+        self.left = _SCAN_BUDGET
+        self.services: dict[Path, Any] = {}  # a compose file's services mapping, or None
+        self.configs: dict[Path, tuple[int, Any]] = {}  # (characters, parsed)
 
 
 class _Work:
-    """One compose file's budget, and the mounted config files it has read."""
+    """One compose file's budget, and what the scan's files share."""
 
-    def __init__(self) -> None:
+    def __init__(self, shared: _Shared | None = None) -> None:
         self.left = _BUDGET
-        self.configs: dict[Path, tuple[int, Any]] = {}  # (characters, parsed)
+        self.shared = shared or _Shared()
 
-    def spend(self, cost: int) -> None:
+    def spend(self, cost: int, parsed: int = 0) -> None:
+        """``parsed`` counts for the scan only: one file of MAX_FILE_BYTES may be shared."""
         self.left -= cost
-        if self.left < 0:
+        self.shared.left -= cost + _PARSE * parsed
+        if self.left < 0 or self.shared.left < 0:
             raise _TooMuch
 
 
@@ -303,14 +317,16 @@ def _layered(base: Mapping[str, Any], over: Mapping[str, Any], depth: int = 3) -
 
 
 def _mounted_config(host: Path, work: _Work) -> Any:
-    """The config file ``host`` parsed (once for a compose file), None when it cannot be."""
-    if host not in work.configs:
+    """The config file ``host`` parsed (once for a scan), None when it cannot be."""
+    configs = work.shared.configs
+    if host not in configs:
         text = _read_small(host) if host.is_file() else None
+        work.spend(0, parsed=len(text or ""))
         data = None
         with contextlib.suppress(ValueError, RecursionError, yaml.YAMLError):
             data = _vdb_yaml(text) if text else None
-        work.configs[host] = (len(text or ""), data)
-    size, data = work.configs[host]
+        configs[host] = (len(text or ""), data)
+    size, data = configs[host]
     work.spend(size)  # each service that mounts it merges its keys again
     return data
 
@@ -449,15 +465,17 @@ _COMPOSE_OVERRIDES = (
 _EXTENDS_DEPTH = 4  # also what stops a cycle
 
 
-def _compose_services(folder: Path, name: str, root: Path, cache: dict[Path, Any]) -> Any:
+def _compose_services(folder: Path, name: str, root: Path, work: _Work) -> Any:
     """The ``services`` mapping of the compose file ``name`` from ``folder``, when it is inside
     ``root`` and parses; else None."""
     path = _local(folder, name, root)
     if path is None:
         return None
+    cache = work.shared.services
     if path not in cache:
-        cache[path] = None
         text = _read_small(path)
+        work.spend(0, parsed=len(text or ""))
+        cache[path] = None
         with contextlib.suppress(ValueError, RecursionError, yaml.YAMLError):
             data = _vdb_yaml(text) if text else None
             services = data.get("services") if isinstance(data, Mapping) else None
@@ -465,7 +483,7 @@ def _compose_services(folder: Path, name: str, root: Path, cache: dict[Path, Any
     return cache[path]
 
 
-def _compose_pair(folder: Path, root: Path, cache: dict[Path, Any]) -> tuple[str, str] | None:
+def _compose_pair(folder: Path, root: Path, work: _Work) -> tuple[str, str] | None:
     """The base compose file and the override Compose merges into it, as named in ``folder``,
     when both parse with a ``services`` mapping. Names match in any case (Windows and macOS
     find ``Compose.yaml``); a linked base counts as absent, as the walk never reads it. With
@@ -475,13 +493,13 @@ def _compose_pair(folder: Path, root: Path, cache: dict[Path, Any]) -> tuple[str
     except OSError:
         return None
     over = next((names[o] for o in _COMPOSE_OVERRIDES if o in names), None)
-    if over is None or _compose_services(folder, over, root, cache) is None:
+    if over is None or _compose_services(folder, over, root, work) is None:
         return None
     for b in _COMPOSE_BASES:
         base = names.get(b)
         if base is None or (folder / base).is_symlink():
             continue
-        if _compose_services(folder, base, root, cache) is not None:
+        if _compose_services(folder, base, root, work) is not None:
             return base, over
     return None
 
@@ -491,7 +509,6 @@ def _extended(
     name: str,
     base: Path,
     root: Path,
-    cache: dict[Path, Any],
     project: Mapping[str, str] | None,
     work: _Work,
     depth: int = 0,
@@ -524,11 +541,11 @@ def _extended(
         # shortcut: the parent's relative volume and env_file paths are read from the first
         # file's folder, not its own; upgrade if extends across folders turns up in practice.
         path = _local(base, _interpolated(file, project or {}, work), root)
-        found = _compose_services(path.parent, path.name, root, cache) if path else None
+        found = _compose_services(path.parent, path.name, root, work) if path else None
         if path is None or found is None:
             return service
         services, base = found, path.parent
-    parent = _extended(services, parent_name, base, root, cache, project, work, depth + 1)
+    parent = _extended(services, parent_name, base, root, project, work, depth + 1)
     if not isinstance(parent, Mapping):
         return service
     over = {k: v for k, v in service.items() if k != "extends"}
@@ -811,14 +828,16 @@ def _qdrant_config(data: Mapping[str, Any], named: bool = False) -> list[str]:
     return []
 
 
-def _vdb_file(path: Path, rel: str, root: Path | None = None) -> list[ConfigFinding]:
+def _vdb_file(
+    path: Path, rel: str, root: Path | None = None, shared: _Shared | None = None
+) -> list[ConfigFinding]:
     name = path.name.casefold()
     compose = bool(_VDB_COMPOSE.fullmatch(path.name))
     dotenv = name == ".env" or name.endswith(".env") or name.startswith(".env.")
     if not (compose or dotenv or name.endswith(_YAML_SUFFIXES)):
         return []
     found: list[ConfigFinding] = []
-    work = _Work()
+    work = _Work(shared)
     try:
         raw = read_regular(path, MAX_FILE_BYTES)
         if raw is None:  # a FIFO would block the scan, a device never end
@@ -852,14 +871,14 @@ def _vdb_file(path: Path, rel: str, root: Path | None = None) -> list[ConfigFind
             project = None if env_text is None else _dotenv(env_text)
             problems = _include_problems(data["include"], path.parent, root, walked, project, work)
             found += [ConfigFinding(f"{rel}#include", "unparsed", p) for p in problems]
-        pair = _compose_pair(path.parent, root, {}) if name in _COMPOSE_OVERRIDES else None
+        pair = _compose_pair(path.parent, root, work) if name in _COMPOSE_OVERRIDES else None
         if pair is not None and pair[1] == path.name:
             compose = False  # read as merged into its base file
         _vdb_findings(data, rel, path, compose, root, found, work)
         return found
     except _TooMuch:
         detail = "variables, env files, mounts, extends or includes expand to too much (YAML "
-        detail += "aliases repeat them): the rest not checked"
+        detail += "aliases repeat them), here or in all files of the scan: the rest not checked"
         return [*found, ConfigFinding(rel, "unparsed", detail)]
     except (OSError, UnicodeDecodeError, ValueError, RecursionError, yaml.YAMLError) as exc:
         return [ConfigFinding(rel, "unparsed", f"not valid: {type(exc).__name__}")]
@@ -890,20 +909,19 @@ def _vdb_findings(
         return None if text is None else _dotenv(text)
 
     project = read_env(".env")
-    cache: dict[Path, Any] = {}
-    pair = _compose_pair(path.parent, root, cache) if isinstance(services, Mapping) else None
+    pair = _compose_pair(path.parent, root, work) if isinstance(services, Mapping) else None
     over: Mapping[str, Any] = {}
     if isinstance(services, Mapping) and pair is not None and pair[0] == path.name:
-        over = _compose_services(path.parent, pair[1], root, cache)
+        over = _compose_services(path.parent, pair[1], root, work)
         rel = f"{rel}+{pair[1]}"
     if not isinstance(services, Mapping):
         services = {}
     for sname in {**services, **over}:
         # As Compose does, each file's own extends first, then the two merged.
-        service = _extended(services, sname, path.parent, root, cache, project, work)
+        service = _extended(services, sname, path.parent, root, project, work)
         unread = _unread_parent(service)
         if sname in over:
-            extended = _extended(over, sname, path.parent, root, cache, project, work)
+            extended = _extended(over, sname, path.parent, root, project, work)
             unread = unread or _unread_parent(extended)
             service = _overridden(service, over[sname], extended, work)
         image = service.get("image") if isinstance(service, Mapping) else None
@@ -960,6 +978,7 @@ def scan_vector_dbs(root: str | Path) -> list[ConfigFinding]:
     if root.is_file():
         return _vdb_file(root, root.name)
     findings: list[ConfigFinding] = []
+    shared = _Shared()
 
     def unreadable(exc: OSError) -> None:
         raise exc  # a folder it cannot list would hide its files: the run fails (exit 2)
@@ -968,5 +987,5 @@ def scan_vector_dbs(root: str | Path) -> list[ConfigFinding]:
         dirnames[:] = sorted(d for d in dirnames if not _vdb_skip(root, dirpath, d))
         for name in sorted(filenames):
             path = Path(dirpath, name)
-            findings += _vdb_file(path, path.relative_to(root).as_posix(), root)
+            findings += _vdb_file(path, path.relative_to(root).as_posix(), root, shared)
     return findings

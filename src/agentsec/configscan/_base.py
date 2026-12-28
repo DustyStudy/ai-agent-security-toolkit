@@ -7,6 +7,7 @@ import json
 import os
 import re
 from dataclasses import dataclass, field
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
@@ -53,6 +54,8 @@ AGENT_DIRS = frozenset(
         ".zed",
     }
 )
+# Copilot's agent directories, only directly under .github.
+_COPILOT_DIRS = frozenset({"agents", "copilot", "skills"})
 # Names are compared casefolded: on Windows and macOS an agent opens agents.md as AGENTS.md.
 _INSTRUCTION_NAMES = frozenset(
     {
@@ -196,7 +199,9 @@ def _sha256(data: bytes) -> str:
 def _classify(parts: tuple[str, ...]) -> str | None:
     name = parts[-1].casefold()
     above = [p.casefold() for p in parts[:-1]]
-    in_agent_dir = not AGENT_DIRS.isdisjoint(above)
+    in_agent_dir = not AGENT_DIRS.isdisjoint(above) or any(
+        a == ".github" and b in _COPILOT_DIRS for a, b in pairwise(above)
+    )
     if (
         name in _INSTRUCTION_NAMES
         or name.endswith(_INSTRUCTION_SUFFIXES)
@@ -221,6 +226,8 @@ def _classify(parts: tuple[str, ...]) -> str | None:
         # Visual Studio's solution-level MCP servers.
         or (name == "mcp.json" and above[-1:] == [".vs"])
         or (name.endswith(".json") and above[-2:] == [".github", "hooks"])
+        # Copilot CLI starts the servers these name.
+        or (name in ("mcp.json", "lsp.json") and above[-1:] == [".github"])
         or (in_agent_dir and name.endswith(_YAML_SUFFIXES))
         # A custom command (.gemini/commands/x.toml) is a prompt the agent runs by name.
         or (in_agent_dir and name.endswith(".toml") and "commands" in above)

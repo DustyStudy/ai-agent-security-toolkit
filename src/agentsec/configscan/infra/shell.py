@@ -32,15 +32,23 @@ _SH_PART = re.compile(r"""'([^']*)'?|"((?:\\[\s\S]|[^"\\])*)"?|\\([\s\S])|([^'"\
 # $'...', a brace list, cmd's ^ and %VAR%, PowerShell's backtick; with the shell unknown, also a
 # backslash. Read outside single quotes (cmd has none), before the first "=".
 _OPAQUE = {
-    "": re.compile(r"[$\\]|\{[^}]*(?:,|\.\.)[^}]*\}"),
-    "sh": re.compile(r"\$|\{[^}]*(?:,|\.\.)[^}]*\}"),
+    "": re.compile(r"[$\\]"),
+    "sh": re.compile(r"\$"),
     "cmd": re.compile(r"[\^%]"),
     "pwsh": re.compile(r"[`$]"),
 }
 
 
+def _is_opaque(word: str, dialect: str) -> bool:
+    if _OPAQUE[dialect].search(word):
+        return True
+    # A brace list, {a,b} or {1..3}. Not a regex: with no "}" one reads the rest at every "{".
+    lists = (part.partition("{")[2] for part in word.split("}")[:-1])
+    return dialect in ("", "sh") and any("," in p or ".." in p for p in lists)
+
+
 class _Word(str):
-    """A shell word as the shell passes it; ``opaque`` when it holds a construct in _OPAQUE."""
+    """A shell word as the shell passes it; ``opaque`` when _is_opaque says so."""
 
     opaque = False
 
@@ -151,7 +159,7 @@ def _split_command(text: str, dialect: str = "") -> list[list[str]]:
             head = word.split("=", 1)[0]
             if dialect != "cmd" and "'" in head:
                 head = re.sub(r"'[^']*'?", "", head)
-            item.opaque = bool(_OPAQUE[dialect].search(head))
+            item.opaque = _is_opaque(head, dialect)
             if joins:
                 _glue(joins, item)
                 last = joins

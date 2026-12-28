@@ -328,7 +328,10 @@ _LINES_STRING = re.compile(
     r"(?:(?<![^\s:,\[{(=])|(?<=(?<!\w)b))(?:\"((?:[^\"\\\n]|\\.)*+)(?:\"|\\?\Z)|'((?:[^'\\\n]|\\.)*+)(?:'|\\?\Z))"
 )
 _LINES_BREAK = re.compile(r"\\[nt]")
-_LINES_LABELS = ("pass", "pw", "key", "secret", "token", "cred", "sig", "auth", "cookie")
+_LINES_LABELS = (
+    *("pass", "pw", "key", "secret", "token", "cred", "sig", "auth", "cookie"),
+    "securestring",
+)
 _LINES_EDGE = _PCT_REACH + 256  # how far _windows reads past an escape
 _LINES_ESC = re.compile(r"(?P<ws>\\[nrt'])|" + _ESC.pattern)
 

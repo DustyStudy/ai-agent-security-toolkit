@@ -225,7 +225,7 @@ def _holds_value(m: re.Match[str]) -> bool:
     if re.fullmatch(r"[^\\]{0,3}\\", value) and re.match(r"\r?\n", m.string[m.end(1) :][:2]):
         return True
     # A prompt that ends a JSON string in a JSON string ("Password:\\n\"): no value.
-    if re.fullmatch(r"(?:\\+[nrt])+\\+", value) and m.string[m.end(1) :][:1] in ('"', "'"):
+    if re.fullmatch(r"(?:\\+[nrt])+\\*", value) and m.string[m.end(1) :][:1] in ('"', "'"):
         return False
     # One mark repeated is a rule line or a mask: "token" ending a line, then a setext
     # underline or pytest's "=====" banner (two texts joined), or password=********.

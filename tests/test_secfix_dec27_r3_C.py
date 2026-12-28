@@ -8,6 +8,7 @@ import json
 
 import pytest
 
+from agentsec.gateway.holdback import Holdback
 from agentsec.middleware.audit import AuditLogger, MemorySink
 from agentsec.middleware.dlp import DEFAULT_DLP
 from agentsec.middleware.redact import redact_text
@@ -218,3 +219,150 @@ def test_a_literal_in_a_command_behind_a_here_string_is_hidden(command: str) -> 
 def test_a_here_string_of_a_command_s_output_is_kept(command: str) -> None:
     _kept(command + "\n")
     _kept(json.dumps({"o": f"cd /srv\n{command}\n"}))
+
+
+# --- Found in those fixes -------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        json.dumps({PW: S}),
+        f'<add key="{PW}" value="{S}"/>',
+        f"{{'{PW}': '{S}'}}",
+    ],
+)
+def test_a_double_escape_far_inside_a_string_is_decoded_twice(snippet: str) -> None:
+    lines = "an ordinary line of the feed\n" * 50
+    shown = html.escape("<pre>" + html.escape(snippet) + "</pre>")
+    _hidden(json.dumps({"body": f"your token\n{lines}{shown}\n{lines}"}))
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"id,user,{PW}\n0,al,{S}\n1,bo,{T}\n",
+        f"| user | {PW} |\n|---|---|\n| al | {S} |\n| bo | {T} |\n",
+        f"{PW}: |\n  {S}\n  {T}\nuser: al\n",
+        f"it's one\n{PW}: {S}\napi_key: {T}\n",
+    ],
+)
+def test_a_text_in_python_bytes_reads_as_the_text(text: str) -> None:
+    done = f"CompletedProcess(args=['x'], returncode=0, stdout={text.encode()!r}, stderr=b'')"
+    _hidden(done)
+    _hidden(repr((text.encode(), b"")))
+    _hidden(json.dumps({"r": done}))
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        f'<Login user="" {PW}=""/>\n<Title text="Sign in"/>\n',
+        f'<Login {PW}="">\n<Title text="Sign in"/>\n',
+        f"return ['{PW}' => \"\", 'host' => \"db1\"];\n",
+        f'{PW} = ""\t; set later\nhost = "db1"\n',
+        f'{PW} = ""# set in CI\nhost = "db1"\n',
+        f'{PW} <- ""\nhost <- "db1"\n',
+        f'{PW} = "".join(parts)\nhost = "db1"\n',
+        f'{PW}=""&host="db1"\n',
+    ],
+)
+def test_more_empty_credentials_in_code_are_kept(code: str) -> None:
+    _kept(code)
+    _kept(json.dumps({"o": code}))
+
+
+@pytest.mark.parametrize("op", [": ", ":", " => ", "="])
+def test_a_doubled_value_that_starts_with_a_mark_is_hidden(op: str) -> None:
+    for lead in "/#.&>":
+        _hidden(f'id,data\n1,"{{""user"": ""al"", ""{PW}""{op}""{lead}{S}""}}"\n')
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        f'<input type="{PW}" name="{PW}" required>',
+        f'<input type="{PW}" class="wide" id="pw" placeholder="Your {PW}">',
+        f'<input name="{PW}" type="{PW}" value="">',
+        f'<input type="{PW}" name="{PW}" value={{{PW}}} />',
+    ],
+)
+def test_a_password_field_is_kept(field: str) -> None:
+    _kept(f"<p>Sign in</p>\n{field}\n")
+    _kept(json.dumps({"o": f"<p>Sign in</p>\n{field}\n"}))
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f'<input type="{PW}" value="{S}">',
+        f'<input type="{PW}" name="{PW}" value="{S}">',
+        f'<param name="{PW}" value="{S}"/>',
+        f'<input name="{PW}" value={{{S}}} />',
+        f'var {PW} string = "{S}"',
+    ],
+)
+def test_a_value_in_a_password_field_is_hidden(text: str) -> None:
+    _hidden(text)
+
+
+@pytest.mark.parametrize("end", ["\n", " \n", "\n\n", "\r\n", "\t"])
+def test_a_prompt_that_ends_a_string_is_kept(end: str) -> None:
+    prompt = f"{PW.title()}:{end}"
+    _kept(json.dumps({"stderr": prompt, "code": 0}))
+    _kept(json.dumps([{"t": prompt}, {"t": "Signed in as al\n"}]))
+    _kept(json.dumps({"r": json.dumps({"stderr": prompt, "code": 0})}))
+    _hidden(json.dumps({"r": json.dumps({"stderr": f"{prompt}{S}\n", "code": 0})}))
+
+
+def test_a_block_far_inside_a_json_string_is_not_streamed() -> None:
+    lead = "a plain line of the log in it\n" * 60
+    text = json.dumps({"o": f"{lead}{PW}: |\n  {S}\n  {T}\nuser: al\n" + "more of it\n" * 60})
+    stream = Holdback(GUARD, 256)
+    out = "".join(stream.feed(text[i : i + 40]) for i in range(0, len(text), 40))
+    assert S not in out
+    assert T not in out
+    plain = json.dumps({"o": lead + "more of it\n" * 60})
+    stream = Holdback(GUARD, 256)
+    assert "".join(stream.feed(plain[i : i + 40]) for i in range(0, len(plain), 40))
+
+
+@pytest.mark.parametrize(
+    "head",
+    [
+        "$s = ConvertTo-SecureString @Q",
+        "$s = ConvertTo-SecureString -String @Q",
+        f"${PW} = ConvertTo-SecureString -AsPlainText:$true -Force @Q",
+        f"${PW} = [string]@Q",
+        f"New-X -{PW.title()} @Q",
+        f"New-X -{PW.title()} (@Q",
+        f"New-X -{PW.title()} (ConvertTo-SecureString @Q",
+    ],
+)
+def test_more_here_strings_are_hidden(head: str) -> None:
+    for quote in "\"'":
+        text = f"{head}\n{S}\n{T}\nQ@ -AsPlainText -Force\n".replace("Q", quote)
+        _hidden(text)
+        _hidden(json.dumps({"o": text}))
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        f"read {PW} <<< `echo {S}`",
+        f"{PW}=$(tr -d '\\n' <<< {S})",
+        f'{PW}=$(jq -r ".a" <<< "{S}")',
+        f"{PW}=$(cut -d' ' -f1 <<< '{S}')",
+    ],
+)
+def test_a_literal_behind_a_quoted_option_is_hidden(command: str) -> None:
+    _hidden(command + "\n")
+
+
+def test_a_view_s_padding_makes_no_finding() -> None:
+    inner = json.dumps({"o": f"{SECRET} = <<EOT\n"})
+    for text in (inner, json.dumps({"r": inner})):
+        shown, found = redact_text(text)
+        assert len(found) == 1
+        assert shown.endswith(text[text.index("EOT") + 5 :].lstrip("\\n")), shown
+        assert GUARD.process(text).allowed

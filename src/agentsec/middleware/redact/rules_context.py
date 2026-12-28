@@ -714,20 +714,22 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
                 group=3,
             ),
             # A command with a literal in it: read NAME <<< $(echo x), "$(cat <<< "x")".
-            _Rule(
-                kind,
-                "secret",
-                re.compile(
-                    _READ
-                    + name
-                    + _READ_MORE
-                    + r"[ \t]*+<<<[ \t]*+"
-                    + _NOT_VARIABLES
-                    + r"\\{0,7}\"?(\$\("
-                    + _ANY_COMMAND
-                    + r"\)|`[^`\n]{1,1024}+`)"
-                ),
-                group=1,
+            *(
+                _Rule(
+                    kind,
+                    "secret",
+                    re.compile(
+                        _READ
+                        + name
+                        + _READ_MORE
+                        + r"[ \t]*+<<<[ \t]*+"
+                        + _NOT_VARIABLES
+                        + r"\\{0,7}\"?"
+                        + command
+                    ),
+                    group=1,
+                )
+                for command in (r"\$\((" + _ANY_COMMAND + r")\)", r"`([^`\n]{1,1024}+)`")
             ),
             # The shell's here-string: read NAME <<< x, NAME=$(base64 -d <<< x).
             *_assignment_rules(

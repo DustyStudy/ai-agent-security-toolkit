@@ -1,0 +1,522 @@
+"""agentsec hook, Dec 27 lane B: file names and conflicts the commit check misread, commits in
+submodules and other repositories, git variables set in an odd spelling, a slow pattern, and
+redirections in front of the example policy's shell rules."""
+
+from __future__ import annotations
+
+import json
+import os
+import random
+import shutil
+import string
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from agentsec.integrations import claude_code_git
+from agentsec.integrations.claude_code import _REDIRECTION, BLOCK, handle, unquoted
+from agentsec.integrations.claude_code_git import _file_name, commit_secrets
+from agentsec.sandbox import Policy
+from agentsec.sandbox.validators import check_arg
+from tests.conftest import child_pythonpath, fake_github_token
+from tests.test_claude_code_hook_events import (
+    git,
+    hermetic_git,  # noqa: F401 - autouse fixture
+    init_repo,
+    repo,  # noqa: F401 - fixture
+    stage,
+)
+from tests.test_claude_code_shell_rules import RULE
+
+pytestmark = pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+
+TOKEN = fake_github_token()
+_RANDOM = random.Random(27)
+posix = pytest.mark.skipif(os.name == "nt", reason="names Windows does not have")
+
+
+def pem(kind: str = "PRIVATE KEY", indent: str = "") -> str:
+    chars = string.ascii_letters + string.digits
+    body = ["".join(_RANDOM.choices(chars, k=64)) for _ in range(20)]
+    lines = ["-----BEGIN " + f"{kind}-----", *body, f"-----END {kind}-----"]
+    return "".join(f"{indent}{line}\n" for line in lines)
+
+
+def add_file(repo: Path, name: str | bytes, text: str) -> None:  # noqa: F811
+    path = os.path.join(os.fsencode(repo), os.fsencode(name))
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", newline="\n") as fh:
+        fh.write(text)
+
+
+# ------------------------------------------------- B1, B3: names and conflicts
+NAMES = [
+    ("key.pem", ()),
+    ("my key.pem", ()),
+    ("a b/key.pem", ()),
+    ("clé.pem", ()),
+    ("b/key.pem", ()),
+    ("k/key.pem", ("diff.mnemonicPrefix", "true")),
+    ("b/key.pem", ("diff.noprefix", "true")),
+    ("k/key.pem", ("diff.dstPrefix", "new/")),
+    ("k/key.pem", ("core.quotePath", "false")),
+]
+ODD_NAMES = [b'q"t.pem', b"t\tb.pem", b"b\\s.pem", b"n\nl.pem", b"cl\xe9.pem", b"d\xe9/k.pem",
+             b'a "b.pem', b"2:x", b"t\t", b"\\303.pem"]  # fmt: skip
+
+
+def replaced_key_is_found(repo, name, config):  # noqa: F811
+    if config:
+        git(repo, "config", *config)
+    add_file(repo, name, pem("CERTIFICATE"))
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "cert")
+    add_file(repo, name, pem("CERTIFICATE"))
+    for command in ("git commit -am x", "git add -A . ; git commit -m x"):
+        assert commit_secrets(command, str(repo)) == [], command
+    git(repo, "add", "-A")
+    assert commit_secrets("git commit -m x", str(repo)) == []
+    add_file(repo, name, pem())
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "key")
+    add_file(repo, name, pem())
+    for command in ("git commit -am x", "git add -A . ; git commit -m x"):
+        assert "private_key_block" in commit_secrets(command, str(repo))[0], command
+    git(repo, "add", "-A")
+    [reason] = commit_secrets("git commit -m x", str(repo))
+    assert "private_key_block" in reason
+    reason.encode()  # it is printed: no lone surrogate
+
+
+@pytest.mark.parametrize("name, config", NAMES)
+def test_replaced_key_body_is_found_whatever_the_name_or_prefix(repo, name, config):  # noqa: F811
+    replaced_key_is_found(repo, name, config)
+
+
+@posix
+@pytest.mark.parametrize("name", ODD_NAMES)
+def test_replaced_key_body_is_found_under_an_odd_name(repo, name):  # noqa: F811
+    replaced_key_is_found(repo, name, ())
+
+
+@posix
+@pytest.mark.parametrize("name", ODD_NAMES)
+def test_untracked_file_with_an_odd_name_is_read(repo, name):  # noqa: F811
+    add_file(repo, name, "ok\n")
+    assert commit_secrets("git add -A && git commit -m x", str(repo)) == []
+    add_file(repo, name, TOKEN + "\n")
+    [reason] = commit_secrets("git add -A && git commit -m x", str(repo))
+    assert "github_token" in reason
+    reason.encode()
+
+
+@posix
+def test_repository_in_a_folder_whose_name_is_not_utf8(tmp_path):
+    top = Path(os.fsdecode(os.path.join(os.fsencode(tmp_path), b"d\xe9")))
+    init_repo(top)
+    assert commit_secrets("git add -A && git commit -m x", str(top)) == []
+    add_file(top, "k", TOKEN + "\n")
+    assert "github_token" in commit_secrets("git add -A && git commit -m x", str(top))[0]
+
+
+@posix
+def test_links_fifos_and_embedded_repositories_are_still_skipped(repo):  # noqa: F811
+    os.symlink("nowhere", repo / "broken")
+    os.symlink("README", repo / "link")
+    os.mkfifo(repo / "fifo")
+    init_repo(repo / "inner")
+    assert commit_secrets("git add -A && git commit -m x", str(repo)) == []
+
+
+@pytest.mark.parametrize(
+    "header, name",
+    [
+        ("b/a", "a"),
+        ("b/b/a", "b/a"),
+        ("b/a b\t", "a b"),
+        (r'"b/t\tq\"s\\n\n"', 't\tq"s\\n\n'),
+        ('"b/a\\" b"\t', 'a" b'),
+        (r'"b/cl\303\251"', "clé"),
+        ("/dev/null", "/dev/null"),
+    ],
+)
+def test_file_name_of_a_diff_header(header, name):
+    assert _file_name(header) == name
+
+
+def test_listed_file_that_is_not_there_is_a_failure(repo):  # noqa: F811
+    with pytest.raises(claude_code_git.GitError, match="cannot be found"):
+        list(claude_code_git._whole_files(str(repo), "README\0gone\0"))
+    assert len(list(claude_code_git._whole_files(str(repo), "README\0gone\0", deleted=True))) == 1
+
+
+def test_key_indented_in_yaml_is_found(repo):  # noqa: F811
+    stage(repo, "s.yaml", "key: |\n" + pem(indent="  "))
+    git(repo, "commit", "-qm", "s")
+    (repo / "s.yaml").write_text("key: |\n" + pem(indent="  "))
+    assert "private_key_block" in commit_secrets("git commit -am x", str(repo))[0]
+
+
+def conflict(repo, name, ours, theirs):  # noqa: F811
+    stage(repo, name, pem())
+    git(repo, "commit", "-qm", "base")
+    for branch, text in (("theirs", theirs), ("main", ours)):
+        git(repo, "checkout", "-q", *(["-b"] if branch == "theirs" else []), branch)
+        if text is None:
+            git(repo, "rm", "-q", name)
+        else:
+            stage(repo, name, text)
+        git(repo, "commit", "-qm", branch)
+    with pytest.raises(Exception, match="merge"):
+        git(repo, "merge", "theirs")
+
+
+@pytest.mark.parametrize("sides", ["both changed", "ours deleted", "theirs deleted"])
+def test_conflict_resolved_in_the_worktree_is_read(repo, sides):  # noqa: F811
+    ours = None if sides == "ours deleted" else pem()
+    theirs = None if sides == "theirs deleted" else pem()
+    conflict(repo, "my key.pem", ours, theirs)
+    (repo / "my key.pem").write_text(pem())
+    for command in ("git commit -am x", "git add -A && git commit -m x"):
+        assert "my key.pem" in commit_secrets(command, str(repo))[0], command
+    (repo / "my key.pem").write_text(pem("CERTIFICATE"))
+    assert commit_secrets("git commit -am x", str(repo)) == []
+    (repo / "my key.pem").unlink()  # resolved by deleting it
+    assert commit_secrets("git commit -am x", str(repo)) == []
+
+
+# ------------------------------------------------- B2: other repositories
+@pytest.fixture
+def nested(tmp_path):
+    """top, with the submodule "a sub" in it, with the submodule deep in that."""
+    top, middle, deep = (init_repo(tmp_path / n) for n in ("top", "middle", "deep"))
+    allow = ("-c", "protocol.file.allow=always", "submodule", "--quiet")
+    for outer, inner, name in ((middle, deep, "deep"), (top, middle, "a sub")):
+        git(outer, *allow, "add", str(inner), name)
+        git(outer, "commit", "-qm", "sub")
+    git(top, *allow, "update", "--init", "--recursive")
+    return top
+
+
+FOREACH = [
+    "git submodule foreach git commit -m x",
+    "git submodule foreach 'git commit -m x'",
+    "git submodule --quiet foreach --recursive 'git add -A; git commit -m x'",
+    "git submodule foreach 'git commit -am x || :'",
+    "git sub''module for\"each\" 'git commit -m x'",
+    "bash -c 'git submodule foreach \"git add -A && git commit -m x\"'",
+    'bash -c "git submodule foreach \\"git add -A; git commit -m x\\""',
+    "true && git submodule foreach git {commit,-m,x}",
+    "git -c a.b=c submodule foreach 'g\\it com\\mit -m x'",
+]
+
+
+@pytest.mark.parametrize("command", FOREACH)
+def test_commit_in_every_submodule_reads_the_submodules(nested, command):
+    assert commit_secrets(command, str(nested)) == []
+    for where in ("a sub", "a sub/deep"):
+        stage(nested / where, "k.txt", TOKEN + "\n")
+        assert "k.txt (github_token)" in commit_secrets(command, str(nested))[0], where
+        git(nested / where, "rm", "-qf", "k.txt")
+
+
+def test_foreach_from_elsewhere_and_with_no_gitmodules_in_the_worktree(nested, tmp_path):
+    away = init_repo(tmp_path / "away")
+    for command in (
+        "git -C ../top submodule foreach git commit -m x",
+        "cd ../top && git submodule foreach git commit -m x",
+        "bash -c 'git -C ../top submodule foreach git commit -m x'",
+    ):
+        (nested / "a sub" / "k.txt").unlink(missing_ok=True)
+        assert commit_secrets(command, str(away)) == [], command
+        (nested / "a sub" / "k.txt").write_text(TOKEN)
+        assert "k.txt" in commit_secrets(command, str(away))[0], command
+    (nested / ".gitmodules").unlink()  # git then takes it from the index
+    assert "k.txt" in commit_secrets(FOREACH[0], str(nested))[0]
+
+
+def test_foreach_commit_that_cannot_be_checked_is_denied(nested, monkeypatch):
+    for command in (
+        'git -C "$X" submodule foreach git commit -m x',
+        "git --git-dir=../o/.git submodule foreach git commit -m x",
+    ):
+        assert "does not follow" in commit_secrets(command, str(nested))[0]
+    monkeypatch.setattr(claude_code_git, "MAX_DIFF_BYTES", 2000)
+    (nested / "a sub" / "big").write_text("x" * 5000)
+    assert "over 2000 bytes" in commit_secrets(FOREACH[0], str(nested))[0]
+
+
+def test_other_foreach_commands_are_not_held_to_it(nested):
+    (nested / "a sub" / "k.txt").write_text(TOKEN)
+    for command in (
+        "git submodule foreach git status",
+        "git submodule foreach 'git fetch; git checkout main'",
+        "git submodule update --init && git commit -m x",
+        "git commit -m 'run git submodule foreach git commit'",
+        "git log --grep 'submodule foreach git commit'",
+        'git -C "$X" submodule foreach git pull',
+    ):
+        assert commit_secrets(command, str(nested)) == [], command
+    # Many clean submodules are no reason to deny.
+    (nested / "a sub" / "k.txt").unlink()
+    names = "".join(f'[submodule "s{i}"]\n\tpath = s{i}\n\turl = x\n' for i in range(12))
+    with open(nested / ".gitmodules", "a") as fh:
+        fh.write(names)
+    for i in range(12):
+        init_repo(nested / f"s{i}")
+    assert commit_secrets(FOREACH[0], str(nested)) == []
+
+
+def test_for_each_repo_commit_is_denied(repo):  # noqa: F811
+    for command in (
+        "git for-each-repo --config=x.repo commit -m x",
+        "git for-each-repo --config x.repo 'commit' -m x",
+        "git -c x.repo=/r for-each-''repo --config=x.repo com\"mit\" -m x",
+        "bash -c 'git for-each-repo --config=x.repo commit -m x'",
+        "git for-each-repo --config=x.repo {commit,-m,x}",
+    ):
+        assert "for-each-repo" in commit_secrets(command, str(repo))[0], command
+    for command in (
+        "git for-each-repo --config=maintenance.repo maintenance run --auto",
+        "git for-each-repo --config=x.repo commit-graph write",
+        "git log --grep 'for-each-repo commit'",
+        "git commit -m 'git for-each-repo can commit'",
+        "git for-each-repo --config=x.repo status; git commit -m x",
+    ):
+        assert commit_secrets(command, str(repo)) == [], command
+
+
+# ------------------------------------------------- B4: time
+@pytest.mark.parametrize("tool", ["Bash", "PowerShell"])
+@pytest.mark.parametrize(
+    "unit",
+    ["-c", "export ", "(export ", "-c export ", "{GIT_DIR,", "GIT_{", "GIT_DIR ", "Env: -a ",
+     "CDPATH=", "git submodule ", "git submodule foreach ", "for-each-repo "],
+)  # fmt: skip
+def test_long_commit_line_stays_fast(repo, tool, unit):  # noqa: F811
+    command = "git commit -m x # pwsh ^ `u{41} $'\\x41' " + unit * (190_000 // len(unit))
+    start = time.perf_counter()
+    commit_secrets(command, str(repo), tool)
+    assert time.perf_counter() - start < 12.0
+
+
+@pytest.mark.parametrize("tool", ["Bash", "PowerShell"])
+def test_hook_command_answers_a_long_commit_line_in_time(repo, tmp_path, tool):  # noqa: F811
+    policy = tmp_path / "p.yaml"
+    args = "{args: {command: {type: string}}}"
+    policy.write_text(f"version: 2\ntools:\n  Bash: {args}\n  PowerShell: {args}\n")
+    event = {
+        "hook_event_name": "PreToolUse",
+        "session_id": "s",
+        "cwd": str(repo),
+        "tool_name": tool,
+        "tool_input": {"command": "git commit --allow-empty -m x # " + "-c" * 95_000},
+    }
+    done = subprocess.run(
+        [sys.executable, "-c", "import sys; from agentsec.cli import main; sys.exit(main())",
+         "hook", "--policy", str(policy), "--state-dir", str(tmp_path / "st"), "--deadline", "25"],
+        input=json.dumps(event), capture_output=True, text=True, timeout=100,
+        env={**os.environ, "PYTHONPATH": child_pythonpath()},
+    )  # fmt: skip
+    assert done.returncode == 0, done.stderr
+
+
+def test_filter_pattern_still_sees_a_variable_in_a_config_option():
+    for text in ("git -c x=$y commit", "git -c$y commit", "git -c a-c$y commit", "-c-c-c$"):
+        assert claude_code_git._SETS_FILTER.search(text), text
+    for text in ("git -c x=y commit", "git -c x=y commit $z", "-c-c-c"):
+        assert not claude_code_git._SETS_FILTER.search(text), text
+
+
+# ------------------------------------------------- B5, B6: options and variables
+@pytest.mark.parametrize("tool", ["Bash", "PowerShell"])
+def test_shallow_file_takes_the_next_word(repo, tool):  # noqa: F811
+    stage(repo, "k.txt", TOKEN + "\n")
+    for command in ("git --shallow-file log commit -m x", "git --shallow-file x commit -m x"):
+        assert commit_secrets(command, str(repo), tool) != [], command
+    assert commit_secrets("git --shallow-file x log", str(repo), tool) == []
+
+
+MOVED = [
+    ("Bash", "export GIT_INDEX''_FILE=.git/alt; git commit -m x"),
+    ("Bash", 'export "GIT_INDEX"_FILE=.git/alt; git commit -m x'),
+    ("Bash", r"declare -x GIT_\INDEX_FILE=.git/alt; git commit -m x"),
+    ("Bash", "printf -v GIT_INDEX_FILE .git/alt; export GIT_INDEX_FILE; git commit -m x"),
+    ("Bash", "set -a; read -r GIT_INDEX_FILE <<< .git/alt; git commit -m x"),
+    ("Bash", "export GIT_{INDEX_FILE,X}=.git/alt; git commit -m x"),
+    ("Bash", "export {GIT_INDEX_FILE,X}=.git/alt; git commit -m x"),
+    ("Bash", "set -a; : ${GIT_INDEX_FILE:=.git/alt}; git commit -m x"),
+    ("Bash", "for GIT_DIR in ../o/.git; do export GIT_DIR; done; git commit -m x"),
+    ("Bash", "bash -c 'read GIT_DIR < f; export GIT_DIR; git commit -m x'"),
+    ("PowerShell", "Set-Item Env:/GIT_INDEX_FILE .git/alt; git commit -m x"),
+    ("PowerShell", "Set-Item Env:\\GIT_INDEX_FILE .git/alt; git commit -m x"),
+    ("PowerShell", "New-Item -Path Env: -Name GIT_INDEX_FILE -Value a; git commit -m x"),
+    ("PowerShell", "[Environment]::SetEnvironmentVariable('GIT_INDEX_FILE', 'a'); git commit"),
+]
+
+
+@pytest.mark.parametrize("tool, command", MOVED)
+def test_git_variable_in_any_spelling_is_denied(repo, tool, command):  # noqa: F811
+    [reason] = commit_secrets(command, str(repo), tool)
+    assert "GIT_*" in reason
+
+
+def test_cdpath_makes_a_folder_change_unknown(repo):  # noqa: F811
+    (repo / "sub").mkdir()
+    for command in (
+        "CDPATH=../other; cd sub && git commit -m x",
+        "CD''PATH=../other; cd sub && git commit -m x",
+        "export CDPATH=:../other; cd sub; git commit -m x",
+        "read CDPATH <<< ../other; cd sub && git commit -m x",
+        "printf -v CDPATH ../other; cd sub && git commit -m x",
+    ):
+        assert "CDPATH" in commit_secrets(command, str(repo))[0], command
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "CDPATH= cd sub && git commit -m x",
+        "CDPATH='' cd sub && git commit -m x",
+        "export CDPATH=; cd sub && git commit -m x",
+        "unset CDPATH; cd sub && git commit -m x",
+        "CDPATH=../other; git commit -m x",
+        "git log --grep GIT_DIR && git commit -m x",
+        "git commit -m 'export GIT_DIR before the hook runs'",
+        "git commit -m 'set CDPATH and read GIT_INDEX_FILE'",
+        'for f in "$GIT_DIR"/hooks; do echo $f; done; git commit -m x',
+        'export ROOT="${GIT_WORK_TREE}/x"; git commit -m x',
+        "printf '%s' $GIT_DIR; git commit -m x",
+    ],
+)
+def test_commits_that_move_nothing_still_pass(repo, command):  # noqa: F811
+    (repo / "sub").mkdir()
+    assert commit_secrets(command, str(repo)) == []
+
+
+# ------------------------------------------------- B7: the example policy's shell rules
+PUSH = "gi" + "t push -f origin main"
+RESET = "gi" + "t reset --hard"
+DENY = [
+    *(before + PUSH for before in (">x ", "2>&1 ", "</dev/null ", "&>x ", "<<<a ", "{fd}>x ",
+                                   ">'a b' ", ">|x ", "exec 3<&- ", "2>/dev/null >x ",
+                                   "a+=1 ", "a[0]=1 ", "a[0]+=1 b=2 ", "timeout .5 ",
+                                   "/usr/bin/env ", "/usr/bin/env -i ", "/usr/bin/sudo -u me ",
+                                   "/usr/bin/timeout 5 ")),
+    *(PUSH + after for after in (">x", " 2>x", "&>x", ">>x 2>&1")),
+    f"`{PUSH}`",
+    f'echo "`{PUSH}`"',
+    f"`{RESET}`",
+    "`gi" + "t push -f`",
+    "`gi" + "t push --mirror`",
+    "`gi" + "t push origin :main`",
+    "`gi" + "t clean -fd`",
+    "`r" + "m -rf ~`",
+    "gi" + "t push origin main -f; ls",
+    "(gi" + "t push origin main -f)",
+    "gi" + "t push origin main -d; ls",
+    "coproc X { " + PUSH + "; }",
+    "coproc { " + PUSH + "; }",
+    f"eval '{PUSH}'",
+    f'eval "{RESET}"',
+    "eval 'gi" + "t push -f'",
+    "e\\val 'gi" + "t push -f'",
+    "{fd[0]}>x " + PUSH,
+    PUSH.replace(" push", " 2>/dev/null push"),
+    PUSH.replace(" push", " >x push"),
+    PUSH.replace(" push", " -C. push"),
+    PUSH.replace(" push", " -C a\\ b push"),
+    PUSH.replace(" push", " --attr-source HEAD push"),
+    PUSH.replace(" push", " --shallow-file x push"),
+    PUSH.replace(" -f", " 2>&1 -f"),
+    RESET.replace(" reset", " 2>x reset"),
+    ">x r" + "m -rf /",
+    "r" + "m 2>x -rf /",
+    "r" + "m -rf />x",
+    "echo x > .claude/settings.json",
+    "cat i >/dev/sda",
+]  # fmt: skip
+ALLOW = [
+    "make 2>&1 | tee log",
+    "env 2>/dev/null python x.py",
+    "env FOO=1 python x.py > out.txt 2>&1",
+    "gi" + "t push -f origin feat > log",
+    "gi" + "t push origin main 2>&1 | tail -3",
+    "gi" + "t -C. status",
+    "cat < f > /dev/null",
+    "cat <<EOF > notes.txt\nhello\nEOF",
+    "diff <(sort a) <(sort b)",
+    "tee >(wc -l) < f",
+    "gh pr create --title 'a > b' --body x",
+    f"gh pr create --title 'never > {RESET}'",
+    "echo $((1 << 2)) >x",
+    "a[0]=1 make",
+    "coproc X { make; }",
+    "timeout .5 make",
+    "/usr/bin/env python x.py",
+    "eval 'make all'",
+    'eval "$(ssh-agent -s)"',
+    "x=`gi" + "t status`",
+    "ls a\\ b && gi" + "t push origin feat",
+    "r" + "m -rf ./a\\ b",
+]
+
+
+def example(command: str, tmp_path: Path) -> int:
+    policy = Policy.from_dict(
+        {"version": 2, "tools": {"Bash": {"args": {"command": {"type": "string"}}}}}
+    )
+    policy.tools["Bash"].args["command"] = RULE
+    event = {
+        "hook_event_name": "PreToolUse",
+        "session_id": "b7",
+        "tool_name": "Bash",
+        "tool_input": {"command": command},
+        "cwd": str(tmp_path),
+    }
+    return handle(event, policy, tmp_path / "state").exit_code
+
+
+@pytest.mark.parametrize("command", DENY)
+def test_example_rules_deny(tmp_path, command):
+    assert example(command, tmp_path) == BLOCK
+
+
+@pytest.mark.parametrize("command", ALLOW)
+def test_example_rules_allow(tmp_path, command):
+    assert example(command, tmp_path) == 0
+
+
+def test_views_without_redirections_and_escaped_blanks():
+    assert unquoted(r"git -C a\ b x\;") == "git -C a_b x;"
+    for text, left in (
+        ("a 2>&1 b", "a   b"),
+        ("a2>x b", "a2  b"),
+        ("a <(b) >(c)", "a <(b) >(c)"),
+        ("cat <<E\nbody\nE", "cat  \nbody\nE"),
+    ):
+        assert _REDIRECTION.sub(" ", text) == left
+
+
+@pytest.mark.parametrize(
+    "unit",
+    ["git -Ca ", "-Ca ", "git -C -Ca ", "a[0]=1 ", "a=/sudo ", "sudo -u /usr/bin/env ",
+     "/usr/bin/env ", "/env -u /env ", "coproc sudo { ", "coproc X ", "timeout .5 ", "/", "a/",
+     "`git push ", "timeout -s /timeout ", "flock -n /flock x ", "a[", "a+=1 ", "/find -exec "],
+)  # fmt: skip
+def test_example_rules_stay_fast(unit):
+    command = (unit * (8000 // len(unit) + 1))[:7980]
+    start = time.perf_counter()
+    check_arg(command + " push", RULE)
+    check_arg("git " + command, RULE)
+    assert time.perf_counter() - start < 5.0
+
+
+@pytest.mark.parametrize("unit", ["1", "{a", "{a}", "> ", ">", "<", "2>", ">x"])
+def test_redirection_pattern_is_linear(unit):
+    start = time.perf_counter()
+    _REDIRECTION.sub(" ", unit * (200_000 // len(unit)))
+    assert time.perf_counter() - start < 2.0

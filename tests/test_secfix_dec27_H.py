@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import gc
+import html
 import io
 import json
 import os
 import random
 import time
 import weakref
+from urllib.parse import quote, quote_plus
 
 import pytest
 
@@ -423,6 +425,60 @@ def test_a_heredoc_secret_closed_past_the_cut_leaves_no_line(text):
     assert _shown({"note": text}) == 0
 
 
+def _html_with_breaks(text):
+    return html.escape(text).replace("\r", "&#13;").replace("\n", "&#10;")
+
+
+# How a web page or a form writes a text: the rules read it decoded.
+ENCODINGS = {
+    "html": html.escape,
+    "html page": lambda t: f"<html><body><pre>{html.escape(t)}</pre></body></html>",
+    "html twice": lambda t: html.escape(html.escape(t)),
+    "html decimal": lambda t: t.replace("<", "&#60;").replace("'", "&#39;").replace('"', "&#34;"),
+    "html line breaks": _html_with_breaks,
+    "html line breaks twice": lambda t: html.escape(_html_with_breaks(t)),
+    "percent": quote,
+    "percent twice": lambda t: quote(quote(t)),
+    "form": quote_plus,
+}
+
+
+@pytest.mark.parametrize("encode", ENCODINGS.values(), ids=ENCODINGS)
+@pytest.mark.parametrize("name", ["hcl", "shell", "crlf"])
+def test_an_encoded_heredoc_secret_leaves_no_line(name, encode):
+    # A "+", a "<" and a quote in each line, so that every encoding writes some of it.
+    text = HEREDOCS[name]
+    for line in LINES:
+        text = text.replace(line, line + '+<"')
+    text = encode(text)
+    assert _shown(text) == 0
+    assert _shown(json.dumps({"body": text})) == 0
+
+
+@pytest.mark.parametrize("name", ["html line breaks", "html line breaks twice", "percent", "form"])
+def test_an_encoded_heredoc_cut_inside_an_escape_leaves_no_line(name):
+    encode = ENCODINGS[name]
+    # In an attribute, as XML writes a text of several lines.
+    text = f'<input value="{encode(HEREDOCS["shell"].replace(chr(10), chr(13) + chr(10)))}">'
+    end = text.rindex(encode("\r\n"), 0, 8000)  # a line break, cut at each of its characters
+    for at in range(end, end + len(encode("\r\n")) + 1):
+        assert _shown("#" * (8095 - at) + "\n" + text) == 0
+
+
+def test_an_html_heredoc_with_its_next_reference_past_the_cut_leaves_no_line():
+    """The rules read a text decoded only near a reference: here one line in 25 has one."""
+    lines = [f"{line}&amp;" if i % 25 == 0 else line for i, line in enumerate(LINES * 2)]
+    text = f"{NAME} = &lt;&lt;EOT\n" + "\n".join(lines) + "\nEOT\n"
+    for pad in range(0, 2400, 300):
+        assert _shown("#" * 70 + "\n" + "x\n" * (pad // 2) + text) == 0
+
+
+def test_a_heredoc_of_over_256_lines_keeps_its_preview():
+    """As docs/AUDIT.md section 5 says: no rule reads it to its end, cut or not."""
+    out = _output(f"{NAME} = <<EOT\n" + "a short line of it\n" * 480 + "EOT\n")
+    assert "[REDACTED" in out["truncated"] and "a short line of it" in out["truncated"]
+
+
 @pytest.mark.parametrize("before", [0, 1, 20, 36, 37, 38, 39, 40, 41, 60, 100, 300])
 @pytest.mark.parametrize("blank", [0, 40])
 @pytest.mark.parametrize("decoy", ["a", "pw_"])
@@ -487,6 +543,8 @@ def test_open_heredocs_puts_the_longest_first():
         "".join(f"user {i}: <<redacted>>\n" for i in range(600)),
         "".join(f"Order{i} : <<service>>\n" for i in range(600)),
         "the key:\n" + "".join(f"user {i}: <<redacted>>\n" for i in range(600)),
+        "motd = &lt;&lt;EOT\n" + "a line about the key &amp; more\n" * 600,
+        "GET /?token_type=1&amp;q=%3C%3CEOT%2B%0A\n" * 300,
     ],
 )
 def test_other_long_text_keeps_its_preview(text):
@@ -508,7 +566,8 @@ def test_only_a_heredoc_under_a_credential_name_is_open():
     "unit",
     ["=<<A\n", "=<<A", "= ", "<", "A\n", " \t", "=$(cat ", "\\\\"]
     + ["\n", "=<<A \x1b[1m", "\u0395=<<A\n", "\x1b]"]
-    + ["pw=<<A\n", "pw=<<pw", "pw ", "secret", "api key", "token\\"],
+    + ["pw=<<A\n", "pw=<<pw", "pw ", "secret", "api key", "token\\"]
+    + ["pw=&lt;&lt;A\n", "&amp;", "&#0", "&", "%25", "pw%3D%3C%3CA%0A", "%"],
 )
 def test_open_heredocs_is_linear(unit):
     def cost(n):

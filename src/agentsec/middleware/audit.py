@@ -71,6 +71,7 @@ from agentsec.middleware.redact.fold import _FOLD_RUN, ANY_CONTROL, _scan_fold_c
 from agentsec.middleware.redact.formats import _URL_QUOTE, HEREDOC_OPEN
 from agentsec.middleware.redact.fragments import _ESC_QUOTE
 from agentsec.middleware.redact.scan import _join_runs
+from agentsec.middleware.redact.views import _ESC, _PCT, _esc_char
 from agentsec.types import REASON_CODE, ranked_by_data
 
 _LOG = logging.getLogger("agentsec.audit")
@@ -842,9 +843,10 @@ def _closed(raw: str) -> Iterator[tuple[str, str]]:
     if words is None:
         yield "", ""  # keep nothing
     elif words:
-        # A \r\n in JSON cut in its second half would leave a \r in a line, which no rule reads.
-        head = _SPLIT_ESCAPE.sub("", raw)
-        yield head, "".join(f"\n{word}" for word in words) + "\n"
+        # A \r\n in JSON (or &#13;&#10;, %0D%0A) cut in its second half would leave a \r in a line,
+        # which no rule reads.
+        head = _SPLIT_REF.sub("", _SPLIT_ESCAPE.sub("", raw))
+        yield head, "".join(f"\n{word}" for word in words) + "\n" + _REF_TAIL
 
 
 _HEREDOC_LINES = 256  # what a heredoc rule reads up to the closing word (formats._heredoc)
@@ -855,20 +857,45 @@ _HEREDOC_SECRET = re.compile(rf"{_CREDENTIAL_LABEL}{_ESC_QUOTE}[ \t]*+(?={HEREDO
 # A line that may be the end of one, as formats._HEREDOC_END reads it.
 _HEREDOC_LAST = re.compile(r"(?m)^[ \t]*+([A-Za-z_]\w{0,63}+)[;,)\"\]]*+[ \t]*+\r?$")
 _NOT_BLANK = re.compile(r"(?m)^(?![ \t]*+\r?$)")
+# A percent escape or an HTML character reference (or a double-encoded one) the cut split.
+_SPLIT_REF = re.compile(r"(?:%(?:25)?[0-9A-Fa-f]?|&(?:(?i:amp);)?(?:#?\w{0,8})?)\Z")
+# The rules decode these only near one (views._windows). Written after the closing words, so that
+# the text up to them is read decoded, as it is when the next one is past the cut.
+_REF_TAIL = "&lt;%41"
+
+
+def _pct_char(m: re.Match[str]) -> str:
+    return chr(int(m[0][1:], 16))
+
+
+def _ref_char(m: re.Match[str]) -> str:
+    return _esc_char(m) or m[0]
+
+
+def _ref_views(view: str) -> Iterator[str]:
+    """``view``, and it with its percent escapes, or its JSON escapes and HTML references,
+    decoded once and twice, as views._pct_windows and _esc_windows decode them."""
+    yield view
+    if "%" in view and (once := _PCT.sub(_pct_char, view)) != view:
+        yield from (once, _PCT.sub(_pct_char, once))
+    if ("&" in view or "\\" in view) and (once := _ESC.sub(_ref_char, view)) != view:
+        yield from (once, _ESC.sub(_ref_char, once))
 
 
 def _open_heredocs(raw: str) -> list[str] | None:
     """The word of each heredoc assigned to a credential name in ``raw`` (a cut text) that no
-    line after it closes: the cut may have dropped that line. In the views the rules read: as written, folded, without
-    its control characters, and each of those with its escapes decoded (as _redact_escaped
-    decodes them). In the order to write them after ``raw``, one a line: the one with the most
-    lines first, so that each comes within the lines its rule reads. None if one does not."""
+    line after it closes: the cut may have dropped that line. In the views the rules read: as
+    written, folded, without its control characters, each of those as _ref_views decodes it, and
+    all that with its escapes decoded (as _redact_escaped decodes them). In the order to write
+    them after ``raw``, one a line: the one with the most lines first, so that each comes within
+    the lines its rule reads. None if one does not."""
     found: dict[str, int] = {}  # its lines so far
     level = raw
     for _ in range(4):
         runs = [_FOLD_RUN, *(_join_runs(level) if ANY_CONTROL.search(level) else ())]
         folds = [_folded(level, _scan_fold_char, run)[0] for run in runs]
-        for view in dict.fromkeys((level, *folds)):
+        shown = dict.fromkeys((level, *folds))
+        for view in dict.fromkeys(v for text in shown for v in _ref_views(text)):
             # Most text has none: two cheap tests before the names are looked for.
             if _HEREDOC_WORD.search(view) is None or _LABEL_HINT.search(view) is None:
                 continue

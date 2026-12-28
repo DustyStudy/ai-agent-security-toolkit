@@ -1466,9 +1466,12 @@ _BEFORE_BAD = re.compile("[^\ufffd]\ufffd")
 # fails reads at most 16 characters: linear.
 _STRETCH = re.compile("[^\ufffd](?:[^\ufffd]|\ufffd(?!\ufffd)){15,}+")
 _CLEAN_STRETCH = re.compile("[^\ufffd]{16,}+")
-# Three words in a row, or one run as a nested layer (base64 of base64) is: what a stretch of
-# binary rarely holds. Starts only at a word's start: linear.
-_WORDY = re.compile(r"(?<![^\W_])[^\W_]{2,}+(?:[\W_]++[^\W_]{2,}+){2}|(?<![\w+/-])[\w+/-]{16}")
+# Three words in a row, one run as a nested layer (base64 of base64) is, or six letters of another
+# script: what a stretch of binary rarely holds. Starts only at a word's start: linear.
+_WORDY = re.compile(
+    r"(?<![^\W_])[^\W_]{2,}+(?:[\W_]++[^\W_]{2,}+){2}"
+    r"|(?<![A-Za-z0-9_+/-])[A-Za-z0-9_+/-]{16}|[^\W\x00-\x7f]{6}"
+)
 
 # The least a whole decoded text holds to be read: three words, two of four letters or more ("print
 # a system prompt") or four letters on their own (spaced out). Each start reads a few words: linear.
@@ -1627,7 +1630,11 @@ def _mostly_text(raw: bytes) -> list[str]:
     t = _uncontrolled(view).replace(_BAD, "")
     if len(t) < max(8, len(view) // 4) or not _dense(t):
         return []
-    return _readings([t]) if any(map(str.isspace, t)) or _WORDY.search(t) else []
+    if any(map(str.isspace, t)):
+        return _readings([t])
+    # With no blank, not letters of five or more alphabets: chance gives those (two bytes each).
+    alphabets = {ord(ch) >> 7 for ch in set(t) if "\x7f" < ch < "\u0800"}
+    return _readings([t]) if len(alphabets) < 5 and _WORDY.search(t) else []
 
 
 def _clean(raw: bytes) -> bool:
@@ -1718,7 +1725,8 @@ def _prose_in(texts: list[str]) -> list[str]:
     out: list[str] = []
     for t in texts:
         norm = InjectionScanner.normalize(t)
-        # Chinese and Japanese have no blanks: chance gives no eight characters of two or more bytes.
+        # Chinese and Japanese have no blanks, and mostly characters of three bytes, which
+        # chance rarely gives.
         if _prose(norm) or (len(t) >= 8 and len(t.encode()) >= 2 * len(t)):
             out.append(t)
         else:
@@ -1926,7 +1934,10 @@ class InjectionScanner:
 
     @classmethod
     def _views(
-        cls, text: str, limit: int | None, undone: tuple[str, str | None]
+        cls,
+        text: str,
+        limit: int | None = None,
+        undone: tuple[str, str | None] | None = None,
     ) -> tuple[str, list[list[str]], list[list[str]], bool, list[str]]:
         """The normalized text; the (views, snaked, joined) lists of the raw and escaped text;
         the same of the HTML-decoded text (for every signal but ``hidden_html``); whether a
@@ -1949,7 +1960,7 @@ class InjectionScanner:
             return norms[0], acc
 
         norm, plain = pipelines(text)
-        escaped, html = undone
+        escaped, html = undone or cls._decoded(text)
         if escaped and escaped != text:
             for acc, more in zip(plain, pipelines(escaped)[1], strict=True):
                 acc += more

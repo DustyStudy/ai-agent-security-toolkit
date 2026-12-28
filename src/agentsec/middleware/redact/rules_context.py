@@ -126,6 +126,27 @@ def _xml_named(tags: str, name: str, value: str) -> re.Pattern[str]:
     )
 
 
+# A tag with name="password" (or id=, key=) or type="password", and its value= before or after
+# that, whatever attributes and line breaks (also escaped) stand between. Not a button or a
+# checkbox, whose value is a label. A ">" ends the tag unless it is an arrow's (onChange={() => x}).
+_IN_TAG = r"(?:[^<>]|(?<==)>){0,2048}?(?:\s|\\{1,7}[nrt])"
+
+
+def _field_tag(name: str, value: str) -> re.Pattern[str]:
+    return re.compile(
+        r"<[A-Za-z][\w:.-]{0,64}+(?="
+        + _IN_TAG
+        + r"(?:(?i:name|id|key)=\\{0,7}[\"']?[^\s\"'<>]{0,128}?"
+        + name
+        + r"|(?i:type)=\\{0,7}[\"']?(?i:password))(?:\\{0,7}[\"']|[\s/>]))(?!"
+        + _IN_TAG
+        + r"(?i:type)=\\{0,7}[\"']?(?i:submit|button|reset|checkbox|radio)\b)"
+        + _IN_TAG
+        + r"(?i:(?:default)?value)=\{?"
+        + value
+    )
+
+
 # print("password:", "x"), "password=" + user + salt + "x", log.info("password: %s", "x"): the end of
 # the label's string, up to 3 names, then a string of one word (group 3). Strings are joined with
 # "+", "." (PHP), "&" (VB), "<<" (C++), "%" (Python) or a blank (password:"" is an empty value). It may
@@ -654,6 +675,22 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
                 3,
                 _rest_to(_call_unit, 2),
             ),
+        )
+    ),
+    *(
+        _Rule(kind, "secret", _field_tag(name, value), check=check, group=group, rest=rest)
+        for kind, name in (
+            ("password_assignment", _PW_NAME),
+            ("secret_assignment", _CREDENTIAL_NAME),
+        )
+        for value, check, group, rest in (
+            (
+                r"(\\{0,7}[\"'`])(?!\[REDACTED:[a-z0-9_]+\]\1)" + _capped(_json_unit(r"\1"), r"\1"),
+                _not_scheme_reference(2),
+                2,
+                _rest_to(_json_unit, 1),
+            ),
+            (_REDACTED + r"([^\s\"'`<>{}\\]{4,4096}+)", _holds_value, 1, None),
         )
     ),
     # The same pairs with unquoted keys and "=" (see _NVU_FIELD), in either order.

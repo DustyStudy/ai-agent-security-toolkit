@@ -450,3 +450,46 @@ def test_a_command_in_backquotes_behind_a_here_string_is_kept() -> None:
     _hidden(f"{PW.upper()}=$(base64 -d <<< {S} 2>/dev/null)\n")
     _hidden(f"{PW.upper()}={S}}}\n")
     _hidden(f"{PW.upper()}=[REDACTED:x]}}{S}\n")
+
+
+@pytest.mark.parametrize(
+    "attributes",
+    [
+        f'type="{PW}"|class="wide"|name="q"|value="@"',
+        f'type="{PW}"|name="{PW}"|required|value="@"',
+        f'type="{PW}"|name="{PW}"|data-1p-ignore|ngModel|checked|value="@"',
+        f'type="{PW}"|className="wide"|onChange={{() => go()}}|defaultValue="@"',
+        f'type="{PW}"|value={{"@"}}',
+        f"type={PW}|id=p|value=@",
+        f'class="x"|value="@"|type="{PW}"|name="{PW}"',
+        f'value="@"|name="{PW}"',
+        'id="api_key"|name="q"|type="text"|value="@"',
+    ],
+)
+def test_a_filled_field_is_hidden_however_it_is_laid_out(attributes: str) -> None:
+    for gap in (" ", "\n  ", "\r\n\t", "\n"):
+        text = f"<p>Sign in</p>\n<input {attributes.replace('|', gap)} />\n".replace("@", S)
+        _hidden(text)
+        _hidden(json.dumps({"o": text}))
+
+
+@pytest.mark.parametrize(
+    "tag",
+    [
+        f'<input\n  type="{PW}"\n  name="{PW}"\n  autoCorrect="off"\n  value=""\n/>',
+        f'<input\n  type="{PW}"\n  value={{user.pw || ""}}\n  onChange={{(e) => go(e.target.value)}}\n/>',
+        f'<input type="{PW}" class="wide" value="${{user.pw}}">',
+        f'<button type="submit" value="Continue" name="reset_{PW}">Go</button>',
+        f'<label for="{PW}">Pick</label><option value="weekly">Weekly</option>',
+        f'<input type="{PW}" name="{PW}">\n<input\n  type="text"\n  value="alice"\n>',
+    ],
+)
+def test_a_tag_with_no_password_in_it_is_kept(tag: str) -> None:
+    assert redact_text(tag)[0] == tag
+    assert DEFAULT_DLP.scan_args({"x": tag}, "http").action is None
+
+
+def test_many_tags_are_read_in_linear_time() -> None:
+    with cpu_budget(4):
+        redact_text((f'<a type="{PW}" ' + "value= " * 280) * 100)
+        redact_text("<a id=" * 33_000)

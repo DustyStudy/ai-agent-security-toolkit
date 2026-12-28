@@ -60,14 +60,12 @@ _TYPED_VALUE = r"(?:[\w.]{1,64}\()?[rRbBuUfF]{0,2}(?=\\{0,7}[\"'`])"
 _TYPED_TAIL = _TYPE + r"[ \t]*:?=[ \t]*" + _TYPED_VALUE
 # Go's var password string = "x" takes a single type word: with more words it is SQL or prose
 # (WHERE token IS NOT NULL AND status = 'active').
-# In <input type="password" name="q" required value="x"> it is value, past the attributes that
-# hold none: a known name, or one no assignment has (data-id, aria-label, :class).
+# Behind a quoted key (<param name="password" default="x">) not an attribute that holds no value;
+# rules_context._field_tag reads value= wherever it stands in the tag.
 _GO_TAIL = (
-    r"(?:(?<=[\"'])(?:[ \t]+(?:(?i:required|readonly|disabled|autofocus|hidden)(?=[ \t])"
-    r"|(?:(?i:name|id|class|type|title|style|label|placeholder|autocomplete|size|tabindex"
-    r"|required|readonly|disabled|autofocus|hidden|(?:min|max)length|pattern)"
-    r"|(?=[\w.]{0,32}[-:@])[\w:@.-]{1,64}+)=\\{0,7}[\"'][^\"'<>\n]{0,256}+[\"'])){1,12}+)?+"
-    r"[ \t]+[\w.*\[\]]{1,64}[ \t]*=[ \t]*" + _TYPED_VALUE
+    r"(?!(?<=[\"'])[ \t]+(?i:name|id|class(?:name)?|type|title|style|label|placeholder|size|tabindex"
+    r"|required|readonly|disabled|hidden|(?:min|max)length|pattern|role|form|spellcheck|inputmode"
+    r"|(?:auto|on)[a-z]{1,32})=)[ \t]+[\w.*\[\]]{1,64}[ \t]*=[ \t]*" + _TYPED_VALUE
 )
 # YAML node properties before the scalar: a tag (!!str, !secret) or an anchor (&pw). Only when
 # a value follows on the same line, or on an indented next line that is not a key or list item,

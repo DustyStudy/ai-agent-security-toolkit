@@ -72,6 +72,28 @@ def test_a_code_link_to_an_allowed_host_is_not_withheld() -> None:
     assert result.text.startswith("See [`https://ok.com`](")
 
 
+def test_an_allowed_host_in_code_before_a_tag_does_not_withhold_the_answer() -> None:
+    text = "| prod | `https://ok.com`<br>`https://www.ok.com` |\n\n`API=www.ok.com`<sup>1</sup> now"
+    cut = "[removed-external-url]"
+    expected = f"| prod | `{cut}`<br>`{cut}` |\n\n`API={cut}`<sup>1</sup> now"
+    assert GUARDS["egress"].process(text).text == expected
+    assert GUARDS["gateway"].process(text).text == text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "See https://ok.com<b></b>.evil.example now",
+        "See `https://ok.com` or https://ok.com<b></b>.evil.example now",
+        "See `https://ok.com`<br>EU and https&#58;//evil.example/p now",
+        "See `https://ok.com`<b></b>.evil.example/p now",
+    ],
+)
+def test_a_host_joined_by_a_tag_is_no_link(text: str) -> None:
+    result = GUARDS["egress"].process(text)
+    assert not (result.allowed and "https" in result.text)
+
+
 @pytest.mark.parametrize("name", ["gateway", "library", "blocklist"])
 def test_a_bare_scheme_in_inline_code_is_delivered(name: str) -> None:
     text = "The URL must start with `https://`."

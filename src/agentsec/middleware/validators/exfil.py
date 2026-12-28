@@ -363,6 +363,21 @@ class EgressAllowlistValidator(ExfilLinkValidator):
                 seen.update(links)
         return images, links
 
+    def sanitize(self, text: str) -> str:
+        text = super().sanitize(text)
+        # Read rendered, "`https://ok.com`<br>EU" joins the host to the next word. Cutting the hosts
+        # that code marks end leaves the rest of the answer; what else is found still withholds it.
+        if self.links_action == Action.REDACT and self.check(text):
+            text = _ANY_URL.sub(
+                lambda m: (
+                    "[removed-external-url]"
+                    if text.startswith("`", m.end()) and not _has_path(m[0])
+                    else m[0]
+                ),
+                text,
+            )
+        return text
+
     def check(self, text: str) -> list[Violation]:
         return [
             dataclasses.replace(

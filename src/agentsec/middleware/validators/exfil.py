@@ -284,6 +284,23 @@ def _has_path(url: str) -> bool:
     return any(c in rest for c in "/\\?#")
 
 
+# Where a URL can start in the text after a "]" (linkify reads "//host" too).
+_NEXT_URL = re.compile(r"(?i)https?:[/\\]*|//|(?=www\.)")
+
+
+def _shown_urls(url: str) -> list[str]:
+    """``url``, read where code marks are gone (`https://ok.com`), without the text after them,
+    and the URLs in that text ("[https://ok.com](https://ok.com/a)"). No host ends in this
+    punctuation or holds a "]", which is only userinfo before an "@"."""
+    urls = [url]
+    if not any(c in part.partition("]")[2] for part in url.split("/") for c in "@&"):
+        head, *rest = url.split("]")
+        rest += [after for text in rest for after in text.split(")")[1:]]  # past a link's end
+        starts = ((text, _NEXT_URL.search(text)) for text in rest)
+        urls = [head, *("https://" + text[m.end() :] for text, m in starts if m)]
+    return [u.rstrip(_PROSE_TAIL + _EMPHASIS_TAIL + "|") for u in urls]
+
+
 class _FromProfile:
     """Default marker: take the setting from the profile."""
 
@@ -329,9 +346,11 @@ class EgressAllowlistValidator(ExfilLinkValidator):
         # "(see https://ok.com/docs)." in prose: the ")." is not part of the link. Trimmed
         # only after a path, where it cannot reach the host: "https://ok.com)" in an href goes
         # to the host "ok.com)", so a host-final tail is never trimmed (fails closed: a bare
-        # "(https://ok.com)" in prose is removed too).
+        # "(https://ok.com)" in prose is removed too), but for a closing code mark, in no host.
         trimmed = url.rstrip(_PROSE_TAIL + _EMPHASIS_TAIL)
-        if bad and trimmed != url and _has_path(trimmed) and not super()._bad_hosts(trimmed):
+        if not _has_path(trimmed):
+            trimmed = trimmed.rstrip("`") if trimmed.endswith("`") else url
+        if bad and trimmed != url and not super()._bad_hosts(trimmed):
             return []
         return bad
 
@@ -343,10 +362,28 @@ class EgressAllowlistValidator(ExfilLinkValidator):
                 links += [
                     u
                     for u in dict.fromkeys(_ANY_URL.findall(reading))
-                    if u not in seen and self._bad_hosts(u)
+                    if u not in seen
+                    and self._bad_hosts(u)
+                    # Raw, sanitize can cut it; found only decoded, it withholds the answer.
+                    and (reading is text or any(map(self._bad_hosts, _shown_urls(u))))
                 ]
                 seen.update(links)
         return images, links
+
+    def sanitize(self, text: str) -> str:
+        text = super().sanitize(text)
+        # Read rendered, "`https://ok.com`<br>EU" joins the host to the next word. Cutting the hosts
+        # that code marks end leaves the rest of the answer; what else is found still withholds it.
+        if self.links_action == Action.REDACT and self.check(text):
+            text = _ANY_URL.sub(
+                lambda m: (
+                    "[removed-external-url]"
+                    if text.startswith("`", m.end()) and not _has_path(m[0])
+                    else m[0]
+                ),
+                text,
+            )
+        return text
 
     def check(self, text: str) -> list[Violation]:
         return [

@@ -128,6 +128,61 @@ def test_checkouts_that_change_nothing_stay_clean(tmp_path, lines):
     assert flows(tmp_path, {"lint/action.yml": CLEAN, "extra/action.yml": CLEAN}, *lines) == []
 
 
+DOCKER = "runs:\n  using: docker\n  image: Dockerfile\n"
+NODE = "runs:\n  using: node20\n  main: dist/index.js\n"
+
+
+@pytest.mark.parametrize("lines", [("uses: ./",), (checkout(path="action"), "uses: ./action")])
+@pytest.mark.parametrize(
+    ("action", "file"),
+    [(DOCKER, "Dockerfile"), (NODE, "dist/index.js"), (None, "Dockerfile")],
+    ids=["docker", "node", "dockerfile"],
+)
+def test_a_root_action_file_is_read(tmp_path, lines, action, file):
+    files = {"action.yml": action} if action else {}
+    assert flows(tmp_path / "a", {**files, file: "FROM alpine\n"}, *lines) == []
+    (detail,) = flows(tmp_path / "b", {**files, file: "RUN claude -p x\n"}, *lines)
+    assert "claude" in detail and "not checked" not in detail
+    if action:  # the file it names is not there, or is outside the repository
+        assert "not checked" in flows(tmp_path / "c", files, *lines)[0]
+        files = {"action.yml": action.replace(file, "../" + file), "../" + file: "x"}
+        assert "not checked" in flows(tmp_path / "d", files, *lines)[0]
+
+
+# PyYAML reads each of these as something other than the text GitHub sees, or the reverse.
+TYPED = ["on", "no", "2026-12-27", "010", "1_0", "0x10", "1:20", "1.10", "1e3", "0o17", "08"]
+
+
+@pytest.mark.parametrize("value", TYPED)
+def test_a_checkout_input_of_another_yaml_type_is_unknown(tmp_path, value):
+    def step(**given):
+        (key, held), *rest = given.items()
+        assert not rest
+        return "{uses: actions/checkout@v4, with: {" + f"{key}: {held}" + "}}"
+
+    files = {"agent/action.yml": ACTION, "lint/action.yml": CLEAN}
+    (detail,) = flows(tmp_path / "a", files, step(path=value), f"uses: ./{value}/agent")
+    assert "not checked" in detail
+    (detail,) = flows(tmp_path / "b", files, step(ref=value), "uses: ./other")
+    assert "not checked" in detail
+    # An action of this repository that is there is still read.
+    assert flows(tmp_path / "c", files, checkout(), step(path=value), "uses: ./lint") == []
+
+
+@pytest.mark.parametrize("value", ["1.0", "10", "v1e3"])
+def test_a_quoted_checkout_path_is_read_as_written(tmp_path, value):
+    files = {"agent/action.yml": ACTION, "lint/action.yml": CLEAN}
+    first = checkout(path=value)
+    assert "claude -p" in flows(tmp_path / "a", files, first, f"uses: ./{value}/agent")[0]
+    assert flows(tmp_path / "b", files, first, f"uses: ./{value}/lint") == []
+
+
+@pytest.mark.parametrize("given", ["path: ", "path: ~", "ref: ", "repository: null"])
+def test_an_empty_checkout_input_is_not_given(tmp_path, given):
+    first = "{uses: actions/checkout@v4, with: {" + given + "}}"
+    assert flows(tmp_path, {"lint/action.yml": CLEAN}, first, "uses: ./typo") == []
+
+
 def test_many_checkouts_are_capped(tmp_path):
     lines = [checkout(path=f"p{i}/" + "a/" * 20) for i in range(3000)] + ["uses: ./lint"] * 3000
     tree(tmp_path, {".github/workflows/t.yml": steps(*lines), "lint/action.yml": CLEAN})
@@ -185,6 +240,13 @@ def test_a_loose_workflow_file_has_its_local_action_not_checked(tmp_path):
         ("${{ inputs.secrets }}", "none"),
         ("${{ inputs['secrets'] }}", "none"),
         ("x # ${{ toJSON(secrets) }}", "none"),
+        ("\"${{ inputs.mode == 'scan secrets now' }}\"", "none"),
+        ("\"${{ format('no secrets: {0}', github.actor_id) }}\"", "none"),
+        ("\"${{ hashFiles('**/secrets/x') }}\"", "none"),
+        ("\"${{ format('it''s secrets {0}', 1) }}\"", "none"),
+        ("\"${{ format('a secrets {0}', toJSON(secrets)) }}\"", "all"),
+        ("\"${{ inputs.x == 'a' && secrets['K'] || 'b' }}\"", "K"),
+        ("\"${{ 'a' == 'b' || secrets[inputs.x] }}\"", "all"),
         ("rotate the secrets. Then all", "none"),
     ],
 )
@@ -208,6 +270,18 @@ def dotted(n: int, dot: str = ".", part: str = "a") -> str:
     return dot.join([part] * n)
 
 
+# A multi-line string first in an array, holding the other kind's quotes.
+ARRAYS = [
+    "[\"\"\"\n'''\"\"\"]",
+    "['''\n\"\"\"''']",
+    "[ \t\"\"\"'''\"\"\"]",
+    "[[\"\"\"'''\"\"\"]]",
+    "[{a = [\"\"\"'''\"\"\"]}]",
+    "[\"\"\"\"'''\"\"\"\"\"]",
+    "[\"\", \"\"\"'''\"\"\"]",
+]
+
+
 @pytest.mark.parametrize(
     "text",
     [
@@ -223,10 +297,11 @@ def dotted(n: int, dot: str = ".", part: str = "a") -> str:
         f'x = "a#" # "\n{dotted(5000)} = 1\n',
         f"[{dotted(5000)}]\n",
         f"[[ {dotted(5000)} ]]\n",
+        *(f"k = {item}\n{dotted(5000)} = 1\n" for item in ARRAYS),
         "".join(f"a{i}.{dotted(30)} = 1\n" for i in range(20_000)),
         f"[{dotted(30)}]\n" + "".join(f"b{i}.{dotted(20)} = 1\n" for i in range(20_000)),
     ],
-    ids=range(14),
+    ids=range(14 + len(ARRAYS)),
 )
 def test_a_long_toml_key_is_refused_before_it_is_parsed(tmp_path, text):
     tracemalloc.start()
@@ -254,12 +329,15 @@ def test_a_long_toml_key_is_unparsed_in_both_scans(tmp_path):
         f"x = \"{dotted(500)}\"\ny = '{dotted(500)}'\n",
         f"x = \"\"\"\n{dotted(500)} = 1\n\"\"\"\ny = '''{dotted(500)} = 1'''\n",
         f"# {dotted(500)} = 1\nx = 1 # {dotted(500)} = 1\n",
+        f'args = ["""\n{dotted(500)} = 1\n"""]\n',
+        f"args = ['''\n{dotted(500)} = 1\n''']\n",
+        f'args = [ [ """{dotted(500)} = 1""", "" ], [""], [\'\'], [""""""] ]\n[""]\n["".a]\n',
         "x = [\n  [1.5, 2.5],\n  [1979-05-27T07:32:00.5]\n]\n",
         dotted(12) + " = 1\n[mcp_servers.x.env]\nA = 'b'\n",
         "".join(f"[t{i}]\n" + "".join(f"k{j} = {j}\n" for j in range(50)) for i in range(400)),
         "x = [" + "1.5, " * 100_000 + "]\n",
     ],
-    ids=range(8),
+    ids=range(11),
 )
 def test_ordinary_toml_is_read_as_before(text):
     import tomllib
@@ -296,13 +374,13 @@ def server(root: Path, command: str) -> list[str]:
         "docker run" + " $a" * 20_000,
         "docker" + " -x run" * 3000 + " $a" * 3000,
         "docker run -p 80:80" + " $a" * 20_000 + " " + IMAGE,
-        "llama-server " + " ".join(f"$a{i}" for i in range(12_000)),
-        "llama-server " + " ".join(f"--zz{i} $a{i}" for i in range(6000)),
+        "llama-server " + " ".join(f"$a{i}" for i in range(90_000)),
+        "llama-server " + " ".join(f"--zz{i} $a{i} $b{i}" for i in range(36_000)),
     ],
     ids=range(6),
 )
 def test_a_long_docker_or_server_line_is_linear(tmp_path, command):
-    with cpu_budget(12):
+    with cpu_budget(5):
         server(tmp_path, command)
 
 
@@ -334,6 +412,40 @@ def test_many_values_of_one_name_do_not_multiply_with_the_lines(tmp_path, where)
     with cpu_budget(15):
         found = servers(tmp_path, config, ".claude/settings.json")
     assert any("not checked" in d for d in found) and any("listens beyond" in d for d in found)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "export LLAMA_ARG_HOST={hosts}; {lines}",
+        "$env:LLAMA_ARG_HOST='{hosts}'; {lines}",
+        "LLAMA_ARG_HOST={hosts} sh -c '{lines}'",
+        "LLAMA_ARG_HOST={hosts} sh -c 'A=1 sh -c \"{lines}\"'",
+        "env LLAMA_ARG_HOST={hosts} bash -c '{lines}'",
+        "export LLAMA_API_KEY={hosts}; {lines}",
+    ],
+    ids=range(6),
+)
+def test_a_value_set_in_the_command_line_is_charged_for_each_server(tmp_path, command):
+    line = command.format(hosts="a," * 20_000 + "b", lines="llama-server;" * 8000)
+    with cpu_budget(10):
+        found = server(tmp_path, line)
+    assert any("not checked" in d for d in found)
+    # A few servers that share a short list are checked as before.
+    line = command.format(hosts="127.0.0.1,0.0.0.0", lines="llama-server --tools all;" * 20)
+    found = server(tmp_path / "b", line)
+    assert any("agent tools" in d for d in found) and not any("not checked" in d for d in found)
+    assert "API_KEY" in command or any("0.0.0.0 listens beyond" in d for d in found)
+
+
+def test_many_names_before_nested_launchers_are_linear(tmp_path):
+    names = " ".join(f"A{i}=x" for i in range(40_000))
+    line = names + " LLAMA_ARG_HOST=127.0.0.1 sh -c '" + "B=1 sh -c x;" * 40_000
+    line += 'LLAMA_ARG_HOST=0.0.0.0 sh -c "llama-server"' + "'"
+    with cpu_budget(5):
+        found = server(tmp_path, line)
+    # The inner value replaces the outer one.
+    assert any("LLAMA_ARG_HOST 0.0.0.0 listens" in d for d in found)
 
 
 def test_each_entry_sees_the_file_env_and_no_other_entrys(tmp_path):
@@ -550,3 +662,13 @@ def test_an_agent_in_a_run_block_is_listed(tmp_path, head):
 def test_run_steps_in_other_forms(tmp_path, lines, want):
     found = agents(tmp_path, *lines)
     assert found == want if want is not None else len(found) == 1
+
+
+@pytest.mark.parametrize("pad", ["x", "c "])
+def test_many_agent_steps_on_one_line_are_linear(tmp_path, pad):
+    line = "    steps: ['" + pad * (400_000 // len(pad)) + "'" + ", {run: claude}" * 30_000 + "]\n"
+    text = "on: push\njobs:\n  t:\n" + line
+    tree(tmp_path, {".github/workflows/t.yml": text})
+    with cpu_budget(15):
+        inv = scan_inventory(tmp_path)
+    assert [(e.name, e.line) for e in inv.entries if e.kind == "agent_workflow"] == [("claude", 4)]

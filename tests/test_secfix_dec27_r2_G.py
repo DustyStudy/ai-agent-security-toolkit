@@ -77,3 +77,57 @@ def test_many_open_tags_are_linear():
     text = "<code> x " * 4_000
     with cpu_budget(1.0):
         _names(text)
+
+
+# ---------------------------------------------------- r2-G2: an object given a result of the tools
+RESULT = "result = agent_executor(llm, tools).invoke(q)\n"
+ANSWER = "r = client.responses.create(model='m', input=q, tools=tools)\n"
+SAVED = {
+    "file_with": RESULT + "with open('o', 'w') as fh:\n    fh.write(result['output'])",
+    "file": RESULT + "fh = open('o', 'w')\nfh.write(result['output'])",
+    "file_named_by_it": RESULT + "with open(result['path'], 'w') as fh:\n    fh.write('x')",
+    "json_dump": RESULT
+    + "with open('o', 'w') as fh:\n    json.dump(result, fh)\n    fh.write('x')",
+    "writelines": RESULT + "fh = open('o', 'w')\nfh.writelines(result['l'])\nfh.write('x')",
+    "stdout": "import sys\n" + ANSWER + "sys.stdout.write(r.output_text)",
+    "streamlit": "import streamlit as st\n"
+    + RESULT
+    + "st.markdown(result['output'])\nst.write('x')",
+    "streamlit_part": "import streamlit as st\n"
+    + RESULT
+    + "st.text(result)\nst.sidebar.write('x')",
+    "row": ANSWER + "row = db.fetch(r.id)",
+    "row_of_a_member": ANSWER + "row = self.db.fetch(r.id)",
+    "index": ANSWER + "hits = index.search(r.output_text)",
+}
+
+
+@pytest.mark.parametrize("code", SAVED.values(), ids=list(SAVED))
+def test_object_given_a_result_is_not_the_tools(code):
+    assert not _names(_py(code))
+
+
+HANDED_ON = {
+    "added": "box = Box()\nbox.add(tools)\nbox.run_shell(cmd='id')",
+    "given_to_a_method_named_as_a_tool": "box = Box()\nbox.search(tools)\nbox.run_shell(cmd='id')",
+    "result_given_to_such_a_method": "t = pick(tools)\nbox.search(t)\nbox.run_shell(cmd='id')",
+    "such_an_object_renamed": "box.search(tools)\nb = box\nb.run_shell(cmd='id')",
+    "both_methods": "box.search(tools)\nbox.run_shell(tools)",
+    "returned": "t = pick(tools)\nt.run_shell(cmd='id')",
+    "parameter": "def g(t):\n    t.run_shell(cmd='id')\ng(tools)",
+    "parameter_named_as_a_file": (
+        "def g(fh):\n    fh.run_shell(cmd='id')\nwith open('x') as fh:\n    pass\ng(tools)"
+    ),
+    "file_name_rebound": "fh = open('x')\nfh = tools\nfh.run_shell(cmd='id')",
+    "own_open": "def open(p):\n    return tools\nfh = open('x')\nfh.run_shell(cmd='id')",
+    "module_rebound": "import json\njson = tools\njson.run_shell(cmd='id')",
+    "module_from_elsewhere": "import json\nfrom agent import tools as json\njson.run_shell(cmd='id')",
+    "set_on_a_module": "import json\nt = pick(tools)\nsetattr(json, 't', t)\njson.t.run_shell(cmd='id')",
+    "set_on_a_module_by_method": "import json\njson.__setattr__('t', tools)\njson.t.run_shell(cmd='id')",
+    "kept_by_a_library": "import queue\nq = queue.Queue()\nq.put(tools)\nq.get().run_shell(cmd='id')",
+}
+
+
+@pytest.mark.parametrize("code", HANDED_ON.values(), ids=list(HANDED_ON))
+def test_object_that_may_hold_the_tools_is_followed(code):
+    assert "run_shell" in _names(_py(code))

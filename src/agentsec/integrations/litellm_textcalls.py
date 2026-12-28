@@ -29,6 +29,7 @@ import sys
 import textwrap
 import tokenize
 import unicodedata
+from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from typing import Any, NamedTuple
 
@@ -437,7 +438,7 @@ _FILLERS = frozenset(
     {"append", "extend", "insert", "add", "update", "remove", "discard", "index", "count"}
 )
 # Builtins that neither keep nor return what they are given (_TEXT: but for a string's text).
-_INERT = frozenset({"print", "len", "str", "repr", "isinstance", "bool", "id", "hash"})
+_INERT = frozenset({"print", "len", "str", "repr", "isinstance", "bool", "id", "hash", "open"})
 _TEXT = frozenset({"str", "repr"})
 # A Python block anywhere (smolagents finds "```py" mid-line, after a 4-backtick opener too);
 # from the first backtick of a run only, so a long run costs one try.
@@ -1360,10 +1361,10 @@ def _tree_calls(
     namespace = namespace or module or aliased
     taken: set[str] = set()  # tools taken as a value: each is reported once
 
-    def on_tools(node: ast.expr) -> bool:
-        """An object that may hold the tools."""
+    def on_tools(node: ast.expr, key: str) -> bool:
+        """An object that may hold the tools under ``key``."""
         if id(node) in hot or not aliased:
-            return id(node) in hot
+            return id(node) in hot and not (flow and flow.own_method(node, key, hot))
         root = _root(node)
         return root is None or root.id.casefold() not in _CODE_NS or id(root) not in bound()[0]
 
@@ -1387,7 +1388,7 @@ def _tree_calls(
             # tools.run_shell(...) itself is read below.
             key, held = _member(node)
             direct = isinstance(held, ast.Name) and held.id.casefold() in _CODE_NS
-            if held is not None and value_ok(key) and on_tools(held):
+            if held is not None and value_ok(key) and on_tools(held, key):
                 if not (direct and isinstance(node, ast.Attribute)):
                     yield key, _UNPARSED
             elif hot:
@@ -1565,6 +1566,11 @@ def _tail(node: ast.AST) -> str:
     return node.attr if isinstance(node, ast.Attribute) else getattr(node, "id", "")
 
 
+def _called(node: ast.AST | None) -> str:
+    """The plain name ``node`` calls, or ""."""
+    return getattr(node.func, "id", "") if isinstance(node, ast.Call) else ""
+
+
 def _stored(*targets: ast.AST | None) -> Iterator[str]:
     """The names that hold what is stored in ``targets``: ``x``, ``t`` of ``self.t``, ``d`` of
     ``d["k"]``."""
@@ -1584,7 +1590,8 @@ class _Flow:
     a graph from each name (a variable's or a member's) to the names a statement using it stores
     in. No order, scope or type is followed, so a name that ever holds it always may. An object
     given to a call may reach every parameter the code declares, the call's receiver and its
-    other arguments. One pass over the code and one over the graph."""
+    other arguments, but for a file the code opened or a library's module. One pass over the code
+    and one over the graph."""
 
     def __init__(
         self,
@@ -1602,13 +1609,23 @@ class _Flow:
         self.own: set[str] = set()  # the code's modules that may hold the tools as a member
         self.builtins = False  # the code names the builtins module
         self.names: set[str] = set()  # every name the code binds
-        self.made: set[str] = set()  # those it does not import
+        self.made: Counter[str] = Counter()  # those it does not import, how many times
+        self.opened: Counter[str] = Counter()  # those bound to open(...), how many times
+        self.modules: set[str] = set()  # libraries imported as a whole
+        self.members: set[str] = set()  # names imported in another way
+        # What a method with a tool's name is given goes to its object: (object, method) by call.
+        self.fed: dict[str | int, tuple[str, str]] = {}
+        self.direct: set[str | int] = set()  # what the tools reach in another way
+        self.feeds: dict[str, set[str]] = {}  # the methods that gave an object the tools
         self.same: set[str] = set()  # other names of the tools object itself: t = tools
         self.path = False  # a string that may be the tools' module
         self.tools: set[int] = set()  # calls that import the tools
         for node in nodes:
             self._declare(node)
-        self.names |= self.made
+        files = {n for n, times in self.opened.items() if times == self.made[n]} - self.names
+        self.modules -= self.members | self.made.keys()
+        self.names.update(self.made)
+        self.files = set() if "open" in self.names else files
         calls: list[tuple[ast.Call, int]] = []
         # A node, and the statement, call or definition it is read for (0: none).
         todo: list[tuple[ast.AST, int]] = [(tree, 0)]
@@ -1649,6 +1666,8 @@ class _Flow:
             for a in node.names:
                 name = a.asname or (a.name if source else a.name.partition(".")[0])
                 self.names.add(name)
+                whole_library = not source and _is_library(a.name)
+                (self.modules if whole_library else self.members).add(name)
                 self.builtins = self.builtins or "builtins" in (source, a.name)
                 if source in ("builtins", "importlib"):
                     self._link(a.name, name)
@@ -1663,20 +1682,26 @@ class _Flow:
             if isinstance(node.value, ast.Name) and _same(node.value.id, self.same):
                 to = node.targets if isinstance(node, ast.Assign) else [node.target]
                 self.same.update(t.id for t in to if isinstance(t, ast.Name))
+            if _called(node.value) == "open":
+                to = node.targets if isinstance(node, ast.Assign) else [node.target]
+                self.opened.update(t.id for t in to if isinstance(t, ast.Name))
+        elif isinstance(node, ast.withitem):
+            if _called(node.context_expr) == "open" and isinstance(node.optional_vars, ast.Name):
+                self.opened[node.optional_vars.id] += 1
         elif isinstance(node, ast.Name):
             self.builtins = self.builtins or node.id in ("builtins", "__builtins__")
             if not isinstance(node.ctx, ast.Load):
-                self.made.add(node.id)
+                self.made[node.id] += 1
         elif isinstance(node, ast.arg):
-            self.made.add(node.arg)
+            self.made[node.arg] += 1
             self._link(_PARAMS, node.arg)
         elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
-            self.made.add(node.name)
+            self.made[node.name] += 1
         elif isinstance(node, ast.ExceptHandler) and node.name:
-            self.made.add(node.name)
+            self.made[node.name] += 1
             self._link(_RAISED, node.name)
         elif isinstance(node, ast.MatchAs | ast.MatchStar) and node.name:
-            self.made.add(node.name)
+            self.made[node.name] += 1
         elif isinstance(node, ast.Constant):
             self.path = self.path or self._module(node)
 
@@ -1706,13 +1731,38 @@ class _Flow:
         name = _tail(call.func)
         return name not in _LOOKUP and (name in self.made or not (name and self.ok(name)))
 
+    def _given(self, call: ast.Call) -> Iterator[str]:
+        """The receiver and the arguments of a call, which may keep what it is given."""
+        func = call.func
+        if not isinstance(func, ast.Attribute) or "setattr" in func.attr:
+            yield from _stored(getattr(func, "value", None), *call.args)
+            return
+        # A file keeps text only (json.dump(result, fh)), a library's module nothing.
+        yield from _stored(*(a for a in call.args if getattr(a, "id", "") not in self.files))
+        held = func.value
+        if isinstance(held, ast.Name) and (held.id in self.files or held.id in self.modules):
+            return
+        if isinstance(held, ast.Name | ast.Attribute) and self.value_ok(func.attr):
+            self.fed[id(call)] = _tail(held), func.attr
+        else:
+            yield from _stored(held)
+
+    def own_method(self, held: ast.expr, name: str, hot: frozenset[int]) -> bool:
+        """Whether ``held`` may be the tools only because ``held.name(...)`` was given (what came
+        from) them: then ``name`` is a method of its own (``index.search(result.text)``)."""
+        inner = held.value if isinstance(held, ast.Attribute) else None
+        if inner is None and not isinstance(held, ast.Name) or id(inner) in hot:
+            return False
+        var = _tail(held)
+        fed = self.feeds.get(var) == {name} and var not in self.direct
+        return fed and self._name(held) != _TOOLS
+
     def _parts(self, node: ast.AST, site: int) -> list[tuple[ast.AST, int]]:
         """What is in ``node``, each part with what it is read for, and where that goes."""
         here = id(node)
         if isinstance(node, ast.Call):
             if not self._inert(node):
-                to = _stored(getattr(node.func, "value", None), *node.args)
-                self._link(here, site, _PARAMS, *to)
+                self._link(here, site, _PARAMS, *self._given(node))
             elif _tail(node.func) in _TEXT:
                 self.texts[here] = site
             if (
@@ -1752,7 +1802,8 @@ class _Flow:
         while todo:
             a = todo.pop()
             text = [self.texts[a]] if _KEYS in seeds and self.texts.get(a) else []
-            for b in (*self.edges.get(a, ()), *text):
+            fed = [self.fed[a][0]] if a in self.fed else []
+            for b in (*self.edges.get(a, ()), *text, *fed):
                 if b not in found:
                     found.add(b)
                     todo.append(b)
@@ -1765,6 +1816,10 @@ class _Flow:
         self.tick()
         names = self._reach(*seeds)
         hot = set(self.tools) if _TOOLS in seeds else set()
+        if _TOOLS in seeds:
+            self.direct = {b for a in names for b in self.edges.get(a, ())}
+            for var, method in (self.fed[a] for a in names if a in self.fed):
+                self.feeds.setdefault(var, set()).add(method)
         for node in reversed(self.nodes):  # a node after its children
             if isinstance(node, ast.stmt):
                 continue

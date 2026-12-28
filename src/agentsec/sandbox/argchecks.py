@@ -181,6 +181,26 @@ def _remote(arg: str, value: str) -> str | None:
     return m and m[0]
 
 
+_PLURAL = re.compile(r"[^s]s$", re.I)  # hosts, not address
+# A key that a record of settings has, or a host's own name whole ("url", not "db-server").
+_RECORD_KEY = re.compile(r"(?:id|name|command|path)$", re.I)
+
+
+def _entries(arg: str, value: dict[Any, Any], listed: bool) -> Iterator[tuple[str, Any, str]]:
+    """The keys and values of a mapping in ``arg``, each with ``arg`` when the value stands right
+    below a plural name (``hosts={"primary": ...}``), else "". A mapping in a list (``listed``)
+    with a :data:`_RECORD_KEY` or a host-named key is a record of settings
+    (``servers=[{"name": ..., "config": ...}]``): there only ``name`` may be the host."""
+    plural = _PLURAL.search(_snake(arg)) is not None
+    record = listed and any(
+        _RECORD_KEY.match(k) or _HOST_ARG.match(_snake(k)) for k in map(str, value)
+    )
+    for k, v in value.items():
+        key = str(k)
+        named = plural and not is_content_arg(key) and (not record or key.lower() == "name")
+        yield key, v, arg if named else ""
+
+
 def holds_target(arg: str, value: Any, depth: int = 0) -> bool:
     """Whether an argument's value is a fetch target whatever the names say: a string that is
     a whole URL or an scp-form remote (outside an argument named as content, such as
@@ -206,7 +226,6 @@ def holds_target(arg: str, value: Any, depth: int = 0) -> bool:
 
 # "address" also names a mail address: "ops@corp.local" there is no host with userinfo.
 _ADDRESS_ARG = re.compile(r"(?:^|[_\-.])(?:address(?:es)?|addrs?)$", re.IGNORECASE)
-_PLURAL = re.compile(r"[^s]s$", re.I)  # hosts, not address
 _MAILBOX = re.compile(r"[^@/]*+(?:@[^@/?#\\:]*+)++", re.S)
 # An IAM member ("user:alice@corp.local"): a principal for a tool that is a fetch tool only by
 # the word "request" (request_access), a user and password for any other (curl, http_request).
@@ -264,6 +283,7 @@ def host_texts(
     *,
     budget: list[int],
     placed: bool = False,
+    listed: bool = False,
 ) -> Iterator[tuple[str, bool]]:
     """The strings of an argument that name a host by their place, so a value without a scheme
     is one too: under a host-named argument or nested key, alone or in a list, also in a JSON
@@ -271,8 +291,8 @@ def host_texts(
     what a fetch tool is told to fetch under a wider name (``curl(target=...)``), and for the
     values right below a mapping in a plural one (``hosts={"primary": ...}``: ``placed``), where
     a deeper mapping is a record of its own, as one under a singular name is
-    (``server={"command": ...}``), and for an scp-form remote
-    (``clone(repository="git@host:x")``). A number is read as text, unless the policy
+    (``server={"command": ...}``) and one in a list may be (:func:`_entries`), and for an
+    scp-form remote (``clone(repository="git@host:x")``). A number is read as text, unless the policy
     declares the argument as one (``read_memory(address: integer)``). A mapping in an
     argument named as content (``data={"server": ...}``) is data, as its JSON string is. A list in
     a string is read as a whole and host by host, which ``budget`` pays (see HOST_BUDGET)."""
@@ -290,7 +310,14 @@ def host_texts(
     if isinstance(value, str):
         if not is_content_arg(arg) and (held := _json(value)) is not None:
             yield from host_texts(
-                tool, arg, held, declared_type, depth + 1, budget=budget, placed=placed
+                tool,
+                arg,
+                held,
+                declared_type,
+                depth + 1,
+                budget=budget,
+                placed=placed,
+                listed=listed,
             )
             return
         if remote := _remote(arg, value):
@@ -318,13 +345,13 @@ def host_texts(
     elif isinstance(value, dict):
         if is_content_arg(arg):
             return
-        for k, v in value.items():
-            below = place and _PLURAL.search(name) is not None and not is_content_arg(str(k))
-            yield from host_texts(tool, str(k), v, None, depth + 1, budget=budget, placed=below)
+        for k, v, under in _entries(arg, value, listed):
+            below = place and under != ""
+            yield from host_texts(tool, k, v, None, depth + 1, budget=budget, placed=below)
     elif isinstance(value, list | tuple | set | frozenset):
         for v in value:
             yield from host_texts(
-                tool, arg, v, declared_type, depth + 1, budget=budget, placed=placed
+                tool, arg, v, declared_type, depth + 1, budget=budget, placed=placed, listed=True
             )
 
 

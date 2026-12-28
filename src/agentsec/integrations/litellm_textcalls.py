@@ -779,7 +779,7 @@ _LOOSE_KEYS = re.compile(
 # A string that holds escaped JSON is data: "{\"name\": ...}" (to its closing quote, over lines
 # only if it is an object or a list), '{\"name\": ...}'.
 _JSON_TEXT = re.compile(
-    r"""(?<!\\)(?:"\s*+[\[{](?:[^"\\]|\\.)*+(?<=[\]}\s])"|'\s*+[\[{](?:[^'\\]|\\.)*+(?<=[\]}\s])'"""
+    r"""(?<!\\)(?:"\s*+[\[{](?:[^"\\]|\\.)*+(?<=[\]}\n])"|'\s*+[\[{](?:[^'\\]|\\.)*+(?<=[\]}\n])'"""
     r"""|"(?:[^"\\\n]|\\.)*+")""",
     re.S,
 )
@@ -888,6 +888,7 @@ def _lenient_calls(
     out: dict[tuple[str, Any], None] = {}
     blocks = _fenced(text)
     begins = [b[0] for b in blocks]
+    fenced = [True] * len(blocks)
     other = [b[2].strip().casefold() not in _JSON_LANGS for b in blocks]
     code = [
         m is not None and m.group(1).casefold() in _CODE_LANGS and not _OBJECT_BODY.match(b[3])
@@ -898,6 +899,11 @@ def _lenient_calls(
     def inside(at: int, which: list[bool]) -> bool:
         k = bisect.bisect_right(begins, at) - 1
         return k >= 0 and at < blocks[k][1] and which[k]
+
+    def foreign(at: int, key: int) -> bool:
+        """A key in code, or in a block that an object opened before it goes on into: a brace in
+        the prose, then YAML."""
+        return inside(key, code) or inside(key, fenced) and not inside(at, fenced)
 
     def call(at: int, name: str, quoted: bool) -> tuple[str, Any] | None:
         name = name.strip().rstrip("\\")  # of an escaped closing quote
@@ -926,7 +932,7 @@ def _lenient_calls(
         elif m.group() == "}":
             if stack:
                 stack.pop()
-        elif stack and stack[-1][0] in broken and not inside(m.start(), code):
+        elif stack and stack[-1][0] in broken and not foreign(stack[-1][0], m.start()):
             at, names, args = stack[-1]
             if "\\" in m.group() and in_string(m.start()):
                 continue
@@ -956,7 +962,7 @@ def _lenient_calls(
                 last.append(tok)
                 continue
             at, names, args = stack[-1]
-            here = at in broken and not inside(m.start(), code)
+            here = at in broken and not foreign(at, m.start())
             if tok == ":":
                 key = _loose_word(last).replace("\\", "") if here else ""
                 if key in _ARG_KEYS and not _LEFT_OUT.match(text, end):

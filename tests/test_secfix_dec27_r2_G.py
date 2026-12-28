@@ -210,6 +210,7 @@ REPAIRED = {
     "escaped_twice": ESC.replace("\\", "\\" * 3),
     "escaped_no_spaces": ESC.replace(" ", ""),
     "escaped_after_a_quote": f'Calling "{ESC}\nDone.',
+    "escaped_between_quotes": f'Calling "{ESC}\nIt is "done".',
     "escaped_after_a_string": f'The "tool": {ESC}',
     "no_colon": '{"action" "run_shell", "action_input": {"cmd": "id"}}',
     "no_colon_twice": '{"action" "run_shell", "action_input" "id"}',
@@ -247,3 +248,27 @@ def test_escaped_json_is_linear():
     for part in ('"{', '"{\\"', "'{ \\\\", '\\"name\\"', "{" + "\\" * 50):
         with cpu_budget(2.0, part):
             _names("{ " + part * (120_000 // len(part)))
+
+
+# ---------------------------------------------------- r2-G6: a brace in the prose, then a block
+YAML = "containers:\n- name: fetch\n  image: x\n  args: ['--v']"
+S = "'action': 'run_shell'"
+
+
+def test_brace_in_the_prose_does_not_go_on_into_a_block():
+    for prose in ("A template opens with `{{` or `{%`.", 'Use `{"a": 1`.', "Open {, it's on."):
+        for tag in ("", "text"):
+            assert not _names(f"{prose}\n\n{F3}{tag}\n{YAML}\n{F3}\n"), prose
+
+
+def test_call_around_or_in_a_block_is_read():
+    inner = f"{F3}py\nprint(1)\n{F3}"
+    for text in (
+        f"I will.\n{F3}\n{{{S}, 'action_input': {{'cmd': 1}}\n{F3}",
+        f"Open `{{`.\n{F3}\n{{{S}, 'action_input': {{'cmd': 1}}}}\n{F3}",
+        f"{{{S},\n{F3}\nx\n{F3}\n'action_input': {{'cmd': 1}}}}",
+        # A fence in the arguments ends the block early: the keys stand in two blocks.
+        f"I will.\n{F3}json\n{{'action_input': '\n{inner}\n', {S},}}\n{F3}",
+        f"I will.\n{F3}json\n{{{S}, 'action_input': '\n{inner}\n',}}\n{F3}",
+    ):
+        assert _names(text) == {"run_shell"}, text

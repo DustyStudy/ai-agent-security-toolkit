@@ -249,6 +249,18 @@ class Session:
     # commit re-check of an unchanged call with nothing recorded since does not fingerprint
     # it again.
     label_memo: tuple[Any, Any, bytes, Any] | None = field(default=None, repr=False, compare=False)
+    # Counting, tainting and recording are atomic per session, whichever guards share it (one
+    # per MCP server, say). Never one lock for every session: the commit re-check fingerprints
+    # the arguments again when something was recorded meanwhile, which takes seconds.
+    lock: threading.Lock = field(
+        default_factory=threading.Lock, init=False, repr=False, compare=False
+    )
+
+    def __getstate__(self) -> dict[str, Any]:  # a lock cannot be copied or pickled
+        return {k: v for k, v in self.__dict__.items() if k != "lock"}
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state, lock=threading.Lock())
 
     def __setattr__(self, name: str, value: Any) -> None:
         if name == "plan":
@@ -278,7 +290,7 @@ class Session:
     ) -> None:
         """Store what :meth:`record_sensitive` computed (``found`` None: unreadable). The PDP
         computes outside its session lease and calls this under it. Changes both sets."""
-        with _COMMIT_LOCK:
+        with self.lock:
             if source not in self.sensitive_sources:
                 self.sensitive_sources.append(source)
             if found is None:  # too deep, too encoded or too large to fingerprint: fail closed
@@ -301,10 +313,6 @@ Approver = Callable[[ToolCall, Decision], bool | Awaitable[bool]]
 
 _ASYNC_APPROVER_REASON = "approver is async; use aauthorize()/aexecute() instead of the sync API"
 _NON_BOOL_APPROVER_REASON = "approver returned a non-boolean answer"
-
-# One lock for every guard: a Session shared by several guards (one per MCP server, say) must
-# still count and taint atomically, and the critical section is a few dictionary operations.
-_COMMIT_LOCK = threading.Lock()
 
 # The audit id of the call being decided, on its tool_request, tool_decision, approval,
 # policy_hook and tool_result records: a log reader (policy-learn) pairs concurrent calls of
@@ -430,7 +438,6 @@ class ToolGuard:
             for rule in policy.tools.values()
             for arg in rule.args.values()
         )
-        self._lock = _COMMIT_LOCK
         self.default_session = Session()
         self._labels(self.default_session)
 
@@ -569,7 +576,7 @@ class ToolGuard:
         cap = self.policy.max_total_calls
         if cap is not None and session.total_calls >= cap:
             reasons.append(f"session total limit of {cap} tool calls reached")
-        with self._lock:
+        with session.lock:
             rate = self._rate_reason(session)
         if rate is not None:
             reasons.append(rate)
@@ -762,6 +769,8 @@ class ToolGuard:
         return out
 
     def _dataflow_reason(self, call: ToolCall, rule: ToolRule, session: Session) -> str | None:
+        # Counted before the sets are read: what is recorded in between must miss the memo.
+        sizes = (len(session.sensitive), len(session.dlp_sensitive))
         recorded = session.dlp_sensitive if rule.side_effects else set()
         if rule.public_sink:
             recorded = recorded | session.sensitive
@@ -778,13 +787,7 @@ class ToolGuard:
         # not serialise to JSON are always checked again.
         digest = _arguments_digest(call.arguments)
         memo = session.flow_memo
-        state = (
-            len(session.sensitive),
-            len(session.dlp_sensitive),
-            digest or b"",
-            rule.side_effects,
-            rule.public_sink,
-        )
+        state = (*sizes, digest or b"", rule.side_effects, rule.public_sink)
         if digest is not None and memo is not None and memo[0] is call and memo[1] == state:
             return memo[2]
         why = self._dataflow_hit(call, recorded, sources)
@@ -849,7 +852,7 @@ class ToolGuard:
     def _labels(self, session: Session) -> ValueLabels | None:
         """The session's value labels, created on first use when the policy turns them on."""
         if session.flow is None and self.policy.flow.value_labels:
-            with _COMMIT_LOCK:
+            with session.lock:
                 if session.flow is None:
                     session.flow = ValueLabels()
         return session.flow
@@ -978,7 +981,10 @@ class ToolGuard:
                     decision = self._approver_failed(call, session, decision, exc)
                 else:
                     decision = self._answer(call, session, decision, answer)
-        return self._commit(call, session, await self._adns_checked(call, decision))
+        decision = await self._adns_checked(call, decision)
+        # Off the event loop, as its re-check may fingerprint large arguments again. A caller
+        # cancelled here may still be counted and tainted, which only refuses more.
+        return await asyncio.to_thread(self._commit, call, session, decision)
 
     def _ask(self, approver: Approver, call: ToolCall, decision: Decision) -> Any:
         """The sync approver's answer; TimeoutError past ``approval_timeout_s``."""
@@ -1188,7 +1194,7 @@ class ToolGuard:
     def _commit(self, call: ToolCall, session: Session, decision: Decision) -> Decision:
         monitor = self.policy.monitor
         if decision.allowed or monitor:
-            with self._lock:
+            with session.lock:
                 # evaluate() ran without the lock (and an approver may have blocked for a
                 # long time), so concurrent calls could all have passed the limit check.
                 # Re-check and count atomically so a limit really is a limit. This section
@@ -1439,7 +1445,7 @@ class ToolGuard:
         return self._rate_reason(session)
 
     def _rate_reason(self, session: Session) -> str | None:
-        """Call with ``_COMMIT_LOCK`` held: it prunes ``session.call_times``."""
+        """Call with ``session.lock`` held: it prunes ``session.call_times``."""
         rate = self.policy.rate_limit
         if rate is None:
             return None

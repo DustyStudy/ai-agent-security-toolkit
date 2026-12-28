@@ -132,21 +132,22 @@ class ValueLabels:
         from agentsec.sandbox import argchecks
 
         with self._lock:
-            out = label_of(value) | self._overflow
-            if not self._fps:
-                return out
-            recorded = self._fps
-            try:
-                # Inner only tests membership, which a dict answers.
-                urls: set[bytes] = set()
-                found = argchecks.value_fingerprints(value, argchecks.Inner(recorded), urls=urls)  # type: ignore[arg-type]
-            except argchecks.Unreadable:
-                return out | UNREADABLE
-            for fp in found | urls:
-                hit = recorded.get(fp)
-                if hit is not None:
-                    out = out | hit
+            overflow, recorded = self._overflow, self._fps
+        # Read without the lock: a large value takes seconds, and an entry is never removed.
+        out = label_of(value) | overflow
+        if not recorded:
             return out
+        try:
+            # Inner only tests membership, which a dict answers.
+            urls: set[bytes] = set()
+            found = argchecks.value_fingerprints(value, argchecks.Inner(recorded), urls=urls)  # type: ignore[arg-type]
+        except argchecks.Unreadable:
+            return out | UNREADABLE
+        for fp in found | urls:
+            hit = recorded.get(fp)
+            if hit is not None:
+                out = out | hit
+        return out
 
     def check_call(
         self,

@@ -829,8 +829,9 @@ class ToolGuard:
 
         A result these checks cannot read refuses the session's later sink calls. ``strict``:
         raise :class:`argchecks.Unreadable` instead, with nothing recorded, for a caller that
-        then withholds the result."""
+        then withholds the result; not under a policy without sinks, which has no such call."""
         session = session or self.default_session
+        strict = strict and any(r.public_sink or r.side_effects for r in self.policy.tools.values())
         rule = self.policy.tools.get(call_name) if isinstance(call_name, str) else None
         labels = self._labels(session)
         if labels is not None:

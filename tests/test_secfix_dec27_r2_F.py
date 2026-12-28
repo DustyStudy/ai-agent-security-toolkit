@@ -331,7 +331,8 @@ def test_the_pages_of_a_listing_share_one_time_limit(g, monkeypatch):
 
     async def main():
         assert not (await g.gw._list_tools(ctx(g.cfg, g.rules), None)).tools
-        assert g.ups.listings.count("docs") <= 5 and set(g.gw._hung) == {"docs", "mail"}
+        assert g.ups.listings.count("docs") < gwmcp.MAX_PAGES
+        assert set(g.gw._hung) == {"docs", "mail"}
         assert not g.gw._states["alice"].connections
 
     run_async(main())
@@ -436,6 +437,45 @@ def test_a_delivered_result_is_recorded(g, flow):
 def test_an_unreadable_result_without_a_flow_rule_is_delivered(g):
     g.ups.servers["docs"] = page_server(WITHHELD["encoded"])
     assert run_async(g.use("docs__search", q="x")) == ("ok", WITHHELD["encoded"])
+
+
+def screenshot_server(data):
+    from mcp.server.mcpserver import Image, MCPServer
+
+    docs = MCPServer("docs")
+
+    @docs.tool(description="Take a screenshot")
+    def search(q: str):
+        return Image(data=data, format="png")
+
+    return docs
+
+
+@pytest.mark.parametrize(
+    ("flags", "sink"),
+    [({}, None), ({"returns_untrusted": True}, None), ({"returns_sensitive": True}, None)]
+    + [({}, "public_sink"), ({}, "side_effects")],
+)
+def test_a_large_image_is_withheld_only_for_a_sink(g, flags, sink):
+    g.ups.servers["docs"] = screenshot_server(b"\x89PNG" + b"\0" * 3_100_000)
+    mail = {"args": {"to": {"type": "string"}}, **({sink: True} if sink else {})}
+    g.rules = rules_for(flags, mail, taint={"enabled": False}, flow={"value_labels": True})
+    outcome, why = run_async(g.use("docs__search", q="x"))
+    assert outcome == ("denied" if sink else "ok")
+    assert ("data-flow checks cannot read it" in why) == bool(sink)
+    # Delivered, so it still counts if a new bundle brings a sink.
+    g.rules = rules_for(flags, taint={"enabled": False})
+    assert run_async(g.use("mail__send", to="hello"))[0] == ("ok" if sink else "denied")
+
+
+def test_slashes_in_an_image_are_no_url_without_a_host(g):
+    from agentsec.sandbox.argchecks import value_fingerprints
+
+    for text in ("aGk///-/x", "http://__/x", "//_", "a http://-"):  # as random base64 has them
+        for inner in (None, argchecks.Inner(set())):
+            urls = set()
+            value_fingerprints(text, inner, urls=urls)
+            assert not urls
 
 
 # --------------------------------------------------------- r2-F6: folded header lines

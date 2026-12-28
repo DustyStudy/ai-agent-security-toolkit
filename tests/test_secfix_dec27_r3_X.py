@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -12,9 +13,11 @@ import yaml
 
 from agentsec.configscan import scan_config
 from agentsec.configscan._base import _COPILOT_DIRS, _classify
+from agentsec.integrations.claude_code_git import commit_secrets
 from agentsec.inventory import scan_inventory
 from agentsec.sandbox import Policy
 from agentsec.sandbox.validators import check_arg
+from tests.conftest import fake_github_token
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -238,3 +241,56 @@ dev = [{include-group = "lint"}, "openai>=1"]
 )
 def test_a_table_of_another_type_is_skipped(tmp_path, text):
     assert dependencies(tmp_path, text) == []
+
+
+# ------------------------------------------------------------- X4: git identity variables
+
+
+@pytest.fixture(scope="module")
+def repo(tmp_path_factory):
+    top = tmp_path_factory.mktemp("repo")
+    subprocess.run(["git", "init", "-q", str(top)], check=True)
+    (top / "a.txt").write_text("a\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(top), "add", "a.txt"], check=True)
+    return str(top)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "GIT_AUTHOR_NAME=bot GIT_AUTHOR_EMAIL=b@x.test GIT_COMMITTER_NAME='a bot' "
+        "GIT_COMMITTER_EMAIL=b@x.test git commit -m x",
+        "GIT_COMMITTER_DATE='2026-01-01T00:00:00' git commit --date 2026-01-01T00:00:00 -m x",
+        "env GIT_AUTHOR_DATE=2026-01-01 git commit -m x",
+    ],
+)
+def test_who_and_when_before_a_commit_is_allowed(repo, command):
+    assert commit_secrets(command, repo) == []
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "GIT_DIR=/tmp/o",
+        "GIT_WORK_TREE=/tmp/o",
+        "GIT_INDEX_FILE=.git/alt",
+        "GIT_OBJECT_DIRECTORY=/tmp/o",
+        "GIT_CONFIG_GLOBAL=/tmp/c",
+        "GIT_CONFIG_COUNT=1",
+        "GIT_EDITOR=true",
+        "GIT_AUTHOR_NAMES=bot",
+        "GIT_AUTHOR_NAME=bot GIT_DIR=/tmp/o",
+    ],
+)
+def test_other_git_variables_before_a_commit_are_refused(repo, prefix):
+    assert commit_secrets(f"{prefix} git commit -m x", repo)
+
+
+def test_a_credential_in_an_identity_variable_is_refused(repo):
+    token = fake_github_token()
+    split = f"$'{token[:9]}\\x{ord(token[9]):02x}{token[10:]}'"
+    for value in (token, f'"bot {token}"', split):
+        for name in ("GIT_AUTHOR_NAME", "GIT_COMMITTER_EMAIL"):
+            (reason,) = commit_secrets(f"{name}={value} git commit -m x", repo)
+            assert "would record a credential" in reason
+            assert token not in reason

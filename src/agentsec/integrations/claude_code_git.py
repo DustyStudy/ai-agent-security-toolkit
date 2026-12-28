@@ -1279,6 +1279,8 @@ _MOVED_NAMES = (
 )
 _MOVED = rf"(?:{'|'.join(_MOVED_NAMES)})\b"
 _INDEXED = r"(?:\[[^\s\]]*\])?"
+# Before a commit, any GIT_ name but who and when, which move nothing.
+_OVERRIDE = re.compile(r"GIT_(?!(?:AUTHOR|COMMITTER)_(?:NAME|EMAIL|DATE)\Z)")
 # VAR=x, VAR[0]=x, export VAR=x, $env:VAR = x, Set-Item Env:VAR. Not SetEnvironmentVariable to
 # $null or "", which removes it.
 _MOVES_GIT = re.compile(
@@ -1881,13 +1883,15 @@ def _commit_secrets(command: str, cwd: str | None, tool: str) -> list[str]:
             reasons.append(_UNFOLLOWED)
             continue
         # The check would read another repository or index than the commit does.
-        moved = [a.split("=")[0] for a in call.env if a.startswith("GIT_")] + [
+        moved = [n for n in (a.split("=")[0] for a in call.env) if _OVERRIDE.match(n)] + [
             o for o in call.options if o in _MOVING
         ]
         if moved:
             reasons.append(f"git commit with {', '.join(moved)} is not checked for secrets")
             continue
         beyond, messages = _commit_args(call.args[1:])
+        # Recorded in the commit, as its message is.
+        messages += [a.partition("=")[2] for a in call.env if a.startswith("GIT_")]
         # The message as written and with the escapes of $'..' decoded.
         plain = tuple(_ESCAPE.sub(_decoded, m) for m in messages)
         if (entry := (call.here, beyond, call.after, plain)) not in seen_commits:

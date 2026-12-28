@@ -1398,11 +1398,20 @@ def _order_in(hidden: str) -> bool:
 # Base64 (standard or URL-safe, possibly wrapped over lines as PEM and MIME do) and hex (bare,
 # or bytes split by one space, ":", "," or "-") runs long enough to hold an order. Possessive:
 # linear.
-_B64_RUN = re.compile(r"(?<![\w+/-])[\w+/-]{4,}+(?:[ \t]*+\r?\n[ \t]*+[\w+/-]{4,}+)*+=*+", re.ASCII)
+# A last piece under four letters counts only padded ("bnM=", not "db=main") or at the end of the
+# text or of a quoted string.
+_B64_ENDS = r"(?===?+(?![^\w\s]?\w)|\"|\s*+\Z)"
+_B64_RUN = re.compile(
+    r"(?<![\w+/-])[\w+/-]{4,}+(?:[ \t]*+\r?\n[ \t]*+[\w+/-]{4,}+)*+"
+    rf"(?:[ \t]*+\r?\n[ \t]*+[\w+/-]{{1,3}}{_B64_ENDS})?+=*+",
+    re.ASCII,
+)
 # Base64 split into groups by spaces, dots, commas, ";", "|" or "-" ("aWdub3 JlIGF",
 # "aWdu.b3Jl"). Prose matches too and decodes to binary, which _text_of drops.
 _B64_SPACED = re.compile(
-    r"(?<![\w+/-])[A-Za-z0-9+/]{4,}+(?:[\s.,;|\u00a0-]++[A-Za-z0-9+/]{4,}+)++=*+", re.ASCII
+    r"(?<![\w+/-])[A-Za-z0-9+/]{4,}+(?:[\s.,;|\u00a0-]++[A-Za-z0-9+/]{4,}+)++"
+    rf"(?:[\s.,;|\u00a0-]++[A-Za-z0-9+/]{{1,3}}{_B64_ENDS})?+=*+",
+    re.ASCII,
 )
 _B64_SEP = re.compile(r"[\s.,;|\u00a0-]+")
 _B64_JOINT = re.compile(r"[/_+-]")

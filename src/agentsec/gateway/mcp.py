@@ -29,11 +29,12 @@ import itertools
 import json
 import logging
 import time
-from collections.abc import AsyncIterator, Callable, MutableMapping
+from collections.abc import AsyncIterator, Callable, Iterator, MutableMapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from agentsec import profiles
+from agentsec.flow.labels import TRUSTED
 from agentsec.gateway.config import NAMESPACE, GatewayConfig, McpUpstream
 from agentsec.gateway.names import name_key, owner_key
 from agentsec.gateway.outbound import join_budget
@@ -239,6 +240,25 @@ class _State:
     split: set[str] = field(default_factory=set)
     # Taint sources the shared store already holds (written only when this grows).
     stored: frozenset[str] = frozenset()
+    busy: int = 0  # requests being served: what they return is still to be recorded here
+
+    @contextlib.contextmanager
+    def serving(self) -> Iterator[None]:
+        self.busy += 1
+        try:
+            yield
+        finally:
+            self.busy -= 1
+
+    def has_data_flow(self) -> bool:
+        """Whether the session holds data-flow records, which no store keeps."""
+        s = self.session
+        return bool(
+            s.sensitive
+            or s.dlp_sensitive
+            or s.sensitive_overflow
+            or (s.flow is not None and s.flow.state != (0, TRUSTED))
+        )
 
     def drop(self, key: tuple[Rev, str]) -> None:
         self.clients.pop(key, None)
@@ -422,18 +442,26 @@ class McpGateway:
         # user would reset their taint (wait out the idle time, come back clean). An idle
         # tainted user's upstream connections still close. Users are authenticated, so tainted
         # state is bounded by the users. With a store the taint is kept there, so any may go
-        # once all its taint is stored (a failed _save_taint leaves this copy the only one).
+        # once all its taint is stored (a failed _save_taint leaves this copy the only one),
+        # unless it holds data-flow records: those are in no store.
         def keep(st: _State) -> bool:
             return st.session.tainted and (
-                self._store is None or not st.stored.issuperset(st.session.taint_sources)
+                self._store is None
+                or not st.stored.issuperset(st.session.taint_sources)
+                or st.has_data_flow()
             )
 
-        for st in self._states.values():
+        states = {u: st for u, st in self._states.items() if not st.busy}
+        for st in states.values():
             if now - st.last_used > idle and keep(st):
                 st.close()
-        stale = [u for u, st in self._states.items() if now - st.last_used > idle and not keep(st)]
+                # The call budget starts again, as it does for a state that goes. Kept for ever
+                # with the taint, it would lock the user out until a restart.
+                st.session.calls.clear()
+                st.session.total_calls = 0
+        stale = [u for u, st in states.items() if now - st.last_used > idle and not keep(st)]
         clean = sorted(
-            (u for u, st in self._states.items() if u not in stale and not keep(st)),
+            (u for u, st in states.items() if u not in stale and not keep(st)),
             key=lambda u: self._states[u].last_used,
         )
         excess = len(self._states) - len(stale) - MAX_STATES
@@ -553,19 +581,21 @@ class McpGateway:
     async def _list_tools(self, ctx: Any, params: Any) -> Any:
         caller, state, rev = self._caller(ctx)
         # Off the event loop: a store round trip must not stall other users' requests.
-        await asyncio.to_thread(self._load_taint, state)
-        try:
-            return await self._list_tools_for(caller, state, rev)
-        finally:
-            await asyncio.to_thread(self._save_taint, state)
+        with state.serving():
+            await asyncio.to_thread(self._load_taint, state)
+            try:
+                return await self._list_tools_for(caller, state, rev)
+            finally:
+                await asyncio.to_thread(self._save_taint, state)
 
     async def _call_tool(self, ctx: Any, params: Any) -> Any:
         caller, state, rev = self._caller(ctx)
-        await asyncio.to_thread(self._load_taint, state)
-        try:
-            return await self._call_tool_for(caller, state, rev, params)
-        finally:
-            await asyncio.to_thread(self._save_taint, state)
+        with state.serving():
+            await asyncio.to_thread(self._load_taint, state)
+            try:
+                return await self._call_tool_for(caller, state, rev, params)
+            finally:
+                await asyncio.to_thread(self._save_taint, state)
 
     async def _list_tools_for(self, caller: Caller, state: _State, rev: Rev) -> Any:
         tools: list[Any] = []

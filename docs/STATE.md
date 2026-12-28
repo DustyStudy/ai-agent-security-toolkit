@@ -45,7 +45,7 @@ never echo the URL.
 | Component | What it keeps | Default without `AGENTSEC_STATE_URL` |
 |---|---|---|
 | PDP (`agentsec pdp serve`) | session taint and call counts, per-caller quotas | SQLite in `--state-dir` (`pdp-state.db`) |
-| Gateway `/mcp` | each user's taint | per process |
+| Gateway `/mcp` | each user's taint (data-flow records and call counts stay per process) | per process |
 | Gateway risk window (`risk:`) | flagged requests, seen messages, composition groups | per process |
 | PDP credentials (lane C) | the `jti` replay cache | see docs/PDP.md |
 

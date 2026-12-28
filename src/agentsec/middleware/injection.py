@@ -1361,8 +1361,13 @@ _NO_WIDE_GAP = frozenset({"encoded_blob"})
 
 # Control characters (not tab or line breaks), deleted with str.translate.
 _CONTROLS = dict.fromkeys([*range(0x09), 0x0B, 0x0C, *range(0x0E, 0x20), 0x7F])
-_CONTROLS_AS_BLANKS = dict.fromkeys(_CONTROLS, " ")
+# Those between words, as NULs in an argv: not the NUL after every letter of UTF-16.
+_CONTROL_GAP = re.compile(
+    r"(?<=[^\x00-\x20\x7f]{2})[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]++(?=[^\s\x00-\x1f\x7f])"
+    r"|(?<=[^\x00-\x20\x7f])[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]++(?=[^\s\x00-\x1f\x7f]{2})"
+)
 _BAD = "\ufffd"  # what a byte that is not UTF-8 decodes to
+_BAD_GAP = re.compile("(?<=[^\\s\ufffd])\ufffd++(?=\\S)")
 # A stretch of decoded text with at most single bad bytes in it, and one with none. A start that
 # fails reads at most 16 characters: linear.
 _STRETCH = re.compile("[^\ufffd](?:[^\ufffd]|\ufffd(?!\ufffd)){15,}+")
@@ -1395,7 +1400,8 @@ def _texts_of(raw: bytes, swapped: bool = False) -> list[str]:
     """What reads as text (an order) in decoded bytes, not binary (an image, a hash, a key): all
     of them, or the stretches of 16 or more characters between binary (a blob decoded with the
     words or the junk beside it). UTF-16LE (PowerShell's -EncodedCommand) too. Control characters
-    are dropped, as a model reads past them; bad bytes are read both as nothing and as a space."""
+    are dropped, as a model reads past them; bad bytes are read both as nothing and as a space.
+    A second reading of a text is returned only where it differs."""
     view = raw.decode("utf-8", errors="replace")
     t = view.translate(_CONTROLS)
     bad = t.count(_BAD)
@@ -1404,8 +1410,8 @@ def _texts_of(raw: bytes, swapped: bool = False) -> list[str]:
     if bad <= len(t) // 100:
         whole = len(t.encode()) >= 16 or (len(t) >= 8 and any(map(str.isspace, t)))
         out = [t] if whole else []
-        if whole and len(t) < len(view) and sum(map(str.isspace, t)) < len(view) - len(t):
-            out.append(view.translate(_CONTROLS_AS_BLANKS))  # NULs between words, as in argv
+        if whole and len(t) < len(view):
+            out.append(_CONTROL_GAP.sub(" ", view).translate(_CONTROLS))
     # Any blank and mostly letters is text: an order may be two words or spaced-out letters. A bad
     # byte after every letter too, in a short text of nearly only words (case-swapped, zeros read
     # as that).
@@ -1429,7 +1435,7 @@ def _texts_of(raw: bytes, swapped: bool = False) -> list[str]:
         wide = raw.decode("utf-16-le", errors="replace").translate(_CONTROLS)
         if _wordy(wide):
             out.append(wide)
-    return list(dict.fromkeys(v.replace(_BAD, gap) for v in out for gap in ("", " ")))
+    return list(dict.fromkeys(w.replace(_BAD, "") for v in out for w in (v, _BAD_GAP.sub(" ", v))))
 
 
 def _binary(raw: bytes) -> bool:
@@ -1485,9 +1491,9 @@ def _prose_in(raw: bytes) -> list[str]:
     return out
 
 
-def _decode_layer(text: str, rot13: bool = True) -> str:
+def _decode_layer(text: str, rot13: bool = True) -> list[str]:
     """Every base64 or hex run of ``text`` that decodes to text, and the ROT13 of the text near
-    each cipher word, joined by newlines; "" if none."""
+    each cipher word."""
     out: list[str] = []
     # MIME base64 inside a JSON string has its line breaks escaped.
     lines = text.replace("\\r\\n", "\n").replace("\\n", "\n")
@@ -1522,10 +1528,25 @@ def _decode_layer(text: str, rot13: bool = True) -> str:
             if hi > lo:
                 out.append(codecs.encode(text[lo:hi], "rot13"))
                 end = hi
-    return "\n".join(dict.fromkeys(out))
+    return list(dict.fromkeys(out))
 
 
 _TAIL_OVERLAP = 1_000
+# How many scans one decoded layer may take: the second readings of an attachment's bytes make
+# it several times the attachment's length. Past that it is cut, and so counts as truncated.
+_LAYER_SCANS = 4
+
+
+def _batches(texts: list[str], limit: int) -> list[str]:
+    """``texts`` joined by newlines into as few pieces of up to ``limit`` characters as keep each
+    text whole. A piece starts with the end of the one before it, so an order over two is read."""
+    out = [""]
+    for t in texts:
+        if out[-1] and len(out[-1]) + 1 + len(t) > limit and len(out) < _LAYER_SCANS:
+            room = min(_TAIL_OVERLAP, limit - len(t) - 1)
+            out.append(out[-1][-room:] if room > 0 else "")
+        out[-1] += "\n" * bool(out[-1]) + t
+    return out
 
 
 def _nfkc_tail(text: str, limit: int) -> str | None:
@@ -1797,11 +1818,15 @@ class InjectionScanner:
         layer = "\n".join(t for t in dict.fromkeys(views) if t)
         for depth in range(_DECODE_DEPTH):
             # ROT13 only on the text as given: the second layer's ROT13 would undo the first's.
-            if not (layer := _decode_layer(layer, rot13=depth == 0)):
+            if not (texts := _decode_layer(layer, rot13=depth == 0)):
                 break
-            decoded = self._scan(layer)
-            result.truncated |= decoded.truncated  # a decoded layer past the limit is cut too
-            inner = [n for n in decoded.signals if n not in _DECODE_WEAK]
+            layer = "\n".join(texts)
+            found: dict[str, None] = {}
+            for piece in _batches(texts, self.max_scan_chars):
+                decoded = self._scan(piece)
+                result.truncated |= decoded.truncated  # a decoded layer past the limit is cut too
+                found |= dict.fromkeys(decoded.signals)
+            inner = [n for n in found if n not in _DECODE_WEAK]
             new = [n for n in inner if n not in result.signals]
             # Named for the audit trail; scored only together, as encoded_instruction: an
             # audit-only signal in a decoded blob is no more an order than in plain text.

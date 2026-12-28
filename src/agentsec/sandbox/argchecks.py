@@ -59,13 +59,13 @@ _HOST_ARG = re.compile(
 )
 _TARGET_ARG = re.compile(
     _HOST_ARG.pattern[:-2] + r"|link|links|target|location|src|site|dest|destination|proxy"
-    r"|callback|redirect|remote|origin|repo|repository)$",
+    r"|callback|redirect|remotes?|origin|repos?|repositor(?:y|ies))$",
     re.IGNORECASE,
 )
 # An argument of a fetch tool that says what to fetch (not where to save it: dest, output).
 _SOURCE_ARG = re.compile(
-    r"(?:^|[_\-.])(?:links?|targets?|location|src|site|page|proxy|callback|redirect|remote|origin"
-    r"|repo|repository)$",
+    r"(?:^|[_\-.])(?:links?|targets?|location|src|site|page|proxy|callback|redirect|remotes?|origin"
+    r"|repos?|repositor(?:y|ies))$",
     re.IGNORECASE,
 )
 # A tool that fetches whatever it is given: every argument is a target.
@@ -103,7 +103,9 @@ _SCP = re.compile(r"[^\s/?#\\:@]++@[^\s/?#\\:@]++:(?!//)(?=\S)")
 _GIT_SCP = re.compile(
     r"[^\s/?#\\:@]++@[^\s/?#\\:@]++:(?!//)|(?:[\w\-]++\.)++[\w\-]++:(?!//)(?=[^\s\d])"
 )
-_GIT_ARG = re.compile(_HOST_ARG.pattern[:-2] + r"|remote|origin|repo|repository)$", re.IGNORECASE)
+_GIT_ARG = re.compile(
+    _HOST_ARG.pattern[:-2] + r"|remotes?|origin|repos?|repositor(?:y|ies))$", re.IGNORECASE
+)
 # What may stand around a URL without stopping a client: control characters and blanks, quotes,
 # brackets, invisible characters.
 _AROUND = (

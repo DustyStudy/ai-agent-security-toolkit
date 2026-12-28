@@ -194,6 +194,13 @@ def test_the_host_of_an_scp_form_remote_is_judged(arg, value):
     assert _refused("clone", "options", {arg: value})
 
 
+@pytest.mark.parametrize("arg", ["repos", "repositories", "remotes"])
+def test_the_remotes_of_a_list_are_judged(arg):
+    assert _refused("mirror", arg, [f"git@{INTERNAL}:org/x"])
+    assert _refused("mirror", "config", {arg: [f"{INTERNAL}:org/x"]})
+    assert _passes("mirror", arg, ["git@github.com:org/x", "kubernetes/website"])
+
+
 def test_a_remote_with_a_user_is_judged_under_any_target_name():
     assert _refused("clone", "src", f"git@{INTERNAL}:org/x")
     assert _refused("clone", "target", "git@10.0.0.5:org/x")

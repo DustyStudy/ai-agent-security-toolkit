@@ -315,7 +315,8 @@ _FENCE = re.compile(r"^[ \t]*+(`{3,}+|~{3,}+)([^\n]*+)", re.M)
 _PY_LANGS = frozenset({"", "py", "python", "python3", "py3", "pycon", "tool_code"})
 _PY_PREFIX = re.compile(r"(?:py|python)(?![a-z])")  # smolagents' rule: ```python2, ```py # x
 # smolagents' <code>, LlamaIndex CodeAct's <execute>, OpenHands' <execute_ipython>.
-_CODE_TAG = re.compile(r"<(code|execute|execute_ipython)>")
+_CODE_TAGS = ("code", "execute", "execute_ipython")
+_CODE_TAG = re.compile(rf"<({'|'.join(_CODE_TAGS)})>")
 _CODE_NS = frozenset({"functions", "tools"})  # a namespace a client puts its tools under
 # Clauses that go on with the statement before them, though they start a line.
 _PY_CLAUSES = frozenset({"elif", "else", "except", "finally"})
@@ -443,6 +444,10 @@ _TEXT = frozenset({"str", "repr"})
 _ANY_FENCE = re.compile(r"(?<!`)`{3,}([^\n`]*)\n")
 _FENCE_CLOSE = re.compile(r"\n[ \t]*`{3}")
 _ANY_FENCE_MAX = 32
+# A fence with a language, and any fence that starts a line (see _open_blocks).
+_LANG_FENCE = re.compile(r"(?<![`~])(?:`{3,}+|~{3,}+)([^\n`~]++)\n")
+_LINE_FENCE = re.compile(r"\n[ \t]*+(?:`{3}|~{3})")
+_OPEN_MAX = 4  # openers with no closer read from each end of the text
 _IDENT = re.compile(r"[^\W\d]\w*")
 _CALL_START = re.compile(r"\s*(?:await\s+)?(?:[\w.]+\s*=\s*)?([^\W\d][\w.]{0,127})\s*\(")
 _JSON_STARTS = 256  # "{" positions decoded per text
@@ -513,6 +518,27 @@ def _tagged(text: str) -> list[_Block]:
         at = end + len(f"</{tag}>")
         out.append((m.start(), at, tag, text[m.end() : end]))
     return out
+
+
+def _open_blocks(text: str) -> list[_Block]:
+    """The Python blocks the text does not close, each to the end of the text: a client that stops
+    its model at the closer (smolagents, at "</code>") adds it back. The prose before the block may
+    name its tag or hold a stray fence, so there may be several to try."""
+    last = {tag: text.rfind(f"</{tag}>") for tag in _CODE_TAGS}
+    opens = [m for m in _CODE_TAG.finditer(text) if m.start() > last[m.group(1)]]
+    fence = _ANY_FENCE.search(text)
+    while fence is not None and (close := _FENCE_CLOSE.search(text, fence.end() - 1)):
+        fence = _ANY_FENCE.search(text, close.end())
+    tagged = [None, *_LANG_FENCE.finditer(text)][-1]
+    if tagged is not None and _LINE_FENCE.search(text, tagged.end() - 1):
+        tagged = None
+    for m in (fence, tagged):
+        if m is not None:
+            lang = m.group(1).strip().casefold()
+            opens += [m] if lang in _PY_LANGS or _PY_PREFIX.match(lang) else []
+    if len(opens) > 2 * _OPEN_MAX:
+        opens = [*opens[:_OPEN_MAX], *opens[-_OPEN_MAX:]]
+    return [(m.start(), len(text), m.group(1), text[m.end() :]) for m in opens]
 
 
 def _cut_blocks(
@@ -707,7 +733,13 @@ def _prompted(
             return list(uniq.values())[: MAX_OPENERS + 1]
     # smolagents runs its blocks as one program (<code> ones, else the ```py ones, joined): a
     # string opened in one block and closed in the next hides a call from each alone.
-    for blocks in (tag_blocks, py_blocks):
+    programs = [tag_blocks, py_blocks]
+    for _, _, tag, body in _open_blocks(text) if known is not None else ():
+        # Only if it is Python as a whole: else it is prose, or cut off.
+        if code(body, lines=False):
+            return list(uniq.values())[: MAX_OPENERS + 1]
+        programs.append([*(tag_blocks if tag in _CODE_TAGS else py_blocks), body])
+    for blocks in programs:
         if len(blocks) > 1:
             joined = "\n\n".join(b.strip() for b in blocks)
             if code(joined, lines=False):
@@ -2077,7 +2109,8 @@ def without_code(text: str) -> str:
         return True
 
     text = _cut_blocks(text, _fenced(text), code)
-    return _cut_blocks(text, _tagged(text), code)
+    text = _cut_blocks(text, _tagged(text), code)
+    return _cut_blocks(text, [b for b in _open_blocks(text) if code(b[3])][:1])
 
 
 def _llama4(stripped: str) -> list[tuple[str, Any]]:

@@ -51,13 +51,15 @@ def _string_unescape(m: re.Match[str]) -> str:
     return " " if m[0] in ("\\n", "\\r", "\\t", "\\b", "\\f") else _repr_unescape(m)
 
 
-def _string_levels(text: str) -> list[str]:
+def _string_levels(text: str, lines: bool = False) -> list[str]:
     """``text`` with its string escapes decoded once, twice, ... (each level that differs).
     Every level is kept: a client that decodes JSON in JSON sees a middle one exactly, and a
-    further decode can break the value there ("123-45-6789\\x41" -> "...6789A")."""
+    further decode can break the value there ("123-45-6789\\x41" -> "...6789A").
+    ``lines``: an escaped line break reads as one, not as a space."""
+    unescape = _repr_unescape if lines else _string_unescape
     levels: list[str] = []
     while "\\" in text and len(levels) < _STRING_LEVELS:
-        decoded = _REPR_ESCAPE.sub(_string_unescape, text)
+        decoded = _REPR_ESCAPE.sub(unescape, text)
         if decoded == text:
             break
         levels.append(text := decoded)

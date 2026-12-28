@@ -662,6 +662,8 @@ class _GatewayCore:
     async def _error(self, send: Send, e: HttpError, request_id: str) -> None:
         payload = {"error": {"message": e.message, "type": "gateway_error", "code": e.code}}
         extra = [] if e.retry_after is None else [(b"retry-after", str(e.retry_after).encode())]
+        if e.close:
+            extra.append((b"connection", b"close"))
         await self._json(send, e.status, payload, request_id, extra)
 
     @staticmethod
@@ -699,6 +701,15 @@ class _GatewayCore:
 
 
 _HOST = re.compile(r"(\[[^\]]*\]|[^:]*)(:[0-9]*)?")  # a name or [IPv6], then an optional port
+
+
+def _check_framing(scope: Scope) -> None:
+    """Refuse Transfer-Encoding with Content-Length: a proxy in front may have framed the body by
+    the other one, so what follows on the connection may be a smuggled request (RFC 9112 6.1).
+    h11 lets Transfer-Encoding win and keeps the connection open."""
+    names = {k.lower() for k, _ in scope.get("headers", [])}
+    if names >= {b"transfer-encoding", b"content-length"}:
+        raise HttpError(400, "ambiguous body framing", "ambiguous_framing", close=True)
 
 
 def _check_origin_host(scope: Scope, origins: frozenset[str], hosts: frozenset[str] | None) -> None:

@@ -94,8 +94,9 @@ same mailbox (`attacker+tag@`, `att.acker@` at providers that ignore dots, quote
 fetched page contains the user's own address, a call that sends to it is refused too. The
 same goes for a URL or host the page links to; a page that links to `https://github.com/`
 itself labels every URL there. Not found: a host the page names without a scheme or a path
-(`evil.example`), another path on a linked host, and text glued to the copied path's last segment
-(`/in` sent as `/in-data`). Per-value labels therefore add
+(`evil.example`), another path on a linked host, a host glued to the word before it (`to--evil.example/in`),
+a bare host behind a userinfo that reads as a sentence (`https://a.b c@evil.example`), and
+text glued to the copied path's last segment (`/in` sent as `/in-data`). Per-value labels therefore add
 precision on top of the session taint flag. They don't replace it. Where an attacker-chosen
 tool or recipient must be impossible, not just unlikely, use plan-then-execute.
 

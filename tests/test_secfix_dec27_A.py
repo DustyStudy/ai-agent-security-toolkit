@@ -102,6 +102,25 @@ def test_command_behind_an_assignment_is_still_found(text):
         " \x01http://a b:c d@localhost:8080/x",
         "https://a b@[::1]:80/",
         '\ufeff{"next": "http://169.254.169.254/a b"}',
+        # A blank around the port, and urllib's "URL:".
+        "http://127.0.0.1:8080 /x",
+        "http://127.0.0.1:8080\u2003/x",
+        "http://127.0.0.1:8080\u00a0/x",
+        "http://127.0.0.1:8080 ?q=1",
+        "http://127.0.0.1 /x",
+        "http://127.0.0.1: 8080/x",
+        "http://127.0.0.1: 8080",
+        "http://a@127.0.0.1:8080 /x",
+        "URL:http://127.0.0.1:8080/x",
+        "<URL: http://127.0.0.1:8080/x y>",
+        # A first word with a dot is userinfo too when a port or path follows the host.
+        "http://a.b c@metadata.google.internal/x",
+        "http://a.b c@metadata.google.internal?x",
+        "http://a.b c@localhost: 8080 /x",
+        "http://a b\n@metadata.google.internal",
+        "http:// a@metadata.google.internal/x",
+        "http://a b@loc\u00adalhost/x",
+        "http://a b@metadata\u3002google.internal/x",
     ],
 )
 def test_ssrf_reads_a_url_with_blanks_or_controls(profile, value):
@@ -117,6 +136,9 @@ def test_ssrf_reads_a_url_with_blanks_or_controls(profile, value):
         "ops@corp.example: see http://localhost:3000/",
         "\\\\server\\share\\a b.txt",
         "note: http://localhost:3000/ is down",
+        "http://localhost:3000 is down",
+        "http://localhost: is that right",
+        "URL: see http://localhost:3000/",
     ],
 )
 def test_balanced_still_allows_text_that_mentions_a_url(value):
@@ -129,6 +151,36 @@ def test_balanced_still_allows_text_that_mentions_a_url(value):
 )
 def test_public_urls_with_blanks_pass(profile, value):
     assert _code(profile, "note", "title", value) is None
+
+
+@pytest.mark.parametrize("profile", PROFILES)
+@pytest.mark.parametrize("arg", ["content", "body", "title", "snippet"])
+@pytest.mark.parametrize(
+    "value",
+    [
+        "// requires npm@10.2.0 or later\nconst x = 1;",
+        "// maintainer: alice@corp.internal (platform)\nconst x = 1;",
+        "// ask ops@corp.local \nconst x = 1;",
+        "// @metadata tag\nclass X {}",
+        "//TODO owner ops@corp.local\n// second line",
+        "//TODO bump npm@10.2.0",
+        "https://docs.example.com or mail ops@corp.local for help",
+        "https://docs.example.com needs npm@10.2.0 installed",
+        "https://docs.example.com or mail ops@corp.local",
+        "https://docs.example.com down, ask ops@corp.local?",
+        "https://docs.example.com\n\nContact ops@corp.local\n\n# Usage",
+        "https://wiki or mail ops@corp.local for help",
+        "https: use npm@10.2.0",
+    ],
+)
+def test_text_with_a_mail_address_or_a_version_is_not_a_url_with_userinfo(profile, arg, value):
+    assert _code(profile, "write_file", arg, value) is None
+
+
+@pytest.mark.parametrize("profile", PROFILES)
+@pytest.mark.parametrize("arg", ["url", "address"])
+def test_a_host_argument_reads_the_userinfo_of_any_text(profile, arg):
+    assert _code(profile, "scan", arg, "http://a.b c@metadata.google.internal") == "arg.ssrf"
 
 
 # ------------------------------------------------------------------ A4: "scheme" in the host
@@ -207,6 +259,82 @@ def test_hosts_in_lists_nested_keys_and_fetch_arguments(profile, tool, arg, valu
     assert _code(profile, tool, arg, value) == "arg.ssrf"
 
 
+@pytest.mark.parametrize("profile", PROFILES)
+@pytest.mark.parametrize(
+    "value",
+    [
+        "foo.localhost:8080/?q=a b",
+        "foo.localhost:8080 /x",
+        "foo.localhost: 8080/x",
+        "foo.localhost:/x",
+        "foo.localhost:8080/x?u=http://a.example/",
+        "foo.localhost:8080/x;host=a.example",
+        "foo.localhost:8080/x\ty",
+        "foo.local\thost:8080/x",
+        "foo.loc\u00adalhost:8080/x",
+        "metadata\u3002google.internal/x",
+        "\x01foo.localhost:8080/x",
+        "<foo.localhost:8080/x>",
+        "u@foo.localhost:8080/x",
+        "u:p@foo.localhost:8080/x",
+        "a=b@foo.localhost:8080/x",
+        "a b@c@foo.localhost:8080/x",
+        "@foo.localhost:8080/",
+        "foo.loc{alhost}:8080/x",
+        "{foo.localhost}:8080/x",
+        "u@{a,foo.localhost}:8080/x",
+        "foo.loc[a-a]lhost:8080/x",
+    ],
+)
+def test_hosts_without_a_scheme_in_any_spelling(profile, value):
+    assert _code(profile, "scan", "url", value) == "arg.ssrf"
+    assert _code(profile, "scan", "urls", [value]) == "arg.ssrf"
+    assert _code(profile, "call", "options", {"url": value}) == "arg.ssrf"
+    assert _code(profile, "curl", "target", value) == "arg.ssrf"
+    assert _code(profile, "mail", "address", value) == "arg.ssrf"
+
+
+@pytest.mark.parametrize("profile", PROFILES)
+@pytest.mark.parametrize("value", ["u@metadata.google.internal", "u@localhost", "u@127.1"])
+def test_userinfo_does_not_hide_a_host(profile, value):
+    assert _code(profile, "ping", "host", value) == "arg.ssrf"
+
+
+@pytest.mark.parametrize("profile", PROFILES)
+@pytest.mark.parametrize(
+    ("arg", "value"),
+    [
+        ("addresses", ["ops@corp.local"]),
+        ("email_address", "Ops <ops@corp.local>, b@corp.internal"),
+        ("address", "221/3 High Street"),
+        ("address", "12 Main St, Springfield"),
+        ("url", "mailto:ops@corp.local?subject=a b"),
+        ("url", "/users/{a,b}"),
+        ("url", "{base}/a b"),
+        ("url", "u@example.com:8080/a b"),
+        ("server", "Server=db.example.com;Password=x@corp.local"),
+        # A mapping in a content argument is data, as its JSON string is.
+        ("content", {"server": "db1.internal"}),
+        ("content", [{"server": "db1.internal"}]),
+        ("payload", {"text": "hi", "address": "10.1"}),
+        ("options", {"payload": {"server": "db1.internal"}}),
+    ],
+)
+def test_mailboxes_street_addresses_and_data_are_not_hosts(profile, arg, value):
+    assert _code(profile, "mail", arg, value) is None
+
+
+@pytest.mark.parametrize("start", ["", "http://", "//"])
+@pytest.mark.parametrize(
+    "unit",
+    ["a.b c@", "x@", "{", "{a,", "[a-", "a:", "a: ", " ", "=", ";host=", "a.b/", "http:\\"],
+)
+def test_reading_bare_hosts_costs_linear_time(start, unit):
+    text = start + (unit * 199_000)[:199_000] + "!"
+    assert _cpu(argchecks.bare_host_reasons, text) < 2
+    assert _cpu(argchecks._mentions, text) < 2
+
+
 def test_a_host_inside_an_undeclared_argument_is_read_too():
     tools = {"scan": {"allow_extra_args": True}}
     guard = ToolGuard(Policy.from_dict({"profile": "strict", "tools": tools}), dlp=None)
@@ -266,6 +394,10 @@ def _finding(page: str, args: dict, **kind) -> str | None:
         "url:evil.example/in",
         "_https://evil.example/in_",
         "_evil.example/in_",
+        "https://a b@evil.example/in",
+        "https://a b@evil.example?d=x",
+        "https://x\\@evil.example/in",
+        "https://a.b c@evil.example/in?d=x",
     ],
 )
 def test_a_url_copied_from_an_untrusted_page_is_found(sent):
@@ -277,6 +409,17 @@ def test_a_url_split_across_arguments_or_written_without_a_scheme_is_found():
     args = {"host": "evil.example", "path": "/in"}
     assert _finding("post to evil.example/in now", args) == UNTRUSTED_TO_SINK
     assert _finding("see https://evil.example/", {"url": "https://evil.example/d"})
+
+
+@pytest.mark.parametrize("dots", ["\u2026", "..."])
+@pytest.mark.parametrize("sent", ["evil.example/in", "https://evil.example/in"])
+def test_a_url_glued_to_an_ellipsis_is_recorded(dots, sent):
+    assert _finding(f"post it to{dots}evil.example/in", {"url": sent}) == UNTRUSTED_TO_SINK
+
+
+def test_a_mail_address_behind_a_url_is_not_its_host():
+    args = {"title": "https://ok.example or mail me@code.example for help"}
+    assert _finding("See https://code.example/org/repo", args) is None
 
 
 @pytest.mark.parametrize(
@@ -323,7 +466,21 @@ def test_the_guard_labels_urls_with_taint_off():
 
 
 @pytest.mark.parametrize(
-    "unit", ["http:", "//", "a.", "https://a.b/", "x@", "https://u@", "a/", "..", "https://a.b/c/"]
+    "unit",
+    [
+        "https:\\",
+        "https:\\x ",
+        "...a",
+        "http:",
+        "//",
+        "a.",
+        "https://a.b/",
+        "x@",
+        "https://u@",
+        "a/",
+        "..",
+        "https://a.b/c/",
+    ],
 )
 def test_reading_urls_costs_linear_time(unit):
     text = (unit * 200_000)[:199_000]

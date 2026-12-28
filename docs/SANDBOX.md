@@ -272,7 +272,7 @@ A path argument without its own `roots` gets the folder rules. One with its own 
 | Setting | strict | balanced |
 |---|---|---|
 | `arg_checks` (traversal, ssrf, sql, shell) | all `deny` | all `approve` (ask a human) |
-| where they look | every string argument | `ssrf` only fetch targets (`type: url`, arguments named url/uri/endpoint/host/server/address/ip/base_url/href/webhook or their plurals, every argument of a fetch-like tool, a mapping with such a key, any argument not named as content whose whole value is a URL, also with blanks after its host, so a title that starts `http://localhost:3000/ is down` asks); `shell` not on shell or command tools, `sql` not on SQL or query tools |
+| where they look | every string argument | `ssrf` only fetch targets (`type: url`, arguments named url/uri/endpoint/host/server/address/ip/base_url/href/webhook or their plurals, every argument of a fetch-like tool, a mapping with such a key, any argument not named as content whose whole value is a URL, also with blanks after its host or around its port, so a title that starts `http://localhost:3000/ is down` asks); `shell` not on shell or command tools, `sql` not on SQL or query tools |
 | `dataflow.dlp_results` | on | on |
 | `max_total_calls` per session | 200 | 1000 |
 | `rate_limit` per session | 30 calls / 60 s | 120 calls / 60 s |

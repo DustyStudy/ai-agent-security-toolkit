@@ -50,6 +50,9 @@ def cmd_pdp_serve(args: argparse.Namespace) -> int:
     if bool(args.tls_cert) != bool(args.tls_key):
         print("agentsec pdp: --tls-cert and --tls-key go together", file=sys.stderr)
         return 2
+    if args.client_ca and not args.tls_cert:
+        print("agentsec pdp: --client-ca (mTLS) needs --tls-cert and --tls-key", file=sys.stderr)
+        return 2
     if not (args.tokens_file or args.session_key):
         print("agentsec pdp: give --tokens-file, --session-key, or both", file=sys.stderr)
         return 2
@@ -361,7 +364,10 @@ def register(sub: argparse._SubParsersAction) -> None:
     s.add_argument("--audience", default="agentsec-tools", help="Credential 'aud' claim.")
     s.add_argument("--tls-cert", help="Server certificate (PEM).")
     s.add_argument("--tls-key", help="Server private key (PEM).")
-    s.add_argument("--client-ca", help="Require client certificates signed by this CA (mTLS).")
+    s.add_argument(
+        "--client-ca",
+        help="Require client certificates signed by this CA (mTLS); needs --tls-cert.",
+    )
     s.add_argument(
         "--allow-plain-http",
         action="store_true",

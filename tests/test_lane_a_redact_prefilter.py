@@ -202,7 +202,7 @@ _BUILTIN = (*redact._RULES, *redact._RAW_RULES, redact._EMAIL)
 
 def test_most_builtin_rules_get_a_literal() -> None:
     analysed = redact._builtin_analysis()
-    assert set(analysed) == {p for r in _BUILTIN for p in (r.pattern, r.lead) if p is not None}
+    assert set(analysed) == {p for r in _BUILTIN for p in (r.pattern, *r.lead)}
     assert sum(need is not None for need, _ in analysed.values()) >= len(analysed) // 2
 
 

@@ -592,16 +592,29 @@ _URL = re.compile(
     r"(?<![a-z0-9+.\-])(?:[a-z][a-z0-9+.\-]*:)?(?:/|\\){2}[^\s\"'<>`]+"
     # http:host, http:/host: WHATWG parsers read a special scheme's host without the slashes.
     r"|(?<![a-z0-9+.\-])(?:https?|wss?|ftps?):[/\\]?(?![/\\\s])[^\s\"'<>`]+"
-    r"|(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?(?:[/?#][^\s\"'<>`]*)?(?![\w.])"
+    # An address without its path: a URL in the path is a match of its own.
+    r"|(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?(?![\w.])"
     r"|\[[0-9a-f:.]+\](?::\d+)?"
     r"|(?<![\w.\-])localhost(?:\.[a-z0-9\-.]*)?(?=[:/])(?::\d+)?"
     # Short and numeric IPv4 forms (127.1, 0x7f000001, 2130706433), only before a port or path:
-    # bare, they are ordinary numbers.
-    r"|(?<![\w.])(?:0x[0-9a-f]+(?:\.(?:0x[0-9a-f]*|\d+)){0,3}|\d+(?:\.(?:0x[0-9a-f]*|\d+)){1,3}"
-    r"|\d{8,10})(?=[:/])(?::\d+)?"
-    r"(?:/[^\s\"'<>`]*)?",
+    # bare, they are ordinary numbers. Not behind a "-" ("foo-0.12.1/"); see _in_path.
+    r"|(?<![\w.\-])(?P<short>0x[0-9a-f]+(?:\.(?:0x[0-9a-f]*|\d+)){0,3}"
+    r"|\d+(?:\.(?:0x[0-9a-f]*|\d+)){1,3}|\d{8,10})(?=[:/])(?::\d+)?",
     re.IGNORECASE,
 )
+
+
+def _in_path(m: re.Match[str]) -> bool:
+    """Whether a short IPv4 form that ``_URL`` found is a version or a number in a path: without
+    a port, behind a slash (``/10.4/x``) or a package's ``@`` (``/htmx.org@0.4.1/x``)."""
+    start, end, t = m.start(), m.end(), m.string
+    if m["short"] is None or end != m.end("short") or not start:
+        return False
+    if t[start - 1] == "@":
+        return t[end] == "/" and 0 <= t.find("/") < start
+    return t[start - 1] in "/\\"
+
+
 # A fetch scheme that needs no "//": file:/etc/passwd, file:C:/x, data:text/html,..., jar:...
 _SCHEME_ONLY = re.compile(
     r"(?<![a-z0-9+.\-])(?:file:(?=[/\\]|[a-z]:)|data:(?=[a-z]+/[a-z0-9.+\-]+[;,])"
@@ -926,6 +939,8 @@ def ssrf_reasons(
         for m in _SCHEME_ONLY.finditer(t):
             out.append(f"a {m.group(0).lower()} URL")
         for m in _URL.finditer(t):
+            if _in_path(m):
+                continue
             url = m.group(0)
             short = re.match(r"(https?|wss?|ftps?):[/\\]?(?![/\\])", url, re.IGNORECASE)
             if short:

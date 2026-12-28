@@ -78,11 +78,13 @@ class HttpError(Exception):
         *,
         audited: bool = False,
         retry_after: int | None = None,
+        refused: bool = True,
     ) -> None:
         super().__init__(message)
         self.status, self.message, self.code = status, message, code
         self.audited = audited  # already has its own audit record; do not log it twice
         self.retry_after = retry_after  # seconds, sent as Retry-After
+        self.refused = refused  # False: agentsec decided nothing (the client hung up)
 
 
 class UpstreamError(Exception):

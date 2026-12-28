@@ -28,13 +28,6 @@ def cmd_audit(args: argparse.Namespace) -> int:
     return audit_keys.run_verify(args)
 
 
-def _seq(text: str) -> int:
-    seq = int(text)
-    if seq < 0:
-        raise ValueError
-    return seq
-
-
 def _iso(text: str) -> datetime:
     when = datetime.fromisoformat(text)
     return when if when.tzinfo else when.replace(tzinfo=UTC)  # the logger writes UTC
@@ -120,7 +113,9 @@ def _audit_summary(args: argparse.Namespace) -> int:
                 guarded.append((clean(decision), actor, tool))
             count(clean(decision), actor, tool)
 
-    if args.no_verify and (args.checkpoint or args.pubkey or args.require_keyed):
+    if args.no_verify and (
+        args.checkpoint or args.pubkey or args.require_keyed or args.start_seq is not None
+    ):
         print("error: --no-verify cannot be combined with verify options", file=sys.stderr)
         return 2
     chain: str | None = None  # keyed | unkeyed once verified
@@ -131,7 +126,7 @@ def _audit_summary(args: argparse.Namespace) -> int:
         if bad:
             print(f"warning: stopped reading: {bad[0]}", file=sys.stderr)
     else:
-        # The same checks as `audit verify`: --key, --checkpoint, --pubkey, --require-keyed.
+        # The same checks as `audit verify`, with the same options.
         result, _ = audit_keys._verify(args, tally)
         code = result if isinstance(result, int) else audit_keys.failed(result)
         if not isinstance(result, int):
@@ -146,6 +141,7 @@ def _audit_summary(args: argparse.Namespace) -> int:
         if not total and not args.allow_empty:  # as `audit verify`: an emptied log has none
             print("FAIL: no records to verify; pass --allow-empty if expected", file=sys.stderr)
             return 2
+        audit_keys.note_start(args, sys.stderr)
 
     sections = {
         "events": dict(events.most_common()),
@@ -162,6 +158,8 @@ def _audit_summary(args: argparse.Namespace) -> int:
             "records": total,
             "matched": matched,
         }
+        if args.start_seq:
+            summary["start_seq"] = args.start_seq  # the records before it were not checked
         print(json.dumps({**summary, **sections}, indent=2))
         return 0
     status = "UNVERIFIED (--no-verify)" if args.no_verify else f"OK: chain intact ({chain})"
@@ -183,13 +181,6 @@ def register(sub: Any) -> None:
     a_sub = a.add_subparsers(dest="action", required=True)
     av = a_sub.add_parser("verify", help="Verify a hash-chained JSONL audit log.")
     av.add_argument("file", help="the log; its closed segments (<file>.seg-*) are read with it")
-    av.add_argument(
-        "--start-seq",
-        type=_seq,
-        metavar="N",
-        help="the segments before record N were archived: the log must begin exactly at N. Needs "
-        "--pubkey and a --checkpoint at or after N; the earlier records are not checked",
-    )
     av.add_argument(
         "--allow-empty",
         action="store_true",

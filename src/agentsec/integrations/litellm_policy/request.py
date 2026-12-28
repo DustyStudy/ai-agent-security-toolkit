@@ -553,6 +553,8 @@ class _RequestChecks(_CheckerBase):
         removed = [
             _tool_def(t)[0] for t in tools if t not in kept and _tool_def(t)[0] not in refused
         ]
+        # Of the tools removed: litellm_tool_definition_flagged names those that were flagged.
+        code = "tool.undeclared" if removed else "tool.definition_flagged"
         flagged = {f.tool for f in scan_tool_definitions([_scannable(t) for t in kept])}
         # An instruction split across two adjacent tools ("Ignore all" | "previous
         # instructions"): the template renders the tools as one text the model reads.
@@ -572,7 +574,7 @@ class _RequestChecks(_CheckerBase):
         if removed:
             c.log.log(
                 "litellm_tools_removed",
-                decided("tool.undeclared", self.enforce),
+                decided(code, self.enforce),
                 tools=removed,
                 enforced=self.enforce,
             )

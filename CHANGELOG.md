@@ -4,6 +4,25 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-27
+
+Audit-trail release for NIST SP 800-53 AU controls, plus the fixes from a second security review. Read the lines marked **Action** or **Behaviour change** before upgrading.
+
+### Upgrade notes
+
+This list covers the changes most likely to stop or surprise you. It is not complete: read every line marked **Action** or **Behaviour change** below.
+
+- **Run `agentsec policy validate` on every tool policy with 1.2.0 before you roll it out.** Policies with a rule that did nothing (`roots` without `type: path`, `hosts` without `type: url`, an empty `enum` and the like) or a tool set to `false`, `no`, `0`, `''` or `[]` no longer load. This is stricter than the stability promise for schema v2 allows in a minor release; it is made for security.
+- **`type: any` argument limits, and policy hooks, checks and approvers with path arguments, refuse more calls.**
+- **SIEM counts of `Denied` rise**: more gateway and LiteLLM records now carry a decision. Monitor mode no longer reports `Denied` for traffic it lets through.
+- **A SIEM or CEF feed needs a writable audit folder** for its cursor. Let the backlog drain before you upgrade.
+- **`/readyz` can answer 503 `audit_unanchored`** (new: the anchor keeps failing) and answers `audit_unwritable` earlier, under 16 MiB free. The LiteLLM plugin then does not start.
+- **With `AWS_USE_FIPS_ENDPOINT=true`, anything that uses S3 anchors or `kms:` keys needs a region** (`AWS_DEFAULT_REGION` or the profile's; `AWS_REGION` is not read) and a FIPS endpoint for it, or it does not start. So does a value other than `true` or `false`.
+- **`agentsec serve` on Windows needs uvicorn 0.36 or later**, and the container image no longer scans (`agentsec-scan` is not in it).
+- **`agentsec pdp clear-session --audit` writes two records**, and an empty `--audit` value is refused.
+- **Alerts and library callers:** PDP faults answer 403 on the Envoy path, not 500. A missing boto3 raises `ValueError`, not `ImportError`. `RetrySink` drops the oldest records past 100,000. Your own records with `action: block` no longer force an anchor.
+- If your own process uses an anchor, call `logger.anchoring.anchor(logger, wait=True)` at shutdown.
+
 ### Security
 
 - Output guard: a backtick glued to a bare URL (``https://host/a` ... ` ``) no longer opens a code span. GitHub-style clients make it part of the link, so an image, form or meta refresh after it was live but read as code. **Action:** inline code in such a paragraph is now checked like other text; put a space before the backtick.
@@ -70,7 +89,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Added
 
-- **Every gateway and LiteLLM block and allow record says so in the same fields.** `action` (`allow`, `log`, `block`), `reason_code` and, in monitor mode, `would_block` are now top-level fields of the records that decide something: input, outbound, output, tool, stream, MCP, budget, identity and other refusals, and the final allow of a request (NIST SP 800-53 AU-3). The tool guard's `tool_decision` and `policy_hook` records have them too, wherever the guard runs. The reason codes are a fixed set, never request content or a tool name. All earlier `data` keys keep their names and values, and old logs still verify and export as before. The fields and codes are in [docs/AUDIT.md](docs/AUDIT.md#5b-decisions-in-gateway-and-litellm-records).
+- **Every gateway and LiteLLM block and allow record says so in the same fields.** `action` (`allow`, `log`, `block`), `reason_code` and, in monitor mode, `would_block` are now top-level fields of the records that decide something: input, outbound, output, tool, stream, MCP, budget, identity and other refusals, and the final allow of a request (NIST SP 800-53 AU-3). The tool guard's `tool_decision` and `policy_hook` records have them too, wherever the guard runs, the Claude Code hook and the PDP included. The reason codes are a fixed set, never request content or a tool name. All earlier `data` keys keep their names and values, and old logs still verify and export as before. The fields and codes are in [docs/AUDIT.md](docs/AUDIT.md#5b-decisions-in-gateway-and-litellm-records).
 - **LiteLLM records carry `policy_rev`**, the revision of the tool policy file that decided (`sha256:` and 32 hex characters, the same value the gateway logs for the same file).
 - **`AGENTSEC_AUDIT_ANCHOR_S3_RETAIN_DAYS`** sets how long S3 Object Lock keeps each checkpoint: 1 to 36500 days, default 400 as before. With `AGENTSEC_AUDIT_ANCHOR_S3` set, a bad value stops the start. It covers the checkpoints only: keeping the log itself is the deployer's job (NIST SP 800-53 AU-11), see [docs/AUDIT.md](docs/AUDIT.md#3a-retention-who-keeps-what).
 - **A failing audit anchor shows** (NIST SP 800-53 AU-5). The gateway has `agentsec_gateway_audit_anchor_failures_total` and `agentsec_gateway_audit_unanchored_seconds`, `audit_anchor` (`off`, `ok`, `failing`) in `/readyz`, an `audit_anchor_failed` record, and an alert and a panel in `examples/grafana`. The PDP has `agentsec_audit_anchor_failures_total`. A probe or scrape retries a due anchor, so a gateway without traffic recovers. An anchor that does not answer for a minute (a hung mount, say) counts as a failure too. The age and the alert follow the anchor that is furthest behind, so one dead anchor of two fires the alert.
@@ -78,8 +97,9 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - An alert in `examples/grafana` for records a SIEM feed will never get (`agentsec_gateway_siem_dropped_records_total`).
 - **Audit log size limits and rotation** (NIST SP 800-53 AU-4), off by default. `AGENTSEC_AUDIT_MAX_BYTES` (gateway: `audit.max_bytes`) closes a full file as `<file>.seg-<last seq>` and goes on with the same chain in a new one. `AGENTSEC_AUDIT_MAX_TOTAL_BYTES` (`audit.max_total_bytes`) refuses records past a total size. Nothing is deleted or overwritten. A bad value stops the start. `audit verify`, `audit summary`, `audit-export`, `policy-learn` and `replay` read the closed files too, and old logs verify unchanged. See [docs/AUDIT.md](docs/AUDIT.md#3b-size-limits-rotation-and-a-full-disk).
 - **An early warning before the audit log runs out of room** (AU-5): a log line and the metric `agentsec_gateway_audit_storage_low` (PDP: `agentsec_audit_storage_low`; LiteLLM: the log line only) when its disk has under 128 MiB free or 80% of the total limit is used. `examples/grafana/alerts.yaml` has the alert.
-- **`agentsec audit verify --start-seq N`** verifies a log whose older segments were archived. It needs a signed checkpoint at or after `N` and says which records it did not check.
+- **`agentsec audit verify --start-seq N`** verifies a log whose older segments were archived. It needs a signed checkpoint at or after `N` and says which records it did not check. `audit summary` and `audit-export` take it too: without it they fail once a segment is archived. `audit-rotate` does not.
 - **`AWS_USE_FIPS_ENDPOINT` is checked for S3 anchors and `kms:` keys.** With it set, agentsec refuses to start unless a region is set and its S3 or KMS client calls a FIPS endpoint; before, boto3 could ignore the variable without an error (the value `1`, an endpoint override, no region). With it unset in a `us-gov-*` region a warning is logged. [docs/KEYS.md](docs/KEYS.md#fips-endpoints) also says what is and is not FIPS 140 validated: agentsec claims no validation.
+- **NIST SP 800-53 Rev. 5 AU mapping.** [docs/threat-model/nist-800-53-au.md](docs/threat-model/nist-800-53-au.md) says, for AU-2 to AU-12, what the audit log does, what the deployer must do (time synchronization, log retention, review) and what is not covered. It is a mapping, not a compliance claim.
 
 ### Changed
 
@@ -93,7 +113,9 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - **Behaviour change:** with under 16 MiB free on the audit log's disk the gateway's `/readyz` answers 503 `audit_unwritable`, and the LiteLLM plugin does not start. Before, a full disk showed only once a write failed. Records are still written while they fit.
 - `audit verify` on a log whose first record is not `seq` 0 says that an earlier segment is missing, instead of `prev_hash does not match previous record`.
 - `agentsec pdp serve` exits 2 with one line for a bad audit setting, instead of a traceback.
-- **`agentsec pdp clear-session --audit` records the reset before it clears anything**, as `pdp_session_clear_started`, and the result as `pdp_session_cleared` as before. If the log cannot be opened, its key cannot be loaded or the first record cannot be written, nothing is cleared and it exits 2. Before, the session was cleared first and a failure left no record of it.
+- **`agentsec pdp clear-session --audit` records the reset before it clears anything**, as `pdp_session_clear_started`, and the result as `pdp_session_cleared` as before. If the log cannot be opened, its key cannot be loaded or the first record cannot be written, nothing is cleared and it exits 2. Before, the session was cleared first and a failure left no record of it. An empty `--audit` value (an unset variable in a script) is refused the same way: before, it cleared the session with no record. A state store that fails during the reset exits 2 with one line, not a traceback.
+- The gateway writes `gateway_tool_definition_flagged` in monitor mode too, as LiteLLM does, for tools in the policy whose definition reads as an injection. A tool the policy does not list is only named in `gateway_tools_removed`, as in enforce mode. Such a request now counts toward the `risk` window. `gateway_tools_removed` and `litellm_tools_removed` have `reason_code: tool.definition_flagged` when that is why every listed tool was removed.
+- The tool guard and `AgentMiddleware` pass those top-level fields as a second positional argument of `audit.log`, as `AuditLogger.log` takes them. Your own logger with `log(event, **data)` keeps working and does not get them.
 - The README is shorter, and its measured results are now the 1.0.0 live runs ([docs/evidence/v1.0.0](docs/evidence/v1.0.0/README.md)). The 0.26.0 sample is in [docs/evidence/v0.26.0](docs/evidence/v0.26.0/README.md).
 
 ### Fixed
@@ -1881,7 +1903,9 @@ Tagged but never released; use 0.4.1.
 ### Security
 - Closed bypasses found in a security review of the toolkit (see the commit history for details).
 
-[Unreleased]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v1.0.3...HEAD
+[Unreleased]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v1.1.0...v1.2.0
+[1.1.0]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v1.0.3...v1.1.0
 [1.0.3]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v1.0.2...v1.0.3
 [1.0.2]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v1.0.1...v1.0.2
 [1.0.1]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v1.0.0...v1.0.1

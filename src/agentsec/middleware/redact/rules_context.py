@@ -125,22 +125,22 @@ def _xml_named(tags: str, name: str, value: str) -> re.Pattern[str]:
     )
 
 
-# print("password:", "x"), "password=" + user + salt + "x": the end of the label's string, up to 3
-# names, then a string of one word (group 3). It may stand in a JSON string, its quotes and line
+# print("password:", "x"), "password=" + user + salt + "x", log.info("password: %s", "x"): the end of
+# the label's string, up to 3 names, then a string of one word (group 3). Strings are joined with
+# "+", "." (PHP), "&" (VB), "<<" (C++) or "%" (Python). It may stand in a JSON string, its quotes and line
 # breaks escaped.
 _CODE_GAP = r"(?:\\{1,7}(?:\r?\n|[nrt])|\s)*+"
+_CODE_JOIN = _CODE_GAP + "(?:[,+.&%]|<<)" + _CODE_GAP
 _LABEL_THEN_STRING = (
-    r"[ \t]*+[:=][ \t]*+(\\{0,7}[\"'])"
+    r"[ \t]*+[:=][ \t]*+(?:%[sdqv]|\{\w{0,32}+\})?(?:\\{1,7}n)?(\\{0,7}[\"'`])(?:"
+    + _CODE_JOIN
+    + r"(?:\$?\w{1,64}+(?:(?:\.|->)\w{1,64}+){0,8}+(?:\(\))?"
+    + _CODE_JOIN
+    + "){0,3}+|"
     + _CODE_GAP
-    + r"(?:[,+]"
-    + _CODE_GAP
-    + r"(?:[\w.]{1,64}+(?:\(\))?"
-    + _CODE_GAP
-    + "[,+]"
-    + _CODE_GAP
-    + r"){0,3}+)?(?:[bfruBFRU]{1,2}(?=\\{0,7}[\"']))?(\\{0,7}[\"'])"
+    + r")(?:[bfruBFRU]{1,2}(?=\\{0,7}[\"']))?(\\{0,7}[\"'`])"
     + _REDACTED
-    + r"([^\s\"'\\]{8,256}+)(?=\2)"
+    + r"((?:(?!\2)[^\s\"'\\]){8,256}+)(?=\2)"
 )
 # Words with a number (api_key2, col-md-12, loginForm1, https://example.org/a1, #login-1>input,
 # @db1.example.org:5432/app), and what follows the value in a URL or connection string (&page=1,
@@ -182,7 +182,9 @@ _VARIABLES = (
     r"(?::?[-=+](?:" + _VARIABLE + r")?|(?::[\d?]|[#%/^,])[^}\n]{0,64})?\}"
     r"|[ \t:;,/@|-](?=[$`]))++"
 )
-_NOT_VARIABLES = rf"(?!\\{{0,7}}\"{_VARIABLES}(?:\\{{0,7}}\"|\Z)|{_VARIABLES}(?:[\s)]|\\{{1,7}}[nr]|\Z))"
+_NOT_VARIABLES = (
+    rf"(?!\\{{0,7}}\"{_VARIABLES}(?:\\{{0,7}}\"|\Z)|{_VARIABLES}(?:[\s)]|\\{{1,7}}[nr]|\Z))"
+)
 _NVU_UNIT = r"[^\s,;}\]\"']"  # one character of an unquoted name=value value
 
 

@@ -255,9 +255,9 @@ HTML = {
     "flag": f"{_tag('--' + PW)} {_tag(S)}",
     "react": f"{PW}: <!-- -->{S}",
     "react split": f"{_tag(PW)}<!-- -->=<!-- a <b> -- c -->{S}",
-    "quoted >": f"{_tag(PW + ':')} {_tag(S, attr=' class=\"flex [&>svg]:size-4 p-1\"')}",
-    "quoted > in name": f"{_tag(PW, attr=' title=\'a > b c\'')}: {S}",
-    "lone quote": f"{_tag(PW, attr=' title=don\'t')}: {_tag(S)} it's",
+    "quoted >": f'{_tag(PW + ":")} <span class="flex [&>svg]:size-4 p-1">{S}</span>',
+    "quoted > in name": f"<b title='a > b c'>{PW}</b>: {S}",
+    "lone quote": f"<b title=don't>{PW}</b>: {_tag(S)} it's",
     "heredoc": f"client_secret {_tag('=')} &lt;&lt;EOT\n{S}\n{T}\nEOT\n",
 }
 
@@ -341,6 +341,16 @@ def test_a_reference_at_the_end_of_a_value_goes_with_it() -> None:
         f'x = "{PW}=" + user +\n    get_salt() + "{S}"',
         f"print('API key:', '{S}')",
         f'fmt.Println("{PW}:", "{S1}-{S2}!")',
+        f"echo '{PW}: ' . '{S}';",
+        f"$u = '{PW}=' . $x->id . $y.'{S}';",
+        f'cout << "{PW}: " << "{S}";',
+        f'u = "{PW}=" & "{S}"',
+        f"console.log(`{PW}:`, `{S}`)",
+        f'log.info("{PW}: %s", "{S}")',
+        f'print("{PW}: %s" % "{S}")',
+        f'log.info("{PW}: {{}}", "{S}");',
+        f'printf("{PW}: %s\\n", "{S1}`{S2}");',
+        f'print("{PW}:\\n", "{S}")',
     ],
 )
 def test_a_string_after_a_label_string_is_cut(text: str) -> None:
@@ -375,6 +385,8 @@ def test_code_in_a_json_string_is_read_the_same(text: str, depth: int) -> None:
         f'open_page("{PW}:", "https://example.com/a1")',
         f'ask("{PW}:", "8 characters or more")',
         f'line.split("{PW}=", "utf-8")',
+        f'log.info("{PW}: %s", "unset", "worker-12")',
+        f"Set `{PW}:`, `api_key2` and `user2:`",
         f'print("{PW}:",\n    f"{{cfg.db1.name}}")',
         f'{{"a": "{PW}:", "b": "x", "digest2": "sha256"}}',
     ],
@@ -393,7 +405,7 @@ def test_a_plain_string_after_a_label_stays(text: str) -> None:
         f'row("{PW}:", "{{0}}{{1}}abc")',
         f'page.fill("{PW}:", "input[name=pw1]")',
         f'page.fill("{PW}:", "//input[1]")',
-        f'post("/x?token=", "application/json;charset=utf-8")',
+        'post("/x?token=", "application/json;charset=utf-8")',
         f'require("{PW}:", "[A-Z0-9]{{8,}}")',
         f'page.fill("{PW}:", "#login-1>input")',
         f'printf("{PW}:", "%-10s|%5d")',
@@ -470,7 +482,7 @@ def test_a_cut_here_string_shows_no_line(quote: str, name: str, end: str) -> Non
     [
         f"{_tag('client_secret')} {_tag('=')} &lt;&lt;EOT\n{{}}\nEOT\n",
         f"{_tag('$client_secret')} {_tag('=')} {_tag('@&quot;')}\n{{}}\n&quot;@\n",
-        f"client_secret<!-- --> = &lt;&lt;EOT\n{{}}\nEOT\n",
+        "client_secret<!-- --> = &lt;&lt;EOT\n{}\nEOT\n",
     ],
 )
 @pytest.mark.parametrize("wrap", [str, html.escape, _go_json, lambda x: html.escape(_go_json(x))])
@@ -501,9 +513,11 @@ def test_the_text_after_a_closed_here_string_stays() -> None:
         "<b x",
         "<!-- ",
         "<b \"'",
-        "<b '" + "\"" * 99,
+        "<b '" + '"' * 99,
         "<span><b>",
         f'"{PW}=" + a + b + ',
+        f"`{PW}:%s` . $a->b.c << ",
+        f"`{PW}:`,`" + "a" * 250,
         f'"{PW}="' + "\\\n" * 50,
     ],
 )

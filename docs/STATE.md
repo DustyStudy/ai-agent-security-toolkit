@@ -83,9 +83,15 @@ untouched. This is safe while the PDP is running, from any host that can reach t
 
 ```bash
 agentsec pdp clear-session --state-dir /var/lib/agentsec-pdp --caller ci-agent
+AGENTSEC_REPLICA_ID=operator \
 agentsec pdp clear-session --state-url "$AGENTSEC_STATE_URL" --caller ci-agent --session run-42 \
   --audit /var/log/agentsec/operator-audit.jsonl   # not the PDP's own audit file
 ```
+
+If the command runs with the PDP's `AGENTSEC_AUDIT_ANCHOR_*` settings (as with `kubectl exec`), give it an
+`AGENTSEC_REPLICA_ID` of its own, as above, or another anchor folder or prefix: with its anchors among
+the PDP's, the PDP's intact log fails `audit verify --checkpoint` as TAMPERED, and a locked anchor cannot
+be deleted. Use one id per audit file.
 
 Give the PDP's `--state-dir` or a `--state-url` (`sqlite:///...`, `redis://...`); `$AGENTSEC_STATE_URL`
 wins over `--state-dir`, as it does for `pdp serve`. `--session` clears one bound session and

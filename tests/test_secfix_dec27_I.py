@@ -538,6 +538,56 @@ def test_a_mistyped_log_leaves_no_lock_file(tmp_path):
     assert list(tmp_path.iterdir()) == []
 
 
+def test_operator_log_with_its_own_replica_id_leaves_the_pdps_anchors_alone(tmp_path, monkeypatch):
+    """docs/STATE.md: clear-session run with the PDP's own AGENTSEC_AUDIT_* settings."""
+    from agentsec.middleware import anchor
+
+    private, public = anchor.generate_signing_key()
+    (tmp_path / "cp.key").write_bytes(private)
+    (tmp_path / "cp.key").chmod(0o600)
+    (tmp_path / "cp.pub").write_bytes(public)
+    monkeypatch.setenv("I_CHAIN", "11" * 32)
+    monkeypatch.setenv("AGENTSEC_AUDIT_KEY", "env:I_CHAIN")
+    monkeypatch.setenv("AGENTSEC_AUDIT_ANCHOR_DIR", str(tmp_path / "anchors"))
+    monkeypatch.setenv("AGENTSEC_AUDIT_ANCHOR_EVERY", "1")
+    monkeypatch.setenv(anchor.ENV_SIGNING_KEY, str(tmp_path / "cp.key"))
+    monkeypatch.delenv("AGENTSEC_STATE_URL", raising=False)
+    monkeypatch.delenv("AGENTSEC_REPLICA_ID", raising=False)
+    log = AuditLogger(FileSink(tmp_path / "pdp.jsonl"), actor="pdp")
+    for _ in range(3):
+        log.log("pdp_decision")
+    log.anchoring.anchor(log, wait=True)
+
+    monkeypatch.setenv("AGENTSEC_REPLICA_ID", "operator")
+    store = open_store(f"sqlite:///{(tmp_path / 'pdp-state.db').as_posix()}", "pdp")
+    sessions, sid = StoreSessions(store), session_key("ci")
+    with sessions.locked(sid):
+        sessions.record(sid, "fetch", True)
+    store.close()
+    clear = ["pdp", "clear-session", "--state-dir", str(tmp_path), "--caller", "ci", "--audit"]
+    assert main([*clear, str(tmp_path / "operator.jsonl")]) == 0
+    for name, replica in (("pdp", "default"), ("operator", "operator")):
+        anchors = tmp_path / "anchors" / replica
+        assert list(anchors.glob("*.json")), replica
+        verify = ["audit", "verify", str(tmp_path / f"{name}.jsonl"), "--checkpoint", str(anchors)]
+        assert main([*verify, "--pubkey", str(tmp_path / "cp.pub")]) == 0
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX modes and owners")
+def test_root_that_may_not_chown_the_lock_still_writes(tmp_path, monkeypatch):
+    """A container with cap_drop: [ALL] and no user:, or a root-squashed mount."""
+    from agentsec.commands.audit_keys import only_writer
+
+    def refused(*_args):
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(os, "fchown", refused)
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    with only_writer(tmp_path / "a.jsonl"):  # still a lock
+        with pytest.raises(OSError, match="another process"), only_writer(tmp_path / "a.jsonl"):
+            pass
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX modes and owners")
 def test_only_the_logs_owner_can_open_its_lock_file(tmp_path, monkeypatch):
     """Any account that can open it could hold the lock, and keep the PDP down."""

@@ -65,7 +65,8 @@ agentsec pdp serve --policy policy.yaml --state-dir /var/lib/agentsec-pdp \
 * **Clearing a session**: taint outlives restarts, and only an operator can lift it:
   `agentsec pdp clear-session --state-dir DIR --caller NAME [--session ID] [--audit FILE]`
   (see [STATE.md](STATE.md#clearing-a-session)). Give `--audit` a file of its own, never the
-  PDP's.
+  PDP's, and set another `AGENTSEC_REPLICA_ID` (or anchor folder or prefix) for the command: with
+  its anchors among the PDP's, the PDP's intact log fails `audit verify --checkpoint`.
 * **Profiles**: a `profile:` in the policy file wins, then `--profile strict|balanced|monitor`,
   then `$AGENTSEC_PROFILE`, else `balanced` (`agentsec.profiles`); the answers, the tool
   checks, the output check and the classifier use the same one, or the tenant's own.

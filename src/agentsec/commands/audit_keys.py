@@ -59,7 +59,9 @@ def only_writer(path: str | Path) -> Iterator[None]:
         # another user. Only a new one: a file found there may be a hard link to another.
         if made and sys.platform != "win32" and os.geteuid() == 0:
             owner = os.stat(log if log.exists() else log.parent)
-            os.fchown(fd, owner.st_uid, owner.st_gid)
+            # Root without CAP_CHOWN (a container that drops all) may not: it keeps the file.
+            with contextlib.suppress(OSError):
+                os.fchown(fd, owner.st_uid, owner.st_gid)
         if not _try_lock(fd):
             raise OSError(f"another process writes the audit log {log}: give each its own file")
         yield

@@ -85,8 +85,16 @@ class ValueLabels:
         self._lock = threading.Lock()
 
     def record(
-        self, source: str, value: Any, *, untrusted: bool = True, sensitive: bool = False
+        self,
+        source: str,
+        value: Any,
+        *,
+        untrusted: bool = True,
+        sensitive: bool = False,
+        strict: bool = False,
     ) -> None:
+        """``strict``: raise ``Unreadable`` for a value that cannot be fingerprinted, instead
+        of labelling every later argument with it."""
         from agentsec.sandbox import argchecks
 
         label = Label(frozenset({source}), untrusted=untrusted, sensitive=sensitive)
@@ -99,6 +107,8 @@ class ValueLabels:
         try:
             found = argchecks.value_fingerprints(value, windows=windows, urls=urls)
         except argchecks.Unreadable:
+            if strict:
+                raise
             found = None
         with self._lock:
             kept = len(self._fps) - self._windows
@@ -132,21 +142,22 @@ class ValueLabels:
         from agentsec.sandbox import argchecks
 
         with self._lock:
-            out = label_of(value) | self._overflow
-            if not self._fps:
-                return out
-            recorded = self._fps
-            try:
-                # Inner only tests membership, which a dict answers.
-                urls: set[bytes] = set()
-                found = argchecks.value_fingerprints(value, argchecks.Inner(recorded), urls=urls)  # type: ignore[arg-type]
-            except argchecks.Unreadable:
-                return out | UNREADABLE
-            for fp in found | urls:
-                hit = recorded.get(fp)
-                if hit is not None:
-                    out = out | hit
+            overflow, recorded = self._overflow, self._fps
+        # Read without the lock: a large value takes seconds, and an entry is never removed.
+        out = label_of(value) | overflow
+        if not recorded:
             return out
+        try:
+            # Inner only tests membership, which a dict answers.
+            urls: set[bytes] = set()
+            found = argchecks.value_fingerprints(value, argchecks.Inner(recorded), urls=urls)  # type: ignore[arg-type]
+        except argchecks.Unreadable:
+            return out | UNREADABLE
+        for fp in found | urls:
+            hit = recorded.get(fp)
+            if hit is not None:
+                out = out | hit
+        return out
 
     def check_call(
         self,

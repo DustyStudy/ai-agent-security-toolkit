@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import socket
 import threading
@@ -64,7 +65,6 @@ def exchange(port, raw):
     [
         b"Transfer-Encoding: chunked",
         b"tRANSFER-eNCODING: ChunkeD",
-        b"Transfer-Encoding:\r\n chunked",  # a folded value
         b"Transfer-Encoding:\tchunked",
     ],
 )
@@ -447,6 +447,7 @@ STRICT_ARGS = {"public", "effects"}  # the sinks whose argument is not in accept
     ],
 )
 def test_which_sinks_an_unreadable_result_refuses(tmp_path, dlp_results, flag, kinds, refused):
+    """In mode monitor, which delivers it: enforce mode withholds it (test_secfix_dec27_r2_F)."""
     docs = MCPServer("docs")
 
     @docs.tool(description="Search the docs")
@@ -463,6 +464,9 @@ def test_which_sinks_an_unreadable_result_refuses(tmp_path, dlp_results, flag, k
         rules = policy({flag: True} if flag else {}, mail, taint={"enabled": False}, **top)
         g = Idle(tmp_path, False, rules)
         g.ups.servers["docs"] = docs
+        gp = dataclasses.replace(g.cfg.policies.groups[0], mode="monitor")
+        policies = dataclasses.replace(g.cfg.policies, groups=(gp,))
+        g.cfg = dataclasses.replace(g.cfg, policies=policies)
         await g.use("docs__search", q=kind)
         return (await g.use("mail__send", to="lunch at noon"))[0]
 

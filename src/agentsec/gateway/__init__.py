@@ -83,7 +83,11 @@ def header_timeout_protocol(
     shortcut: progress shows only when the kernel takes more of the answer, on macOS in
     bursts of up to 1 MB, so a client below about 10 KB/s can be dropped at 120 s; ask the
     kernel for its unsent bytes if such clients matter.
+
+    A folded header line (one that starts with a blank) gets 400: h11 joins it to the header
+    before it, which a proxy in front may have written itself (the user's groups).
     """
+    import h11
     from uvicorn.protocols.http.h11_impl import H11Protocol
 
     class HeaderTimeoutProtocol(H11Protocol):
@@ -125,6 +129,18 @@ def header_timeout_protocol(
             super().connection_made(transport)
             self._arm()
             self._check_writes()
+            # Private to h11, which shows no folded line once it has joined it. A version without
+            # this fails every connection and test_a_folded_header_line_is_refused.
+            buffer = self.conn._receive_buffer
+            extract = buffer.maybe_extract_lines
+
+            def unfolded() -> list[bytearray] | None:
+                lines = extract()
+                if any(line.startswith((b" ", b"\t")) for line in lines or ()):
+                    raise h11.RemoteProtocolError("folded header line")
+                return lines
+
+            buffer.maybe_extract_lines = unfolded  # type: ignore[method-assign]
             # The default without TLS. With it asyncio buffers 512 KiB, and shows progress as rarely.
             transport.set_write_buffer_limits(high=_WRITE_PIECE)
             tls = transport.get_extra_info("ssl_object")

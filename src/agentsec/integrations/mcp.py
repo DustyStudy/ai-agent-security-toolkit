@@ -31,7 +31,7 @@ import hashlib
 import itertools
 import json
 import re
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -531,6 +531,46 @@ class ToolPins:
 # ------------------------------------------------------------------------------- client
 
 
+def is_media(kind: str, mime: Any) -> bool:
+    """Whether a ``kind`` block (``image`` or ``audio``) of this MIME type is that. Data labelled
+    as something else (text/plain), or media that is text (SVG is XML), is a client's to read as
+    text."""
+    m = mime.lower().split(";")[0].strip() if isinstance(mime, str) else ""
+    return m.startswith(f"{kind}/") and "xml" not in m and "text" not in m
+
+
+MEDIA_CHARS = 1024  # of the base64 of one image or audio block, for the data-flow checks
+MAX_MEDIA_CHARS = 65_536  # the same for all of them in one result
+
+
+def media_chars(count: int) -> int:
+    """How much of each of ``count`` images and audio clips in one result is recorded."""
+    return min(MEDIA_CHARS, MAX_MEDIA_CHARS // max(count, 1))
+
+
+def record_view(result: Any) -> Any:
+    """``result`` as the data-flow checks record it: only the start of each image's and audio
+    clip's data. A copy of one in a later call still holds that start, and the whole would be a
+    fingerprint for every two characters: one screenshot would fill a session's budget, and
+    every later sink call would be refused."""
+    blocks = _get(result, "content", default=None)
+    if not isinstance(blocks, list) or not hasattr(result, "model_copy"):
+        return result
+    media = {
+        i
+        for i, b in enumerate(blocks)
+        if (kind := getattr(b, "type", None)) in ("image", "audio")
+        and is_media(kind, _get(b, "mime_type", "mimeType"))
+        and isinstance(getattr(b, "data", None), str)
+    }
+    keep = media_chars(len(media))
+    content = [
+        b.model_copy(update={"data": b.data[:keep]}) if i in media else b
+        for i, b in enumerate(blocks)
+    ]
+    return result.model_copy(update={"content": content})
+
+
 class GuardedMCPClient:
     """An MCP client whose tool listing and tool calls pass through a :class:`ToolGuard`.
 
@@ -657,11 +697,16 @@ class GuardedMCPClient:
         arguments: dict[str, Any] | None = None,
         *,
         refuse: str | None = None,
+        deliver: Callable[[Any], Any] | None = None,
         **kwargs: Any,
     ) -> Any:
         """Call an MCP tool through the guard. Raises :class:`ToolDenied` when refused.
 
         ``refuse``: the caller's own reason to deny the call (see :meth:`ToolGuard.authorize`).
+        ``deliver``: called with the raw result, off the event loop, for what to return instead.
+        It then calls :meth:`ToolGuard.record_result` with its :func:`record_view` itself,
+        unless it withholds the result: what nobody reads must not refuse the session's later
+        calls.
         """
         if name in self._blocked:
             reason = f"tool definition failed a check ({self._blocked[name]})"
@@ -688,18 +733,27 @@ class GuardedMCPClient:
             # or was cancelled after the server sent content. A refused call never gets here.
             if self._taint:
                 self._session.mark_untrusted(f"mcp:{name}")
-            result = await self._client.call_tool(name, args, **kwargs)
+            result = raw = await self._client.call_tool(name, args, **kwargs)
             # The raw result: the audit copy below is redacted, which would hide the values.
-            await asyncio.to_thread(self._guard.record_result, name, result, self._session)
+            if deliver is None:
+                await asyncio.to_thread(
+                    self._guard.record_result, name, record_view(raw), self._session
+                )
+            else:
+                result = await asyncio.to_thread(deliver, raw)
             # The guard's tool_result record gets this copy; the caller gets the result itself.
             # Built off the event loop, and not at all past the limits: a hostile result must
             # not stall every other request while only its audit record is redacted.
             detectors = getattr(self._guard.audit, "detectors", ())
             limit = self._scanner.max_scan_chars
-            return await asyncio.to_thread(_audit_copy, result, detectors, limit)
+            return await asyncio.to_thread(_audit_copy, raw, detectors, limit)
 
         await self._guard.aexecute(
-            ToolCall(name=name, arguments=dict(arguments or {})), invoke, self._session, refuse
+            ToolCall(name=name, arguments=dict(arguments or {})),
+            invoke,
+            self._session,
+            refuse,
+            record=False,
         )
         return result
 

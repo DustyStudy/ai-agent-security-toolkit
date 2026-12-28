@@ -1420,6 +1420,8 @@ def _url_keys(t: str, out: set[str], *, record: bool) -> None:
         t += "\nhttp://" + whole[u.end() :]
     for m in _LABEL_URL.finditer(t):
         lead, host, path = m["lead"], m["host"].replace("\u3002", ".").strip("_-"), m["path"]
+        if not host:
+            continue
         if (
             not lead
             and (

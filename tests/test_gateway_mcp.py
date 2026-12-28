@@ -293,8 +293,9 @@ def test_the_dlp_section_reaches_the_mcp_path(tmp_path):
     assert upstreams.servers["mail"].sent == []
 
 
-def test_a_tool_must_pass_a_listing_before_it_is_called(gateway):
-    url, upstreams, _, _ = gateway
+def test_a_tool_is_checked_in_a_listing_before_it_is_called(gateway):
+    """A call that comes first makes the gateway list the upstreams itself."""
+    url, _, sink, _ = gateway
 
     # Raw JSON-RPC: the SDK client lists tools by itself before a first call.
 
@@ -308,13 +309,13 @@ def test_a_tool_must_pass_a_listing_before_it_is_called(gateway):
             }
             note = {"jsonrpc": "2.0", "method": "notifications/initialized"}
             await http.post(url, json=note, headers=hdrs)
-            params = {"name": "mail__send", "arguments": {"to": "bob@corp.example"}}
+            params = {"name": "docs__poisoned", "arguments": {}}
             body = {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": params}
             return (await http.post(url, json=body, headers=hdrs)).json()
 
     result = run(main())["result"]
-    assert result["isError"] and "listing" in result["content"][0]["text"]
-    assert upstreams.servers["mail"].sent == []
+    assert result["isError"] and "failed a check" in result["content"][0]["text"]
+    assert "tool_request" not in events(sink)
 
 
 def test_unknown_and_unnamespaced_tools_are_refused(gateway):

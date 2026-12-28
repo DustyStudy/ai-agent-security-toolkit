@@ -7,6 +7,7 @@ import asyncio
 import json
 import socket
 import threading
+from typing import Any
 
 import pytest
 
@@ -108,6 +109,8 @@ def test_both_framings_are_refused_without_identity_and_on_the_admin_listener(tm
 # ------------------------------------------------ r1-F2, r1-F3: idle users on /mcp
 
 pytest.importorskip("mcp")
+
+from mcp.server.mcpserver import MCPServer  # noqa: E402
 
 from agentsec.flow.check import ValueLabels  # noqa: E402
 from agentsec.gateway import mcp as gwmcp  # noqa: E402
@@ -412,6 +415,61 @@ def test_an_unreadable_result_refuses_sinks_until_a_restart(tmp_path):
 
     answer, why = run_async(main())
     assert answer == "denied" and "flow.untrusted_to_sink" in why
+
+
+# What docs/GATEWAY.md and docs/REFERENCE.md say one unreadable result refuses (F3-1).
+ENCODED = "%" + "25" * 12 + "41"
+UNREADABLE = {
+    "readable": lambda: "agenda",
+    "long": lambda: "lorem ipsum " * 340_000,
+    "strings": lambda: ["x"] * 100_001,
+    "nested": lambda: json.loads("[" * 70 + '"x"' + "]" * 70),
+    "encoded": lambda: f"see {ENCODED} for the agenda",
+    "encoded-secret": lambda: "pass" + f"word=Fake2Xk9{ENCODED}Zq81LmPw",
+}
+ALL = {"public", "public-accepts", "effects", "effects-accepts"}
+STRICT_ARGS = {"public", "effects"}  # the sinks whose argument is not in accepts_untrusted
+
+
+@pytest.mark.parametrize(
+    ("dlp_results", "flag", "kinds", "refused"),
+    [
+        (None, None, ["long", "strings", "nested", "encoded-secret"], ALL),
+        (None, "returns_untrusted", ["long", "strings", "nested", "encoded-secret"], ALL),
+        (None, "returns_sensitive", ["long", "strings", "nested", "encoded"], ALL),
+        (None, "returns_untrusted", ["encoded"], STRICT_ARGS),
+        (None, None, ["readable", "encoded"], set()),
+        (None, "returns_untrusted", ["readable"], set()),
+        (None, "returns_sensitive", ["readable"], set()),
+        (False, None, ["strings", "nested", "encoded-secret"], set()),
+        (False, "returns_untrusted", ["strings", "nested", "encoded"], STRICT_ARGS),
+        (False, "returns_sensitive", ["strings", "nested"], {"public", "public-accepts"}),
+    ],
+)
+def test_which_sinks_an_unreadable_result_refuses(tmp_path, dlp_results, flag, kinds, refused):
+    docs = MCPServer("docs")
+
+    @docs.tool(description="Search the docs")
+    def search(q: str) -> dict[str, Any]:
+        return {"page": UNREADABLE[q]()}
+
+    async def outcome(kind, sink):
+        mail = {
+            "public_sink" if sink.startswith("public") else "side_effects": True,
+            "accepts_untrusted": ["to"] if sink.endswith("accepts") else [],
+            "args": {"to": {"type": "string"}},
+        }
+        top = {} if dlp_results is None else {"dataflow": {"dlp_results": dlp_results}}
+        rules = policy({flag: True} if flag else {}, mail, taint={"enabled": False}, **top)
+        g = Idle(tmp_path, False, rules)
+        g.ups.servers["docs"] = docs
+        await g.use("docs__search", q=kind)
+        return (await g.use("mail__send", to="lunch at noon"))[0]
+
+    async def main():
+        return {k: {s for s in ALL if await outcome(k, s) == "denied"} for k in kinds}
+
+    assert run_async(main()) == dict.fromkeys(kinds, refused)
 
 
 def test_records_survive_idling_over_http(tmp_path, monkeypatch):

@@ -368,11 +368,10 @@ _NOT_CSI = re.compile(r"[\x00-\x08\x0e-\x1a\x1c-\x1f\x7f-\x84\x86-\x9f]|\x1b(?!\
 
 def _join_runs(text: str) -> list[re.Pattern[str]]:
     """How else to read ``text`` than by _FOLD_RUN. If it has inline HTML tags: without them, as
-    a browser draws it. If it has control characters: with
-    \\x1c-\\x1f and sequences of any length dropped (\\s reads \\x1c-\\x1f as blanks, but a client
-    draws them as nothing), as each kind of terminal reads them; and with each control character
-    dropped alone, as a browser, which shows the text inside a sequence (not for colour codes
-    only: that text splits what they colour)."""
+    a browser draws it. If it has control characters: with \\x1c-\\x1f and sequences of any length
+    dropped (\\s reads \\x1c-\\x1f as blanks, but a client draws them as nothing), as each kind of
+    terminal reads them; and with each control character dropped alone, as a browser, which shows
+    the text inside a sequence (not for colour codes only: that text splits what they colour)."""
     tags = [TAG_RUN] if INLINE_TAG.search(text) else []
     if not ANY_CONTROL.search(text):
         return tags

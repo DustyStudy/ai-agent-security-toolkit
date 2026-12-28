@@ -11,6 +11,7 @@ import pytest
 from agentsec.middleware.audit import AuditLogger, MemorySink
 from agentsec.middleware.dlp import DEFAULT_DLP
 from agentsec.middleware.redact import redact_text
+from tests.timing import cpu_budget
 
 # Fake secrets, joined at runtime.
 S1, S2 = "Zq9v" + "Tmx4", "Lp7R" + "w2Kd"
@@ -175,6 +176,44 @@ def test_ordinary_pages_stay(text: str) -> None:
     assert redact_text(text)[0] == text
 
 
+# --- A label string, then the secret as a string --------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"print('{PW}:', '{S}')",
+        f'console.log("{PW}: ", "{S}");',
+        f"print('{PW}:',\n      b'{S}')",
+        f"x = '{PW}=' + \\\n    '{S}'",
+        f"x = '{PW}=' + '{S}'",
+        f'x = "{PW}=" + user +\n    get_salt() + "{S}"',
+        f"print('API key:', '{S}')",
+        f'fmt.Println("{PW}:", "{S1}-{S2}!")',
+    ],
+)
+def test_a_string_after_a_label_string_is_cut(text: str) -> None:
+    _hidden(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f'print("{PW}:", "********")',
+        f'fields = ("{PW}:", "api_key2", "username2:")',
+        f'f("{PW}:", "col-md-12")',
+        f'getByLabel("{PW}:", "loginForm1")',
+        f'open_page("{PW}:", "https://example.com/a1")',
+        f'ask("{PW}:", "8 characters or more")',
+        f'line.split("{PW}=", "utf-8")',
+        f'print("{PW}:",\n    f"{{cfg.db1.name}}")',
+        f'{{"a": "{PW}:", "b": "x", "digest2": "sha256"}}',
+    ],
+)
+def test_a_plain_string_after_a_label_stays(text: str) -> None:
+    assert redact_text(text)[0] == text
+
+
 # --- The audit log --------------------------------------------------------------------------------
 
 
@@ -197,3 +236,41 @@ def test_a_coloured_name_that_opens_a_string(key: str, wrap: Callable[[str], str
     # An unclosed quote takes nothing after its line.
     text = json.dumps({"out": f'{key} = "{S}\nnote one\nnote two', "rc": 0})
     assert "note two" in _logged(text)
+
+
+@pytest.mark.parametrize("quote", ["'", '"'])
+@pytest.mark.parametrize("name", ["$client_secret", f"$env:{PW}", f"[string]${PW}"])
+@pytest.mark.parametrize("end", ["\n", "\r\n"])
+def test_a_cut_here_string_shows_no_line(quote: str, name: str, end: str) -> None:
+    text = f"{name} = @{quote}{end}" + end.join(LINES) + f"{end}{quote}@{end}"
+    for whole in (text, json.dumps({"out": text})):
+        assert S not in _logged(whole)
+
+
+def test_the_text_after_a_closed_here_string_stays() -> None:
+    text = f'${PW} = @"\n{S}\n{T}\n"@\n' + "plain words here\n" * 700
+    logged = _logged(text)
+    assert S not in logged and T not in logged and logged.count("plain words") > 100
+    text = '$note = @"\n' + "plain words here\n" * 700
+    assert _logged(text).count("plain words") > 100
+
+
+# --- Cost -----------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "unit",
+    [
+        f"a@b,{PW},x:y,",
+        f"x, y;{PW};z\n",
+        f"read {PW} <<< ",
+        f"{PW}=$(cat <<< ",
+        "<b x",
+        "<span><b>",
+        f'"{PW}=" + a + b + ',
+        f'"{PW}="' + "\\\n" * 50,
+    ],
+)
+def test_the_new_rules_are_linear(unit: str) -> None:
+    with cpu_budget(3.0, unit[:40]):
+        redact_text((unit * (200_000 // len(unit) + 1))[:200_000])

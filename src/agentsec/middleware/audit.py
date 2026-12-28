@@ -850,12 +850,16 @@ def _closed(raw: str) -> Iterator[tuple[str, str]]:
 
 
 _HEREDOC_LINES = 256  # what a heredoc rule reads up to the closing word (formats._heredoc)
-_HEREDOC_WORD = re.compile(HEREDOC_OPEN)
+# PowerShell's here-string (@" to a line that starts with "@) is one too: its word is "@.
+_HERE_OPEN = r"=[ \t]*+@([\"'])[ \t]*+\r?\n"
+_HEREDOC_WORD = re.compile(f"{HEREDOC_OPEN}|{_HERE_OPEN}")
 # One under a credential name, as the rules read it. The opener is only looked at, as its word
 # may be the name of the next one (password = <<secret = <<EOT).
-_HEREDOC_SECRET = re.compile(rf"{_CREDENTIAL_LABEL}{_ESC_QUOTE}[ \t]*+(?={HEREDOC_OPEN})")
+_HEREDOC_SECRET = re.compile(
+    rf"{_CREDENTIAL_LABEL}{_ESC_QUOTE}[ \t]*+(?={HEREDOC_OPEN}|{_HERE_OPEN})"
+)
 # A line that may be the end of one, as formats._HEREDOC reads it.
-_HEREDOC_LAST = re.compile(r"(?m)^[ \t]*+([A-Za-z_]\w{0,63}+)[;,)\"`\]]*+[ \t]*+\r?$")
+_HEREDOC_LAST = re.compile(r"(?m)^[ \t]*+(?:([A-Za-z_]\w{0,63}+)[;,)\"`\]]*+[ \t]*+\r?$|([\"']@))")
 _NOT_BLANK = re.compile(r"(?m)^(?![ \t]*+\r?$)")
 # A percent escape or an HTML character reference (or a double-encoded one) the cut split.
 _SPLIT_REF = re.compile(r"(?:%(?:25)?[0-9A-Fa-f]?|&(?:(?i:amp);)?(?:#?\w{0,8})?)\Z")
@@ -883,12 +887,12 @@ def _ref_views(view: str) -> Iterator[str]:
 
 
 def _open_heredocs(raw: str) -> list[str] | None:
-    """The word of each heredoc assigned to a credential name in ``raw`` (a cut text) that no
-    line after it closes: the cut may have dropped that line. In the views the rules read: as
-    written, folded, without its control characters, each of those as _ref_views decodes it, and
-    all that with its escapes decoded (as _redact_escaped decodes them). In the order to write
-    them after ``raw``, one a line: the one with the most lines first, so that each comes within
-    the lines its rule reads. None if one does not."""
+    """The word of each heredoc (or here-string) assigned to a credential name in ``raw`` (a cut
+    text) that no line after it closes: the cut may have dropped that line. In the views the
+    rules read: as written, folded, without its control characters or inline HTML tags, each of
+    those as _ref_views decodes it, and all that with its escapes decoded (as _redact_escaped
+    decodes them). In the order to write them after ``raw``, one a line: the one with the most
+    lines first, so that each comes within the lines its rule reads. None if one does not."""
     found: dict[str, int] = {}  # its lines so far
     level = raw
     for _ in range(4):
@@ -899,10 +903,13 @@ def _open_heredocs(raw: str) -> list[str] | None:
             # Most text has none: two cheap tests before the names are looked for.
             if _HEREDOC_WORD.search(view) is None or _LABEL_HINT.search(view) is None:
                 continue
-            opened = [(m[2], m.end(2)) for m in _HEREDOC_SECRET.finditer(view)]
+            opened = [
+                (m[2], m.end(2)) if m[2] else (m[3] + "@", m.end(3))
+                for m in _HEREDOC_SECRET.finditer(view)
+            ]
             if not opened:
                 continue
-            closed = {m[1]: m.start() for m in _HEREDOC_LAST.finditer(view)}
+            closed = {m[1] or m[2]: m.start() for m in _HEREDOC_LAST.finditer(view)}
             lines = [m.start() for m in _NOT_BLANK.finditer(view)]  # a value starts at one
             breaks = [i for i, ch in enumerate(view) if ch == "\n"]
             for word, at in opened:

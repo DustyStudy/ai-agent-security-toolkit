@@ -316,8 +316,8 @@ that secret starts. Some ordinary text reads the same way and loses the rest of 
 characters in one unbroken run of token characters (a large base64 blob), or the same length with no
 blank, slash or closing quote after a `scheme://host:port` (a comma-joined broker list, a long query
 string). A quoted value under a credential name (over several lines, a CSV cell, a cookie) that is
-still open at the cut ends the preview too, and so does a heredoc under one (`client_secret = <<EOT`),
-also as HTML (`&lt;&lt;EOT`) or a percent-encoded form writes it. There is no preview if so many
+still open at the cut ends the preview too, and so does a heredoc under one (`client_secret = <<EOT`,
+`read -r client_secret <<EOT`), also as HTML (`&lt;&lt;EOT`) or a percent-encoded form writes it. There is no preview if so many
 heredocs of up to 256 lines under credential names are open at the cut that a rule could not read each
 to its end within 256 lines. A placeholder under such a name (`password: <<redacted>>`) reads as a
 heredoc. `sha256` and `length` are not affected. Not covered: a value longer than that, with blanks in

@@ -12,7 +12,6 @@ from agentsec.middleware.redact.formats import (
     _EXPR_VALUE,
     _HERE_STRING,
     _HEREDOC,
-    _HEREDOC_OP,
     _KEY_PATH,
     _LINE_START,
     _LINE_VALUE,
@@ -33,6 +32,7 @@ from agentsec.middleware.redact.formats import (
     _YAML_BLOCK,
     _YAML_INLINE,
     _YAML_NV_BLOCK,
+    HEREDOC_OP,
     _assignment_rules,
     _heredoc,
     _line_rest,
@@ -176,13 +176,12 @@ def _secret_word(m: re.Match[str]) -> bool:
 # The shell's read, up to the name of the variable it sets.
 _READ = r"(?<![\w-])(?:read|mapfile|readarray)[ \t](?:[^\n;|&<>]{0,128}?[^\w\n;|&<>])??\w{0,64}?"
 _READ_MORE = r"(?:[ \t]++[A-Za-z_]\w{0,63}+){0,8}+"  # the names after it
+_READ_HEREDOC = _READ_MORE + r"[ \t]*+(?!<<<)"
 # Not a here-string of variables only, in small letters too: "$x", "$@", "$user:$pw",
 # "${line#*=}", "${creds[0]}", `pass show db`, "$(echo "$x" | base64 -d)", "${x:-$y}". ${x:-y},
 # `echo y` and $(cat <<< y) hold a literal.
 _BRACED = r"\$\{!?\w++(?:\[[^\]\n]{0,64}\])?"
-_PARAMETER = (
-    r"(?:\$(?:\w++|[@*])|" + _BRACED + r"(?:(?::[\d?]|[#%/^,])[^}\n]{0,64})?\})"
-)
+_PARAMETER = r"(?:\$(?:\w++|[@*])|" + _BRACED + r"(?:(?::[\d?]|[#%/^,])[^}\n]{0,64})?\})"
 # What echo, printf or <<< passes on, to the end of its command: options, a format, parameters.
 _NO_LITERAL = (
     r"(?:" + _PARAMETER + r"|(?<=[ \t])-[neE]{1,3}(?=[ \t])|%[-\d.]*+[sbqd]|\\{1,8}[nrt0]"
@@ -708,10 +707,10 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
                     group=3,
                 )
                 for before, form in (
-                    (name + _ESC_QUOTE + _HEREDOC_OP, _HEREDOC),
+                    (name + _ESC_QUOTE + HEREDOC_OP, _HEREDOC),
                     (name + _ESC_QUOTE + r"[ \t]*+=[ \t]*+", _HERE_STRING),
                     # The shell's read NAME <<EOF, mapfile NAME <<EOF.
-                    (_READ + name + _READ_MORE + r"[ \t]*+(?!<<<)", _HEREDOC),
+                    (_READ + name + _READ_HEREDOC, _HEREDOC),
                 )
             ),
         )

@@ -68,8 +68,9 @@ from agentsec.middleware.redact import (
     Rule as _Rule,
 )
 from agentsec.middleware.redact.fold import _FOLD_RUN, INLINE_TAG, TAG_RUN, _scan_fold_char
-from agentsec.middleware.redact.formats import _URL_QUOTE, HEREDOC_OPEN
+from agentsec.middleware.redact.formats import _URL_QUOTE, HEREDOC_OP, HEREDOC_WORD
 from agentsec.middleware.redact.fragments import _ESC_QUOTE
+from agentsec.middleware.redact.rules_context import _READ, _READ_HEREDOC
 from agentsec.middleware.redact.scan import _join_runs
 from agentsec.middleware.redact.views import _ESC, _PCT, _esc_char
 from agentsec.types import REASON_CODE, ranked_by_data
@@ -851,12 +852,14 @@ def _closed(raw: str) -> Iterator[tuple[str, str]]:
 
 _HEREDOC_LINES = 256  # what a heredoc rule reads up to the closing word (formats._heredoc)
 # PowerShell's here-string (@" to a line that starts with "@) is one too: its word is "@.
-_HERE_OPEN = r"=[ \t]*+@([\"'])[ \t]*+\r?\n"
-_HEREDOC_WORD = re.compile(f"{HEREDOC_OPEN}|{_HERE_OPEN}")
+_HERE_OPEN = r"@([\"'])[ \t]*+\r?\n"
+_HEREDOC_OPEN = f"{HEREDOC_WORD}|{_HERE_OPEN}"
+_HEREDOC_HINT = re.compile(_HEREDOC_OPEN)
 # One under a credential name, as the rules read it. The opener is only looked at, as its word
 # may be the name of the next one (password = <<secret = <<EOT).
 _HEREDOC_SECRET = re.compile(
-    rf"{_CREDENTIAL_LABEL}{_ESC_QUOTE}[ \t]*+(?={HEREDOC_OPEN}|{_HERE_OPEN})"
+    rf"(?:{_CREDENTIAL_LABEL}{_ESC_QUOTE}{HEREDOC_OP}|{_READ}{_CREDENTIAL_LABEL}{_READ_HEREDOC})"
+    f"(?={_HEREDOC_OPEN})"
 )
 # A line that may be the end of one, as formats._HEREDOC reads it.
 _HEREDOC_LAST = re.compile(r"(?m)^[ \t]*+(?:([A-Za-z_]\w{0,63}+)[;,)\"`\]]*+[ \t]*+\r?$|([\"']@))")
@@ -906,7 +909,7 @@ def _open_heredocs(raw: str) -> list[str] | None:
         shown = dict.fromkeys((level, *folds))
         for view in dict.fromkeys(v for text in shown for v in _ref_views(text)):
             # Most text has none: two cheap tests before the names are looked for.
-            if _HEREDOC_WORD.search(view) is None or _LABEL_HINT.search(view) is None:
+            if _HEREDOC_HINT.search(view) is None or _LABEL_HINT.search(view) is None:
                 continue
             opened = [
                 (m[2], m.end(2)) if m[2] else (m[3] + "@", m.end(3))

@@ -206,7 +206,7 @@ def test_phps_heredoc_is_still_cut() -> None:
         '"$@"',
         '"$(echo "$CREDS" | tr ":" " ")"',
         "$(echo $CREDS | base64 -d)",
-        "\"$(printf '%s:%s\\n' \"${CREDS%%:*}\" \"$2\" | tr : ' ')\"",
+        '"$(printf \'%s:%s\\n\' "${CREDS%%:*}" "$2" | tr : \' \')"',
         '"$(base64 -d <<< "$CREDS")"',
         '"$(echo "$CREDS" 2>/dev/null)"',
         '"`echo -n $CREDS | base64 -d`"',
@@ -232,9 +232,9 @@ def test_a_here_string_of_a_variable_stays(word: str) -> None:
         f'"${{DB_PASS:-$x{S1}-{S2}}}"',
         f'"${{DB_PASS:-$(echo {S})}}"',
         f'"$(echo -n {S})"',
-        f'"$(printf \'%s\' {S} | tr : \' \')"',
+        f"\"$(printf '%s' {S} | tr : ' ')\"",
         f'"$(echo $x {S})"',
-        f'"$(echo \'${S}\')"',
+        f"\"$(echo '${S}')\"",
         f'"$(true $(echo {S}))"',
         f'"$(true; echo {S})-$x"',
         f'"$user1-{S}"',
@@ -530,6 +530,23 @@ def test_a_cut_here_string_shows_no_line(quote: str, name: str, end: str) -> Non
     text = f"{name} = @{quote}{end}" + end.join(LINES) + f"{end}{quote}@{end}"
     for whole in (text, json.dumps({"out": text})):
         assert S not in _logged(whole)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "read -r -d '' client_secret <<EOF",
+        "IFS= read -r -d '' client_secret <<'EOF' || true",
+        f"while read -r user {PW} host; do x; done; read {PW} host <<-EOF",
+        "mapfile -t client_secret <<EOF",
+    ],
+)
+def test_a_cut_heredoc_that_read_takes_shows_no_line(line: str) -> None:
+    text = f"{line}\n" + "\n".join(LINES) + "\nEOF\n"
+    for whole in (text, json.dumps({"out": text})):
+        assert S not in _logged(whole)
+    text = f"{line}\n{S}\nEOF\n" + "plain words here\n" * 700
+    assert _logged(text).count("plain words") > 100
 
 
 @pytest.mark.parametrize(

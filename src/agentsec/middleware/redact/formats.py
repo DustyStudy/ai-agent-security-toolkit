@@ -505,14 +505,13 @@ _YAML_BLOCK = _yaml_block(r"[|>][1-9+-]{0,2}")
 # is the word alone. With no such line (a text cut short) the value is the next 16. PowerShell's
 # here-string (@" to a line that starts with "@) is read the same way. In each, group 2 is what
 # ends it.
-_HEREDOC_OP = (
+HEREDOC_OP = (
     r"[ \t]*+(?:[:?]?=>?|:)[ \t]*+"
     r"(?:\\{0,7}[\"']?(?:\$\(|`)[ \t]*+cat[ \t]*+(?:-[ \t]++)?(?!<<<))?"
 )
-_HEREDOC_WORD = r"<<<?[-~]?[ \t]*+\\?([\"']?)([A-Za-z_]\w{0,63}+)\1"
-HEREDOC_OPEN = _HEREDOC_OP + _HEREDOC_WORD
+HEREDOC_WORD = r"<<<?[-~]?[ \t]*+\\?([\"']?)([A-Za-z_]\w{0,63}+)\1"
 _HEREDOC = (
-    _HEREDOC_WORD + r"[^\r\n]*+",
+    HEREDOC_WORD + r"[^\r\n]*+",
     r"[ \t]*+\2[;,)\"`\]]*+[ \t]*+(?:\r?\n|\Z)",
 )
 _HERE_STRING = (r"@()([\"'])[ \t]*+", r"[ \t]*+\2@")

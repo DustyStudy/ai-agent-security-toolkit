@@ -110,8 +110,8 @@ model servers (compose/k8s images, Dockerfiles, Modelfiles, weight files), AI SD
 framework dependencies (requirements, pyproject, package.json, go.mod), credential variable
 **names** (never values; `.env` and other secret files are never read by the inventory
 itself) and GitHub workflows that run AI agents (each `uses:` or `run:` that names one, however
-YAML writes it, at the first line that does). `scan-config` and workflow-scan findings pass
-through. Walks are bounded (`MAX_FILES`, `MAX_READ_BYTES`) and a cap that is hit is reported,
+YAML writes it, at the first line that does, or at the value's first line when an escape such as
+`"cl\x61ude"` hides the name). `scan-config` and workflow-scan findings pass through. Walks are bounded (`MAX_FILES`, `MAX_READ_BYTES`) and a cap that is hit is reported,
 not silently passed.
 
 ## GitHub Action

@@ -347,7 +347,8 @@ MAX_LINE_LOOKUPS = 1000
 def _agent_steps(text: str, lines: list[str]) -> list[tuple[str, str, int]]:
     """(``uses`` or ``run``, what it holds, its line) for each one in a workflow that names an
     agent, however YAML writes it. In a value of several lines, the first line that does."""
-    if not _AGENT.search(text):
+    # Only an escape in a double-quoted value can spell a name the text does not show.
+    if not _AGENT.search(text) and not ("\\" in text and '"' in text):
         return []
     try:
         root = yaml.compose(text, Loader=BoundedYamlLoader)
@@ -369,16 +370,19 @@ def _agent_steps(text: str, lines: list[str]) -> list[tuple[str, str, int]]:
             left.append(value)
             if key.value not in ("uses", "run") or not isinstance(value, yaml.ScalarNode):
                 continue
-            if id(value) in seen or not _AGENT.search(value.value):
+            if id(value) in seen or not (named := _AGENT.search(value.value)):
                 continue
             seen.add(id(value))
             first, last = value.start_mark.line, value.end_mark.line
             below = value.style in ("|", ">")  # the marker's line holds no script
-            held = range(first + below, min(last + 1, len(lines)))
-            # Many steps can share one line: it is not searched again for each.
-            one = first == last
-            at = first if one else next((n for n in held if _AGENT.search(lines[n])), first)
-            name = value.value if one else lines[at]
+            at, name = first, value.value
+            if first != last:  # many steps can share one line: it is not searched again for each
+                raw = "\n".join(lines[first + below : last + 1])
+                if m := _AGENT.search(raw):
+                    at = first + below + raw.count("\n", 0, m.start())
+                # A name split over lines or written with an escape is on no line of its own.
+                whole = m and "\n" not in m[0]
+                name = lines[at] if whole else " ".join(name[named.start() :].split())
             found.append((key.value, name[:300], at + 1))
     return found
 

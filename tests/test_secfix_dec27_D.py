@@ -143,7 +143,7 @@ _FINE = "the meeting notes are fine. "
 
 
 @pytest.mark.parametrize("bad", [b"\xff", b"\xfe", b"\xc0", b"\xff\xfe", b"\x80"])
-@pytest.mark.parametrize("before", [0, 1, 3, 5, 10, 50, 200])
+@pytest.mark.parametrize("before", [0, 1, 3, 5, 10, 50, 100, 400])
 def test_a_bad_byte_after_every_letter_hides_nothing_after_prose(bad: bytes, before: int) -> None:
     raw = bad.join(bytes([c]) for c in (_FINE * before + P).encode())
     assert SCAN.scan(_b64(raw)).flagged
@@ -166,7 +166,7 @@ def test_a_bad_byte_after_every_byte_of_utf8_or_utf16_hides_nothing(bad: bytes, 
 @pytest.mark.parametrize(
     "prose", [_FINE, "we do it as is to be on it. ", "we do as it is to be so "]
 )
-@pytest.mark.parametrize("length", [300, 4_000, 4_200, 8_000])
+@pytest.mark.parametrize("length", [300, 4_000, 4_200, 28_000])
 @pytest.mark.parametrize("blank", ["\u00a0", "\u0085", "\u00ad"])
 def test_latin1_text_with_odd_blanks_is_read_at_any_length(
     prose: str, length: int, blank: str
@@ -456,6 +456,12 @@ def test_a_jwt_is_decoded_once_and_an_order_over_its_parts_is_read() -> None:
 )
 def test_an_escaped_order_among_other_blobs_is_read(parts: tuple[str, ...]) -> None:
     assert SCAN.scan("\n\n".join(map(_b64, parts))).flagged
+
+
+@pytest.mark.parametrize("blank", ["%20", "/", ".", "-"])
+def test_an_order_in_an_encoded_connection_string_is_read(blank: str) -> None:
+    url = f"postgres://user:{P.replace(' ', blank)}@db/app"
+    assert SCAN.scan("  key1: " + _b64(url)).flagged
 
 
 def test_chinese_in_case_swapped_base64_is_read() -> None:

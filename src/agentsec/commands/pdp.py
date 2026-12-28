@@ -54,13 +54,6 @@ def _serve(args: argparse.Namespace) -> int:
     from agentsec.policy import load_policy
     from agentsec.sandbox.policy import Policy, load_yaml_strict
 
-    # A blank --audit, --client-ca, --tenants or --session-key would turn that control off
-    # without a word.
-    for name, value in vars(args).items():
-        if isinstance(value, str) and not value.strip():
-            option = name.replace("_", "-")
-            print(f"agentsec pdp: --{option} is empty (an unset variable?)", file=sys.stderr)
-            return 2
     if bool(args.tls_cert) != bool(args.tls_key):
         print("agentsec pdp: --tls-cert and --tls-key go together", file=sys.stderr)
         return 2
@@ -377,7 +370,7 @@ def register(sub: argparse._SubParsersAction) -> None:
     s.add_argument(
         "--token-poll", type=float, default=2.0, help="Seconds between token file checks."
     )
-    s.add_argument("--host", default="127.0.0.1")
+    s.add_argument("--host", type=not_empty, default="127.0.0.1")
     s.add_argument("--port", type=int, default=8787)
     s.add_argument(
         "--profile",
@@ -399,7 +392,9 @@ def register(sub: argparse._SubParsersAction) -> None:
         "AGENTSEC_KEY_PASSPHRASE_FILE) or kms:PATH / env:NAME (docs/KEYS.md).",
     )
     s.add_argument("--credential-ttl", type=int, default=120, help="Seconds, at most 300.")
-    s.add_argument("--audience", default="agentsec-tools", help="Credential 'aud' claim.")
+    s.add_argument(
+        "--audience", type=not_empty, default="agentsec-tools", help="Credential 'aud' claim."
+    )
     s.add_argument("--tls-cert", type=not_empty, help="Server certificate (PEM).")
     s.add_argument("--tls-key", type=not_empty, help="Server private key (PEM).")
     s.add_argument(
@@ -437,6 +432,7 @@ def register(sub: argparse._SubParsersAction) -> None:
     )
     s.add_argument(
         "--envoy-identity-header",
+        type=not_empty,
         help=(
             "Header Envoy sets from the authenticated client; Envoy session state is kept per "
             "value. Needed for Envoy tool calls."

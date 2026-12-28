@@ -83,8 +83,9 @@ agentsec pdp serve --policy policy.yaml --state-dir /var/lib/agentsec-pdp \
   Kubernetes, use a StatefulSet or `strategy: Recreate`: a rolling update would start the
   second PDP first. The lock file is private to the log's owner (or to the account that made
   it, if that was neither the owner nor root): run these commands as that account or as root.
-* **Empty values**: a path option given an empty value (`--client-ca "$CA"` with `CA` unset)
-  exits 2; it does not count as left out.
+* **Empty values**: an option given an empty value (`--client-ca "$CA"` with `CA` unset) exits 2;
+  it does not count as left out. So does `--client-ca` without `--tls-cert`: plain HTTP asks for
+  no client certificate.
 
 ### Fail closed
 

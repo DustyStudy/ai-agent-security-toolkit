@@ -282,8 +282,10 @@ def serve(tmp_path, monkeypatch):
 @pytest.mark.parametrize("blank", ["", " "])
 def test_pdp_serve_refuses_a_blank_option(serve, capsys, option, blank):
     base, seen = serve
-    assert main([*base, option, blank]) == 2
-    assert f"{option} is empty" in capsys.readouterr().err and not seen
+    with pytest.raises(SystemExit) as stop:
+        main([*base, option, blank])
+    assert stop.value.code == 2
+    assert f"{option}: is empty" in capsys.readouterr().err and not seen
 
 
 def test_pdp_serve_refuses_a_client_ca_without_tls(serve, capsys):
@@ -291,7 +293,7 @@ def test_pdp_serve_refuses_a_client_ca_without_tls(serve, capsys):
     base, seen = serve
     for extra in ([], ["--allow-plain-http"]):
         assert main([*base, "--client-ca", "ca.pem", *extra]) == 2
-        assert "--client-ca (mTLS) needs --tls-cert" in capsys.readouterr().err and not seen
+        assert "--client-ca needs --tls-cert" in capsys.readouterr().err and not seen
 
 
 def test_pdp_serve_with_a_client_ca_and_tls_starts(serve, monkeypatch):

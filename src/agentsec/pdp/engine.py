@@ -570,10 +570,16 @@ class Engine:
         fresh = _ResultLabels(bool(rules.label_sinks))
         results = _Results(flow=fresh)
         ToolGuard(rules.policy).record_result(tool, body["result"], results)
-        if results.found or fresh.found:
+        # Taint, as the call does when it is let through: the client may not have had it checked,
+        # or the policy may not know the tool (a search the model provider runs).
+        rule = rules.policy.tools.get(tool)
+        untrusted = rule is None or rule.returns_untrusted
+        if untrusted or results.found or fresh.found:
             key = event["session_id"]
             turn = self.sessions.labels_turn(key) if fresh.found else nullcontext()
             with turn, self.sessions.locked(key):
+                if untrusted:
+                    self.sessions.taint(key, tool)
                 if results.found:
                     state = self.sessions.load(key)
                     before = _flow_state(state)

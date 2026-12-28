@@ -55,7 +55,7 @@ paths:
         default: {$ref: "#/components/responses/Error"}
   /v1/check/tool-result:
     post:
-      summary: Scan a tool's result before the model reads it; a hit taints the session.
+      summary: Scan a tool's result before the model reads it; a hit, or an untrusted or unknown tool, taints the session.
       requestBody:
         required: true
         content:

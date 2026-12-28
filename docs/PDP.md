@@ -8,7 +8,7 @@ audit log stay on the PDP host, out of reach of the agent and of the developer's
 |---|---|---|
 | `POST /v1/check/input` | live credentials, prompt injection; `untrusted: true` taints the session | `AgentMiddleware.screen_input` |
 | `POST /v1/check/tool-call` | the tool policy: allowlist, arguments, DLP, limits, taint, data flow, DNS | `ToolGuard` / `agentsec hook` |
-| `POST /v1/check/tool-result` | injection in a tool result; a hit taints the session and withholds the result | the hook's `PostToolUse` scan |
+| `POST /v1/check/tool-result` | injection in a tool result; a hit taints the session and withholds the result. A result of a `returns_untrusted` tool, or of one the policy does not know, taints it too | the hook's `PostToolUse` scan |
 | `POST /v1/check/output` | `OutputGuard.default()` under the caller's profile: secrets, PII, exfil links, active markup | `AgentMiddleware.screen_output` |
 | `/envoy/ext_authz/...` | MCP `tools/call` in a request Envoy forwards | — |
 
@@ -264,12 +264,16 @@ approval; `strict` blocks them.
 
 * `flow.value_labels` (on by default) stops data copied from an untrusted result, as in process,
   if the client sends results to `/v1/check/tool-result`; text sent to `/v1/check/input` only
-  taints. Labels are kept for the tools session taint does not stop as firmly: a `public_sink`
+  taints. A result of a `returns_untrusted` or unknown tool also taints the session, so after it
+  every `side_effects` call is refused or needs approval, not only one that copies data (stricter
+  than in process). Labels are kept for the tools session taint does not stop as firmly: a `public_sink`
   tool that is not `side_effects`, any sink with `taint` off, and every sink with
   `flow.action: deny` where taint only asks. They last as long as the session and stop at
   200,000 fingerprints (from about 1 MB of text); after that every call to such a tool needs
   approval, or is blocked under `strict`, until the session is cleared. Use per-session
-  credentials for agents that read a lot.
+  credentials for agents that read a lot. A session's labels take up to about 3 MB in the store
+  (none once past the limit) and, as taint does, stay until `clear-session`. A call to a labeled
+  tool from a session that read much takes a turn among the large checks.
 * Without a shared state store, run one PDP process per `--state-dir`: with the default SQLite
   file, several replicas need sticky routing by caller. Point `AGENTSEC_STATE_URL` at Redis to
   run more than one.

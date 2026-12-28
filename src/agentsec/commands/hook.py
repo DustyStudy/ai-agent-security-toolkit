@@ -52,8 +52,6 @@ def cmd_hook(args: argparse.Namespace) -> int:
             # The watchdog cannot run during a match (re keeps the GIL), so a hook killed
             # then would leave no trace: this one is on disk before the scan.
             pending = claude_code.pending_scan(state_dir, sid, limit)
-        if args.audit is not None and not args.audit.strip():
-            raise ValueError("--audit is empty (an unset variable?)")
         policy = Policy.from_yaml(args.policy)
         try:
             profiles.require_allowed(policy.profile, allow=args.allow_monitor, component="hook")

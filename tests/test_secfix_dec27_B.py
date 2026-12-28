@@ -220,16 +220,23 @@ def test_conflict_resolved_in_the_worktree_is_read(repo, sides):  # noqa: F811
 
 
 # ------------------------------------------------- B2: other repositories
-@pytest.fixture
-def nested(tmp_path):
-    """top, with the submodule "a sub" in it, with the submodule deep in that."""
-    top, middle, deep = (init_repo(tmp_path / n) for n in ("top", "middle", "deep"))
+@pytest.fixture(scope="module")
+def nested_template(tmp_path_factory):
+    """Built once: submodules take many git calls, seconds of them on Windows."""
+    base = tmp_path_factory.mktemp("nested")
+    top, middle, deep = (init_repo(base / n) for n in ("top", "middle", "deep"))
     allow = ("-c", "protocol.file.allow=always", "submodule", "--quiet")
     for outer, inner, name in ((middle, deep, "deep"), (top, middle, "a sub")):
         git(outer, *allow, "add", str(inner), name)
         git(outer, "commit", "-qm", "sub")
     git(top, *allow, "update", "--init", "--recursive")
     return top
+
+
+@pytest.fixture
+def nested(nested_template, tmp_path):
+    """top, with the submodule "a sub" in it, with the submodule deep in that."""
+    return Path(shutil.copytree(nested_template, tmp_path / "top", symlinks=True))
 
 
 FOREACH = [

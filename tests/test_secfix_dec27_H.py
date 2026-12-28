@@ -320,7 +320,7 @@ def test_the_hook_blocks_on_a_blank_audit(tmp_path, monkeypatch, capsys, extra, 
     monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(raw)))
     args = ["hook", "--policy", str(tmp_path / "policy.yaml"), "--state-dir", str(tmp_path / "s")]
     assert main([*args, *extra]) == code
-    assert ("--audit is empty" in capsys.readouterr().err) == bool(extra)
+    assert ("--audit: is empty" in capsys.readouterr().err) == bool(extra)
 
 
 # ------------------------------------------------------------------------------ H4: OTel

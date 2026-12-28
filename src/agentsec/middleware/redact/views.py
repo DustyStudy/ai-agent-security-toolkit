@@ -240,8 +240,8 @@ def _doubled_views(
 
 # An empty string in code (password: "", or f(x="")) rather than a doubled quote: what may stand
 # before it and after it.
-_EMPTY_AFTER = tuple(":=(,[{")
-_EMPTY_BEFORE = re.compile(r"[\s,;)\]}]|\\[nr]")
+_EMPTY_AFTER = tuple(":=(,[{>-")
+_EMPTY_BEFORE = re.compile(r"[\s,;)\]}/>#.&]|\\[nrt]")
 
 
 def _undoubled(
@@ -256,7 +256,7 @@ def _undoubled(
         while (at := text.find(q + q, a, b)) >= 0:
             before = text[a:at].rstrip(" \t")
             # Right after a key in doubled quotes (""password"": "" x"") they open its value.
-            opens = pair and not before[:-1].strip()
+            opens = pair and not before[:-1].strip(" \t=<-")
             if before[-1:] in _EMPTY_AFTER and not opens and _EMPTY_BEFORE.match(text, at + 2):
                 out.append(text[a : at + 2])
                 s.extend(starts[a : at + 2])
@@ -324,7 +324,8 @@ def _windows(
 # A string with an escaped line break or tab (a file or a command's output in JSON or a repr) that
 # names a credential, up to its end or the text's.
 _LINES_STRING = re.compile(
-    r"(?<![^\s:,\[{(=])(?:\"((?:[^\"\\\n]|\\.)*+)(?:\"|\\?\Z)|'((?:[^'\\\n]|\\.)*+)(?:'|\\?\Z))"
+    # b'...': what subprocess returns.
+    r"(?:(?<![^\s:,\[{(=])|(?<=(?<!\w)b))(?:\"((?:[^\"\\\n]|\\.)*+)(?:\"|\\?\Z)|'((?:[^'\\\n]|\\.)*+)(?:'|\\?\Z))"
 )
 _LINES_BREAK = re.compile(r"\\[nt]")
 _LINES_LABELS = ("pass", "pw", "key", "secret", "token", "cred", "sig", "auth", "cookie")
@@ -358,7 +359,8 @@ def _line_views(
             if _LINES_BREAK.search(text, a, b) is None or not _names_label(text[a:b]):
                 continue
             shown, first, last = _esc_round(text[a:b], starts[a:b], ends[a:b], _LINES_ESC)
-            if level == 0 and b - a > 2 * _LINES_EDGE:
+            # A window decodes a double escape (&amp;quot;) twice, this view once.
+            if level == 0 and b - a > 2 * _LINES_EDGE and not _ESC_TWICE.search(text, a, b):
                 inside.append((a + _LINES_EDGE, b - _LINES_EDGE))
             # More lines than a table goes on over: the next string is another text.
             end = "\n;" + "\n" * 17

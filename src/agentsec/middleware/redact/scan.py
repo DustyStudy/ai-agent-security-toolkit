@@ -736,7 +736,9 @@ def find_sensitive(
                 if origin is not None:  # back to positions in the caller's text
                     start, end = origin[start], _end_of(origin, ends, end)
                 f = Finding(rule.kind, start, end, rule.category)
-                if (f.kind, f.start) not in whole and (skip is None or not skip(f)):
+                if start >= end:  # only what a view adds after a string, none of the text
+                    pass
+                elif (f.kind, f.start) not in whole and (skip is None or not skip(f)):
                     found.append(f)
                 pos = next_pos
         if builtin and n < vendor:  # the built-in rules read tables too

@@ -31,7 +31,7 @@ import hashlib
 import itertools
 import json
 import re
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -657,11 +657,15 @@ class GuardedMCPClient:
         arguments: dict[str, Any] | None = None,
         *,
         refuse: str | None = None,
+        deliver: Callable[[Any], Any] | None = None,
         **kwargs: Any,
     ) -> Any:
         """Call an MCP tool through the guard. Raises :class:`ToolDenied` when refused.
 
         ``refuse``: the caller's own reason to deny the call (see :meth:`ToolGuard.authorize`).
+        ``deliver``: called with the raw result, off the event loop, for what to return instead.
+        It then calls :meth:`ToolGuard.record_result` itself, unless it withholds the result:
+        what nobody reads must not refuse the session's later calls.
         """
         if name in self._blocked:
             reason = f"tool definition failed a check ({self._blocked[name]})"
@@ -688,18 +692,25 @@ class GuardedMCPClient:
             # or was cancelled after the server sent content. A refused call never gets here.
             if self._taint:
                 self._session.mark_untrusted(f"mcp:{name}")
-            result = await self._client.call_tool(name, args, **kwargs)
+            result = raw = await self._client.call_tool(name, args, **kwargs)
             # The raw result: the audit copy below is redacted, which would hide the values.
-            await asyncio.to_thread(self._guard.record_result, name, result, self._session)
+            if deliver is None:
+                await asyncio.to_thread(self._guard.record_result, name, raw, self._session)
+            else:
+                result = await asyncio.to_thread(deliver, raw)
             # The guard's tool_result record gets this copy; the caller gets the result itself.
             # Built off the event loop, and not at all past the limits: a hostile result must
             # not stall every other request while only its audit record is redacted.
             detectors = getattr(self._guard.audit, "detectors", ())
             limit = self._scanner.max_scan_chars
-            return await asyncio.to_thread(_audit_copy, result, detectors, limit)
+            return await asyncio.to_thread(_audit_copy, raw, detectors, limit)
 
         await self._guard.aexecute(
-            ToolCall(name=name, arguments=dict(arguments or {})), invoke, self._session, refuse
+            ToolCall(name=name, arguments=dict(arguments or {})),
+            invoke,
+            self._session,
+            refuse,
+            record=False,
         )
         return result
 

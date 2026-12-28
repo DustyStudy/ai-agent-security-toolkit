@@ -25,6 +25,7 @@ import asyncio
 import bisect
 import contextlib
 import dataclasses
+import functools
 import hashlib
 import itertools
 import json
@@ -61,6 +62,7 @@ from agentsec.middleware.validators import (
     Violation,
     argument_text,
 )
+from agentsec.sandbox.argchecks import Unreadable
 from agentsec.sandbox.blocklist import Blocklist
 from agentsec.sandbox.guard import Session, ToolDenied, ToolGuard
 from agentsec.types import decided, redaction
@@ -82,6 +84,7 @@ MAX_BLOCKS = MAX_RESULT_BLOCKS  # content blocks in one tool result, as MAX_EXTR
 # What a withheld result's first reason starts with -> its reason code.
 _RESULT_CODES = (
     ("binary resource", "output.unscannable"),
+    ("the data-flow checks", "output.unscannable"),
     ("result too large", "output.too_large"),
     ("injection signals", "injection.pattern"),
     ("secret split", "dlp.secret"),
@@ -767,9 +770,18 @@ class McpGateway:
         client = None
         try:
             client, _ = await self._listing(caller, state, rev, upstream, again=False)
-            client.guard.blocklist = self._blocklist()  # cached clients see refreshed feeds
+            guard = client.guard
+            guard.blocklist = self._blocklist()  # cached clients see refreshed feeds
+            log = state.audit.bind(
+                email_key=caller.gp.dlp.fingerprint_key, detectors=caller.gp.dlp.detectors
+            )
+
+            def deliver(raw: Any) -> Any:
+                record = functools.partial(guard.record_result, name, raw, state.session)
+                return self._screen(raw, caller.gp, name, log, record)
+
             result = await asyncio.wait_for(
-                client.call_tool(name, arguments, refuse=refuse),
+                client.call_tool(name, arguments, refuse=refuse, deliver=deliver),
                 self._config.upstream_timeout_s,
             )
         except ToolDenied as e:
@@ -786,18 +798,23 @@ class McpGateway:
             state.audit.log("gateway_mcp_upstream_error", upstream=upstream, error=_reason(e))
             return self._error("upstream error")
         state.audit.log("gateway_mcp_call", {"action": "allow"}, tool=name, allowed=True)
-        log = state.audit.bind(
-            email_key=caller.gp.dlp.fingerprint_key, detectors=caller.gp.dlp.detectors
-        )
-        # Off the event loop: a hostile result must not stall every other user's request.
-        return await asyncio.to_thread(self._screen, result, caller.gp, name, log)
+        return result
 
-    def _screen(self, result: Any, gp: GroupPolicy, name: str, log: AuditLogger) -> Any:
+    def _screen(
+        self,
+        result: Any,
+        gp: GroupPolicy,
+        name: str,
+        log: AuditLogger,
+        record: Callable[..., None],
+    ) -> Any:
         """What the client gets for an upstream result: scanned, redacted, or withheld.
 
         The model path's rules for ``role: tool`` messages, applied where the result enters the
         client: ``block_on_injection`` withholds a flagged result, ``spotlight_tool_results``
-        marks text as data, and ``mode: monitor`` records what enforce would have done.
+        marks text as data, and ``mode: monitor`` records what enforce would have done. A result
+        that is handed on goes to the data-flow checks (``record``) first; enforce mode withholds
+        one they cannot read, which would refuse the user's sinks until a restart.
         """
         enforce = gp.mode == "enforce"
         # DLP on the tool_results surface (by default secrets redacted, PII only recorded: PII,
@@ -857,6 +874,11 @@ class McpGateway:
                 )
                 if any(v.action != Action.WARN for v in left):
                     why.append("could not be fully redacted")
+            if not (why and enforce):
+                try:
+                    record(strict=enforce)
+                except Unreadable:
+                    why.append("the data-flow checks cannot read it")
         except _Stop:
             # Many tiny blocks: their joins cost far more to scan than their size. Withheld
             # unscanned, in monitor mode too, as for more than MAX_BLOCKS blocks.

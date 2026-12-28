@@ -85,8 +85,16 @@ class ValueLabels:
         self._lock = threading.Lock()
 
     def record(
-        self, source: str, value: Any, *, untrusted: bool = True, sensitive: bool = False
+        self,
+        source: str,
+        value: Any,
+        *,
+        untrusted: bool = True,
+        sensitive: bool = False,
+        strict: bool = False,
     ) -> None:
+        """``strict``: raise ``Unreadable`` for a value that cannot be fingerprinted, instead
+        of labelling every later argument with it."""
         from agentsec.sandbox import argchecks
 
         label = Label(frozenset({source}), untrusted=untrusted, sensitive=sensitive)
@@ -99,6 +107,8 @@ class ValueLabels:
         try:
             found = argchecks.value_fingerprints(value, windows=windows, urls=urls)
         except argchecks.Unreadable:
+            if strict:
+                raise
             found = None
         with self._lock:
             kept = len(self._fps) - self._windows

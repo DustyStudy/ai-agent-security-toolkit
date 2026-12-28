@@ -274,14 +274,18 @@ class Session:
         if source not in self.taint_sources:
             self.taint_sources.append(source)
 
-    def record_sensitive(self, source: str, value: Any, *, any_sink: bool = False) -> None:
+    def record_sensitive(
+        self, source: str, value: Any, *, any_sink: bool = False, strict: bool = False
+    ) -> None:
         """Remember what a ``returns_sensitive`` tool returned, so a ``public_sink`` call that
         repeats it is caught (``any_sink``: any ``side_effects`` call too). Integrations that
-        see tool results call :meth:`ToolGuard.record_result` instead."""
+        see tool results call :meth:`ToolGuard.record_result` instead (also for ``strict``)."""
         windows: set[bytes] = set()
         try:
             found = argchecks.value_fingerprints(value, windows=windows)
         except argchecks.Unreadable:
+            if strict:
+                raise
             found = None
         self.record_fingerprints(source, found, windows, any_sink=any_sink)
 
@@ -811,24 +815,35 @@ class ToolGuard:
             return f"{_DATAFLOW_PREFIX} ({sources})? the arguments are {exc}"
         return None
 
-    def record_result(self, call_name: str, result: Any, session: Session | None = None) -> None:
+    def record_result(
+        self,
+        call_name: str,
+        result: Any,
+        session: Session | None = None,
+        *,
+        strict: bool = False,
+    ) -> None:
         """Record a tool's result for the write-back check: all of it if the tool is
         ``returns_sensitive``, and with ``dataflow.dlp_results`` what DLP finds in any
-        tool's result (an SSN, a card number, a key; not emails or allowlisted values)."""
+        tool's result (an SSN, a card number, a key; not emails or allowlisted values).
+
+        A result these checks cannot read refuses the session's later sink calls. ``strict``:
+        raise :class:`argchecks.Unreadable` instead, with nothing recorded, for a caller that
+        then withholds the result."""
         session = session or self.default_session
         rule = self.policy.tools.get(call_name) if isinstance(call_name, str) else None
         labels = self._labels(session)
         if labels is not None:
             if rule is None or rule.returns_untrusted:  # an unknown tool's result: fail closed
-                labels.record(str(call_name), result)
+                labels.record(str(call_name), result, strict=strict)
             if rule is not None and rule.returns_sensitive:
-                labels.record(call_name, result, untrusted=False, sensitive=True)
+                labels.record(call_name, result, untrusted=False, sensitive=True, strict=strict)
         if rule is not None and rule.returns_sensitive:
-            session.record_sensitive(call_name, result)
+            session.record_sensitive(call_name, result, strict=strict)
         elif rule is None and any(r.returns_sensitive for r in self.policy.tools.values()):
             # A result from a tool the policy does not know (or a gateway history message with
             # no matching call): it may be what a returns_sensitive tool returned.
-            session.record_sensitive(str(call_name), result)
+            session.record_sensitive(str(call_name), result, strict=strict)
         if not self.policy.dataflow.dlp_results or self.dlp is None:
             return
         values: list[str] = []
@@ -836,6 +851,8 @@ class ToolGuard:
             # Once per distinct string: a repeat adds no value (they are fingerprinted as a set).
             texts = list(dict.fromkeys(t for t, _key in argchecks.record_strings(result)))
         except argchecks.Unreadable:
+            if strict:
+                raise
             session.record_sensitive(f"dlp:{call_name}", result, any_sink=True)  # overflows
             return
         for text in texts:
@@ -847,7 +864,7 @@ class ToolGuard:
                     if m.action != "allowed" and m.kind != "email"  # emails are everywhere
                 ]
         if values:
-            session.record_sensitive(f"dlp:{call_name}", values, any_sink=True)
+            session.record_sensitive(f"dlp:{call_name}", values, any_sink=True, strict=strict)
 
     def _labels(self, session: Session) -> ValueLabels | None:
         """The session's value labels, created on first use when the policy turns them on."""
@@ -1313,12 +1330,15 @@ class ToolGuard:
         fn: Callable[..., Any],
         session: Session | None = None,
         refuse: str | None = None,
+        *,
+        record: bool = True,
     ) -> Any:
         """Async :meth:`execute`.
 
         ``fn`` may be a coroutine function or an ordinary function. Ordinary functions run in
         a worker thread so a blocking tool cannot stall the event loop. ``refuse``: as for
-        :meth:`authorize`.
+        :meth:`authorize`. ``record=False``: ``fn`` calls :meth:`record_result` for its own
+        result (what it raises is still recorded here).
         """
         session = session or self.default_session
         call = self._snapshot(call)
@@ -1341,7 +1361,8 @@ class ToolGuard:
         except Exception as exc:
             await asyncio.to_thread(self._record_failure, call.name, exc, session)
             raise
-        await asyncio.to_thread(self.record_result, call.name, result, session)
+        if record:
+            await asyncio.to_thread(self.record_result, call.name, result, session)
         # Off the event loop: redacting a large result for the record takes seconds.
         with _scope(_CALL_ID, cid):  # to_thread copies the context, so the record gets the id
             await asyncio.to_thread(

@@ -243,22 +243,30 @@ def host_texts(
     depth: int = 0,
     *,
     budget: list[int],
+    placed: bool = False,
 ) -> Iterator[tuple[str, bool]]:
     """The strings of an argument that name a host by their place, so a value without a scheme
     is one too: under a host-named argument or nested key, alone or in a list, also in a JSON
     string. With each, whether only an internal *name* counts (:func:`bare_host_reasons`): for
-    what a fetch tool is told to fetch under a wider name (``curl(target=...)``). A mapping in an
+    what a fetch tool is told to fetch under a wider name (``curl(target=...)``), and for the
+    values right below a mapping in such an argument (``hosts={"primary": ...}``: ``placed``),
+    where a deeper mapping is a record of its own. A number is read as text. A mapping in an
     argument named as content (``data={"server": ...}``) is data, as its JSON string is. A list in
     a string is read as a whole and host by host, which ``budget`` pays (see HOST_BUDGET)."""
     if depth > _MAX_DEPTH:
         raise Unreadable("nested too deeply to check")
+    name = _snake(arg)
+    host_arg = is_host_arg(arg, declared_type)
+    place = host_arg or bool(_SOURCE_ARG.search(name) and _FETCH_TOOL.search(_snake(tool)))
+    if isinstance(value, int | float) and not isinstance(value, bool):
+        value = str(value)  # 2130706433 and 127.1 are addresses in a URL too
     if isinstance(value, str):
         if not is_content_arg(arg) and (held := _json(value)) is not None:
-            yield from host_texts(tool, arg, held, declared_type, depth + 1, budget=budget)
+            yield from host_texts(
+                tool, arg, held, declared_type, depth + 1, budget=budget, placed=placed
+            )
             return
-        name = _snake(arg)
-        host_arg = is_host_arg(arg, declared_type)
-        if not host_arg and not (_SOURCE_ARG.search(name) and _FETCH_TOOL.search(_snake(tool))):
+        if not place and not placed:
             return
         address = host_arg and _ADDRESS_ARG.search(name) is not None
         # "request_access(target='a@corp.local')" is no fetch; "u:p@host" is.
@@ -282,10 +290,13 @@ def host_texts(
         if is_content_arg(arg):
             return
         for k, v in value.items():
-            yield from host_texts(tool, str(k), v, None, depth + 1, budget=budget)
+            below = place and not is_content_arg(str(k))
+            yield from host_texts(tool, str(k), v, None, depth + 1, budget=budget, placed=below)
     elif isinstance(value, list | tuple | set | frozenset):
         for v in value:
-            yield from host_texts(tool, arg, v, declared_type, depth + 1, budget=budget)
+            yield from host_texts(
+                tool, arg, v, declared_type, depth + 1, budget=budget, placed=placed
+            )
 
 
 # A session stops recording past this many fingerprints and then treats every public sink

@@ -314,8 +314,9 @@ characters in one unbroken run of token characters (a large base64 blob), or the
 blank, slash or closing quote after a `scheme://host:port` (a comma-joined broker list, a long query
 string). A quoted value under a credential name (over several lines, a CSV cell, a cookie) that is
 still open at the cut ends the preview too, and so does a heredoc under one (`client_secret = <<EOT`).
-There is no preview if so many heredocs are open at the cut that a rule could not read each to its end
-within 256 lines. `sha256` and `length` are not affected. Not
+There is no preview if the heredocs under credential names that are open at the cut are too many, or
+one of them is too long, for a rule to read each to its end within 256 lines. A placeholder under
+such a name (`password: <<redacted>>`) reads as a heredoc. `sha256` and `length` are not affected. Not
 covered: a value longer than that, with blanks in it, whose name comes only after it
 (`"value": "...", "name": "DB_PASSWORD"`), as the cut drops the name; and what the redaction rules
 do not read in a text that is not cut either: a quoted value past its first 16 further lines (table
@@ -417,4 +418,5 @@ Some requests are refused in monitor mode too, and their records are `block` the
   `gen_ai.tool.call.id`, `gen_ai.agent.id`, `gen_ai.conversation.id`; decisions go in `agentsec.*`
   attributes; a block sets span status ERROR. Only ids, names and decision scalars are exported,
   never prompt, output or argument content. A record whose `ts` OTLP cannot hold (before 1970 or
-  after 2554) gets the time of its export. Needs `opentelemetry-api` plus your SDK/exporter.
+  after 2554) gets the time of its export. A lone surrogate (a tool named `"x\ud800"`), which
+  OTLP's UTF-8 strings cannot hold, becomes U+FFFD. Needs `opentelemetry-api` plus your SDK/exporter.

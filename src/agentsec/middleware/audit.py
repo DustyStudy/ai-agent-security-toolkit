@@ -52,6 +52,9 @@ from typing import IO, Any, Protocol, TextIO, TypeVar
 
 from agentsec import _files, metrics
 from agentsec.middleware.redact import (
+    CREDENTIAL_LABEL as _CREDENTIAL_LABEL,
+)
+from agentsec.middleware.redact import (
     DEFAULT_MAX_SCAN_CHARS,
     _folded,
     find_sensitive,
@@ -66,6 +69,7 @@ from agentsec.middleware.redact import (
 )
 from agentsec.middleware.redact.fold import _FOLD_RUN, ANY_CONTROL, _scan_fold_char
 from agentsec.middleware.redact.formats import _URL_QUOTE, HEREDOC_OPEN
+from agentsec.middleware.redact.fragments import _ESC_QUOTE
 from agentsec.middleware.redact.scan import _join_runs
 from agentsec.types import REASON_CODE, ranked_by_data
 
@@ -845,14 +849,17 @@ def _closed(raw: str) -> Iterator[tuple[str, str]]:
 
 _HEREDOC_LINES = 256  # what a heredoc rule reads up to the closing word (formats._heredoc)
 _HEREDOC_WORD = re.compile(HEREDOC_OPEN)
+# One under a credential name, as the rules read it. The opener is only looked at, as its word
+# may be the name of the next one (password = <<secret = <<EOT).
+_HEREDOC_SECRET = re.compile(rf"{_CREDENTIAL_LABEL}{_ESC_QUOTE}[ \t]*+(?={HEREDOC_OPEN})")
 # A line that may be the end of one, as formats._HEREDOC_END reads it.
 _HEREDOC_LAST = re.compile(r"(?m)^[ \t]*+([A-Za-z_]\w{0,63}+)[;,)\"\]]*+[ \t]*+\r?$")
 _NOT_BLANK = re.compile(r"(?m)^(?![ \t]*+\r?$)")
 
 
 def _open_heredocs(raw: str) -> list[str] | None:
-    """The word of each heredoc assigned in ``raw`` (a cut text) that no line after it closes:
-    the cut may have dropped that line. In the views the rules read: as written, folded, without
+    """The word of each heredoc assigned to a credential name in ``raw`` (a cut text) that no
+    line after it closes: the cut may have dropped that line. In the views the rules read: as written, folded, without
     its control characters, and each of those with its escapes decoded (as _redact_escaped
     decodes them). In the order to write them after ``raw``, one a line: the one with the most
     lines first, so that each comes within the lines its rule reads. None if one does not."""
@@ -862,7 +869,10 @@ def _open_heredocs(raw: str) -> list[str] | None:
         runs = [_FOLD_RUN, *(_join_runs(level) if ANY_CONTROL.search(level) else ())]
         folds = [_folded(level, _scan_fold_char, run)[0] for run in runs]
         for view in dict.fromkeys((level, *folds)):
-            opened = [(m[2], m.end()) for m in _HEREDOC_WORD.finditer(view)]
+            # Most text has none: two cheap tests before the names are looked for.
+            if _HEREDOC_WORD.search(view) is None or _LABEL_HINT.search(view) is None:
+                continue
+            opened = [(m[2], m.end(2)) for m in _HEREDOC_SECRET.finditer(view)]
             if not opened:
                 continue
             closed = {m[1]: m.start() for m in _HEREDOC_LAST.finditer(view)}

@@ -284,6 +284,23 @@ def test_pdp_serve_refuses_a_blank_option(serve, capsys, option, blank):
     assert f"{option} is empty" in capsys.readouterr().err and not seen
 
 
+def test_pdp_serve_refuses_a_client_ca_without_tls(serve, capsys):
+    """It would answer callers with no client certificate, over plain HTTP."""
+    base, seen = serve
+    for extra in ([], ["--allow-plain-http"]):
+        assert main([*base, "--client-ca", "ca.pem", *extra]) == 2
+        assert "--client-ca (mTLS) needs --tls-cert" in capsys.readouterr().err and not seen
+
+
+def test_pdp_serve_with_a_client_ca_and_tls_starts(serve, monkeypatch):
+    base, seen = serve
+    got = []
+    monkeypatch.setattr("agentsec.pdp.server.tls_context", lambda *a: got.append(a))
+    with pytest.raises(_Stop):
+        main([*base, "--tls-cert", "c.pem", "--tls-key", "k.pem", "--client-ca", "ca.pem"])
+    assert got == [("c.pem", "k.pem", "ca.pem")] and seen
+
+
 def test_pdp_serve_without_the_options_starts(serve):
     base, seen = serve
     with pytest.raises(_Stop):
@@ -320,6 +337,25 @@ def test_normal_times_and_numbers_are_kept():
     assert span_name_and_attributes(record)[1]["agentsec.audit.seq"] == 0
     for seq in (2**63, -(2**63) - 1):  # an edited record: over OTLP's int64
         assert "agentsec.audit.seq" not in span_name_and_attributes({**record, "seq": seq})[1]
+
+
+@pytest.mark.parametrize("bad", ["\ud800", "\udfff", "\udc00\ud800", "x\ud800", "\ud800x"])
+def test_a_lone_surrogate_does_not_reach_the_exporter(bad):
+    """OTLP's strings are UTF-8: one such span would lose the whole batch, denies and all."""
+    data = {"tool": bad, "tool_call_id": bad, "verdict": "deny", "reason_code": bad, "risk": bad}
+    record = {"event": "tool_decision", "seq": 1, "data": data, "hash": bad, "session_id": bad}
+    record |= {"actor": bad, "agent_id": bad, "replica_id": bad}
+    for event in ("tool_decision", bad):
+        name, attrs = span_name_and_attributes({**record, "event": event})
+        for text in (name, *(v for v in attrs.values() if isinstance(v, str))):
+            text.encode()
+        assert "\ufffd" in name and attrs["enduser.id"].count("x") == bad.count("x")
+
+
+def test_other_text_reaches_the_exporter_as_it_is():
+    for tool in ("search", "caf\u00e9", "\U0001f600", "\ufeffx", "a\x00b", "\ufffd"):
+        name, attrs = span_name_and_attributes({"event": "tool_result", "data": {"tool": tool}})
+        assert name == f"execute_tool {tool}" and attrs["gen_ai.tool.name"] == tool
 
 
 # ------------------------------------------------------------- H5: a heredoc open at the cut
@@ -363,6 +399,12 @@ HEREDOCS = {
     "coloured lines": f"{NAME} = <<EOT\n"
     + "".join(f"\x1b[32m{line}\x1b[0m\n" for line in LINES)
     + "EOT\n",
+    "word that is a name": f"password = <<secret = <<EOT\n{BODY}\nEOT\n",
+    "word that is a name, closed": f"password = <<secret = <<EOT\nx\nsecret\n{BODY}\nEOT\n",
+    "in a subscript": f"ENV['{NAME}'] = <<EOT\n{BODY}\nEOT\n",
+    "in bold": f"**{NAME}** = <<EOT\n{BODY}\nEOT\n",
+    "in camel case": f"adminPassword2: <<~EOT\n{BODY}\nEOT\n",
+    "after placeholders": "a: <<b>>\n" * 20 + f"{NAME} = <<EOT\n{BODY}\nEOT\n",
     "bell": f"{NAME} = <<\x07EOT\n{BODY}\nEOT\n",
     "backspace": f"{NAME} = <\x08<EOT\n{BODY}\nEOT\n",
     "file separator": f"{NAME} = <<\x1cEOT\n{BODY}\nEOT\n",
@@ -383,21 +425,25 @@ def test_a_heredoc_secret_closed_past_the_cut_leaves_no_line(text):
 
 @pytest.mark.parametrize("before", [0, 1, 20, 36, 37, 38, 39, 40, 41, 60, 100, 300])
 @pytest.mark.parametrize("blank", [0, 40])
-def test_a_long_heredoc_after_other_open_ones_leaves_no_line(before, blank):
+@pytest.mark.parametrize("decoy", ["a", "pw_"])
+def test_a_long_heredoc_after_other_open_ones_leaves_no_line(before, blank, decoy):
     """The rule reads 256 lines: a word written after the text must come within them."""
     short = ["".join(RND.choices(ALNUM, k=36)) for _ in range(240)]
-    decoys = "".join(f"a{i} = <<W{i}\n" for i in range(before))
+    decoys = "".join(f"{decoy}{i} = <<W{i}\n" for i in range(before))
     text = decoys + f"{NAME} = <<EOT\n" + "\n" * blank + "\n".join(short) + "\nEOT\n"
     for value in (text, json.dumps({"c": text})):
         shown = json.dumps(_output(value))
         assert not [line for line in short if line[:20] in shown]
 
 
+@pytest.mark.parametrize("quote", ["'", '"'])
 @pytest.mark.parametrize("levels", [1, 2])
-def test_a_heredoc_with_crlf_in_json_cut_between_the_two_leaves_no_line(levels):
+def test_a_heredoc_with_crlf_in_json_cut_between_the_two_leaves_no_line(levels, quote):
     ends = set()
     for pad in range(90):
-        text = "#" * pad + "\n" + HEREDOCS["crlf"]
+        # A quote in each line: without one no rule leaves such a line in.
+        text = "#" * pad + "\n" + HEREDOCS["crlf"].replace("\r\n", f"\r\n{quote}")
+        text = text.replace(f"{quote}EOT", "EOT")
         for _ in range(levels):
             text = json.dumps({"c": text})
         if text[:8096].endswith(("\\", "\\r")):
@@ -418,15 +464,15 @@ def test_a_heredoc_of_256_lines_cut_at_its_word_leaves_no_line(tail):
 
 
 def test_open_heredocs_on_one_line_keep_nothing_when_their_words_do_not_fit():
-    decoys = "".join(f"a = <<W{i} " for i in range(200)) + "\n"
+    decoys = "".join(f"pw = <<W{i} " for i in range(200)) + "\n"
     assert _open_heredocs(decoys + "x\n" * 40)
     assert _output(decoys + HEREDOCS["hcl"])["truncated"] == ""
 
 
 def test_open_heredocs_puts_the_longest_first():
-    assert _open_heredocs("a = <<A\n1\nb = <<B\n2\na = <<A\n") == ["A", "B"]
-    gone = "a = <<A\n" + "x\n" * 300  # read to its end by no rule, cut or not
-    assert _open_heredocs(gone + "b = <<B\nx\na = <<A\n") == ["B", "A"]
+    assert _open_heredocs("pw = <<A\n1\npw = <<B\n2\npw = <<A\n") == ["A", "B"]
+    gone = "pw = <<A\n" + "x\n" * 300  # read to its end by no rule, cut or not
+    assert _open_heredocs(gone + "pw = <<B\nx\npw = <<A\n") == ["B", "A"]
 
 
 @pytest.mark.parametrize(
@@ -436,6 +482,11 @@ def test_open_heredocs_puts_the_longest_first():
         "motd = <<EOT\n" + "a line about the key\n" * 600,
         "motd = <<EOT\nhello\nEOT\n" + "a line about the key\n" * 600,
         "".join(f"#define KEY_{i} (1<<SHIFT_{i})\n" for i in range(600)),
+        # Placeholders and stereotypes: the opener 257 lines before the cut is one.
+        "".join(f"site_{i}: <<SITE_{i}>>\n" for i in range(600)),
+        "".join(f"user {i}: <<redacted>>\n" for i in range(600)),
+        "".join(f"Order{i} : <<service>>\n" for i in range(600)),
+        "the key:\n" + "".join(f"user {i}: <<redacted>>\n" for i in range(600)),
     ],
 )
 def test_other_long_text_keeps_its_preview(text):
@@ -444,19 +495,24 @@ def test_other_long_text_keeps_its_preview(text):
 
 
 def test_open_heredocs_reads_the_end_as_the_rule_does():
-    assert _open_heredocs("a = <<A\nx\n  A;)\nb: <<B\n") == ["B"]
-    assert _open_heredocs("a = <<A\r\nx\r\nA\r\n") == []
-    assert _open_heredocs("a = <<A\nx\nA\na = <<A\nAB\nA b\n") == ["A"]
+    assert _open_heredocs("pw = <<A\nx\n  A;)\npw: <<B\n") == ["B"]
+    assert _open_heredocs("pw = <<A\r\nx\r\nA\r\n") == []
+    assert _open_heredocs("pw = <<A\nx\nA\npw = <<A\nAB\nA b\n") == ["A"]
+
+
+def test_only_a_heredoc_under_a_credential_name_is_open():
+    assert _open_heredocs("a = <<A\nx\npw = <<'B'\ny\nkeys: <<C\n") == ["B"]
 
 
 @pytest.mark.parametrize(
     "unit",
     ["=<<A\n", "=<<A", "= ", "<", "A\n", " \t", "=$(cat ", "\\\\"]
-    + ["\n", "=<<A \x1b[1m", "\u0395=<<A\n", "\x1b]"],
+    + ["\n", "=<<A \x1b[1m", "\u0395=<<A\n", "\x1b]"]
+    + ["pw=<<A\n", "pw=<<pw", "pw ", "secret", "api key", "token\\"],
 )
 def test_open_heredocs_is_linear(unit):
     def cost(n):
-        text = unit * (n // len(unit))
+        text = "a=<<A\n" + unit * (n // len(unit))
         best = 9.0
         for _ in range(3):
             start = time.perf_counter()

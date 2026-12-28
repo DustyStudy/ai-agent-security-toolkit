@@ -112,3 +112,64 @@ def test_many_strings_with_lines_are_read_in_linear_time() -> None:
     with cpu_budget(3):
         redact_text(unit * (150_000 // len(unit)))
         redact_text(f'"\\n{PW}' * 13_000)
+
+
+# --- PowerShell's here-string ---------------------------------------------------------------------
+
+
+def _logged(text: str) -> str:
+    log = AuditLogger(MemorySink(), chain_key=None, anchoring=None)
+    return json.dumps(log.log("tool_result", output=text)["data"])
+
+
+@pytest.mark.parametrize(
+    "op",
+    [
+        "= ConvertTo-SecureString @Q\n{}\nQ@ -AsPlainText -Force",
+        "= ConvertTo-SecureString -String @Q\n{}\nQ@ -AsPlainText",
+        "= convertto-securestring -AsPlainText -Force @Q\n{}\nQ@",
+        "= (@Q\n{}\nQ@)",
+        "= (ConvertTo-SecureString @Q\n{}\nQ@ -AsPlainText -Force)",
+        "+= @Q\n{}\nQ@",
+    ],
+)
+def test_a_here_string_behind_its_cmdlet_is_hidden(op: str) -> None:
+    for quote in "\"'":
+        text = f"${PW} {op.replace('Q', quote)}\n"
+        _hidden(text.format(f"{S}\n{T}"))
+        _hidden(json.dumps({"o": text.format(f"{S}\n{T}")}))
+    # Cut before its end, too.
+    assert S not in _logged(text.format(f"{S} a line of it\n" * 200))
+
+
+def test_a_here_string_under_another_name_is_kept() -> None:
+    _kept('$note = @"\nplain words here\nand more\n"@\n')
+    _kept("$body += @'\nplain words here\n'@\n")
+
+
+# --- A heredoc with only its opener escaped -------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "head",
+    [
+        f"{SECRET} = &lt;&lt;EOT",
+        f"{SECRET} = &#60;&#x3c;EOT",
+        f"<pre>{SECRET} = &lt;&lt;EOT",
+        f"read -r {SECRET} &lt;&lt;EOT",
+        f"{SECRET} = %3C%3CEOT",
+        f"{SECRET} = &amp;lt;&amp;lt;EOT",
+        f"${SECRET} = @&quot;",
+    ],
+)
+def test_a_heredoc_with_only_its_opener_escaped_is_hidden(head: str) -> None:
+    # 200 lines, more than the 1,024 characters around an escape.
+    body = f"{S} a plain line of it\n" * 200
+    text = f"{head}\n{body}" + ("&quot;@\n" if "@" in head else "EOT\n")
+    assert S not in redact_text(text)[0]
+    assert S not in _logged(text)
+    assert S not in DEFAULT_DLP.scan(text, "output").text
+
+
+def test_an_escaped_heredoc_with_no_label_is_kept() -> None:
+    _kept(html.escape("cat <<EOT\nplain words here\nand more\nEOT\n") * 3)

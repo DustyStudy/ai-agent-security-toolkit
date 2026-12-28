@@ -32,6 +32,7 @@ from agentsec.middleware.redact.formats import (
     _YAML_BLOCK,
     _YAML_INLINE,
     _YAML_NV_BLOCK,
+    HERE_STRING_OP,
     HEREDOC_OP,
     _assignment_rules,
     _heredoc,
@@ -710,7 +711,7 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
                 )
                 for before, form in (
                     (name + _ESC_QUOTE + HEREDOC_OP, _HEREDOC),
-                    (name + _ESC_QUOTE + r"[ \t]*+=[ \t]*+", _HERE_STRING),
+                    (name + _ESC_QUOTE + HERE_STRING_OP, _HERE_STRING),
                     # The shell's read NAME <<EOF, mapfile NAME <<EOF.
                     (_READ + name + _READ_HEREDOC, _HEREDOC),
                 )

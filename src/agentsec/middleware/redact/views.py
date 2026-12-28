@@ -82,6 +82,20 @@ def _pct_round(
     return "".join(out), s, e
 
 
+# A heredoc's or here-string's opener with its << or quote escaped. The rules read the lines after
+# it, which may hold no escape, so its window goes on to the text's end.
+_PCT_HEREDOC = re.compile(r"(?i)(?:%(?:25)?3c){2}|@%(?:25)?2[27]")
+_ESC_HEREDOC = re.compile(
+    r"(?i)(?:&(?:amp;)?(?:lt|#0*+60|#x0*+3c);|\\u003c){2}"
+    r"|@(?:&(?:amp;)?(?:quot|apos|#0*+3[49]|#x0*+2[27]);|\\u002[27])[ \t]*+\r?\n"
+)
+
+
+def _heredoc_span(text: str, opener: re.Pattern[str]) -> list[tuple[int, int]]:
+    m = opener.search(text)
+    return [] if m is None or not _names_label(text) else [(m.start(), len(text))]
+
+
 def _pct_windows(text: str, origin: list[int] | None) -> list[tuple[str, list[int], list[int]]]:
     """Decoded views (gh%70_..., ghp%5F..., gh%2570_...) of the windows of ``text`` around suspicious
     escapes, each with its characters' starts and ends in the caller's text (``origin`` maps
@@ -96,6 +110,7 @@ def _pct_windows(text: str, origin: list[int] | None) -> list[tuple[str, list[in
         else:
             near.append([a, b])
     raw += [k.span() for a, b in near for k in _PCT_KEY.finditer(text, a, b)]
+    raw += _heredoc_span(text, _PCT_HEREDOC)
 
     def decode(chunk: str, starts: Sequence[int]) -> tuple[str, list[int], list[int]]:
         view = _pct_round(chunk, starts, [i + 1 for i in starts])
@@ -167,7 +182,7 @@ def _esc_windows(
     \\" around one) and HTML character references (&quot;, &#95;), as :func:`_pct_windows`.
     ``esc``: which escapes (_HTML_REF for HTML references alone). ``inside``: parts that
     :func:`_line_views` has read already. Empty when there is none."""
-    spans: list[tuple[int, int]] = []
+    spans = _heredoc_span(text, _ESC_HEREDOC)
     at = 0
     for a, b in (*inside, (len(text), 0)):
         spans += [m.span() for m in esc.finditer(text, at, a)]

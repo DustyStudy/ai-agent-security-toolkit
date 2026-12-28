@@ -519,6 +519,11 @@ _HEREDOC = (
     r"[ \t]*+\2[;,)\"`\]]*+[ \t]*+(?:\r?\n|\Z)",
 )
 _HERE_STRING = (r"@()([\"'])[ \t]*+", r"[ \t]*+\2@")
+# What stands between the name and it: =, += or = (, and the cmdlet that encrypts it.
+HERE_STRING_OP = (
+    r"[ \t]*+\+?=[ \t]*+\(?[ \t]*+"
+    r"(?i:ConvertTo-SecureString(?:[ \t]++-[a-z]{1,16}+){0,4}+[ \t]++)?"
+)
 
 
 def _heredoc(name: str, form: tuple[str, str]) -> re.Pattern[str]:

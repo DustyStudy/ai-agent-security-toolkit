@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from collections import Counter
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from agentsec import plugins as _plugins
@@ -162,7 +162,12 @@ class AgentMiddleware:
         # Truncated fails closed: only a prefix was screened, so padding would hide a payload.
         blocked = bool((scan.flagged or scan.truncated) and self.block_on_injection)
         outcome = self._outcome(base, scan, plugin_flags)
-        if outcome.blocks and not blocked:
+        if not (scan.flagged or scan.truncated):
+            # A score in the ask or block tier but under the scanner's own threshold: enforcing
+            # passes it too, so nothing "would block".
+            if outcome.blocks or outcome.would_block:
+                outcome = replace(outcome, action=OutcomeAction.LOG, would_block=False)
+        elif outcome.blocks and not blocked:
             outcome = outcome.monitored()
         if scan.signals or scan.truncated:
             # Logged even with no signals when truncated: an oversized input is worth seeing
@@ -200,7 +205,8 @@ class AgentMiddleware:
         return Outcome(
             OutcomeAction.BLOCK,
             "input.too_large",
-            "only a prefix was screened; split the input or raise max_scan_chars",
+            "only a prefix was screened; split the input or raise max_scan_chars (or the limit of "
+            "the scanner plugin that cut it)",
             1.0,
         )
 
@@ -264,6 +270,7 @@ class AgentMiddleware:
         A plugin that raises is not caught: the input was not screened, so it must not pass.
         """
         score, signals, flagged = scan.score, list(scan.signals), scan.flagged
+        truncated = scan.truncated
         names: list[str] = []
         for name, plugin in self.plugin_scanners:
             r = plugin.scan(text)  # type: ignore[attr-defined]
@@ -276,9 +283,16 @@ class AgentMiddleware:
             score = max(score, float(r_score))
             signals += [f"{name}:{s}" for s in getattr(r, "signals", ())]
             flagged = flagged or r_flagged
+            truncated = truncated or bool(getattr(r, "truncated", False))
             if r_flagged:
                 names.append(name)
-        merged = ScanResult(score=score, signals=signals, flagged=flagged, truncated=scan.truncated)
+        merged = ScanResult(
+            score=score,
+            signals=signals,
+            flagged=flagged,
+            truncated=truncated,
+            by_classifier=scan.by_classifier and score == scan.score,
+        )
         return merged, names
 
     def _log(self, event: str, top: dict[str, Any] | None = None, /, **data: object) -> None:

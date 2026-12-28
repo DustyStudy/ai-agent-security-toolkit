@@ -96,6 +96,10 @@ def test_steering_files_scan_config_pins_are_refused(tools, path):
         "cp -r /tmp/a .agents",
         "mv /tmp/d .devcontainer",
         "cp -t .agents/skills /tmp/a",
+        "install -m 644 a .devcontainer/x",
+        "sudo -u root install a .devcontainer/x",
+        "pip install -r r.txt && install a .agents/x",
+        "pip install --target .agents/lib x",
     ],
 )
 def test_a_copy_into_a_steering_folder_is_refused(tools, command):
@@ -118,6 +122,12 @@ def test_ordinary_files_still_pass(tools, path):
         "git rm --cached .devcontainer/devcontainer.json",
         "ls .agents > out.txt",
         "devcontainer up --workspace-folder .",
+        "pip install -r .devcontainer/requirements.txt",
+        "python3 -m pip install -r .agents/skills/x/requirements.txt",
+        "uv pip install -r .devcontainer/requirements.txt",
+        "pip3 install -r .devcontainer/requirements.txt",
+        "npm install ./.agents/plugin",
+        "sudo apt-get install ./.devcontainer/tool.deb",
     ],
 )
 def test_reading_and_staging_steering_files_still_pass(tools, command):

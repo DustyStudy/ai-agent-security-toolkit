@@ -39,6 +39,15 @@ def render() -> str:
     for key, (need, starts) in rows:
         lines.append(f"    {key!r}: ({_lits(need)}, {_lits(starts)}),")
     lines.append("}")
+    heads, of = redact.computed_heads()
+    lines.append("# Each rule's head (redact/heads.py) with its analysis, and each rule's place there.")
+    lines.append("HEADS: tuple[tuple[str, frozenset[str] | None, frozenset[str] | None], ...] = (")
+    lines += [f"    ({head!r}, {_lits(need)}, {_lits(starts)})," for head, need, starts in heads]
+    lines.append(")")
+    lines.append("HEAD_OF: dict[str, int] = {")
+    places = sorted((redact.analysis_key(*key), at) for key, at in of.items())
+    lines += [f"    {key!r}: {at}," for key, at in places]
+    lines.append("}")
     lines.append("# fmt: on")
     return "\n".join(lines) + "\n"
 

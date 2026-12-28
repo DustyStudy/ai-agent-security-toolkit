@@ -77,6 +77,19 @@ def fold(text: str) -> str:
     return text if str.isascii(text) else str.translate(text, _fold_table(_fold_char))
 
 
+# Non-ASCII characters whose ASCII case match str.lower() misses: the Kelvin sign, dotted and
+# dotless i, long s (re's IGNORECASE matches them to k, i, s). Checked over all of Unicode in
+# tests/test_lane_a_redact_prefilter.py.
+_LOWER = str.maketrans({"\u212a": "k", "\u0130": "i", "\u0131": "i", "\u017f": "s"})
+
+
+def _lowered(text: str) -> str:
+    """``text`` in small letters, one character for one, as IGNORECASE matches ASCII ones."""
+    if not str.isascii(text) and any(chr(c) in text for c in _LOWER):
+        text = text.translate(_LOWER)
+    return text.lower()
+
+
 def _strip_char(ch: str) -> str:
     """Invisible characters dropped and fullwidth forms folded; superscripts, circled digits
     and the like kept as written, so one can still end a value under ASCII rules."""

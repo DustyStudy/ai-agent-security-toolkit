@@ -39,8 +39,10 @@ from agentsec.middleware.redact.scan import checkpoint as checkpoint
 from agentsec.middleware.redact.scan import (
     computed_builtin_analysis as computed_builtin_analysis,
 )
+from agentsec.middleware.redact.scan import computed_heads as computed_heads
 from agentsec.middleware.redact.scan import find_sensitive as find_sensitive
 from agentsec.middleware.redact.scan import redact_text as redact_text
+from agentsec.middleware.redact.scan import shared_lines as shared_lines
 from agentsec.middleware.redact.scan import warm as warm
 from agentsec.middleware.redact.tables import CREDENTIAL_LABEL as CREDENTIAL_LABEL
 from agentsec.middleware.redact.tables import DELIM_ROW as DELIM_ROW

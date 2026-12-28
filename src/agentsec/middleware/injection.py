@@ -1794,8 +1794,8 @@ def _decode_layer(text: str, rot13: bool = True) -> list[str]:
         out += _b64_texts(run.swapcase(), _WS, swapped=True)
     spaced: list[str] = []
     for run in _b64_runs(_B64_SPACED, _B64_SEP, lines):
-        # "-" is a base64url character there, a separator here. One piece is part of a run there.
-        if (run not in runs or "-" in run) and _B64_SEP.search(run):
+        # "-" is a base64url character there, a separator here.
+        if run not in runs or "-" in run:
             spaced += _b64_texts(run, _B64_SEP)
     if spaced:  # the parts of a JWT are runs too: each is read once
         out = _not_in(out, spaced) + spaced

@@ -43,6 +43,7 @@ def test_mime_with_a_short_last_line_is_read(lead: int) -> None:
     "after",
     ["\ndb=main", "\ndb=", '\ndb="x"', "\nSam", "\nend", " Tim", "\nThanks", "\nThanks\nSam"]
     + ["\n12", "\nv2", "\n2024", "\n2026-12-28"]
+    + ["\nMessage-ID: 5", "\nSet-Cookie: a", "\ncreated_at: 5", "\nbranch-name: x"]
     + ["\nThanks for your help", ",next", ";x", ")x", ".Thanks", " and go"],
 )
 def test_words_after_a_blob_do_not_hide_it(after: str) -> None:

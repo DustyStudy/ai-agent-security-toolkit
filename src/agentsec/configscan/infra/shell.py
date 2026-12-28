@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections import ChainMap
 from collections.abc import Iterator, Mapping
 from typing import Any
 
@@ -98,7 +99,9 @@ _PWSH_ENV_EQ = re.compile(r"\$env:[A-Za-z_]\w*=", re.IGNORECASE)
 
 _Env = dict[str, list[str]]
 Env = _Env
-_Line = tuple[list[str], _Env]  # a command line's words and the variables its launcher set
+# Shared by the lines of a script, and by the scripts inside it: a copy for each is quadratic.
+_Scope = ChainMap[str, list[str]]
+_Line = tuple[list[str], _Scope]  # a command line's words and the variables its launcher set
 
 
 def _split_command(text: str, dialect: str = "") -> list[list[str]]:
@@ -252,18 +255,19 @@ def _shell_script(words: list[str]) -> tuple[str, str] | None:
 
 
 def _expand_shells(
-    lines: list[list[str]], scope: _Env | None = None, depth: int = 0
+    lines: list[list[str]], scope: _Scope | None = None, depth: int = 0
 ) -> Iterator[_Line]:
     """Each line with the NAME=value prefixes of the shell launchers it runs under
     (``X=1 sh -c '...'`` sets X for the script's lines)."""
     if depth > 16:  # each level re-splits its script: deep nesting is quadratic, fail closed
         raise RecursionError("shell launchers nested too deep")
-    scope = scope or {}
+    scope = scope or ChainMap()
     for words in lines:
         yield words, scope
         script = _shell_script(words)
         if script and script[0]:
-            inner = {**scope, **prefix} if (prefix := _env_of(_command(words)[0])) else scope
+            prefix = _env_of(_command(words)[0])
+            inner = ChainMap(prefix, *scope.maps) if prefix else scope
             yield from _expand_shells(_split_command(*script), inner, depth + 1)
 
 

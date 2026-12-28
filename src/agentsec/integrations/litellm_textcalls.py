@@ -569,7 +569,8 @@ def _open_blocks(
             tick()
             body = text[m.end() :]
             runs = _runs(textwrap.dedent(body).strip(), tick)
-            if runs is None and closed:
+            # A string of a closed block may end in this one, or the other way round.
+            if closed and (runs is None or not runs and ("'''" in body or '"""' in body)):
                 runs = _runs(_joined([*closed, body]), tick)
             if runs:
                 out[m.start()] = (m.start(), len(text), info, body)
@@ -835,9 +836,11 @@ _LOOSE_KEYS = re.compile(
 )
 _KEY_BEFORE = "{,\"'\u201c\u201d"  # what a key follows (or "": it is not near)
 # A string that holds escaped JSON is data: "{\"name\": ...}" (to its closing quote, over lines
-# only if it is an object or a list), '{\"name\": ...}'.
+# only if it is an object or a list, or "payload={...}"; a shell's $(jq . <<< "$Q") may be in it),
+# '{\"name\": ...}'.
 _JSON_TEXT = re.compile(
-    r"""(?<!\\)(?:"\s*+[\[{](?:[^"\\]|\\.)*+(?<=[\]}\n])"|'\s*+[\[{](?:[^'\\]|\\.)*+(?<=[\]}\n])'"""
+    r"""(?<!\\)(?:"(?:\w++=)?\s*+[\[{](?:\$\([^(){}\[\]]*+\)|[^"\\]|\\.)*+(?<=[\]}\n])"|"""
+    r"""'\s*+[\[{](?:[^'\\]|\\.)*+(?<=[\]}\n])'"""
     r"""|"(?:[^"\\\n]|\\.)*+")""",
     re.S,
 )

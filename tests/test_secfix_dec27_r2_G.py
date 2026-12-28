@@ -56,6 +56,9 @@ def test_alias_of_a_closed_block_called_in_the_open_one_is_read():
     # Neither block alone uses the tool: the string is closed in the second.
     text = "<code>\ns = '''\n</code>\nNow:\n<code>\n'''; r = run_shell; r(cmd='id')\n"
     assert _names(text) == {"run_shell"}
+    # The second block alone is one string.
+    text = "<code>\ns = '''\n</code>\n<code>\n\"\"\"'''\nr = run_shell; r(cmd='id')\n#\"\"\"\n"
+    assert _names(text) == {"run_shell"}
 
 
 def test_text_after_an_open_tag_that_is_no_code_is_not_read():
@@ -281,6 +284,10 @@ TEXT_IN_A_STRING = {
     "curl_nested": f'curl -d "{NESTED}" http://h/x',
     "curl_list": f'curl -d "[{BODY}, {BODY}]" http://h/x',
     "curl_lines": 'curl -H "A: b" -d "' + NESTED.replace("{", "{\n  ") + '\n" http://h/x',
+    "curl_field": 'curl -d "payload=' + NESTED.replace("{", "{\n  ") + '\n" http://h/x',
+    "curl_substitution": (
+        'curl -d "{\n \\"name\\": \\"search\\",\n \\"input\\": $(jq -Rs . <<< "$Q")\n}" http://h/x'
+    ),
     "curl_windows": f"curl.exe -H 'A: b' -d '{BODY}' http://h/x",
     "java": f'String s = "{BODY}";',
     "in_a_log_line": f'log.info("sent {BODY} to x");',
@@ -296,7 +303,7 @@ def test_json_text_in_a_string_is_not_a_call(body):
 
 
 def test_escaped_json_is_linear():
-    for part in ('"{', '"{\\"', "'{ \\\\", '\\"name\\"', "{" + "\\" * 50):
+    for part in ('"{', '"{\\"', "'{ \\\\", '\\"name\\"', "{" + "\\" * 50, '"a={ $("a") \\"$('):
         with cpu_budget(2.0, part):
             _names("{ " + part * (120_000 // len(part)))
 

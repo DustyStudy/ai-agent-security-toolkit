@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import binascii
+import bisect
+import functools
 import itertools
 import re
 import string
 import unicodedata
-from collections.abc import Iterable
+from collections import Counter
+from collections.abc import Callable, Iterable
 from urllib.parse import unquote_to_bytes
 
 from agentsec import rules
@@ -22,6 +25,7 @@ from agentsec.middleware.validators.css import (
 )
 from agentsec.middleware.validators.decoding import _string_levels, _unescape
 from agentsec.middleware.validators.markdown import (
+    _BLANK_LINE,
     _definitions,
     _diagram_bodies,
     _inline_dests,
@@ -89,9 +93,9 @@ _WWW = _RULES.compile("www")
 # consumes its authority, and the next "https://" holds a "/", so the scan stays linear.
 _BARE_AUTHORITY = _RULES.compile("bare_authority")
 # An authority every autolinker reads the same: maybe a short userinfo, a host, a port, and
-# punctuation after it.
+# ASCII punctuation after it (some clients read any other as part of the host).
 _PLAIN_AUTHORITY = re.compile(
-    r"(?:[!-'*-.0-?A-Z\\^-~]{1,50}@)?LABEL(?:\.LABEL)*+(?::[1-5]?\d{1,4})?+[^\w@&-]*+".replace(
+    r"(?:[!-'*-.0-?A-Z\\^-~]{1,50}@)?LABEL(?:\.LABEL)*+(?::[1-5]?\d{1,4})?+[!-%'-,./:-?\[-^`{-~]*+".replace(
         "LABEL", "[a-z0-9]++(?:-++[a-z0-9]++)*+"
     ),
     re.IGNORECASE,
@@ -99,9 +103,16 @@ _PLAIN_AUTHORITY = re.compile(
 # Where a bare URL starts, inside a longer match of _URL or _WWW too.
 _URL_START = re.compile("https?://|" + _WWW.pattern.partition("www")[0] + r"www\.", re.IGNORECASE)
 # What may end a bare URL's path in some client: a Unicode space or other sign outside ASCII,
-# "|" (a table cell), a bracket, a delimiter of emphasis, code, math, "==" or "++", and "??".
-# Not the "*" of "https://web.archive.org/web/*/https://x".
-_URL_END = re.compile(r"[^\w./?#=&+%:@,;!*-]|(?<!/)\*|\*(?!/)|\?\?|==|\+\+")
+# a code mark, a bracket, a brace whose partner is not in the URL, and "??".
+_URL_END = re.compile(r"[^\w./?#=&+%:@,;!*~$|-]|\?\?")
+_BRACES = re.compile(r"\{[^{}\s]*+\}")  # "https://ok.com/{id}/x"
+# A mark of emphasis, strikethrough, math, "==" or "++" ends one only with a partner in its
+# paragraph: "~jane", "?$top=5" and "c++" have none.
+_MARK = re.compile(r"\*++|~++|\$++|={2,}+|\+{2,}+")
+# "|" ends one only in a table, which has a delimiter row.
+_DELIMITER_ROW = re.compile(
+    r"(?:(?m:^)|(?<=\r))(?=[^\r\n|:]*+[|:])(?=[^\r\n-]*+-)[ \t>|:-]++(?=[\r\n]|\Z)"
+)
 # A character that keeps micromark or markdown-it from linking the URL after it.
 _NO_URL_AFTER = frozenset(string.ascii_letters + string.digits + "+-.\\")
 _NAME_END = frozenset("Pc Pd Ps Pe Pi Pf Po Zs Zl Zp Cc".split())
@@ -139,6 +150,9 @@ def _fetched_urls(text: str, renderer: str = "python-markdown") -> list[str]:
     found = []
     foreign = css_decoded(_FOREIGN_MARKUP.sub("", text))
     readings = (css_decoded(text), _css_unescape(text), foreign, _child_text(text), *styles)
+    # The string may be in another reading than the image-set(: a style attribute's own holds only
+    # that attribute (Python-Markdown's "image-set\(var(--a) 1x)", with --a set on its parent).
+    image_set = any("image-set(" in css.lower() for css in readings)
     for css in dict.fromkeys(readings):
         found += _CSS_URL.findall(css)
         closes = [m.start() for m in re.finditer(r"\*/", css)]
@@ -146,7 +160,8 @@ def _fetched_urls(text: str, renderer: str = "python-markdown") -> list[str]:
         for m in re.finditer("@import", css, re.IGNORECASE):
             if s := _CSS_IMPORT_STRING.match(css, _css_gap_end(css, m.end(), closes, gap_ends)):
                 found.append(s.groups())
-        strings = (_CSS_KEPT.sub(r"\1", s) for s in _css_image_strings(css))
+        quoted = _css_image_strings(css) if image_set else ()
+        strings = (_CSS_KEPT.sub(r"\1", s) for s in quoted)
         urls += [s for s in dict.fromkeys(strings) if s and not _no_browser_host(s)]
     return urls + list(dict.fromkeys(_CSS_KEPT.sub(r"\1", u) for g in found for u in g if u))
 
@@ -208,15 +223,51 @@ def _in_name(c: str) -> bool:
     return c in ".-_" or not (c in "\ufeff\uff5c" or unicodedata.category(c) in _NAME_END)
 
 
+def _end_marks(text: str) -> Callable[[int, int], bool]:
+    """Whether a client may end the bare URL text[start:stop] at a "|" or a mark (see _MARK).
+    Each paragraph's marks are counted once."""
+    tables = functools.cache(
+        lambda: any(map(_DELIMITER_ROW.search, (text, *_string_levels(text, lines=True))))
+    )
+    bounds = functools.cache(
+        lambda: [0, *(m.start() for m in _BLANK_LINE.finditer(text)), len(text)]
+    )
+
+    @functools.cache
+    def marks(i: int) -> Counter[str]:
+        """How often paragraph ``i`` holds each mark. One between spaces is none."""
+        return Counter(
+            m[0][0]
+            for m in _MARK.finditer(text, *bounds()[i : i + 2])
+            if not (text[m.start() - 1 : m.start()] + text[m.end() : m.end() + 1]).isspace()
+        )
+
+    def ends(start: int, stop: int) -> bool:
+        if text.find("|", start, stop) != -1 and tables():
+            return True
+        used = {
+            m[0][0]
+            for m in _MARK.finditer(text, start, stop)
+            # "https://web.archive.org/web/*/https://x"
+            if text[m.start() - 1 : m.end() + 1] != "/*/"
+        }
+        return bool(used) and any(
+            marks(bisect.bisect_right(bounds(), start) - 1)[c] > 1 for c in used
+        )
+
+    return ends
+
+
 def _joined_urls(text: str, read: Iterable[re.Match[str]]) -> list[re.Match[str]]:
     """Each URL a client may link that ``read`` (what _BARE_AUTHORITY finds) runs past: one that
     _URL finds in an earlier one's authority, and one inside what _URL or _WWW reads as one. There
-    a client ends the first at a character of _URL_END ("https://ok.com/a|https://evil"), or links
+    a client ends the first (_URL_END, _end_marks: "https://ok.com/a[https://evil"), or links
     no first one, after a letter ("xhttps://ok.com/https://evil") or with a host it does not
     read. A URL in another's path or query ("https://ok.com/?u=https://x") is not one.
     Linear: each match is cut into pieces, and each is read once."""
     found: list[re.Match[str]] = []
     known = {m.start() for m in read}
+    end_marks = _end_marks(text)
     for m in itertools.chain(_URL.finditer(text), _WWW.finditer(text)):
         cuts = [m.start() + at.start() for at in _URL_START.finditer(m[0])]
         if len(cuts) == 1 and m.start() in known:
@@ -236,7 +287,11 @@ def _joined_urls(text: str, read: Iterable[re.Match[str]]) -> list[re.Match[str]
                     # linkify-it reads "?" and "#" in userinfo
                     or "@" in text[url.end(1) : stop].partition("/")[0]
                 )
-            ended = ended or bool(_URL_END.search(_unescape(text[start:stop])))
+            ended = (
+                ended
+                or end_marks(start, stop)
+                or bool(_URL_END.search(_BRACES.sub("", _unescape(text[start:stop]))))
+            )
         for start, stop in itertools.pairwise([*starts, len(text)]):
             found += filter(None, [_BARE_AUTHORITY.match(text, start, stop)])
     return found

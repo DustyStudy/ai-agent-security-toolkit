@@ -24,9 +24,9 @@ _CSS_WS = _RULES.compile("css_ws")
 _CSS_COMMENT = r"/\*[\s\S]*?(?:\*/|\Z)"
 # image-set("a.png" 1x, ...) takes bare strings as well as url(); -webkit- included. A string
 # written elsewhere reaches it too (a custom property, @property, @function, a var() fallback),
-# so in text that holds one every quoted string counts. Quotes are not paired: the text after
-# each one is read to the next of its kind, and also to the first character that may end the
-# attribute or element around a string left open, past an escaped one or not.
+# so in text that holds one, in any reading, every quoted string counts. Quotes are not paired:
+# the text after each one is read to the next of its kind, and also to the first character that
+# may end the attribute or element around a string left open, past an escaped one or not.
 _CSS_QUOTED = [re.compile(rf"(?<={q})(?:\\.|[^{q}\\])++", re.DOTALL) for q in "\"'"]
 _CSS_LEFT_OPEN = (
     re.compile(r"""[^"'<>]*+"""),
@@ -63,9 +63,7 @@ def _css_gap_end(css: str, pos: int, closes: list[int], memo: dict[int, int]) ->
 
 
 def _css_image_strings(css: str) -> list[str]:
-    """Every string an image-set() in ``css`` may fetch, still escaped."""
-    if "image-set(" not in css.lower():
-        return []
+    """Every string in ``css`` that an image-set() may fetch, still escaped."""
     found: list[str] = []
     for quoted in _CSS_QUOTED:
         for m in quoted.finditer(css):

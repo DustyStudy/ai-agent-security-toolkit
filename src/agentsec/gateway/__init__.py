@@ -246,8 +246,8 @@ def serve(config: GatewayConfig) -> None:
             proxy_headers=False,
             server_header=False,
             loop=loop,
-            # The strict pure-Python h11 parser (ambiguous framing is rejected), with a
-            # deadline for the request head and for a client that stops reading.
+            # The strict pure-Python h11 parser, with a deadline for the request head and for a
+            # client that stops reading. Gateway refuses the CL+TE requests h11 accepts.
             http=header_timeout_protocol(config.header_timeout_s, config.upstream_timeout_s),
             # The gateway serves no websockets. Left on, uvicorn hands an upgrade request to
             # another protocol object, outside the head deadline and the rest of this setup.

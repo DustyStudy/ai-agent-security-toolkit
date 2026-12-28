@@ -241,9 +241,12 @@ def _doubled_views(
 
 
 # An empty string in code (password: "", or f(x="")) rather than a doubled quote: what may stand
-# before it and after it.
+# before it and after it. Not before a value that starts with a mark (Password=""#x"";User=al):
+# the next quotes are a pair and close it.
 _EMPTY_AFTER = tuple(":=(,[{>-")
-_EMPTY_BEFORE = re.compile(r"[\s,;)\]}/>#.&]|\\[nrt]")
+_EMPTY_BEFORE = re.compile(
+    r"(?![)}\]/>#.&][^\"'\n]{0,256}?[^\"'\s:=(,\[{>-](?:\"\"|''))(?:[\s,;)\]}/>#.&]|\\[nrt])"
+)
 
 
 def _undoubled(

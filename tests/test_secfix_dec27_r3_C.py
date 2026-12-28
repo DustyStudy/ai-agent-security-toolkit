@@ -493,3 +493,29 @@ def test_many_tags_are_read_in_linear_time() -> None:
     with cpu_budget(4):
         redact_text((f'<a type="{PW}" ' + "value= " * 280) * 100)
         redact_text("<a id=" * 33_000)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f'var c = @"Server=db1;{PW.title()}=""~"";User=al";\n',
+        f's = "{PW}=""~"""\n',
+        f'id,html\n1,"<input {PW}=""~"" id=""x"">"\n',
+        f'id,cfg\n1,"{PW}: ""~"""\n',
+        f'id,data\n1,"{{""{PW}"": [""~""]}}"\n',
+        f"INSERT INTO t VALUES ('{PW}=''~'' x');\n",
+    ],
+)
+def test_a_doubled_value_behind_a_bare_name_may_start_with_a_mark(text: str) -> None:
+    for lead in ("", *"#/.&>)}"):
+        _hidden(text.replace("~", lead + S))
+
+
+def test_an_empty_string_before_another_in_code_is_kept() -> None:
+    for code in (
+        f'x = f({PW}="") + g(name="", host="db1")\n',
+        f'<Login {PW}=""/><Title text=""/>\n',
+        f'{{{PW}: ""}}, {{name: "", host: "db1"}}\n',
+    ):
+        _kept(code)
+        _kept(json.dumps({"o": code}))

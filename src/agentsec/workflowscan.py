@@ -138,6 +138,7 @@ class _Checkout(NamedTuple):
     foreign: bool  # another repository
     exact: bool  # this repository as scanned: no `ref:`, no expression in `repository:`
     certain: bool  # the step always runs
+    submodules: bool = False  # it may hold other repositories in folders the scan sees empty
 
 
 class _Work:
@@ -186,12 +187,15 @@ def _note_checkout(step: Mapping[Any, Any], work: _Work, nested: bool = False) -
     inputs = {}
     for key, value in given.items() if isinstance(given, Mapping) else ():
         work.spend(10)
-        if isinstance(key, str) and key.casefold() in ("path", "repository", "ref"):
+        name = key.casefold() if isinstance(key, str) else ""
+        if name == "submodules" and value is False:
+            continue
+        if name in ("path", "repository", "ref", "submodules"):
             text = value if isinstance(value, str) else "" if value is None else _TYPED
             work.spend(len(text))
             if _YAML12_NUMBER.fullmatch(text) and _NOT_AS_WRITTEN.search(text):
                 text = _TYPED
-            inputs[key.casefold()] = text.strip()
+            inputs[name] = text.strip()
     where, repository = inputs.get("path", ""), inputs.get("repository", "")
     parts = tuple(p.casefold() for p in _parts(where))
     path: tuple[str, ...] | None = parts
@@ -200,7 +204,12 @@ def _note_checkout(step: Mapping[Any, Any], work: _Work, nested: bool = False) -
     certain = not nested and path is not None and "if" not in step
     certain = certain and "continue-on-error" not in step
     unknown = "${{" in repository or bool(inputs.get("ref"))
-    new = _Checkout(path, bool(repository) and "${{" not in repository, not unknown, certain)
+    foreign = bool(repository) and "${{" not in repository
+    # A later checkout of the same repository leaves the submodules that are there.
+    submodules = inputs.get("submodules", "").casefold() not in ("", "false") or any(
+        c.submodules and not c.foreign for c in work.checkouts if c.path == path
+    )
+    new = _Checkout(path, foreign, not unknown, certain, submodules)
     if new in work.checkouts:
         work.checkouts.remove(new)
     work.spend(10 * len(work.checkouts))
@@ -469,11 +478,12 @@ def _local_action_agent(
     Dockerfile, or a node action's scripts, read from the repository. A link out of it, or
     past that depth or read budget, says so rather than reading as clean; a cycle is clean
     (GitHub fails it)."""
-    if not uses.startswith("./"):
+    if not uses.startswith(("./", ".\\")):  # the runner takes both
         return None
     if repo is None:
         return _UNCHECKED  # a file on its own: where its repository is, is not known
-    rel = uses[2:].strip().rstrip("/")
+    work.spend(len(uses))
+    rel = uses[2:].replace("\\", "/").strip().rstrip("/")
     parts = _parts(rel)
     work.spend(sum(10 + len(c.path or ()) for c in work.checkouts))
     under = [
@@ -493,7 +503,7 @@ def _local_action_agent(
             inner = "/".join(parts[size:]) if size else rel
             found = _repository_action(inner, repo, depth, seen, work)
         if found is _MISSING:
-            found = _UNCHECKED if lost or not c.exact else None
+            found = _UNCHECKED if lost or c.submodules or not c.exact else None
         if work.gated:
             if found == _UNCHECKED and _UNSEEN not in work.checkouts:
                 work.checkouts.append(_UNSEEN)

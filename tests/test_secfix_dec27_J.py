@@ -59,6 +59,12 @@ def flows(root: Path, files: dict[str, str], *lines: str) -> list[str]:
         (checkout(PATH="a/b"), f"./a/b/{AGENT}"),
         (checkout(path="src").replace("actions/checkout", "Actions/Checkout"), f"./src/{AGENT}"),
         (checkout(path="src", repository="${{ github.repository }}"), f"./src/{AGENT}"),
+        (checkout(submodules="true"), f"./{AGENT}"),  # there, so read
+        # The runner takes a backslash too.
+        (checkout(), ".\\" + AGENT),
+        (checkout(), ".\\" + AGENT.replace("/", "\\")),
+        (checkout(), "./" + AGENT.replace("/", "\\") + "\\"),
+        (checkout(path="src"), ".\\src\\" + AGENT),
     ],
 )
 def test_an_action_behind_a_checkout_path_is_read(tmp_path, first, uses):
@@ -79,10 +85,37 @@ def test_an_action_behind_a_checkout_path_is_read(tmp_path, first, uses):
         (checkout(repository="${{ inputs.repo }}"), "./agent"),
         (checkout(ref="actions"), "./agent"),
         (checkout(ref="actions", path="ext"), "./ext/agent"),
+        (checkout(path="D:/a/r/r/ext"), "./ext/agent"),
+        (checkout(repository="other/actions", path="ext"), ".\\ext\\agent"),
+        (checkout(), ".\\..\\agent"),
+        # A submodule is another repository: its folder is empty in the scanned tree.
+        (checkout(submodules="true"), "./ext/agent"),
+        (checkout(Submodules="Recursive"), "./ext/agent"),
+        (checkout(submodules=True), "./ext/agent"),
+        (checkout(submodules="${{ inputs.sub }}"), "./ext/agent"),
+        (checkout(submodules="true", path="src"), "./src/ext/agent"),
+        (checkout(submodules="true"), ".\\ext\\agent"),
     ],
 )
 def test_an_action_the_scan_cannot_see_is_not_checked(tmp_path, first, uses):
     (detail,) = flows(tmp_path, {"README.md": "x"}, first, f"uses: {uses}")
+    assert "not checked" in detail
+
+
+def test_a_later_checkout_leaves_the_submodules_there(tmp_path):
+    files, sub = {"ext/README.md": "x", "lint/action.yml": CLEAN}, checkout(submodules="true")
+    for i, lines in enumerate(([sub, checkout()], [sub, checkout(), checkout()])):
+        (detail,) = flows(tmp_path / f"a{i}", files, *lines, "uses: ./ext/agent")
+        assert "not checked" in detail
+        assert flows(tmp_path / f"b{i}", files, *lines, "uses: ./lint") == []
+    # Another repository in the folder clears it first.
+    lines = [sub, checkout(repository="other/x"), checkout()]
+    assert flows(tmp_path / "c", files, *lines, "uses: ./ext/agent") == []
+
+
+def test_another_repository_over_a_deeper_checkout_may_replace_it(tmp_path):
+    lines = checkout(path="src/x"), checkout(repository="other/x", path="src")
+    (detail,) = flows(tmp_path, {"agent/action.yml": CLEAN}, *lines, "uses: ./src/x/agent")
     assert "not checked" in detail
 
 
@@ -137,8 +170,13 @@ def gated(uses: str) -> str:
             "action.yml": composite(gated("./SETUP/in"), "run: make"),
             "in/action.yml": composite("run: codex", checkout(path="src")),
         },
+        # Still behind the outer gate once the nested call is done.
+        {
+            "action.yml": composite("uses: ./SETUP/in", "run: codex", checkout(path="src")),
+            "in/action.yml": CLEAN,
+        },
     ],
-    ids=["checkout", "agent first", "nested", "nested gate"],
+    ids=["checkout", "agent first", "nested", "nested gate", "after nested"],
 )
 def test_a_checkout_in_a_gated_local_action_is_recorded(tmp_path, setup, files):
     held = {f"{setup[2:]}/{n}": t.replace("./SETUP", setup) for n, t in files.items()}
@@ -178,6 +216,14 @@ def test_many_gated_local_actions_are_capped(tmp_path):
         assert [f.kind for f in scan_workflows(tmp_path)] == ["unparsed"]
 
 
+def test_a_long_uses_shared_by_many_gated_steps_is_capped(tmp_path):
+    shared = "&s " + gated('"./' + "a/" * 100_000 + '"')
+    lines = [checkout(repository="other/x"), shared, *["*s"] * 20_000]
+    tree(tmp_path, {".github/workflows/t.yml": steps(*lines)})
+    with cpu_budget(20):
+        assert [f.kind for f in scan_workflows(tmp_path)] == ["unparsed"]
+
+
 def test_a_checkout_that_may_not_run_keeps_the_copy_that_is_there(tmp_path):
     # `src/agent` in the repository runs an agent; the root's `agent`, which the checkout would
     # put in its place, does not.
@@ -203,6 +249,13 @@ def test_a_checkout_that_may_not_run_keeps_the_copy_that_is_there(tmp_path):
         (checkout(repository="other/x"), checkout(path="me"), "uses: ./me/lint"),
         (checkout(ref="main"), "uses: ./lint"),
         ("uses: actions/checkout@v4", "uses: ./typo"),
+        (checkout(), "uses: .\\lint"),
+        (checkout(), "uses: .\\typo"),
+        (checkout(submodules="true"), "uses: ./lint"),
+        (checkout(submodules="false"), "uses: ./typo"),
+        (checkout(submodules=False), "uses: ./typo"),
+        (checkout(submodules=""), "uses: ./typo"),
+        (checkout(submodules="true", path="a"), checkout(path="b"), "uses: ./b/typo"),
     ],
 )
 def test_checkouts_that_change_nothing_stay_clean(tmp_path, lines):
@@ -256,6 +309,14 @@ def test_a_quoted_checkout_path_is_read_as_written(tmp_path, value):
     first = checkout(path=value)
     assert "claude -p" in flows(tmp_path / "a", files, first, f"uses: ./{value}/agent")[0]
     assert flows(tmp_path / "b", files, first, f"uses: ./{value}/lint") == []
+
+
+@pytest.mark.parametrize("value", ["010", "08", "0x10", "1e3", "0o17"])
+def test_a_quoted_number_in_another_form_stays_unknown(tmp_path, value):
+    # Documented: once parsed, it cannot be told from the unquoted one.
+    lines = checkout(path=value), f"uses: ./{value}/lint"
+    (detail,) = flows(tmp_path, {"lint/action.yml": CLEAN}, *lines)
+    assert "not checked" in detail
 
 
 @pytest.mark.parametrize("given", ["path: ", "path: ~", "ref: ", "repository: null"])

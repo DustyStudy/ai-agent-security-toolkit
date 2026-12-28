@@ -224,6 +224,9 @@ def _holds_value(m: re.Match[str]) -> bool:
     # KEY=\ (or KEY=ab\) at a line end: a continuation, the value is on the next line.
     if re.fullmatch(r"[^\\]{0,3}\\", value) and re.match(r"\r?\n", m.string[m.end(1) :][:2]):
         return True
+    # A prompt that ends a JSON string in a JSON string ("Password:\\n\"): no value.
+    if re.fullmatch(r"(?:\\+[nrt])+\\+", value) and m.string[m.end(1) :][:1] in ('"', "'"):
+        return False
     # One mark repeated is a rule line or a mask: "token" ending a line, then a setext
     # underline or pytest's "=====" banner (two texts joined), or password=********.
     if re.fullmatch(r"([^\w\s])\1*", value):
@@ -275,7 +278,7 @@ def _not_a_closer(m: re.Match[str]) -> bool:
     reference (see _REFERENCE: "$GITHUB_TOKEN", "${var.db_password}")."""
     value = m.group(1)
     return (
-        re.fullmatch(r"[\s)\]};,]*", value) is None
+        re.fullmatch(r"[\s()\[\]{};,]*", value) is None
         and not _REFERENCE.fullmatch(value)
         and _fstring_literal(m, 1)
     )

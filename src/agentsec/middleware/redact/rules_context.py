@@ -409,6 +409,16 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
     ),
     *_assignment_rules("cli_credential", _PS_PARAM, _ps_literal),
     *_assignment_rules("cli_credential", _PS_SECURE, _ps_literal),
+    *(
+        _Rule(
+            "cli_credential",
+            "secret",
+            _heredoc(before + r"\(?[ \t]*+", _HERE_STRING),
+            check=lambda m: not _REFERENCE.fullmatch(m.group(3).strip()),
+            group=3,
+        )
+        for before in (_PS_PARAM, _PS_SECURE)
+    ),
     # "x" | ConvertTo-SecureString -AsPlainText
     *(
         _Rule(
@@ -666,7 +676,13 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
         for start, unit, close, check in (
             (_STR_PREFIX + '"', r"[^\"\\\n]|\\.", '"', _not_scheme_reference(1)),
             (_STR_PREFIX + "'", r"[^'\\\n]|\\.", "'", _not_scheme_reference(1)),
-            (r"(?!" + _STR_PREFIX + r"[\"'])", _NVU_UNIT, "", _holds_value),
+            # Not JSX's value={pw}.
+            (
+                r"(?!" + _STR_PREFIX + r"[\"']|\{[A-Za-z_.]{1,64}\}[\s/>])",
+                _NVU_UNIT,
+                "",
+                _holds_value,
+            ),
         )
         for group in (start + "((?:" + unit + "){1,4096}+)",)
         for value in (group + "(?=(?:" + unit + ")*+" + close,)
@@ -707,9 +723,9 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
                     + _READ_MORE
                     + r"[ \t]*+<<<[ \t]*+"
                     + _NOT_VARIABLES
-                    + r"\\{0,7}\"?\$\(("
+                    + r"\\{0,7}\"?(\$\("
                     + _ANY_COMMAND
-                    + r")\)"
+                    + r"\)|`[^`\n]{1,1024}+`)"
                 ),
                 group=1,
             ),
@@ -717,10 +733,10 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
             *_assignment_rules(
                 kind,
                 f"(?:{_READ}{name}{_READ_MORE}|{name}={_ESC_QUOTE}"
-                r"(?:\$\(|`)[^()`<\n\"']{0,128}+)[ \t]*+<<<[ \t]*+"
+                r"(?:\$\(|`)[^()`<\n]{0,128}+)[ \t]*+<<<[ \t]*+"
                 + _NOT_VARIABLES
                 # The rule above reads a command, whole.
-                + r"(?!\$\()",
+                + r"(?!\$\(|`)",
                 _holds_value,
                 comma=True,
             ),

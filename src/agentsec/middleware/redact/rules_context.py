@@ -142,22 +142,24 @@ _LABEL_THEN_STRING = (
     + _REDACTED
     + r"([^\s\"'\\]{8,256}+)(?=\2)"
 )
-# Words with a number (api_key2, col-md-12, loginForm1, https://example.org/a1, #login-1>input),
-# a date, a template, tag, pattern or format, and what follows the value in a URL or connection
-# string (&page=1, ;Port=5432).
+# Words with a number (api_key2, col-md-12, loginForm1, https://example.org/a1, #login-1>input,
+# @db1.example.org:5432/app), and what follows the value in a URL or connection string (&page=1,
+# ;Port=5432, /v1/items?x=1), a date, a tag, pattern, selector (input[name=pw1]) or format.
 _NOT_A_SECRET_WORD = re.compile(
-    r"[#.]?L*+\d{0,4}+L*+(?:[._/:>-]L*+\d{0,4}+L*+)*+"
+    r"[#.@]?L*+\d{0,4}+L*+(?:[._/:>-]L*+\d{0,4}+L*+)*+(?:[,;?&](?:amp;)?[\w.-]++=.*)?"
     r"|\d{4}-\d\d-\d\d[\dTZ:.+-]*+"
-    r"|\{\{[^{}]*+\}\}|(?:<[^<>]*+>)++|(?:[\w:-]+-)?\[[^\]]*+\].*|(?:%[-\d.]*+[a-z][^\w%]*+)++"
-    r"|[&;?][\w.-]++=.*".replace("L", r"[^\W\d_]"),
+    r"|(?:<[^<>]*+>)++|(?:[\w:-]+-)?\[[^\]]*+\].*|(?://)?[a-z]++\[(?:\d++|[\w-]++[*^$~|]?=[^\]]*+)\].*"
+    r"|(?:%[-\d.]*+[a-z][^\w%]*+)++".replace("L", r"[^\W\d_]"),
     re.I,
 )
+# {{user1.pw}}, ${user1.pw}, {0}: what is left of the string without them may still be a secret.
+_TEMPLATE_FIELD = re.compile(r"\{\{[^{}]*+\}\}|\$\{[\w.]*+\}|\{\d*+\}")
 
 
 def _secret_word(m: re.Match[str]) -> bool:
     """The string after a label's looks like a secret: it has a letter and a digit, and is none
     of _NOT_A_SECRET_WORD."""
-    value = m[3]
+    value = _TEMPLATE_FIELD.sub("", m[3])
     return (
         re.search(r"\d", value) is not None
         and re.search(r"[A-Za-z]", value) is not None

@@ -373,6 +373,11 @@ def test_a_plain_string_after_a_label_stays(text: str) -> None:
         f'row("{PW}:", "2026-12-01T10:00")',
         f'row("{PW}:", "{{{{user1.pw}}}}")',
         f'row("{PW}:", "<%=user1%>")',
+        f'row("{PW}:", "${{user1.pw}}")',
+        f'row("{PW}:", "{{0}}{{1}}abc")',
+        f'page.fill("{PW}:", "input[name=pw1]")',
+        f'page.fill("{PW}:", "//input[1]")',
+        f'post("/x?token=", "application/json;charset=utf-8")',
         f'require("{PW}:", "[A-Z0-9]{{8,}}")',
         f'page.fill("{PW}:", "#login-1>input")',
         f'printf("{PW}:", "%-10s|%5d")',
@@ -391,11 +396,24 @@ def test_a_date_template_or_pattern_after_a_label_stays(text: str) -> None:
         "&page=1&limit=50",
         ";Port=5432;",
         "&next=/home?tab=2",
+        "&amp;page=1",
+        ",ssl=True,abortConnect=False,connectTimeout=5000",
+        "@db1.example.org:5432/app?x=1",
+        "@10.0.0.1:5432/app",
+        "/v1/items?x=1",
         "</td></tr><h3>",
     ],
 )
 def test_the_constant_end_of_a_built_url_stays(tail: str) -> None:
     assert redact_text(f'u = "{PW}=" + pw + "{tail}"')[0].endswith(f'"{tail}"')
+
+
+@pytest.mark.parametrize(
+    "value",
+    [f"{{0}}{S}", f"${{x}}{S}", f"@{S}", f"/{S}?x=1", f",{S}", f"{S}[1]", f"${{x:-{S}}}"],
+)
+def test_a_secret_beside_a_template_or_sign_is_cut(value: str) -> None:
+    _hidden(f'x = "{PW}=" + user + "{value}"')
 
 
 # --- The audit log --------------------------------------------------------------------------------

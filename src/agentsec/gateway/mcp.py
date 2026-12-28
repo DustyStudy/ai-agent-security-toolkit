@@ -31,7 +31,7 @@ import itertools
 import json
 import logging
 import time
-from collections.abc import AsyncIterator, Callable, Iterator, MutableMapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, MutableMapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -79,7 +79,7 @@ MAX_SESSIONS = 10000  # open MCP sessions, across all users
 MAX_USER_SESSIONS = 32  # open MCP sessions one user may hold, so no one fills MAX_SESSIONS
 MAX_TOOLS = 1000  # tools one upstream may list, across pages
 MAX_PAGES = 20  # tools/list pages fetched from one upstream
-LISTING_S = 30.0  # to connect to an upstream and list it: a hanging one delays the others' tools
+LISTING_S = 30.0  # to wait for an upstream, to connect and list: it delays the others' tools
 MAX_BLOCKS = MAX_RESULT_BLOCKS  # content blocks in one tool result, as MAX_EXTRA_PARTS
 # What a withheld result's first reason starts with -> its reason code.
 _RESULT_CODES = (
@@ -90,6 +90,7 @@ _RESULT_CODES = (
     ("secret split", "dlp.secret"),
 )
 
+Wire = Callable[[Awaitable[Any]], Awaitable[Any]]  # waits for an answer of the upstream
 Connector = Callable[[McpUpstream, float, int], contextlib.AbstractAsyncContextManager[Any]]
 
 
@@ -170,8 +171,9 @@ class _Namespaced:
         self._prefix = prefix + NAMESPACE
         self._listed = 0  # tools received in the current listing, across its pages
 
-    async def list_tools(self, **kwargs: Any) -> Any:
-        listing = await self._client.list_tools(**kwargs)
+    async def list_tools(self, *, wire: Wire | None = None, **kwargs: Any) -> Any:
+        answer = self._client.list_tools(**kwargs)
+        listing = await (wire(answer) if wire else answer)
         self._listed = (self._listed if kwargs.get("cursor") else 0) + len(listing.tools)
         if self._listed > MAX_TOOLS:  # counted before the guard filters anything out
             raise UpstreamTooLarge(f"upstream lists more than {MAX_TOOLS} tools")
@@ -544,12 +546,33 @@ class McpGateway:
             return state.clients[key], []
         client: GuardedMCPClient | None = None
         limit = min(self._config.upstream_timeout_s, LISTING_S)
+        waited = 0.0
+
+        async def wire(answer: Awaitable[Any]) -> Any:
+            """Wait for the upstream, ``limit`` seconds in all. Its answers are checked outside
+            this, and the time is counted in steps of the event loop, not by the clock: a
+            gateway that is busy itself must not take an upstream for one that hangs."""
+            nonlocal waited
+            task, step = asyncio.ensure_future(answer), limit / 100
+            try:
+                while not (await asyncio.wait({task}, timeout=step))[0]:
+                    waited += step
+                    if waited >= limit:
+                        raise TimeoutError
+                return task.result()
+            except Exception:
+                if waited >= limit / 2:
+                    # Hanging, not merely down: no user waits for it again for as long as it took.
+                    self._hung[name] = self._clock() + waited
+                raise
+            finally:
+                task.cancel()
 
         async def pages(client: GuardedMCPClient) -> list[Any]:
             tools: list[Any] = []
             cursor = None
             for _ in range(MAX_PAGES):
-                page = await client.list_tools(**({"cursor": cursor} if cursor else {}))
+                page = await client.list_tools(wire=wire, **({"cursor": cursor} if cursor else {}))
                 tools.extend(page.tools)
                 cursor = page.next_cursor
                 if not cursor:
@@ -558,31 +581,24 @@ class McpGateway:
                 state.listed.add(key)
             return tools
 
-        async def run() -> tuple[GuardedMCPClient, list[Any]]:
-            nonlocal client
+        try:
             # One connect at a time per guard: concurrent first requests share one connection,
             # and concurrent calls one listing.
             async with state.locks.setdefault(key, asyncio.Lock()):
-                client = state.clients.get(key) or await self._connect(caller, state, rev, name)
+                client = state.clients.get(key)
+                if client is None:
+                    client = await self._connect(caller, state, rev, name, wire)
                 if not again:
                     if key not in state.listed:
                         await pages(client)
                     return client, []
             return client, await pages(client)
-
-        started = self._clock()
-        try:
-            return await asyncio.wait_for(run(), limit)
         except Exception:
             state.failed(key, client)
-            took = self._clock() - started
-            if took >= limit / 2:
-                # Hanging, not merely down: no user waits for it again for as long as it took.
-                self._hung[name] = self._clock() + took
             raise
 
     async def _connect(
-        self, caller: Caller, state: _State, rev: Rev, name: str
+        self, caller: Caller, state: _State, rev: Rev, name: str, wire: Wire
     ) -> GuardedMCPClient:
         if self._clock() < self._hung.get(name, 0.0):
             raise TimeoutError("the upstream did not answer a moment ago")
@@ -590,7 +606,11 @@ class McpGateway:
         upstream = self._config.mcp_upstreams[name]
         timeout = self._config.upstream_timeout_s
         conn = _Connection(self._connector(upstream, timeout, self._config.max_response_bytes))
-        raw = await conn.open(timeout)
+        try:
+            raw = await wire(conn.open(timeout))
+        except BaseException:
+            conn.close()  # cancelled just as it opened: nobody else knows of it
+            raise
         state.prune(rev)
         pins = caller.policies.mcp_pins.get(name)
         # No reviewed pins: trust on first use, shared by every user until the process ends,

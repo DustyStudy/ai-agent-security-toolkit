@@ -283,6 +283,60 @@ def test_a_hanging_upstream_delays_no_call_to_the_others(g, monkeypatch):
     run_async(main())
 
 
+@pytest.mark.parametrize("busy", ["scan", "event loop"])
+def test_a_busy_gateway_takes_no_upstream_for_a_hanging_one(g, monkeypatch, busy):
+    from agentsec.integrations import mcp as guarded
+
+    monkeypatch.setattr(gwmcp, "LISTING_S", 0.3)
+    g.gw._clock = time.monotonic
+    real = guarded.scan_tool_definitions
+
+    def slow(*args):
+        time.sleep(0.5)
+        return real(*args)
+
+    async def hog():
+        while True:
+            time.sleep(0.06)
+            await asyncio.sleep(0)
+
+    if busy == "scan":
+        monkeypatch.setattr(guarded, "scan_tool_definitions", slow)
+
+    async def main():
+        hogging = asyncio.create_task(hog()) if busy == "event loop" else None
+        started = time.monotonic()
+        listed = await g.gw._list_tools(ctx(g.cfg, g.rules), None)
+        assert time.monotonic() - started > 0.3  # longer than an upstream may take
+        assert [t.name for t in listed.tools] == ["docs__search", "mail__send"]
+        assert not g.gw._hung
+        if hogging:
+            hogging.cancel()
+        assert await call_only(g, "docs__search", q="a") == "results for a"
+
+    run_async(main())
+
+
+def test_the_pages_of_a_listing_share_one_time_limit(g, monkeypatch):
+    monkeypatch.setattr(gwmcp, "LISTING_S", 0.5)
+    g.gw._clock = time.monotonic
+
+    async def slow_page(self, **kwargs):
+        self.ups.listings.append(self.name)
+        await asyncio.sleep(0.2)
+        page = await self.inner.list_tools()
+        return page.model_copy(update={"next_cursor": "more"})
+
+    monkeypatch.setattr(Watched, "list_tools", slow_page)
+
+    async def main():
+        assert not (await g.gw._list_tools(ctx(g.cfg, g.rules), None)).tools
+        assert g.ups.listings.count("docs") <= 5 and set(g.gw._hung) == {"docs", "mail"}
+        assert not g.gw._states["alice"].connections
+
+    run_async(main())
+
+
 def test_the_sdk_asks_only_the_called_upstream(tmp_path):
     """Over HTTP: the headers the gateway reads are the ones the SDK's client sends."""
     from agentsec.gateway import Gateway

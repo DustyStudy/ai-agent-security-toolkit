@@ -1409,17 +1409,16 @@ _ORDERLY = re.compile(
 
 
 def _dense(t: str, share: float = 0.75) -> bool:
-    """Mostly letters, digits and whitespace, bad bytes and unprintable characters (zero-width,
-    unassigned) aside: not binary."""
+    """Mostly letters, digits and whitespace, bad bytes and invisible characters aside: not
+    binary."""
     kept = t.replace(_BAD, "")
-    return (
-        len(kept) >= 8
-        and all(  # a cheap first look: most binary fails there
-            sum(ch.isalnum() or ch.isspace() for ch in part)
-            >= share * sum(ch.isprintable() or ch.isspace() for ch in part)
-            for part in (kept[:256], kept)
-        )
-    )
+
+    def lettered(part: str) -> bool:
+        n = sum(ch.isalnum() or ch.isspace() for ch in part)
+        return n >= share * len(part) or n >= share * sum(not _invisible(ch) for ch in part)
+
+    # The first 256 are a cheap first look: most binary fails there.
+    return len(kept) >= 8 and lettered(kept[:256]) and lettered(kept)
 
 
 def _wordy(t: str) -> bool:
@@ -1451,7 +1450,10 @@ def _texts_of(raw: bytes, swapped: bool = False) -> list[str]:
         or (
             not swapped
             and bad <= 0.75 * len(t) <= 3000
-            and _ORDERLY.search(kept := t.replace(_BAD, ""))
+            and (
+                _WORD_RUN.search(kept := t.replace(_BAD, ""))
+                or (any(map(str.isspace, kept)) and _ORDERLY.search(kept))
+            )
             and _dense(kept, 0.9)
         )
     ):

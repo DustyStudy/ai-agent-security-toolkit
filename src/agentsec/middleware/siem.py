@@ -31,6 +31,7 @@ import urllib.request
 from collections import deque
 from collections.abc import Callable, Generator, Mapping
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import Any, BinaryIO
 from urllib.parse import urlsplit
@@ -106,6 +107,13 @@ def _seq(record: dict[str, Any]) -> str:
     return _token(record.get("seq"))
 
 
+def _short(value: Any) -> bool:
+    """A bool or number every JSON parser reads: no NaN, no 4000-digit int (it filled UDP)."""
+    if isinstance(value, float):
+        return math.isfinite(value)
+    return isinstance(value, int) and -(2**63) <= value < 2**63
+
+
 def _stub(record: dict[str, Any], size: int, *, text: bool = True) -> dict[str, Any]:
     """``record`` without its content: its chain fields, event and the scalars that set its
     severity, so a SIEM can find the whole record in the audit file by ``seq`` and ``hash``.
@@ -116,17 +124,15 @@ def _stub(record: dict[str, Any], size: int, *, text: bool = True) -> dict[str, 
         for k, v in (data.items() if isinstance(data, dict) else ())
         if isinstance(k, str)
         and len(k) <= 64
-        and (
-            isinstance(v, bool | float)
-            or (isinstance(v, int) and -(2**63) <= v < 2**63)  # a 4000-digit int filled UDP
-            or (isinstance(v, str) and k in _STUB_TEXT_KEYS)
-        )
+        and (_short(v) or (isinstance(v, str) and k in _STUB_TEXT_KEYS))
         and (text or (k.isascii() and k.isidentifier()))
     }
     stub = {
         k: (v[:256] if text else _BARE.sub("", v)[:128]) if isinstance(v, str) else v
         for k, v in record.items()
-        if k != "data" and (text or k in _STUB_BARE_KEYS)
+        if k != "data"
+        and (text or k in _STUB_BARE_KEYS)
+        and (v is None or isinstance(v, str) or _short(v))  # an edit can put a 1 MB list there
     }
     if not text and not REASON_CODE.match(str(stub.get("reason_code", "x.y"))):
         del stub["reason_code"]  # a plugin's free text, not a dotted code
@@ -144,7 +150,11 @@ def _render(record: dict[str, Any], fmt: str) -> str:
             return format_cef(record)
         if fmt == "ocsf":
             record = to_ocsf(record)
-        return json.dumps(record, sort_keys=True, separators=(",", ":"), default=str)
+        dumps = partial(json.dumps, sort_keys=True, separators=(",", ":"), default=str)
+        try:
+            return dumps(record, allow_nan=False)
+        except ValueError:  # NaN and Infinity are not JSON: they go as text
+            return dumps(json.loads(dumps(record), parse_constant=str))
     except Exception as e:  # noqa: BLE001 - it depends on the record alone
         # Retrying cannot help (an int past the digit limit, anything an edit of the audit
         # file put there): dropped and counted, so it does not hold up every record behind it.

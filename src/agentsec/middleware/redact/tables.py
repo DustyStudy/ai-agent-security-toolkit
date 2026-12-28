@@ -31,8 +31,8 @@ DELIM_ROW = _DELIM_ROW
 # A header column holds credentials only under an unambiguous name: a bare token, secret,
 # key or sig column is often a word list (| Token | ID |, CSV "token,count"). A credential
 # column (group 2) is one too, so it holds only what looks like a secret (_SECRET_SHAPED).
-_HEADER_LABEL = re.compile(
-    r"[^|,\t]{0,64}?(?:("
+_HEADER_NAME = (
+    "(?:("
     + _KEY_START
     + r"(?i:(?:pg|ssh|mysql_?)?(?:password|pass[ \t]?phrase|passwd|pwd)"
     + _NUM
@@ -43,7 +43,9 @@ _HEADER_LABEL = re.compile(
     r"|(?:private|secret|signing|encryption|account|shared[_ -]?access|secret[_ -]?access)"
     r"[_ -]?key)" + _NUM + ")|(" + _KEY_START + "(?i:credentials?)" + _NUM + "))" + _QUALIFIER
 )
-HEADER_LABEL = _HEADER_LABEL
+_HEADER_LABEL = re.compile(r"[^|,\t]{0,64}?" + _HEADER_NAME)
+# To search a text for one: with what may stand before the name, that costs 64 times as much.
+HEADER_LABEL = re.compile(_HEADER_NAME)
 # In a credential column: 6 or more characters in a row with a digit, not "GitHub" or "see vault".
 _SECRET_SHAPED = re.compile(r"(?<!\S)(?=\S{6})[^\s\d]*\d")
 # psql's unicode borders and other box drawings (rich, tabulate) read as their ASCII forms,
@@ -173,7 +175,10 @@ _CELL_SEP = {
     kind: re.compile(rf"{blank}*+\r?(?:{sep}|\Z)") for kind, (sep, blank) in _CSV_SEP.items()
 }
 # What _written refuses in a line with no quote, found without splitting it: "a, b".
-_PROSE_CELL = re.compile(r"[,;|][ \t]+[^\s,;|*_`]")
+_PROSE_CELL = {
+    kind: re.compile("(?!)" if kind == "tsv" else rf"{sep}[ \t]+[^\s{sep}*_`]")
+    for kind, (sep, _) in _CSV_SEP.items()
+}
 _LONE_QUOTE = re.compile(r"(?<![\"\\])\"(?:\"\")*+(?!\")")
 _BRACKETS = (("(", ")"), ("[", "]"), ("{", "}"))
 
@@ -182,13 +187,23 @@ _BRACKETS = (("(", ")"), ("[", "]"), ("{", "}"))
 _NOT_A_COLUMN = re.compile(r"\[REDACTED:[a-z0-9_]+\]|[a-z_]++[=:(](?=.*\d)[a-z0-9_=:|(),. -]*+")
 
 
+# In a line of data: a clock time (not a zone, UTC+01:00) or an address with a port, an IPv6 or
+# e-mail address, a path, or a cell that is a number, price or share.
+_DATA = re.compile(
+    r"(?<![+-])(?<![+-]\d)\d:\d|\d::|::\d|(?<![A-Za-z])[A-Za-z]:[/\\]|[^\s@]@[^\s@,;|]+\.\w"
+    r"|(?:\A|(?<=[,;|\t\"]))(?:/|[-+$\u20ac\u00a3]?\d[\d.]*+%?(?=[,;|\t\"\r]|\Z))"
+)
+
+
 def _odd_header(line: str) -> str | None:
     """The kind of a header with a cell that is no plain name (empty, "usage %", "site:url",
     "last, first", more than 4 words), as pandas and R write one: a credential's name is a cell of
     its own. Of two separators, the one that makes more cells."""
     best, most = None, 1
+    if _DATA.search(line):  # an event log's row (time,user,password,ok)
+        return None
     for kind, sep in ((",", ","), (";", ";"), ("tsv", "\t"), ("psv", "|")):
-        if sep not in line or ('"' not in line and _PROSE_CELL.search(line) and kind != "tsv"):
+        if sep not in line or ('"' not in line and _PROSE_CELL[kind].search(line)):
             continue
         cells = _table_cells(line, kind, quoted=True)
         if len(cells) - (cells[-1][0] == cells[-1][1]) <= most or not _written(line, kind, cells):
@@ -258,6 +273,7 @@ def _value_cell(text: str, a: int, b: int) -> bool:
 
 
 _VAGUE = "vague"  # the kind of a credential column: secret_assignment if _SECRET_SHAPED
+_DOUBTFUL = "doubtful"  # of any column if the header may be a row of data: if _secret_cell
 
 
 def _column_kind(label: re.Match[str]) -> str:
@@ -271,6 +287,8 @@ def _columns(text: str, header: list[tuple[int, int]]) -> dict[int, str]:
 
 
 def _held_kind(value: str, kind: str) -> str | None:
+    if kind == _DOUBTFUL:
+        return "secret_assignment" if _secret_cell(value) else None
     if kind != _VAGUE:
         return kind
     return "secret_assignment" if _SECRET_SHAPED.search(value) else None
@@ -552,6 +570,12 @@ def _line_tables(
             i += 1
             continue
         outer = _outer(line, below, kind)
+        if not plain and columns:
+            # The row right above has as many cells, or one is a URL: this may be a row of data.
+            above = lines[i - 1] if i else ""
+            before = _table_cells(above, kind, outer)
+            if "://" in line or (len(before) == len(header) and _written(above, kind, before)):
+                columns = dict.fromkeys(columns, _DOUBTFUL)
         # A row may lack an empty last column; one with fewer cells is none.
         need = max(len(header) - (header[-1][0] == header[-1][1]), 1) if kind != "md" else 0
         # The first line read over that may head a table of its own.
@@ -589,17 +613,24 @@ def _line_tables(
                 if row_budget < 0 or nested >= _NESTED or j - gap > _GAP_LINES:
                     break
                 continue
-            if gap is not None or (first == last + 1 and not plain):
-                # A whole row by its count of cells, but the lines before it held none or the
-                # header is an odd one: is it written as a row? After a blank line prose or
+            odd = first == last + 1 and not plain
+            if gap is not None or odd:
+                # Enough cells for a row, but the lines before it held none, or it is the first
+                # under an odd header: is it written as a row? After a blank line prose or
                 # another table may start.
                 gap = first if gap is None else gap
                 blank = any(not x.strip() for x in lines[gap:first])
                 loose = plain and not blank and not _written(line, kind, header)
+                skip: Container[int] = columns
+                if odd and len(cells) == len(header):
+                    # Its count is right: a lone bracket or quote may stand in any cell, and
+                    # blanks after the separators too if the column holds a secret ("0, al, x").
+                    skip = range(len(cells))
+                    loose = any(_secret_cell(row[slice(*cells[col])]) for col in columns)
                 if (
                     not (
                         loose
-                        or _written(row, kind, _table_cells(row, kind, outer, quoted=True), columns)
+                        or _written(row, kind, _table_cells(row, kind, outer, quoted=True), skip)
                     )
                     or (blank and len(cells) != len(header))
                     or (

@@ -67,9 +67,10 @@ from agentsec.middleware.redact import (
 from agentsec.middleware.redact import (
     Rule as _Rule,
 )
-from agentsec.middleware.redact.fold import _FOLD_RUN, ANY_CONTROL, _scan_fold_char
-from agentsec.middleware.redact.formats import _URL_QUOTE, HEREDOC_OPEN
+from agentsec.middleware.redact.fold import _FOLD_RUN, INLINE_TAG, TAG_RUN, _scan_fold_char
+from agentsec.middleware.redact.formats import _URL_QUOTE, HEREDOC_OP, HEREDOC_WORD
 from agentsec.middleware.redact.fragments import _ESC_QUOTE
+from agentsec.middleware.redact.rules_context import _READ, _READ_HEREDOC
 from agentsec.middleware.redact.scan import _join_runs
 from agentsec.middleware.redact.views import _ESC, _PCT, _esc_char
 from agentsec.types import REASON_CODE, ranked_by_data
@@ -796,7 +797,7 @@ def _open_secret(text: str) -> int:
     while True:
         end = m.start() if (m := _SPLIT_ESCAPE.search(level)) else len(level)
         head = level[:end]
-        runs = [_FOLD_RUN, *(_join_runs(head) if ANY_CONTROL.search(head) else ())]
+        runs = [_FOLD_RUN, *_join_runs(head)]
         nul_free = head.replace("\x00", "\x01")  # a NUL does not end a token
         folds = [_folded(nul_free, _scan_fold_char, run) for run in runs]
         for view, origin in ((head, None), *folds):
@@ -850,12 +851,18 @@ def _closed(raw: str) -> Iterator[tuple[str, str]]:
 
 
 _HEREDOC_LINES = 256  # what a heredoc rule reads up to the closing word (formats._heredoc)
-_HEREDOC_WORD = re.compile(HEREDOC_OPEN)
+# PowerShell's here-string (@" to a line that starts with "@) is one too: its word is "@.
+_HERE_OPEN = r"@([\"'])[ \t]*+\r?\n"
+_HEREDOC_OPEN = f"{HEREDOC_WORD}|{_HERE_OPEN}"
+_HEREDOC_HINT = re.compile(_HEREDOC_OPEN)
 # One under a credential name, as the rules read it. The opener is only looked at, as its word
 # may be the name of the next one (password = <<secret = <<EOT).
-_HEREDOC_SECRET = re.compile(rf"{_CREDENTIAL_LABEL}{_ESC_QUOTE}[ \t]*+(?={HEREDOC_OPEN})")
+_HEREDOC_SECRET = re.compile(
+    rf"(?:{_CREDENTIAL_LABEL}{_ESC_QUOTE}{HEREDOC_OP}|{_READ}{_CREDENTIAL_LABEL}{_READ_HEREDOC})"
+    f"(?={_HEREDOC_OPEN})"
+)
 # A line that may be the end of one, as formats._HEREDOC reads it.
-_HEREDOC_LAST = re.compile(r"(?m)^[ \t]*+([A-Za-z_]\w{0,63}+)[;,)\"`\]]*+[ \t]*+\r?$")
+_HEREDOC_LAST = re.compile(r"(?m)^[ \t]*+(?:([A-Za-z_]\w{0,63}+)[;,)\"`\]]*+[ \t]*+\r?$|([\"']@))")
 _NOT_BLANK = re.compile(r"(?m)^(?![ \t]*+\r?$)")
 # A percent escape or an HTML character reference (or a double-encoded one) the cut split.
 _SPLIT_REF = re.compile(r"(?:%(?:25)?[0-9A-Fa-f]?|&(?:(?i:amp);)?(?:#?\w{0,8})?)\Z")
@@ -874,35 +881,43 @@ def _ref_char(m: re.Match[str]) -> str:
 
 def _ref_views(view: str) -> Iterator[str]:
     """``view``, and it with its percent escapes, or its JSON escapes and HTML references,
-    decoded once and twice, as views._pct_windows and _esc_windows decode them."""
+    decoded once and twice, as views._pct_windows and _esc_windows decode them. The last two also
+    without the inline tags that shows, as scan._tag_view reads them."""
     yield view
     if "%" in view and (once := _PCT.sub(_pct_char, view)) != view:
         yield from (once, _PCT.sub(_pct_char, once))
     if ("&" in view or "\\" in view) and (once := _ESC.sub(_ref_char, view)) != view:
-        yield from (once, _ESC.sub(_ref_char, once))
+        for shown in (once, _ESC.sub(_ref_char, once)):
+            yield shown
+            if INLINE_TAG.search(shown):
+                drawn = _folded(shown, _scan_fold_char, TAG_RUN)[0]
+                yield from (drawn, _ESC.sub(_ref_char, drawn))
 
 
 def _open_heredocs(raw: str) -> list[str] | None:
-    """The word of each heredoc assigned to a credential name in ``raw`` (a cut text) that no
-    line after it closes: the cut may have dropped that line. In the views the rules read: as
-    written, folded, without its control characters, each of those as _ref_views decodes it, and
-    all that with its escapes decoded (as _redact_escaped decodes them). In the order to write
-    them after ``raw``, one a line: the one with the most lines first, so that each comes within
-    the lines its rule reads. None if one does not."""
+    """The word of each heredoc (or here-string) assigned to a credential name in ``raw`` (a cut
+    text) that no line after it closes: the cut may have dropped that line. In the views the
+    rules read: as written, folded, without its control characters or inline HTML tags, each of
+    those as _ref_views decodes it, and all that with its escapes decoded (as _redact_escaped
+    decodes them). In the order to write them after ``raw``, one a line: the one with the most
+    lines first, so that each comes within the lines its rule reads. None if one does not."""
     found: dict[str, int] = {}  # its lines so far
     level = raw
     for _ in range(4):
-        runs = [_FOLD_RUN, *(_join_runs(level) if ANY_CONTROL.search(level) else ())]
+        runs = [_FOLD_RUN, *_join_runs(level)]
         folds = [_folded(level, _scan_fold_char, run)[0] for run in runs]
         shown = dict.fromkeys((level, *folds))
         for view in dict.fromkeys(v for text in shown for v in _ref_views(text)):
             # Most text has none: two cheap tests before the names are looked for.
-            if _HEREDOC_WORD.search(view) is None or _LABEL_HINT.search(view) is None:
+            if _HEREDOC_HINT.search(view) is None or _LABEL_HINT.search(view) is None:
                 continue
-            opened = [(m[2], m.end(2)) for m in _HEREDOC_SECRET.finditer(view)]
+            opened = [
+                (m[2], m.end(2)) if m[2] else (m[3] + "@", m.end(3))
+                for m in _HEREDOC_SECRET.finditer(view)
+            ]
             if not opened:
                 continue
-            closed = {m[1]: m.start() for m in _HEREDOC_LAST.finditer(view)}
+            closed = {m[1] or m[2]: m.start() for m in _HEREDOC_LAST.finditer(view)}
             lines = [m.start() for m in _NOT_BLANK.finditer(view)]  # a value starts at one
             breaks = [i for i, ch in enumerate(view) if ch == "\n"]
             for word, at in opened:

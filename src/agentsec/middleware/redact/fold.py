@@ -95,11 +95,15 @@ def _folded(
     A zero-width space or a fullwidth letter inside a key ("AKIA\u200b...") hides it from every
     detector but not from the person or program that reads it, so detectors run on this.
     ``controls``: also drop the terminal escapes and control characters it matches as ``ctl``
-    (_FOLD_RUN, _JOIN_RUN, _JOIN_RUNS_C1 or _EACH_RUN; NUL reads as a space); off for callers
-    that use a control character as a marker.
+    (_FOLD_RUN, _JOIN_RUN, _JOIN_RUNS_C1 or _EACH_RUN; NUL reads as a space), or the HTML tags
+    TAG_RUN does; off for callers that use a control character as a marker.
     """
     # str.isascii: a str subclass may override isascii (in-process callers only).
-    if str.isascii(text) and (controls is None or ANY_CONTROL.search(text) is None):
+    if (
+        str.isascii(text)
+        and controls is not TAG_RUN
+        and (controls is None or ANY_CONTROL.search(text) is None)
+    ):
         return text, None
     out: list[str] = []
     origin: list[int] = []
@@ -213,5 +217,18 @@ _JOIN_RUN = _terminal("", r"\x90\x98\x9b-\x9f")
 # Terminals that take C1 controls otherwise: any of them ends a string (DEC), or all are
 # ignored (conhost, and others in UTF-8 mode).
 _JOIN_RUNS_C1 = (_terminal("", r"\x80-\x9f"), _terminal(r"\x80-\x9f", ""))
+# The tags a browser draws nothing for and highlighters write (<span>password</span> <span>=...).
+# Not <a>: a link's text is not the value of the label before it. And comments (React writes one
+# between a text and a value). An attribute's quotes may hold a ">" (class="[&>svg]:size-4").
+# Neither reads past the next start, so a run of starts with no end is linear.
+INLINE_TAG = re.compile(
+    r"</?(?:span|code|b|i|em|strong|u|font|mark|kbd|samp|var|tt|ins|del|small)"
+    r"(?:\s(?:[^<>\"']|\"[^\"<]*+\"|'[^'<]*+'|[\"']){0,1024}+)?>"
+    r"|<!--(?:[^-<]|-(?!->)|<(?!!--)){0,4096}+-->",
+    re.I,
+)
+# "<" as an HTML reference or a JSON escape, as in a page inside a feed or Go's JSON.
+ESCAPED_TAG = re.compile(r"&(?:amp;)?(?:lt;|#0*+60(?!\d)|#x0*+3c(?![0-9a-f]))|\\u003c", re.I)
+TAG_RUN = re.compile(rf"(?P<ctl>{INLINE_TAG.pattern})|[^\x00-\x7f]+", re.I)
 # Each control character dropped alone: a browser shows the text inside a sequence.
 _EACH_RUN = re.compile(rf"(?P<ctl>[{_ANY}])|[^\x00-\x84\x86-\x9f]+")

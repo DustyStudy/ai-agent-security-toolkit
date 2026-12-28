@@ -54,9 +54,10 @@ _STRING_NEXT = re.compile(
 _CODE_TOKEN = re.compile(
     r"\"(?:\\.|[^\"\\\r\n])*+\"|'(?:\\.|[^'\\\r\n])*+'|`[^`]++`|[()\[\]{}]|\n[ \t]*+\r?\n|```|~~~"
 )
-# Before a key that starts its line.
+# Before a key that starts its line, or the text in a JSON or Python string ({"stdout": "KEY=...).
 _KEY_HEAD = re.compile(
-    r"(?m:^)[ \t]*+(?:-[ \t]+)?(?:export[ \t]+)?[\"']?(?:\$(?:\w{1,16}:)?|@)?[\w.-]{0,64}\Z",
+    r"(?:(?m:^)|(?:(?m:^)|(?<=[:\[,{])|(?<=[:\[,{] ))[\"'])[ \t]*+(?:-[ \t]+)?(?:export[ \t]+)?"
+    r"[\"']?(?:\$(?:\w{1,16}:)?|@)?[\w.-]{0,64}\Z",
 )
 
 
@@ -500,16 +501,17 @@ def _yaml_block(indicator: str, indent: str = "") -> str:
 _YAML_BLOCK = _yaml_block(r"[|>][1-9+-]{0,2}")
 
 # A heredoc (HCL, Ruby, PHP, Perl, the shell's $(cat <<'EOF'): <<EOT, <<-EOT, <<~EOT.chomp,
-# <<<'EOT', then up to 256 lines (group 3) to the one that is the word alone. With no such line
-# (a text cut short) the value is the next 16. PowerShell's here-string (@" to a line that starts
-# with "@) is read the same way. In each, group 2 is what ends it.
-_HEREDOC_OP = (
-    r"[ \t]*+(?:[:?]?=>?|:)[ \t]*+(?:\\{0,7}[\"']?(?:\$\(|`)[ \t]*+cat[ \t]*+(?:-[ \t]++)?)?"
+# PHP's <<<'EOT' (the shell's <<< is a here-string), then up to 256 lines (group 3) to the one that
+# is the word alone. With no such line (a text cut short) the value is the next 16. PowerShell's
+# here-string (@" to a line that starts with "@) is read the same way. In each, group 2 is what
+# ends it.
+HEREDOC_OP = (
+    r"[ \t]*+(?:[:?]?=>?|:)[ \t]*+"
+    r"(?:\\{0,7}[\"']?(?:\$\(|`)[ \t]*+cat[ \t]*+(?:-[ \t]++)?(?!<<<))?"
 )
-_HEREDOC_WORD = r"<<<?[-~]?[ \t]*+\\?([\"']?)([A-Za-z_]\w{0,63}+)\1"
-HEREDOC_OPEN = _HEREDOC_OP + _HEREDOC_WORD
+HEREDOC_WORD = r"<<<?[-~]?[ \t]*+\\?([\"']?)([A-Za-z_]\w{0,63}+)\1"
 _HEREDOC = (
-    _HEREDOC_WORD + r"[^\r\n]*+",
+    HEREDOC_WORD + r"[^\r\n]*+",
     r"[ \t]*+\2[;,)\"`\]]*+[ \t]*+(?:\r?\n|\Z)",
 )
 _HERE_STRING = (r"@()([\"'])[ \t]*+", r"[ \t]*+\2@")

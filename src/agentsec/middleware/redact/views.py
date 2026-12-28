@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import bisect
+import functools
 import re
 from collections.abc import Callable, Iterable, Sequence
 
@@ -149,8 +150,8 @@ def _esc_round(
     return "".join(out), s, e
 
 
-# An escape whose decoding may leave another: &amp;#112; or, for JSON, \\u0070.
-_ESC_TWICE = re.compile(r"(?i)&amp;|\\\\u")
+# An escape whose decoding may leave another: &amp;#112; or, for JSON, \\u0070 and \u0026quot;.
+_ESC_TWICE = re.compile(r"(?i)&amp;|\\\\u|\\u0026")
 
 
 def _esc_windows(
@@ -160,14 +161,16 @@ def _esc_windows(
     \\" around one) and HTML character references (&quot;, &#95;), as :func:`_pct_windows`.
     ``esc``: which escapes (_HTML_REF for HTML references alone). Empty when there is none."""
     spans = [m.span() for m in esc.finditer(text)]
+    return _windows(text, origin, spans, functools.partial(_esc_decoded, esc=esc))
 
-    def decode(chunk: str, starts: Sequence[int]) -> tuple[str, list[int], list[int]]:
-        view = _esc_round(chunk, starts, [i + 1 for i in starts], esc)
-        if _ESC_TWICE.search(chunk):  # double-encoded: one more round, no more
-            view = _esc_round(*view, esc)
-        return view
 
-    return _windows(text, origin, spans, decode)
+def _esc_decoded(
+    chunk: str, starts: Sequence[int], esc: re.Pattern[str]
+) -> tuple[str, list[int], list[int]]:
+    view = _esc_round(chunk, starts, [i + 1 for i in starts], esc)
+    if _ESC_TWICE.search(chunk):  # double-encoded: one more round, no more
+        view = _esc_round(*view, esc)
+    return view
 
 
 # A string that opens with one quote (a CSV cell, C#'s @"...", SQL's '...'), up to the next quote

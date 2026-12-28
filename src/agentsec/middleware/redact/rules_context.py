@@ -12,7 +12,6 @@ from agentsec.middleware.redact.formats import (
     _EXPR_VALUE,
     _HERE_STRING,
     _HEREDOC,
-    _HEREDOC_OP,
     _KEY_PATH,
     _LINE_START,
     _LINE_VALUE,
@@ -33,6 +32,7 @@ from agentsec.middleware.redact.formats import (
     _YAML_BLOCK,
     _YAML_INLINE,
     _YAML_NV_BLOCK,
+    HEREDOC_OP,
     _assignment_rules,
     _heredoc,
     _line_rest,
@@ -85,6 +85,7 @@ from agentsec.middleware.redact.rule import (
 )
 from agentsec.middleware.redact.values import (
     _REFERENCE,
+    _fstring_literal,
     _holds_value,
     _not_a_reference,
     _not_mysql_client,
@@ -124,6 +125,77 @@ def _xml_named(tags: str, name: str, value: str) -> re.Pattern[str]:
     )
 
 
+# print("password:", "x"), "password=" + user + salt + "x", log.info("password: %s", "x"): the end of
+# the label's string, up to 3 names, then a string of one word (group 3). Strings are joined with
+# "+", "." (PHP), "&" (VB), "<<" (C++), "%" (Python) or a blank (password:"" is an empty value). It may
+# stand in a JSON string, its quotes and line breaks escaped.
+_CODE_GAP = r"(?:\\{1,7}(?:\r?\n|[nrt])|\s)*+"
+_CODE_JOIN = _CODE_GAP + "(?:[,+.&%]|<<)" + _CODE_GAP
+_LABEL_THEN_STRING = (
+    r"[ \t]*+[:=][ \t]*+(?:%[sdqv]|\{\w{0,32}+\})?(?:\\{1,7}n)?(\\{0,7}[\"'`])(?:"
+    + _CODE_JOIN
+    + r"(?:\$?\w{1,64}+(?:(?:\.|->)\w{1,64}+){0,8}+(?:\(\))?"
+    + _CODE_JOIN
+    + "){0,3}+|"
+    + _CODE_GAP
+    + r"(?<![\"'`]))(?:[bfruBFRU]{1,2}(?=\\{0,7}[\"']))?(\\{0,7}[\"'`])"
+    + _REDACTED
+    + r"((?:(?!\2)[^\s\"'\\]){8,256}+)(?=\2)"
+)
+# Words with a number (api_key2, col-md-12, loginForm1, https://example.org/a1, #login-1>input,
+# @db1.example.org:5432/app), and what follows the value in a URL or connection string (&page=1,
+# ;Port=5432, /v1/items?x=1), a date, a tag, pattern, selector (input[name=pw1]) or format.
+_NOT_A_SECRET_WORD = re.compile(
+    r"[#.@]?L*+\d{0,4}+L*+(?:[._/:>-]L*+\d{0,4}+L*+)*+(?:[,;?&](?:amp;)?[\w.-]++=.*)?"
+    r"|\d{4}-\d\d-\d\d[\dTZ:.+-]*+"
+    r"|(?:<[^<>]*+>)++|(?:[\w:-]+-)?\[[^\]]*+\].*|(?://)?[a-z]++\[(?:\d++|[\w-]++[*^$~|]?=[^\]]*+)\].*"
+    r"|(?:%[-\d.]*+[a-z][^\w%]*+)++".replace("L", r"[^\W\d_]"),
+    re.I,
+)
+# {{user1.pw}}, ${user1.pw}, {0}: what is left of the string without them may still be a secret.
+_TEMPLATE_FIELD = re.compile(r"\{\{[^{}]*+\}\}|\$\{[\w.]*+\}|\{\d*+\}")
+
+# "a": "password:", "customfield_10021": "x": after a comma, a string before a ":" is the next key.
+_KEY_END = re.compile(_CODE_GAP + "(?::|=>)")
+
+
+def _secret_word(m: re.Match[str]) -> bool:
+    """The string after a label's looks like a secret: it has a letter and a digit, and is none
+    of _NOT_A_SECRET_WORD, nor an object's next key."""
+    if "," in m.string[m.end(1) : m.start(2)] and _KEY_END.match(m.string, m.end(3) + len(m[2])):
+        return False
+    value = _TEMPLATE_FIELD.sub("", m[3])
+    return (
+        re.search(r"\d", value) is not None
+        and re.search(r"[A-Za-z]", value) is not None
+        and _NOT_A_SECRET_WORD.fullmatch(value) is None
+        and _fstring_literal(m, 3)
+    )
+
+
+# The shell's read, up to the name of the variable it sets.
+_READ = r"(?<![\w-])(?:read|mapfile|readarray)[ \t](?:[^\n;|&<>]{0,128}?[^\w\n;|&<>])??\w{0,64}?"
+_READ_MORE = r"(?:[ \t]++[A-Za-z_]\w{0,63}+){0,8}+"  # the names after it
+_READ_HEREDOC = _READ_MORE + r"[ \t]*+(?!<<<)"
+# Not a here-string of variables only, in small letters too: "$x", "$@", "$user:$pw",
+# "${line#*=}", "${creds[0]}", `pass show db`, "$(echo "$x" | base64 -d)", "${x:-$y}". ${x:-y},
+# `echo y` and $(cat <<< y) hold a literal.
+_BRACED = r"\$\{!?\w++(?:\[[^\]\n]{0,64}\])?"
+_PARAMETER = r"(?:\$(?:\w++|[@*])|" + _BRACED + r"(?:(?::[\d?]|[#%/^,])[^}\n]{0,64})?\})"
+# What echo, printf or <<< passes on, to the end of its command: options, a format, parameters.
+_NO_LITERAL = (
+    r"(?:" + _PARAMETER + r"|(?<=[ \t])-[neE]{1,3}(?=[ \t])|%[-\d.]*+[sbqd]|\\{1,8}[nrt0]"
+    r"|\\{0,7}(?:\"|'(?!\$))|[ \t:,/@-])*+(?:2?>|[|;&)`<\n]|\Z)"
+)
+_COMMAND_CHAR = r"(?!(?:\b(?:echo|printf)\b|<<)(?!" + _NO_LITERAL + "))[^()]"
+_COMMAND = f"(?:{_COMMAND_CHAR}){{0,1024}}+"
+for _ in range(2):  # parentheses in it: awk '{print($1)}', jq 'map(select(.a))'
+    _COMMAND = rf"(?:{_COMMAND_CHAR}|\({_COMMAND}\)){{0,1024}}+"
+_VARIABLE = rf"(?:{_PARAMETER}|`(?:(?!`){_COMMAND_CHAR}){{1,256}}+`|\$\({_COMMAND}\))"
+_VARIABLES = rf"(?:{_VARIABLE}|{_BRACED}:?[-=+](?:{_VARIABLE})?\}}|[ \t:;,/@|-](?=[$`]))++"
+_NOT_VARIABLES = (
+    rf"(?!\\{{0,7}}\"{_VARIABLES}(?:\\{{0,7}}\"|\Z)|{_VARIABLES}(?:[\s)]|\\{{1,7}}[nr]|\Z))"
+)
 _NVU_UNIT = r"[^\s,;}\]\"']"  # one character of an unquoted name=value value
 
 
@@ -611,6 +683,21 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
         )
         for rule in (
             _Rule(kind, "secret", re.compile(name + _ESC_QUOTE + _YAML_BLOCK), group=2),
+            _Rule(
+                kind,
+                "secret",
+                re.compile(name + _LABEL_THEN_STRING),
+                check=_secret_word,
+                group=3,
+            ),
+            # The shell's here-string: read NAME <<< x, NAME=$(cat <<< x).
+            *_assignment_rules(
+                kind,
+                f"(?:{_READ}{name}{_READ_MORE}|{name}={_ESC_QUOTE}(?:\\$\\(|`)[ \\t]*+cat)[ \\t]*+<<<[ \\t]*+"
+                + _NOT_VARIABLES,
+                _holds_value,
+                comma=True,
+            ),
             *(
                 _Rule(
                     kind,
@@ -620,15 +707,10 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
                     group=3,
                 )
                 for before, form in (
-                    (name + _ESC_QUOTE + _HEREDOC_OP, _HEREDOC),
+                    (name + _ESC_QUOTE + HEREDOC_OP, _HEREDOC),
                     (name + _ESC_QUOTE + r"[ \t]*+=[ \t]*+", _HERE_STRING),
                     # The shell's read NAME <<EOF, mapfile NAME <<EOF.
-                    (
-                        r"(?<![\w-])(?:read|mapfile|readarray)[ \t](?:[^\n;|&<>]{0,128}?[^\w\n;|&<>])??\w{0,64}?"
-                        + name
-                        + r"[ \t]*+",
-                        _HEREDOC,
-                    ),
+                    (_READ + name + _READ_HEREDOC, _HEREDOC),
                 )
             ),
         )

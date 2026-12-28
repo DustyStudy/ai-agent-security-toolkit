@@ -19,6 +19,9 @@ from agentsec.middleware.redact.fold import (
     ANY_CONTROL,
     C1,
     DEFAULT_MAX_SCAN_CHARS,
+    ESCAPED_TAG,
+    INLINE_TAG,
+    TAG_RUN,
     _folded,
     _scan_fold_char,
     _strip_char,
@@ -37,6 +40,7 @@ from agentsec.middleware.redact.views import (
     _HTML_REF,
     _b64_views,
     _doubled_views,
+    _esc_decoded,
     _esc_windows,
     _pct_windows,
     _spaced_views,
@@ -365,16 +369,35 @@ _NOT_CSI = re.compile(r"[\x00-\x08\x0e-\x1a\x1c-\x1f\x7f-\x84\x86-\x9f]|\x1b(?!\
 
 
 def _join_runs(text: str) -> list[re.Pattern[str]]:
-    """How else to read ``text``, which has control characters, than by _FOLD_RUN: with
-    \\x1c-\\x1f and sequences of any length dropped (\\s reads \\x1c-\\x1f as blanks, but a client
-    draws them as nothing), as each kind of terminal reads them; and with each control character
-    dropped alone, as a browser, which shows the text inside a sequence (not for colour codes
-    only: that text splits what they colour)."""
+    """How else to read ``text`` than by _FOLD_RUN. If it has inline HTML tags: without them, as
+    a browser draws it. If it has control characters: with \\x1c-\\x1f and sequences of any length
+    dropped (\\s reads \\x1c-\\x1f as blanks, but a client draws them as nothing), as each kind of
+    terminal reads them; and with each control character dropped alone, as a browser, which shows
+    the text inside a sequence (not for colour codes only: that text splits what they colour)."""
+    tags = [TAG_RUN] if INLINE_TAG.search(text) else []
+    if not ANY_CONTROL.search(text):
+        return tags
     return [
+        *tags,
         _JOIN_RUN,
         *(_JOIN_RUNS_C1 if C1.search(text) else ()),
         *((_EACH_RUN,) if _NOT_CSI.search(text) else ()),
     ]
+
+
+def _tag_view(text: str, escapes: bool) -> tuple[str, list[int], list[int]] | None:
+    """``text`` as a browser draws it, if it has inline HTML tags: its character references (and
+    JSON escapes, with ``escapes`` or where they hide a tag) decoded, then without the tags. With
+    each character's start and end in ``text``."""
+    hidden = ESCAPED_TAG.search(text) is not None
+    if not hidden and INLINE_TAG.search(text) is None:
+        return None
+    esc = _ESC if escapes or (hidden and "\\u003c" in text.lower()) else _HTML_REF
+    shown, starts, ends = _esc_decoded(text, range(len(text)), esc)
+    drawn, origin = _folded(shown, _scan_fold_char, TAG_RUN)
+    if INLINE_TAG.search(shown) is None or origin is None:
+        return None
+    return drawn, [starts[i] for i in origin], [ends[i] for i in origin]
 
 
 def _end_of(origin: list[int], ends: list[int] | None, end: int) -> int:
@@ -419,8 +442,10 @@ def find_sensitive(
     scanned, origin = _folded(prefix, _scan_fold_char, _FOLD_RUN)
     folds = [(scanned, origin)]
     controls = ANY_CONTROL.search(prefix) is not None
-    joins = _join_runs(prefix) if controls else []
+    joins = _join_runs(prefix)
     for run in joins:
+        if run is TAG_RUN:
+            continue  # _tag_view reads the page decoded too
         joined = _folded(prefix, _scan_fold_char, run)
         if all(joined[0] != f[0] for f in folds):
             folds.append(joined)
@@ -435,6 +460,9 @@ def find_sensitive(
     passes: list[tuple[str, list[int] | None, list[int] | None, tuple[_Rule, ...]]] = [
         (*fold, None, rules) for fold in folds
     ]
+    if (drawn := _tag_view(prefix, escapes)) is not None:
+        passes.append((*drawn, rules))
+        folds.append(drawn[:2])
     if controls and _CONTROL.search(prefix):
         # Also as written: an escape sequence takes the character after it ("ESC SP A" ends in
         # the A of AKIA...), which the stripped view then loses.

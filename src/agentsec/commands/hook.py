@@ -112,6 +112,14 @@ def _unenforced(policy: Policy) -> str:
     return "returns_sensitive to public_sink (this hook does not record results)" if pair else ""
 
 
+def not_empty(text: str) -> str:
+    """An argparse type. An empty value is an unset shell variable (``--audit "$LOG"``): it must
+    not pass for an option left out."""
+    if not text.strip():
+        raise argparse.ArgumentTypeError("is empty (an unset variable?)")
+    return text
+
+
 def register(sub: Any) -> None:
     hk = sub.add_parser(
         "hook",
@@ -125,9 +133,14 @@ def register(sub: Any) -> None:
     )
     hk.add_argument("--policy", required=True, help="Tool policy (YAML).")
     hk.add_argument(
-        "--state-dir", required=True, help="Directory for per-session taint and call counts."
+        "--state-dir",
+        required=True,
+        type=not_empty,
+        help="Directory for per-session taint and call counts.",
     )
-    hk.add_argument("--audit", help="Append decisions to this hash-chained audit log.")
+    hk.add_argument(
+        "--audit", type=not_empty, help="Append decisions to this hash-chained audit log."
+    )
     hk.add_argument(
         "--block-approvals",
         action="store_true",

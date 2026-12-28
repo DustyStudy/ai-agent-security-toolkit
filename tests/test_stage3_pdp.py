@@ -61,7 +61,11 @@ def test_session_credential_is_refused_on_the_envoy_endpoint(tmp_path) -> None:
             headers = {auth.ENVOY_TOKEN_HEADER: token, "x-client-id": "fresh-1"}
             status, _, _ = req(srv, "POST", "/envoy/ext_authz/x", RPC, headers)
             assert status == 401
-        headers = {auth.ENVOY_TOKEN_HEADER: A, "x-client-id": "fresh-1"}
+        headers = {
+            auth.ENVOY_TOKEN_HEADER: A,
+            "x-client-id": "fresh-1",
+            "Content-Type": "application/json",
+        }
         assert req(srv, "POST", "/envoy/ext_authz/x", RPC, headers)[0] == 200
         # The session credential still works where it binds the session: /v1/check/*.
         status, _, _ = req(

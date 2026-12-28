@@ -281,6 +281,26 @@ def _warn_v026_sessions(state_dir: Path) -> None:
         )
 
 
+def _warn_value_labels(policy: Policy, whose: str) -> None:
+    """The one check ToolGuard makes that the PDP does not (docs/PDP.md, Limits): it keeps no
+    ``flow.value_labels``. Said only where the session taint does not cover the tool instead."""
+    rules = {name: r for name, r in policy.tools.items() if r.allow}
+    if not policy.flow.value_labels or not any(r.returns_untrusted for r in rules.values()):
+        return
+    open_ = sorted(
+        name
+        for name, r in rules.items()
+        if (r.public_sink or r.side_effects) and not (r.side_effects and policy.taint.enabled)
+    )
+    if open_:
+        _LOG.warning(
+            "pdp: %s policy: flow.value_labels is not checked here, so untrusted data may reach "
+            "%s; mark public_sink tools side_effects too, and keep taint on",
+            whose,
+            ", ".join(open_),
+        )
+
+
 @contextmanager
 def _own_faults() -> Iterator[None]:
     """Raise a ValueError that is not the caller's (a damaged audit log or session record) as a
@@ -340,6 +360,10 @@ class Engine:
         self._checks: dict[str, tuple[OutputGuard, InjectionScanner]] = {}
         self._default = self._rules_for(self.policy, self.profile)
         self._rules = {caller: self._resolve(t) for caller, t in self.tenants.items()}
+        _warn_value_labels(self.policy, "the server's")
+        for caller, tenant in self.tenants.items():
+            if tenant.policy is not None:
+                _warn_value_labels(tenant.policy, f"{caller}'s")
         self.output_guard = self._default.output_guard
         self.scanner = self._default.scanner
 

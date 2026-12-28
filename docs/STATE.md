@@ -56,7 +56,8 @@ quotas expire with their window.
 ## Failure
 
 A store that cannot answer fails closed. The PDP answers 503 (or 500 for a check already
-running), and every agentsec client reads that as `block`. The gateway refuses the request.
+running), and every agentsec client reads that as `block`. On the Envoy path both are 403,
+since Envoy with `failure_mode_allow: true` lets a request through on a 5xx. The gateway refuses the request.
 Nothing is let through unchecked.
 
 ## PDP sessions
@@ -82,9 +83,15 @@ untouched. This is safe while the PDP is running, from any host that can reach t
 
 ```bash
 agentsec pdp clear-session --state-dir /var/lib/agentsec-pdp --caller ci-agent
+AGENTSEC_REPLICA_ID=operator \
 agentsec pdp clear-session --state-url "$AGENTSEC_STATE_URL" --caller ci-agent --session run-42 \
-  --audit /var/log/agentsec/pdp-audit.jsonl
+  --audit /var/log/agentsec/operator-audit.jsonl   # not the PDP's own audit file
 ```
+
+If the command runs with the PDP's `AGENTSEC_AUDIT_ANCHOR_*` settings (as with `kubectl exec`), give it an
+`AGENTSEC_REPLICA_ID` of its own, as above, or another anchor folder or prefix: with its anchors among
+the PDP's, the PDP's intact log fails `audit verify --checkpoint` as TAMPERED, and a locked anchor cannot
+be deleted. Use one id per audit file.
 
 Give the PDP's `--state-dir` or a `--state-url` (`sqlite:///...`, `redis://...`); `$AGENTSEC_STATE_URL`
 wins over `--state-dir`, as it does for `pdp serve`. `--session` clears one bound session and
@@ -93,7 +100,8 @@ none matched. With `--audit` it appends two records (actor `operator`) to a hash
 a reset is on the record: `pdp_session_clear_started` before anything is cleared, and
 `pdp_session_cleared` with the result. If the log cannot be opened, its key cannot be loaded or the
 first record cannot be written (a full disk, a bad `AGENTSEC_AUDIT_*` setting), or `--audit` is empty (an
-unset variable in a script), nothing is cleared. If the second cannot be written, the command says so. If
+unset variable in a script), nothing is cleared. The same goes for a file another process is writing, such
+as a running PDP's own `--audit` file: a second writer would fork its chain, and it would never verify again. If the second cannot be written, the command says so. If
 the state store fails during the reset, the session may still be there: only the first record is written,
 so run the command again. Each of these exits 2. From Python the same reset,
 without the records, is:

@@ -933,6 +933,7 @@ def test_envoy_refuses_two_copies_of_identity_or_token(engine):
             s = socket.create_connection(("127.0.0.1", srv.server_port), timeout=LIVE_S)
             s.sendall(
                 b"POST /envoy/ext_authz/mcp HTTP/1.1\r\nHost: x\r\n"
+                b"Content-Type: application/json\r\n"
                 + f"{ENVOY_TOKEN_HEADER}: {TOKEN}\r\nmcp-session-id: m1\r\nx-user: alice\r\n".encode()
                 + extra
                 + f"Content-Length: {len(raw)}\r\n\r\n".encode()
@@ -1043,6 +1044,7 @@ def test_envoy_partial_body_flag_needs_one_false_copy(server):
         s = socket.create_connection(("127.0.0.1", server.server_port), timeout=LIVE_S)
         s.sendall(
             b"POST /envoy/ext_authz/mcp HTTP/1.1\r\nHost: x\r\n"
+            b"Content-Type: application/json\r\n"
             + f"{ENVOY_TOKEN_HEADER}: {TOKEN}\r\nmcp-session-id: m1\r\n".encode()
             + b"x-envoy-auth-partial-body: "
             + flags

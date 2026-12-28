@@ -8,11 +8,13 @@ read a keyed log.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import shutil
 import sys
 import tempfile
+from collections.abc import Iterator
 from pathlib import Path
 from typing import IO, Any
 
@@ -29,6 +31,42 @@ from agentsec.middleware.audit import AuditLogger, FileSink, VerifyResult, key_i
 from agentsec.middleware.ocsf import to_ocsf
 
 ORDER = 110
+
+
+@contextlib.contextmanager
+def only_writer(path: str | Path) -> Iterator[None]:
+    """Be the one process that writes the audit log ``path``, or raise OSError: two would fork its
+    chain. An OS lock on ``<path>.lock``, which a crash cannot leave held. ``pdp serve``,
+    ``pdp clear-session`` and ``audit-rotate`` take it. FileSink does not: the Claude Code hook
+    runs one process per call on one file, under its own lock."""
+    from agentsec.integrations.claude_code import _try_lock
+
+    log = Path(os.path.realpath(path))
+    if _files.is_descriptor(path) or (log.exists() and not log.is_file()):
+        yield  # /dev/stdout, a pipe: no chain to resume
+        return
+    _files.make_dirs(log.parent, 0o750)
+    # Private: any account that can open the file can hold its lock, and keep the PDP down.
+    flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(f"{log}.lock", flags | os.O_CREAT | os.O_EXCL, _files.PRIVATE)
+        made = True
+    except FileExistsError:
+        fd = os.open(f"{log}.lock", flags)
+        made = False
+    try:
+        # One that root makes goes to the log's owner, or it would stop a service that runs as
+        # another user. Only a new one: a file found there may be a hard link to another.
+        if made and sys.platform != "win32" and os.geteuid() == 0:
+            owner = os.stat(log if log.exists() else log.parent)
+            # Root without CAP_CHOWN (a container that drops all) may not: it keeps the file.
+            with contextlib.suppress(OSError):
+                os.fchown(fd, owner.st_uid, owner.st_gid)
+        if not _try_lock(fd):
+            raise OSError(f"another process writes the audit log {log}: give each its own file")
+        yield
+    finally:
+        os.close(fd)
 
 
 def clean(text: str, limit: int = 300) -> str:
@@ -346,6 +384,17 @@ def cmd_export(args: argparse.Namespace) -> int:
 
 
 def cmd_rotate(args: argparse.Namespace) -> int:
+    with contextlib.ExitStack() as held:
+        if Path(args.file).is_file():  # else no log to rotate, which _rotate reports
+            try:
+                held.enter_context(only_writer(args.file))
+            except OSError as exc:
+                print(f"error: {clean(str(exc))}", file=sys.stderr)
+                return 2
+        return _rotate(args)
+
+
+def _rotate(args: argparse.Namespace) -> int:
     """Append a signed key rotation record to a stopped agent's keyed log (one writer per file),
     after the whole log verifies under the given keys. Anchored as the agent would anchor it
     (``AGENTSEC_AUDIT_ANCHOR_*``); exit 1 if that anchor fails."""

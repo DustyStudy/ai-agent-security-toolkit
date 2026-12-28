@@ -588,7 +588,9 @@ class GuardedMCPClient:
         listing = await self._client.list_tools(**kwargs)
         tools = list(_get(listing, "tools", default=[]))
         # A cursor means more pages exist, so do not call unseen pinned tools "removed".
-        paged = bool(_get(listing, "nextCursor", "next_cursor")) or bool(kwargs.get("cursor"))
+        # mcp.Client takes cursor=, mcp.ClientSession params=PaginatedRequestParams(cursor=...).
+        cursor = kwargs.get("cursor") or _get(kwargs.get("params"), "cursor")
+        paged = bool(_get(listing, "nextCursor", "next_cursor")) or bool(cursor)
 
         # Off the event loop: a hostile listing must not stall every other request.
         found = await asyncio.to_thread(scan_tool_definitions, tools, self._scanner)

@@ -1404,6 +1404,11 @@ def _tree_calls(
         if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
             name = f"{node.func.value.id}.{node.func.attr}"
         if name is not None and (known.every or ok(name)):
+            # A variable, or a member of a library's module: from re import search; search(...).
+            var = node.func.value if isinstance(node.func, ast.Attribute) else node.func
+            if not known.every and not aliased and id(var) in bound()[0] and id(var) not in hot:
+                if var is node.func or flow and _tail(var) in flow.library:
+                    continue
             # A plain word of the system text is the function the code defined by that name.
             if not value_ok(name) and not known.every and id(node.func) in bound()[1]:
                 continue
@@ -1613,6 +1618,7 @@ class _Flow:
         self.opened: Counter[str] = Counter()  # those bound to open(...), how many times
         self.modules: set[str] = set()  # libraries imported as a whole
         self.members: set[str] = set()  # names imported in another way
+        self.library: set[str] = set()  # names imported from libraries only
         # What a method with a tool's name is given goes to its object: (object, method) by call.
         self.fed: dict[str | int, tuple[str, str]] = {}
         self.direct: set[str | int] = set()  # what the tools reach in another way
@@ -1624,6 +1630,7 @@ class _Flow:
             self._declare(node)
         files = {n for n, times in self.opened.items() if times == self.made[n]} - self.names
         self.modules -= self.members | self.made.keys()
+        self.library -= self.made.keys()
         self.names.update(self.made)
         self.files = set() if "open" in self.names else files
         calls: list[tuple[ast.Call, int]] = []
@@ -1669,6 +1676,8 @@ class _Flow:
                 whole_library = not source and _is_library(a.name)
                 (self.modules if whole_library else self.members).add(name)
                 self.builtins = self.builtins or "builtins" in (source, a.name)
+                if _is_library(source or a.name):
+                    self.library.add(name)
                 if source in ("builtins", "importlib"):
                     self._link(a.name, name)
                 if _holds_tools(f"{source}.{a.name}" if source else a.name):

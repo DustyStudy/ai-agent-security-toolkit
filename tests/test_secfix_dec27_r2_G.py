@@ -131,3 +131,50 @@ HANDED_ON = {
 @pytest.mark.parametrize("code", HANDED_ON.values(), ids=list(HANDED_ON))
 def test_object_that_may_hold_the_tools_is_followed(code):
     assert "run_shell" in _names(_py(code))
+
+
+# ---------------------------------------------------- r2-G3: a variable called by a tool's name
+VARIABLES = {
+    "re": "from re import search\nif search('a', s):\n    print(1)",
+    "crewai": "from crewai import Agent, Task\nt = Task(description='x', agent=a)",
+    "lambda": "search = lambda q: q\nprint(search('x'))",
+    "partial": "from functools import partial\nfetch = partial(get, timeout=5)\nfetch(url)",
+    "parameter": "def retry(fetch):\n    return fetch()",
+    "loop": "for write in writers:\n    write('x')",
+    "both_imports": (
+        "try:\n    from re import search\nexcept ImportError:\n    from regex_x import find\n"
+        "    search = find\nsearch('a', s)"
+    ),
+    "module_functions": "from pyspark.sql import functions\nfunctions.search(c)",
+    "module_tools": "from langchain_community import tools\ntools.search('x')",
+}
+
+
+@pytest.mark.parametrize("code", VARIABLES.values(), ids=list(VARIABLES))
+def test_variable_called_by_a_tools_name_is_not_the_tool(code):
+    assert not _names(_py(code))
+
+
+R = "run_shell(cmd='id')"
+STILL_TOOLS = {
+    "own_import": f"from tools import run_shell\n{R}",
+    "def": f"def run_shell(cmd): pass\n{R}",
+    "maybe_bound": f"if a:\n    run_shell = 1\n{R}",
+    "member": f"run_shell = tools.run_shell\n{R}",
+    "loop_over_it": f"for run_shell in [run_shell]:\n    {R}",
+    "picked": f"run_shell = [t for t in tools if t.name == n][0]\n{R}",
+    "first": f"run_shell = next(iter(tools.values()))\n{R}",
+    "deleted": f"run_shell = 1\ndel run_shell\n{R}",
+    "in_a_class": f"class A:\n    run_shell = 1\n{R}",
+    "imported_again": f"from re import search as run_shell\nfrom tools import run_shell\n{R}",
+    "namespace_of_the_client": f"tools = self.tools\ntools.{R}",
+    "namespace_made": f"tools = Toolbox()\ntools.{R}",
+    "namespace_rebound": f"from langchain_community import tools\ntools = self.tools\ntools.{R}",
+    "namespace_from_elsewhere": f"from agent import tools\ntools.{R}",
+    "namespace_import_may_not_run": f"if a:\n    from pyspark.sql import functions\nfunctions.{R}",
+}
+
+
+@pytest.mark.parametrize("code", STILL_TOOLS.values(), ids=list(STILL_TOOLS))
+def test_name_that_may_reach_the_tool_still_counts(code):
+    assert "run_shell" in {n.rpartition(".")[2] for n in _names(_py(code))}

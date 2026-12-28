@@ -431,7 +431,7 @@ class _Lines:
         lines = text.split("\n")
         lines[-1] = "\n" + lines[-1]  # it ends at the text's end, not at a line feed: its own kind
         analysis, needed = _analysis_by_id()
-        low = ""
+        low, here = "", frozenset[str]()  # the new lines in small letters, the literals in them
         seen = self.seen[ascii_only]
         new = [x for x in dict.fromkeys(lines) if x not in seen]
         if ascii_only:  # an ASCII line reads the same under both rules
@@ -441,7 +441,8 @@ class _Lines:
         joined = _joined(new)
         if new:
             low = _lowered(joined)
-            self.present |= {x for x in needed - self.present if x in low}
+            here = frozenset(x for x in needed if x in low)
+            self.present |= here
         place = _heads()[1]
         heads = {
             place[id(r.pattern)]
@@ -456,8 +457,10 @@ class _Lines:
             if len(new) < len(whole := list(dict.fromkeys(lines))):
                 new, joined = whole, _joined(whole)
                 low = _lowered(joined)
+                here = frozenset(x for x in needed if x in low)
         if new:
-            self._search(new, joined, low, seen, ascii_only)
+            here |= {x for x in _needs(frozenset(self.heads)) - needed if x in low}
+            self._search(new, joined, low, here, seen, ascii_only)
         spots: dict[int, list[int]] = {}
         at = 0
         for x in lines:
@@ -472,13 +475,13 @@ class _Lines:
         new: list[str],
         text: str,
         low: str,
+        present: frozenset[str],
         seen: dict[str, tuple[tuple[int, int], ...]],
         ascii_only: bool,
     ) -> None:
         starts = list(itertools.accumulate((len(x) + 1 for x in new[:-1]), initial=0))
         found: list[list[tuple[int, int]]] = [[] for _ in new]
         known, patterns = _heads()[0], _head_patterns(ascii_only)
-        present = frozenset(x for x in _needs(frozenset(self.heads)) if x in low)
         at: dict[str, list[int] | None] = {}
         for head in sorted(self.heads):
             checkpoint()

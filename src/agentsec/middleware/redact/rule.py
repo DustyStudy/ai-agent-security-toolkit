@@ -56,6 +56,8 @@ _CARD_NETWORKS: tuple[tuple[tuple[int, int], tuple[int, ...]], ...] = (
 
 def _card_ok(candidate: str) -> bool:
     """Luhn, a known network prefix and length, and one consistent grouping."""
+    if candidate[:1] in ("0", "1", "7", "8", "9"):  # no network's: most numbers stop here
+        return False
     if not _luhn_ok(candidate):
         return False
     digits = "".join(c for c in candidate if c.isdigit())

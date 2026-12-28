@@ -64,6 +64,7 @@ spec:
             request_mutations:
             - remove: x-agentsec-credential
             - remove: x-agentsec-decision
+            - remove: content-encoding   # the PDP checks the body as sent
 ---
 # The PDP check itself, for every request: a rule that lists paths or methods lets the rest
 # reach the app unchecked (another mount, /MCP, a method the app also reads as POST). The PDP
@@ -93,6 +94,7 @@ metadata:
   namespace: agentsec
 spec:
   replicas: 1          # state is files under --state-dir: one process per state directory
+  strategy: {type: Recreate}   # a second PDP on the same --audit file does not start
   selector:
     matchLabels: {app: agentsec-pdp}
   template:

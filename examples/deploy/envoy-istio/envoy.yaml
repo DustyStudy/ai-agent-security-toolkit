@@ -37,6 +37,8 @@ static_resources:
                 request_mutations:
                 - remove: x-agentsec-credential
                 - remove: x-agentsec-decision
+                # The PDP checks the body as sent: the upstream must not decompress it.
+                - remove: content-encoding
                 - append:
                     header: {key: x-agentsec-identity, value: demo-run-1}
                     append_action: OVERWRITE_IF_EXISTS_OR_ADD
@@ -48,7 +50,9 @@ static_resources:
                 max_request_bytes: 1048576
                 allow_partial_message: false     # over the limit: Envoy answers 413
               allowed_headers:
-                patterns: [{exact: x-agentsec-identity}]
+                # content-type: the PDP answers 403 without it (a client's charset can make the
+                # upstream read another message than the one the PDP checked).
+                patterns: [{exact: x-agentsec-identity}, {exact: content-type}, {exact: content-encoding}]
               http_service:
                 server_uri: {uri: "http://pdp:8787", cluster: agentsec_pdp, timeout: 5s}
                 path_prefix: /envoy/ext_authz

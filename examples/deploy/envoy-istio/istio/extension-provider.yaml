@@ -21,7 +21,9 @@ spec:
         includeRequestBodyInCheck:
           maxRequestBytes: 1048576
           allowPartialMessage: false     # over the limit: 413 (the PDP also refuses partial bodies)
-        includeRequestHeadersInCheck: ["x-agentsec-identity"]
+        # content-type: the PDP answers 403 without it (a client's charset can make the app
+        # read another message than the one the PDP checked).
+        includeRequestHeadersInCheck: ["x-agentsec-identity", "content-type", "content-encoding"]
         # The PDP authenticates its caller by this header. The value here is fixed text in the
         # mesh config, readable by whoever can read the istio ConfigMap: see the README.
         includeAdditionalHeadersInCheck:

@@ -109,6 +109,8 @@ paths:
       parameters:
         - {name: path, in: path, required: true, schema: {type: string}}
         - {name: x-envoy-auth-partial-body, in: header, schema: {type: string}}
+        - {name: Content-Type, in: header, description: "The client's own, forwarded by Envoy. A body needs a JSON type with no parameter but charset=utf-8, else 403.", schema: {type: string}}
+        - {name: Content-Encoding, in: header, description: "403 for a body with one other than identity.", schema: {type: string}}
       responses:
         "200":
           description: Allowed. With one tools/call and a signing key, x-agentsec-credential carries a scoped credential.

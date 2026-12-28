@@ -411,6 +411,11 @@ def test_a_comma_in_a_flags_value_is_cut_with_it(flag: str) -> None:
     assert out.startswith(flag.strip()) and out.endswith("] run")
 
 
+def test_a_long_password_with_separators_is_cut_whole() -> None:
+    long = ",".join([S] * 40) + "," + S * 40
+    assert redact_text(f"https://x/?{PW}={long}&a=b")[0] == f"https://x/?{PW}={MARK}&a=b"
+
+
 def test_helm_takes_only_an_escaped_comma() -> None:
     out = _hidden(f"helm install --set a=b,db.{PW}={S1}\\,{S2},c=d x")
     assert out == f"helm install --set a=b,db.{PW}={MARK},c=d x"
@@ -532,6 +537,11 @@ def test_labels_and_references_in_xml_stay(text: str) -> None:
         (f'{PW}=$"', 'a\\"'),
         ("", f'{PW}=$"'),
         ("--set ", f"{PW}=a\\,"),
+        ("", f"{PW}=a;!"),
+        ("", f"{PW}=a,!"),
+        ("", f"{PW}={PW}="),
+        ("", f"{PW}=" * 9 + "a,!"),
+        ("", f"-{PW}=a,!"),
         ("", "--set a"),
         ("", "<!--"),
         ("<value>a</value>", "<!-- -->"),

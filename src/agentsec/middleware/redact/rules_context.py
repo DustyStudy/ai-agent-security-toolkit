@@ -214,12 +214,14 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
     *_multi_line_rules("password_assignment", _PW_KEY),
     *_multi_line_rules("secret_assignment", _CREDENTIAL_FIELD),
     *(
-        _Rule(kind, "secret", re.compile(before + name + "=" + value), check=check, group=1)
+        _Rule(
+            kind, "secret", re.compile(before + name + "=" + value), check=check, group=1, rest=rest
+        )
         for kind, name in (
             ("password_assignment", _PW_NAME),
             ("secret_assignment", _CREDENTIAL_NAME),
         )
-        for before, value, check in _SPLIT_RUNS
+        for before, (value, rest), check in _SPLIT_RUNS
     ),
     _Rule(
         "password_assignment",

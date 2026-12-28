@@ -103,7 +103,7 @@ def _assignment_rules(
                 + r"(?!\\{0,7}[\"'])"
                 + _REDACTED
                 + r"([^\s\"'&,;]{4,}|[^\s\"'&,;\\]{0,3}\\(?=\r?\n)"
-                + (r"|[^\s\"'&,;\\]{1,3}(?=,[^\s\"'&;]*\d)(?=" + more + "))" if comma else ")")
+                + (r"|[^\s\"'&,;\\]{1,3}(?=,[^\s\"'&;]{0,64}\d)(?=" + more + "))" if comma else ")")
             ),
             check=check,
             group=1,
@@ -251,20 +251,23 @@ def _split_password(m: re.Match[str]) -> bool:
     return listed is not None and _first_word_holds(m, 1) and _holds_value(m)
 
 
-def _split_run(stop: str, sep: str) -> str:
+def _split_run(stop: str, sep: str) -> tuple[str, re.Pattern[str]]:
     """A value (group 1) with a ``sep`` inside, in a format where it runs on to one of ``stop``. A
-    separator before the next field (name=) or before nothing ends it."""
+    separator before the next field (name=) or before nothing ends it. The pattern reads only its
+    first 8 parts, for the check; the second one reads on once that passes. Unbounded, a text of
+    values that fail the check ("pw=a;!" repeated) was read to its end from each of them."""
     unit = "[^" + stop + sep + "]"
+    more = "[" + sep + r"]++(?![\w.-]{1,64}[ \t]*[=:])"
     return (
         r"(?!\\{0,7}[\"'])"
         + _REDACTED
         + "("
         + unit
-        + "{0,4096}+(?:["
-        + sep
-        + r"]++(?![\w.-]{1,64}[ \t]*[=:])"
+        + "{0,128}+(?:"
+        + more
         + unit
-        + "++)++)"
+        + "{1,128}+){1,8}+)",
+        re.compile("(?:" + unit + "++|" + more + "(?=" + unit + "))*+"),
     )
 
 
@@ -282,16 +285,20 @@ def _beside(before: str, after: str) -> Callable[[re.Match[str]], bool]:
     head, tail = re.compile("(?:" + before + r")\Z"), re.compile(after)
 
     def ok(m: re.Match[str]) -> bool:
+        if not (_first_word_holds(m, 1) and _holds_value(m)):  # the cheaper check first
+            return False
         s, start = m.string, m.start()
         near = head.search(s, max(0, start - 256), start) or tail.match(s, m.end(1), m.end(1) + 256)
-        return near is not None and _first_word_holds(m, 1) and _holds_value(m)
+        return near is not None
 
     return ok
 
 
 # Where a value goes on past the "," ";" or "&" that ends it elsewhere: what comes before its key,
 # the value, and what must stand beside them.
-_SPLIT_RUNS: tuple[tuple[str, str, Callable[[re.Match[str]], bool]], ...] = (
+_SPLIT_RUNS: tuple[
+    tuple[str, tuple[str, re.Pattern[str] | None], Callable[[re.Match[str]], bool]], ...
+] = (
     # A URL's query or a form body: to the "&".
     (
         "",
@@ -324,7 +331,7 @@ _SPLIT_RUNS: tuple[tuple[str, str, Callable[[re.Match[str]], bool]], ...] = (
     ),
     (
         r"(?<![\w-])--set(?:-[a-z]{1,16})?(?:=|[ \t]+)[^\s\"']{0,256}?",
-        _REDACTED + r"([^\s\"'`&;|,\\]{0,4096}+(?:\\[^\s\"'][^\s\"'`&;|,\\]*+)++)",
+        (_REDACTED + r"([^\s\"'`&;|,\\]{0,4096}+(?:\\[^\s\"'][^\s\"'`&;|,\\]*+)++)", None),
         lambda m: _first_word_holds(m, 1),
     ),
 )

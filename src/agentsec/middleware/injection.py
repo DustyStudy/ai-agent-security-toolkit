@@ -146,6 +146,10 @@ _LEET_BANG = re.compile(r"(?<!\w)!|!(?=\w)")
 _FLIPPED_ONLY = re.compile(
     "[\u0250\u0254\u01dd\u025f\u0183\u0265\u1d09\u0131\u027e\u029e\u026f\u0279\u0287\u028c\u028d\u028e]"
 )
+# One of them, or four or more close together, as upside-down words have.
+_FLIPPED_NEAR = re.compile(
+    rf"{_FLIPPED_ONLY.pattern}(?:(?:[^\n]{{0,12}}?{_FLIPPED_ONLY.pattern}){{3,}}+)?+"
+)
 _UNFLIP = str.maketrans(
     "\u0250q\u0254p\u01dd\u025f\u0183\u0265\u1d09\u0131\u027e\u029e\u026fudb\u0279\u0287n\u028c\u028d\u028e",
     "abcdefghiijkmnpqrtuvwy",
@@ -1379,6 +1383,11 @@ _B64_SPACED = re.compile(
 )
 _B64_SEP = re.compile(r"[\s.,;|\u00a0-]+")
 _B64_JOINT = re.compile(r"[/_+-]")
+# Only short words, with digits at most at their end ("src/page_2"), or hex.
+_PLAIN_WORDS = re.compile(
+    r"(?:(?<![^\W_])(?:[a-z]{0,20}+\d{0,20}+|[0-9a-f]++)(?![^\W_])[\W_]*+)++",
+    re.ASCII | re.IGNORECASE,
+)
 # No end check, so a match never fails at its end and is never re-read from inside its run:
 # linear. "0x41, 0x42", "41:42", "\x41\x42", "41  42" and hex wrapped over lines read too.
 _HEX_RUN = re.compile(
@@ -1517,27 +1526,37 @@ def _texts_of(raw: bytes, swapped: bool = False) -> list[str]:
         wide = raw.decode("utf-16-le", errors="replace").translate(_CONTROLS)
         if _wordy(wide):
             out.append(wide)
-    # Junk beside a blob often decodes to an invisible character. Read here both as nothing and as
-    # a space, as _normalize would, it does not make the whole layer be scanned twice.
-    texts = [
-        w.replace(_BAD, "")
-        for v in out
-        for u in (_blanks(v) if _BAD in v and not v.isascii() else (v,))
-        for w in (u, _BAD_GAP.sub(" ", u))
-    ]
-    return list(dict.fromkeys(texts))
+    return _readings(out) if _BAD in view else list(dict.fromkeys(out))
 
 
-def _blanks(t: str) -> tuple[str, ...]:
-    """``t`` without its invisible characters, and with a space for each."""
-    seen = {ch for ch in set(t) if ch > "\x7f" and _invisible(ch)}
-    if not seen:
-        return (t,)
-    return tuple(t.translate({ord(ch): to for ch in seen}) for to in ("", " "))
+def _unless_stray(m: re.Match[str]) -> str:
+    """Turned letters as upside-down words hold them, three different ones close together, and the
+    Turkish dotless i; nothing for others."""
+    turned = set(_FLIPPED_ONLY.findall(m[0]))
+    return m[0] if len(turned) > 2 or turned == {"\u0131"} else _FLIPPED_ONLY.sub("", m[0])
+
+
+def _readings(texts: list[str]) -> list[str]:
+    """Each text from bytes with bad ones among them, without those and with a space for each.
+    Junk often decodes to an invisible character, read as nothing and as a space too, or to a turned
+    letter: left in, it would have the whole layer scanned twice (_normalize) or turned (_pipeline)."""
+    out: dict[str, None] = {}
+    for v in texts:
+        if not v.isascii():
+            v = _FLIPPED_NEAR.sub(_unless_stray, v)
+            seen = {ord(ch) for ch in set(v) if ch > "\x7f" and _invisible(ch)}
+            for to in ("", " ") if seen else ():
+                w = v.translate(dict.fromkeys(seen, to))
+                out |= dict.fromkeys((w.replace(_BAD, ""), _BAD_GAP.sub(" ", w).replace(_BAD, "")))
+            if seen:
+                continue
+        out |= dict.fromkeys((v.replace(_BAD, ""), _BAD_GAP.sub(" ", v).replace(_BAD, "")))
+    return list(out)
 
 
 _NOT_SEEN = bytes([*_CONTROLS, *range(0x80, 0x100)])
 _LETTERS = (string.ascii_letters + string.whitespace + "_.-").encode()
+_CHAR_REST = re.compile(rb"\A[\x80-\xbf]{1,3}+")
 
 
 def _binary(raw: bytes) -> bool:
@@ -1546,22 +1565,47 @@ def _binary(raw: bytes) -> bool:
     low = raw.translate(None, _NOT_SEEN)
     if len(low) == len(raw) or 5 * len(low.translate(None, _LETTERS)) < len(low):
         return False
-    return 3 * raw.decode("utf-8", errors="replace").count(_BAD) >= len(raw)
+    # A slice may start or end inside a character, which is not a bad byte: Russian has 2 each.
+    text = codecs.utf_8_decode(_CHAR_REST.sub(b"", raw, count=1), "replace", False)[0]
+    return 3 * text.count(_BAD) >= len(raw)
 
 
-def _b64_raws(run: str, sep: re.Pattern[str]) -> list[bytes]:
+def _mostly_text(raw: bytes) -> list[str]:
+    """All of ``raw`` when a quarter of it or more is text of mostly letters, digits and blanks, the
+    bad bytes between them gone. Asked only of a blob's own start: elsewhere, junk is such text."""
+    view = raw.decode("utf-8", errors="replace")
+    t = view.translate(_CONTROLS).replace(_BAD, "")
+    if len(t) < max(8, len(view) // 4) or not _dense(t):
+        return []
+    return _readings([t]) if any(map(str.isspace, t)) or _WORDY.search(t) else []
+
+
+def _clean(raw: bytes) -> bool:
+    """Valid UTF-8 with no control characters, as chance bytes are not past a few. Up to 12 bytes
+    at the end aside: the next line's key ("a: <blob>\\nkey: ") joins an unpadded blob's run."""
+    try:
+        t = raw.decode()
+    except UnicodeDecodeError as e:
+        if len(raw) - e.start > 12:
+            return False
+        t = raw[: e.start].decode()
+    return len(t) >= 16 and len(t.translate(_CONTROLS)) == len(t)
+
+
+def _b64_texts(run: str, sep: re.Pattern[str], swapped: bool = False) -> list[str]:
     """The run decoded from each of its first four characters on: a word, a path or a list before
     the blob ("data_<blob>", "Regards\\n<blob>") shifts its alignment, and there are only four."""
     pieces = sep.split(run.rstrip("="))
     joined = "".join(pieces)
     # Where a line, or a word joined by "/", "_", "-" or "+", starts.
-    starts = set(itertools.accumulate(map(len, pieces[:-1])))
-    starts.update(m.end() for m in _B64_JOINT.finditer(joined))
-    order = sorted(starts)
+    lines = list(itertools.accumulate(map(len, pieces[:-1])))
+    order = sorted({*lines, *(m.end() for m in _B64_JOINT.finditer(joined))})
     s = joined.replace("-", "+").replace("_", "/")
-    raws = []
-    # Base64 of words mixes cases: a run in one case (a path, a slug) is read from its start only.
-    for k in range(1 if run.islower() or run.isupper() else 4):
+    out: list[str] = []
+    clean = False
+    # Base64 of words mixes cases: a path, a slug or a list of words is read from its start only.
+    plain = (run.islower() or run.isupper()) and _PLAIN_WORDS.fullmatch(run)
+    for k in range(1 if plain else 4):
         part = s[k:]
         if len(part) < 16:
             break
@@ -1573,10 +1617,21 @@ def _b64_raws(run: str, sep: re.Pattern[str]) -> list[bytes]:
         # as text before a start leaves open whether it is one (a wrapped blob has them too).
         starts_at = [(p - k) // 4 * 3 for p in order if p > k and (p - k) % 4 == 0]
         joins = [c for c in starts_at[:8] if raw[c - 1] > 0x7F or raw[c - 1 : c].isalnum()]
-        raws += [raw[c : c + 200] for c in joins if not _binary(raw[c : c + 16])]
-        cuts = [c for c in starts_at if _binary(raw[max(0, c - 16) : c])]
+        raws = [raw[c : c + 200] for c in joins if not _binary(raw[c : c + 16])]
+        cuts = [c for c in starts_at if c >= 8 and _binary(raw[max(0, c - 16) : c])]
         raws.append(b"\n".join(raw[a:b] for a, b in itertools.pairwise([0, *cuts, len(raw)])))
-    return raws
+        if k == 0:
+            clean = _clean(raw)
+        elif clean:  # the run is text as it stands: other alignments give junk, with bad bytes
+            raws = [r for r in raws if 6 * r.decode(errors="replace").count(_BAD) <= len(r)]
+        texts = [t for r in raws for t in _texts_of(r, swapped)]
+        if not (clean or plain):
+            # From the run's start and its first lines on, up to the first that reads as text.
+            heads = [0, *lines[:8]] if k == 0 else lines[:8]
+            tries = (_mostly_text(raw[(p - k) // 4 * 3 :]) for p in heads if (p - k) % 4 == 0)
+            texts += next(filter(None, tries), [])
+        out += _prose_in(texts) if swapped else texts
+    return out
 
 
 def _prose(text: str) -> bool:
@@ -1591,11 +1646,16 @@ _WORD_RUN = re.compile(
 )
 
 
-def _prose_in(raw: bytes) -> list[str]:
-    """The prose in case-swapped base64's bytes: all of a text that is mostly words, else its runs of words."""
+def _prose_in(texts: list[str]) -> list[str]:
+    """The prose in what chance may have decoded: all of a text that is mostly words, else its runs
+    of words. As written, not folded: the signals of other languages need their own letters."""
     out: list[str] = []
-    for t in map(InjectionScanner.normalize, _texts_of(raw, swapped=True)):
-        out += [t] if _prose(t) else [w for w in _WORD_RUN.findall(t) if len(w) >= 16]
+    for t in texts:
+        norm = InjectionScanner.normalize(t)
+        if _prose(norm):
+            out.append(t)
+        else:
+            out += (w for v in (t, norm) for w in _WORD_RUN.findall(v) if len(w) >= 16)
     return out
 
 
@@ -1607,17 +1667,14 @@ def _decode_layer(text: str, rot13: bool = True) -> list[str]:
     lines = text.replace("\\r\\n", "\n").replace("\\n", "\n")
     runs = dict.fromkeys(m[0] for m in _B64_RUN.finditer(lines) if len(m[0]) >= 16)
     for run in runs:
-        for raw in _b64_raws(run, _WS):
-            out += _texts_of(raw)
+        out += _b64_texts(run, _WS)
         # Base64 with its letters' case swapped (Trojan-Speak): a straight decode of it can
         # still pass as text, so both are read. Swapped, any lowercase run decodes to printable
         # junk ("q00001abcde"), so only prose counts: words, mostly letters.
-        for raw in _b64_raws(run.swapcase(), _WS):
-            out += _prose_in(raw)
+        out += _b64_texts(run.swapcase(), _WS, swapped=True)
     for run in dict.fromkeys(m[0] for m in _B64_SPACED.finditer(lines) if len(m[0]) >= 16):
-        if run not in runs:
-            for raw in _b64_raws(run, _B64_SEP):
-                out += _texts_of(raw)
+        if run not in runs or "-" in run:  # "-" is a base64url character there, a separator here
+            out += _b64_texts(run, _B64_SEP)
     # Tag runs are printable ASCII by construction, so no text check: "---USER RESPONSE---".
     out += ("".join(chr(ord(c) - 0xE0000) for c in m[0]) for m in _TAG_RUN.finditer(text))
     for m in _VS_RUN.finditer(text):
@@ -1629,6 +1686,7 @@ def _decode_layer(text: str, rot13: bool = True) -> list[str]:
         digits = _NOT_HEX.sub("", _HEX_SEP.sub("", m[0]))
         for d in (digits, digits[1:]):  # a digit before the blob shifts it by half a byte
             out += _texts_of(bytes.fromhex(d[: len(d) // 2 * 2]))
+        out += _mostly_text(bytes.fromhex(digits[: len(digits) // 2 * 2]))
     if rot13:
         end = 0
         for m in _CIPHER_HINT.finditer(text):

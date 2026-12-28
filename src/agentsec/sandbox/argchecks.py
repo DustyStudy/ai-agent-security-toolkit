@@ -96,11 +96,14 @@ _URL_VALUE = re.compile(
     r"|[\w.\-]+@[\w.\-\[\]:][\w.\-\[\]]*+:(?:\S.*+)?",
     re.I | re.S,
 )
-# The start of an scp-form remote ("git@host:org/x", also "git@host: x", and "host.name:x"
-# unless a number follows, a port) in a _TARGET_ARG argument.
-_SCP = re.compile(
+# The start of an scp-form remote in a _TARGET_ARG argument: "git@host:org/x", and in one named
+# as a git remote or a host also "git@host: x" and "host.name:x", unless a number follows, a port
+# (under "target" or "src" that is a module's entry point, a package or a mount).
+_SCP = re.compile(r"[^\s/?#\\:@]++@[^\s/?#\\:@]++:(?!//)(?=\S)")
+_GIT_SCP = re.compile(
     r"[^\s/?#\\:@]++@[^\s/?#\\:@]++:(?!//)|(?:[\w\-]++\.)++[\w\-]++:(?!//)(?=[^\s\d])"
 )
+_GIT_ARG = re.compile(_HOST_ARG.pattern[:-2] + r"|remote|origin|repo|repository)$", re.IGNORECASE)
 # What may stand around a URL without stopping a client: control characters and blanks, quotes,
 # brackets, invisible characters.
 _AROUND = (
@@ -169,14 +172,17 @@ def is_fetch_target(tool: str, arg: str, declared_type: str | None) -> bool:
 
 def _remote(arg: str, value: str) -> str | None:
     """``git@host:`` when ``value`` is an scp-form remote in an argument named as a target."""
-    m = _SCP.match(_url_text(value)) if _TARGET_ARG.search(_snake(arg)) else None
+    name = _snake(arg)
+    if not _TARGET_ARG.search(name):
+        return None
+    m = (_GIT_SCP if _GIT_ARG.search(name) else _SCP).match(_url_text(value))
     return m and m[0]
 
 
 def holds_target(arg: str, value: Any, depth: int = 0) -> bool:
     """Whether an argument's value is a fetch target whatever the names say: a string that is
-    a whole URL or an scp-form remote (outside an argument named as content, such as ``body``), or a mapping with a
-    target-named key (``options={"url": ...}``). A URL inside longer text is not a target."""
+    a whole URL or an scp-form remote (outside an argument named as content, such as
+    ``body``), or a mapping with a target-named key (``options={"url": ...}``). A URL inside longer text is not a target."""
     if depth > _MAX_DEPTH:
         return True  # strings() refuses it too
     if isinstance(value, str):

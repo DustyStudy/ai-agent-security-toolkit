@@ -176,7 +176,7 @@ def test_a_number_declared_as_one_is_no_host(arg, kind, value):
 
 
 # ------------------------------------------------------------------ A5: scp-form remotes
-@pytest.mark.parametrize("arg", ["repository", "remote", "src", "url"])
+@pytest.mark.parametrize("arg", ["repository", "remote", "url"])
 @pytest.mark.parametrize(
     "value",
     [
@@ -194,6 +194,11 @@ def test_the_host_of_an_scp_form_remote_is_judged(arg, value):
     assert _refused("clone", "options", {arg: value})
 
 
+def test_a_remote_with_a_user_is_judged_under_any_target_name():
+    assert _refused("clone", "src", f"git@{INTERNAL}:org/x")
+    assert _refused("clone", "target", "git@10.0.0.5:org/x")
+
+
 @pytest.mark.parametrize(
     ("arg", "value"),
     [
@@ -201,6 +206,10 @@ def test_the_host_of_an_scp_form_remote_is_judged(arg, value):
         ("repository", "github.com:org/x"),
         ("target", "C:\\work\\x.local"),
         ("target", "note: see x.local"),
+        ("target", "app.internal:create_app"),
+        ("target", "com.example.internal:core:1.0"),
+        ("src", "config.local:ro"),
+        ("dest", "env.local:/app/.env"),
         ("role", "alice@corp.local:admin"),
         ("title", "ops@corp.local:hello"),
     ],
@@ -211,6 +220,8 @@ def test_public_remotes_and_text_with_a_colon_pass(arg, value):
 
 def test_a_sentence_with_an_address_and_a_colon_passes_in_balanced():
     assert _codes("note", "title", "me@10.0.0.5: hello")[1] is None
+    assert _codes("run", "target", "npm@10.2: upgrade")[1] is None
+    assert _codes("run", "target", "utils.py:calls http://localhost:3000")[1] is None
 
 
 # ------------------------------------------------------------------ A6: connection settings

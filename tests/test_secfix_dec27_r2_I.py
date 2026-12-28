@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import json
 import secrets
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -12,6 +14,7 @@ pytest.importorskip("cryptography")
 
 from agentsec.cli import main  # noqa: E402
 from agentsec.commands.audit_keys import only_writer  # noqa: E402
+from agentsec.flow.check import ValueLabels  # noqa: E402
 from agentsec.middleware.audit import AuditLogger, FileSink, verify_file  # noqa: E402
 from agentsec.pdp import server as server_mod  # noqa: E402
 from agentsec.pdp.engine import Engine, Tenant  # noqa: E402
@@ -265,6 +268,75 @@ def test_labels_are_not_saved_past_a_lost_lease(store, tmp_path):
         with pytest.raises(SessionBusy):
             engine.sessions.save_labels(sid, labels)
     assert store.get(KEY) is None
+
+
+def test_an_overflowed_session_keeps_no_fingerprints(store, tmp_path, monkeypatch):
+    engine = _engine(store, tmp_path)
+    monkeypatch.setattr(argchecks, "MAX_FINGERPRINTS", 40)
+    _result(engine)
+    assert json.loads(store.get(KEY))["fps"]
+    for i in range(2):  # and starts no new ones
+        _result(engine, " ".join(f"AB-{i}{n}77-XY" for n in range(60)))
+        _result(engine)
+        kept = json.loads(store.get(KEY))
+        assert (kept["fps"], kept["windows"], kept["overflow"]) == ("", 0, True)
+        assert _call(engine, "comment", OWN) == ASK
+
+
+def test_an_overflow_of_one_kind_still_records_the_other():
+    labels = ValueLabels(max_fingerprints=20)
+    labels.record("fetch", " ".join(f"AB-{i}77-XY" for i in range(30)))
+    assert labels.label("hi").untrusted and not labels.label("hi").sensitive
+    labels.record("crm", "ZX-99817-QK", untrusted=False, sensitive=True)
+    assert labels.label("ZX-99817-QK").sensitive and not labels.label("hi").sensitive
+
+
+# The table up to 1.2.0: each lookup read the large rows it passed.
+OLD_TABLE = (
+    "CREATE TABLE IF NOT EXISTS kv ("
+    "key TEXT PRIMARY KEY, value BLOB NOT NULL, expires REAL) WITHOUT ROWID"
+)
+
+
+def test_a_state_file_with_the_old_table_is_converted(tmp_path):
+    path = tmp_path / "s.db"
+    old = sqlite3.connect(path, isolation_level=None)  # an older process, still running
+    old.execute("PRAGMA journal_mode=WAL")
+    old.execute(OLD_TABLE)
+    put = "INSERT OR REPLACE INTO kv (key, value, expires) VALUES (?, ?, ?)"
+    old.execute(put, ("agentsec:pdp:taint", b"web", None))
+    old.execute(put, ("agentsec:pdp:gone", b"x", 1.0))
+    url = f"sqlite:///{path.as_posix()}"
+    with ThreadPoolExecutor(4) as pool:  # replicas that start together
+        stores = list(pool.map(lambda _: open_store(url, "pdp"), range(4)))
+    try:
+        (sql,) = old.execute("SELECT sql FROM sqlite_master WHERE name = 'kv'").fetchone()
+        assert "WITHOUT ROWID" not in sql and sql.index("expires") < sql.index("value")
+        assert all((s.get("taint"), s.get("gone")) == (b"web", None) for s in stores)
+        old.execute(OLD_TABLE)  # an older process that starts now
+        old.execute(put, ("agentsec:pdp:taint", b"web2", None))
+        assert stores[0].get("taint") == b"web2"
+        assert stores[1].incr("n") == 1 and stores[2].incr("n") == 2
+    finally:
+        old.close()
+        for s in stores:
+            s.close()
+
+
+def test_a_conversion_that_fails_leaves_the_old_table(tmp_path):
+    path = tmp_path / "s.db"
+    db = sqlite3.connect(path, isolation_level=None)
+    db.execute(OLD_TABLE)
+    db.execute("INSERT INTO kv VALUES ('agentsec:pdp:taint', x'01', NULL)")
+    db.execute("CREATE TABLE kv_new (x)")  # in the way
+    with pytest.raises(StateError):
+        open_store(f"sqlite:///{path.as_posix()}", "pdp")
+    assert db.execute("SELECT count(*) FROM kv").fetchone() == (1,)
+    db.execute("DROP TABLE kv_new")
+    s = open_store(f"sqlite:///{path.as_posix()}", "pdp")
+    assert s.get("taint") == b"\x01"
+    s.close()
+    db.close()
 
 
 # -- I3 ----------------------------------------------------------------------------------------

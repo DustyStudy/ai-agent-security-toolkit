@@ -113,8 +113,11 @@ class ValueLabels:
         with self._lock:
             kept = len(self._fps) - self._windows
             new_fps = () if found is None else (found | (urls or set())) - self._fps.keys()
-            if found is None or kept + len(new_fps) > self._max:
-                self._overflow = self._overflow | label
+            over = self._overflow
+            # Once every argument has the label, one more fingerprint of it changes no answer.
+            full = over.untrusted >= label.untrusted and over.sensitive >= label.sensitive
+            if found is None or full or kept + len(new_fps) > self._max:
+                self._overflow = over | label
                 return
             added = len(windows - self._fps.keys() - found)
             if self._windows + added <= argchecks.MAX_WINDOWS:
@@ -131,13 +134,16 @@ class ValueLabels:
 
     def to_record(self) -> dict[str, Any]:
         """Labels that are all untrusted, as JSON data for :meth:`from_record`. Which source a
-        fingerprint came from is not kept: each gets all of them."""
+        fingerprint came from is not kept: each gets all of them. After an overflow there are no
+        fingerprints either: every argument is labeled already."""
         with self._lock:
+            full = self._overflow.untrusted
             labels = {self._overflow, *self._fps.values()}
             return {
-                "fps": b"".join(self._fps).hex(),  # one string: far faster to read than a list
-                "windows": self._windows,
-                "overflow": self._overflow.untrusted,
+                # one string: far faster to read than a list
+                "fps": "" if full else b"".join(self._fps).hex(),
+                "windows": 0 if full else self._windows,
+                "overflow": full,
                 "sources": sorted(frozenset().union(*(label.sources for label in labels))),
             }
 

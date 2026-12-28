@@ -224,6 +224,8 @@ INLINE_TAG = re.compile(
     r"(?:\s[^<>]{0,1024}+)?>",
     re.I,
 )
+# "<" as an HTML reference or a JSON escape, as in a page inside a feed or Go's JSON.
+ESCAPED_TAG = re.compile(r"&(?:amp;)?(?:lt;|#0*+60(?!\d)|#x0*+3c(?![0-9a-f]))|\\u003c", re.I)
 TAG_RUN = re.compile(rf"(?P<ctl>{INLINE_TAG.pattern})|[^\x00-\x7f]+", re.I)
 # Each control character dropped alone: a browser shows the text inside a sequence.
 _EACH_RUN = re.compile(rf"(?P<ctl>[{_ANY}])|[^\x00-\x84\x86-\x9f]+")

@@ -3,7 +3,9 @@ hid their table, the shell's <<<, highlighted HTML, label strings and cut here-s
 
 from __future__ import annotations
 
+import html
 import json
+import re
 from collections.abc import Callable
 
 import pytest
@@ -219,6 +221,51 @@ def test_inline_tags_hide_no_secret(text: str) -> None:
 )
 def test_ordinary_pages_stay(text: str) -> None:
     assert redact_text(text)[0] == text
+
+
+def _pygments(code: str) -> str:
+    parts = re.findall(r"\s+|\"[^\"]*\"|'[^']*'|\w+|.", code)
+    return "".join(x if x.isspace() else _tag(html.escape(x)) for x in parts)
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        f'{PW} = os.environ["DB_PASSWORD"]',
+        f"{PW} = os.getenv('DB_PASSWORD')",
+        f'{PW} = os.environ.get("DB_PASSWORD")',
+        "api_key = config['api_key']",
+        f"{PW} = request.form['{PW}']",
+        f'{PW}="$DB_PASSWORD"',
+        f'{PW} = data.aws_ssm_parameter.db["x"].value',
+        'token = jwt.encode(payload, key, algorithm="HS256")',
+    ],
+)
+def test_highlighted_code_that_names_a_secret_stays(code: str) -> None:
+    page = _pygments(code)
+    for text in (page, html.escape(page), _go_json(page)):
+        _hidden_nothing(text)
+
+
+def _go_json(page: str) -> str:
+    """As Go's encoding/json writes it."""
+    text = json.dumps({"body": page})
+    return text.replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e")
+
+
+@pytest.mark.parametrize("wrap", [html.escape, _go_json, lambda x: html.escape(_go_json(x))])
+@pytest.mark.parametrize("name", ["pygments", "github yaml", "split name"])
+def test_escaped_tags_hide_no_secret(name: str, wrap: Callable[[str], str]) -> None:
+    text = wrap(f"<p>one</p> {HTML[name]} <p>two</p>")
+    out = _hidden(text)
+    assert "one" in out and "two" in out
+    log = AuditLogger(MemorySink(), chain_key=None, anchoring=None)
+    logged = json.dumps(log.log("tool_result", output=text)["data"])
+    assert S1 not in logged and S2 not in logged
+
+
+def test_a_reference_at_the_end_of_a_value_goes_with_it() -> None:
+    assert redact_text(f"<b>{PW}</b>={S}&#50;&#51; end")[0] == f"<b>{PW}</b>={MARK} end"
 
 
 # --- A label string, then the secret as a string --------------------------------------------------

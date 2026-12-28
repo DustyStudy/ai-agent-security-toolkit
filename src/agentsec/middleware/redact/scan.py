@@ -19,6 +19,7 @@ from agentsec.middleware.redact.fold import (
     ANY_CONTROL,
     C1,
     DEFAULT_MAX_SCAN_CHARS,
+    ESCAPED_TAG,
     INLINE_TAG,
     TAG_RUN,
     _folded,
@@ -39,6 +40,7 @@ from agentsec.middleware.redact.views import (
     _HTML_REF,
     _b64_views,
     _doubled_views,
+    _esc_decoded,
     _esc_windows,
     _pct_windows,
     _spaced_views,
@@ -383,6 +385,22 @@ def _join_runs(text: str) -> list[re.Pattern[str]]:
     ]
 
 
+def _tag_view(text: str, escapes: bool) -> tuple[str, list[int], list[int]] | None:
+    """``text`` as a browser draws it, if it has inline HTML tags: its character references (and
+    JSON escapes, with ``escapes`` or where they hide a tag) decoded, then without the tags. With
+    each character's start and end in ``text``."""
+    hidden = ESCAPED_TAG.search(text) is not None
+    if not hidden and INLINE_TAG.search(text) is None:
+        return None
+    esc = _ESC if escapes or (hidden and "\\u003c" in text.lower()) else _HTML_REF
+    shown, starts, ends = _esc_decoded(text, range(len(text)), esc)
+    if INLINE_TAG.search(shown) is None:
+        return None
+    drawn, origin = _folded(shown, _scan_fold_char, TAG_RUN)
+    assert origin is not None  # TAG_RUN always maps
+    return drawn, [starts[i] for i in origin], [ends[i] for i in origin]
+
+
 def _end_of(origin: list[int], ends: list[int] | None, end: int) -> int:
     return origin[end - 1] + 1 if ends is None else ends[end - 1]
 
@@ -427,6 +445,8 @@ def find_sensitive(
     controls = ANY_CONTROL.search(prefix) is not None
     joins = _join_runs(prefix)
     for run in joins:
+        if run is TAG_RUN:
+            continue  # _tag_view reads the page decoded too
         joined = _folded(prefix, _scan_fold_char, run)
         if all(joined[0] != f[0] for f in folds):
             folds.append(joined)
@@ -441,6 +461,9 @@ def find_sensitive(
     passes: list[tuple[str, list[int] | None, list[int] | None, tuple[_Rule, ...]]] = [
         (*fold, None, rules) for fold in folds
     ]
+    if (drawn := _tag_view(prefix, escapes)) is not None:
+        passes.append((*drawn, rules))
+        folds.append(drawn[:2])
     if controls and _CONTROL.search(prefix):
         # Also as written: an escape sequence takes the character after it ("ESC SP A" ends in
         # the A of AKIA...), which the stripped view then loses.

@@ -3,8 +3,12 @@ hid their table, the shell's <<<, highlighted HTML, label strings and cut here-s
 
 from __future__ import annotations
 
+import json
+from collections.abc import Callable
+
 import pytest
 
+from agentsec.middleware.audit import AuditLogger, MemorySink
 from agentsec.middleware.dlp import DEFAULT_DLP
 from agentsec.middleware.redact import redact_text
 
@@ -125,3 +129,71 @@ def test_a_here_string_with_no_secret_stays(text: str) -> None:
 
 def test_phps_heredoc_is_still_cut() -> None:
     assert _hidden(f"${PW} = <<<EOT\n{S}\n{T}\nEOT;\n$x = 1;\n").endswith("$x = 1;\n")
+
+
+# --- Highlighted HTML -----------------------------------------------------------------------------
+
+
+def _tag(text: str, name: str = "span", attr: str = ' class="n"') -> str:
+    return f"<{name}{attr}>{text}</{name}>"
+
+
+Q = "&quot;"
+HTML = {
+    "pygments": f"{_tag(PW)} {_tag('=')} {_tag(Q + S + Q)}",
+    "pygments json": f"{_tag(Q + PW + Q)}{_tag(':')} {_tag(Q + S + Q)}",
+    "github yaml": f"{_tag(PW)}: {_tag(S)}",
+    "highlight.js yaml": f"{_tag(PW + ':')} {_tag(S)}",
+    "prism": f"{PW}{_tag('=')}{_tag(S)}",
+    "bold": f"<b>{PW}</b>: <code>{S}</code>",
+    "upper case": f"{_tag(PW, 'SPAN')} {_tag('=', 'SPAN')} {_tag(S, 'SPAN')}",
+    "long attribute": f"{_tag(PW, 'u', ' title=' + 'a' * 300)} {_tag('=')} {S}",
+    "split name": f"<mark>pass</mark>word{_tag('=')}{S}",
+    "split value": f"{PW}={S1}<wbr>{S2}".replace("<wbr>", "<b>") + "</b>",
+    "flag": f"{_tag('--' + PW)} {_tag(S)}",
+    "heredoc": f"client_secret {_tag('=')} &lt;&lt;EOT\n{S}\n{T}\nEOT\n",
+}
+
+
+@pytest.mark.parametrize("text", HTML.values(), ids=HTML)
+def test_inline_tags_hide_no_secret(text: str) -> None:
+    out = _hidden(f"<p>one</p> {text} <p>two</p>")
+    assert out.startswith("<p>one</p> ") and out.endswith("<p>two</p>")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"{_tag(PW)} {_tag('=')} {_tag('getpass')}{_tag('()')}",
+        f"{_tag('API key')} <a>Authentication-reference-guide1</a>",
+        f"<li><b>{PW}</b> (<code>string</code>): required</li>",
+        "<strong>Token</strong>: the value your client sends",
+        "a <b and c> d",
+    ],
+)
+def test_ordinary_pages_stay(text: str) -> None:
+    assert redact_text(text)[0] == text
+
+
+# --- The audit log --------------------------------------------------------------------------------
+
+
+def _logged(text: str) -> str:
+    log = AuditLogger(MemorySink(), chain_key=None, anchoring=None)
+    return json.dumps(log.log("tool_result", output=text)["data"])
+
+
+LINES = [f"{S}{i:03d}" + "x" * 40 for i in range(200)]
+RED = f"\x1b[31m{PW}\x1b[0m"
+
+
+@pytest.mark.parametrize("key", [RED, "  " + RED, "export " + RED, "- " + RED, "$" + RED])
+@pytest.mark.parametrize(
+    "wrap", [lambda x: json.dumps({"out": x}), json.dumps, lambda x: repr([x])]
+)
+def test_a_coloured_name_that_opens_a_string(key: str, wrap: Callable[[str], str]) -> None:
+    value = "\n".join(LINES[:6])
+    assert S not in _logged(wrap(f'{key} = "{value}"\nthe end'))
+    # An unclosed quote takes nothing after its line.
+    text = json.dumps({"out": f'{key} = "{S}\nnote one\nnote two', "rc": 0})
+    assert "note two" in _logged(text)

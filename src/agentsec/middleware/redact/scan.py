@@ -19,6 +19,8 @@ from agentsec.middleware.redact.fold import (
     ANY_CONTROL,
     C1,
     DEFAULT_MAX_SCAN_CHARS,
+    INLINE_TAG,
+    TAG_RUN,
     _folded,
     _scan_fold_char,
     _strip_char,
@@ -365,12 +367,17 @@ _NOT_CSI = re.compile(r"[\x00-\x08\x0e-\x1a\x1c-\x1f\x7f-\x84\x86-\x9f]|\x1b(?!\
 
 
 def _join_runs(text: str) -> list[re.Pattern[str]]:
-    """How else to read ``text``, which has control characters, than by _FOLD_RUN: with
+    """How else to read ``text`` than by _FOLD_RUN. If it has inline HTML tags: without them, as
+    a browser draws it. If it has control characters: with
     \\x1c-\\x1f and sequences of any length dropped (\\s reads \\x1c-\\x1f as blanks, but a client
     draws them as nothing), as each kind of terminal reads them; and with each control character
     dropped alone, as a browser, which shows the text inside a sequence (not for colour codes
     only: that text splits what they colour)."""
+    tags = [TAG_RUN] if INLINE_TAG.search(text) else []
+    if not ANY_CONTROL.search(text):
+        return tags
     return [
+        *tags,
         _JOIN_RUN,
         *(_JOIN_RUNS_C1 if C1.search(text) else ()),
         *((_EACH_RUN,) if _NOT_CSI.search(text) else ()),
@@ -419,7 +426,7 @@ def find_sensitive(
     scanned, origin = _folded(prefix, _scan_fold_char, _FOLD_RUN)
     folds = [(scanned, origin)]
     controls = ANY_CONTROL.search(prefix) is not None
-    joins = _join_runs(prefix) if controls else []
+    joins = _join_runs(prefix)
     for run in joins:
         joined = _folded(prefix, _scan_fold_char, run)
         if all(joined[0] != f[0] for f in folds):

@@ -67,7 +67,7 @@ from agentsec.middleware.redact import (
 from agentsec.middleware.redact import (
     Rule as _Rule,
 )
-from agentsec.middleware.redact.fold import _FOLD_RUN, ANY_CONTROL, _scan_fold_char
+from agentsec.middleware.redact.fold import _FOLD_RUN, _scan_fold_char
 from agentsec.middleware.redact.formats import _URL_QUOTE, HEREDOC_OPEN
 from agentsec.middleware.redact.fragments import _ESC_QUOTE
 from agentsec.middleware.redact.scan import _join_runs
@@ -796,7 +796,7 @@ def _open_secret(text: str) -> int:
     while True:
         end = m.start() if (m := _SPLIT_ESCAPE.search(level)) else len(level)
         head = level[:end]
-        runs = [_FOLD_RUN, *(_join_runs(head) if ANY_CONTROL.search(head) else ())]
+        runs = [_FOLD_RUN, *_join_runs(head)]
         nul_free = head.replace("\x00", "\x01")  # a NUL does not end a token
         folds = [_folded(nul_free, _scan_fold_char, run) for run in runs]
         for view, origin in ((head, None), *folds):
@@ -892,7 +892,7 @@ def _open_heredocs(raw: str) -> list[str] | None:
     found: dict[str, int] = {}  # its lines so far
     level = raw
     for _ in range(4):
-        runs = [_FOLD_RUN, *(_join_runs(level) if ANY_CONTROL.search(level) else ())]
+        runs = [_FOLD_RUN, *_join_runs(level)]
         folds = [_folded(level, _scan_fold_char, run)[0] for run in runs]
         shown = dict.fromkeys((level, *folds))
         for view in dict.fromkeys(v for text in shown for v in _ref_views(text)):

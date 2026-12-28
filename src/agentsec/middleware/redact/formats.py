@@ -56,7 +56,8 @@ _CODE_TOKEN = re.compile(
 )
 # Before a key that starts its line, or the text in a JSON or Python string ({"stdout": "KEY=...).
 _KEY_HEAD = re.compile(
-    r"(?:(?m:^)|(?:(?<=[:\[,{] )|(?<=[:\[,{]))[\"'])[ \t]*+(?:-[ \t]+)?(?:export[ \t]+)?[\"']?(?:\$(?:\w{1,16}:)?|@)?[\w.-]{0,64}\Z",
+    r"(?:(?m:^)|(?:(?m:^)|(?<=[:\[,{])|(?<=[:\[,{] ))[\"'])[ \t]*+(?:-[ \t]+)?(?:export[ \t]+)?"
+    r"[\"']?(?:\$(?:\w{1,16}:)?|@)?[\w.-]{0,64}\Z",
 )
 
 

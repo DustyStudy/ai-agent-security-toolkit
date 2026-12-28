@@ -835,6 +835,7 @@ _LOOSE_KEYS = re.compile(
     r"""(?(1)\s*+\\*+(["'`\u201c]?)([^"'`\u201d\n,{}]{1,128}))"""
 )
 _KEY_BEFORE = "{,\"'\u201c\u201d"  # what a key follows (or "": it is not near)
+_SPAN = re.compile(r"`[^`\n]+`")  # an inline code span
 # A string that holds escaped JSON is data: "{\"name\": ...}" (to its closing quote, over lines
 # only if it is an object or a list, or "payload={...}"; a shell's $(jq . <<< "$Q") may be in it),
 # '{\"name\": ...}'.
@@ -961,12 +962,26 @@ def _lenient_calls(
         k = bisect.bisect_right(begins, at) - 1
         return k >= 0 and at < blocks[k][1] and which[k]
 
+    # The "{" of an inline code span that leaves one open (`tools.push({`): no object that goes on
+    # in a block of code. Not where a string is open at the span's end: `{"thought": "use `.
+    span_braces = {
+        m.start() + i
+        for m in _SPAN.finditer(text)
+        if m.group().count("{") > m.group().count("}")
+        and not any(m.group().count(q) % 2 for q in "\"'")
+        for i, ch in enumerate(m.group())
+        if ch == "{"
+    }
+
+    def in_code(at: int, key: int) -> bool:
+        return inside(key, code) and (at in span_braces or inside(at, fenced))
+
     def foreign(at: int, key: int) -> bool:
         """A key in a block of code. But for an object that opened outside all blocks the block may
         be a fence in one of its strings: only a key that follows no quote, comma or brace is
         another's (a brace in the prose, then YAML)."""
-        if inside(at, fenced) or not inside(key, fenced):
-            return inside(key, code)
+        if in_code(at, key) or inside(at, fenced) or not inside(key, fenced):
+            return in_code(at, key)
         return text[max(at, key - 256) : key].rstrip()[-1:] not in _KEY_BEFORE
 
     def call(at: int, name: str, quoted: bool) -> tuple[str, Any] | None:
@@ -992,7 +1007,9 @@ def _lenient_calls(
     stack: list[tuple[int, list[tuple[str, Any]], list[bool]]] = []
     for m in _LOOSE_KEYS.finditer(text, first):
         if m.group() == "{":
-            stack.append((m.start(), [], []))
+            # In a string of an open object (a thought with `run() {`) it opens none of its own.
+            same = m.start() in span_braces and stack and stack[-1][0] in broken
+            stack.append(stack[-1] if same else (m.start(), [], []))
         elif m.group() == "}":
             if stack:
                 stack.pop()
@@ -1027,7 +1044,7 @@ def _lenient_calls(
                 continue
             at, names, args = stack[-1]
             # Not foreign(): YAML has no comma before its keys, so they are no keys here.
-            here = at in broken and not (inside(at, fenced) and inside(m.start(), code))
+            here = at in broken and not in_code(at, m.start())
             if tok == ":":
                 key = _loose_word(last).replace("\\", "") if here else ""
                 if key in _ARG_KEYS and not _LEFT_OUT.match(text, end):

@@ -366,3 +366,40 @@ def test_brace_in_the_prose_before_a_block_of_code():
         ("python", "def fetch(name: str, args: list):\n    x = {'name': 'search'}"),
     ):
         assert not _names(f"It opens with `{{{{`.\n\n{F3}{tag}\n{body}\n{F3}\n"), body
+
+
+FRAGMENT = "  type: 'function',\n  name: 'search',\n  parameters: schema,"
+
+
+def test_brace_in_a_code_span_does_not_go_on_into_a_block_of_code():
+    for prose, tag, body in (
+        ("In `tools.push({` add:", "ts", FRAGMENT),
+        ("Open `if (ready) {` first.\n\nThen set:", "js", FRAGMENT),
+        ("In `x = {'a': 1, 'tool': {` set:", "python", "  'name': 'search',\n  'args': schema,"),
+        ("After `{{` or `{%`:", "diff", "+  name: 'search',\n+  args: x,"),
+        ("Make `run() {` `run() async {`:", "swift", 'c.call(id: id, name: "search", args: [])'),
+    ):
+        assert not _names(f"{prose}\n\n{F3}{tag}\n{body}\n{F3}\n"), prose
+
+
+def test_brace_in_a_code_span_does_not_hide_a_call():
+    look = LOOK.replace(F3 + "\nls", F3 + "bash\nls")
+    memo = f'"memo": "\n{F3}\n", "action_input"'
+    for text in (
+        look.replace("Look:", "Change `run() {`:"),
+        look.replace("Look:", "Change `run() {`:").replace('"action_input"', memo),
+        look.replace("Look:", "Change `if a { b {` to `{`:"),
+        "Open `{`. " + look,
+        "`" + look.replace("Look:", "Use `ls`:"),
+        f"Open `{{`.\n{{{CALL},}}",
+        f"`{{{CALL},}}`",
+        f"Open `f({{`:\n{F3}json\n{{{CALL},}}\n{F3}",
+        f"Open `f({{`:\n{F3}js\n{{{CALL},}}\n{F3}",
+    ):
+        assert "run_shell" in _names(text), text
+
+
+def test_many_code_spans_are_linear():
+    for part in ("`f({` ", "`{", "{`a{` ", "`{'` "):
+        with cpu_budget(2.0, part):
+            _names("{ " + part * (120_000 // len(part)))

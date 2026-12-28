@@ -317,5 +317,5 @@ def test_a_credential_in_an_identity_variable_is_refused(repo):
     for value in (token, f'"bot {token}"', split):
         for name in ("GIT_AUTHOR_NAME", "GIT_COMMITTER_EMAIL"):
             (reason,) = commit_secrets(f"{name}={value} git commit -m x", repo)
-            assert "would record a credential" in reason
+            assert f"would record a credential in {name} (" in reason
             assert token not in reason

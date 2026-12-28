@@ -31,9 +31,10 @@ from agentsec.sandbox.subprocess_runner import _GIT_SAFE_CONFIG, _runnable, _saf
 
 GIT_TIMEOUT = 15.0  # seconds per git call; Claude Code's own hook timeout is longer
 MAX_DIFF_BYTES = 4 * 1024 * 1024  # past it a commit is denied, not scanned in part
-# Quoting would hide a name. safe.bareRepository: a clone can carry a bare repository as plain
+# quotepath: git writes a name beyond ASCII in octal, which _file_name decodes, so one that is
+# not UTF-8 is not lost. safe.bareRepository: a clone can carry a bare repository as plain
 # files (HEAD, config, objects, refs) with the config its author wrote; git must not open it.
-SAFE = ("-c", "core.quotepath=false", "-c", "color.ui=false",
+SAFE = ("-c", "core.quotepath=true", "-c", "color.ui=false",
         "-c", "safe.bareRepository=explicit")  # fmt: skip
 # The repository's own programs off (fsmonitor, hooks, signing), as the subprocess runner pins
 # them. Not for the commands that only read config: own_remote_push needs the real hooks path.
@@ -41,9 +42,11 @@ PINS = tuple(arg for key, value in _GIT_SAFE_CONFIG for arg in ("-c", f"{key}={v
 _PINNED = ("diff", "show", "ls-files")
 # --text: a binary attribute must not hide a text file; --no-relative: diff.relative must not
 # narrow the diff to the cwd while the commit takes the whole index. --ignore-submodules: a
-# dirty check would run git inside each submodule, with that repository's own config.
+# dirty check would run git inside each submodule, with that repository's own config. The
+# prefixes: diff.noprefix, mnemonicPrefix or dstPrefix would change the names _file_name reads.
 DIFF = ("--text", "--no-relative", "--no-color", "--no-ext-diff", "--no-textconv", "--unified=0",
-        "--ignore-submodules=dirty", "--submodule=short")  # fmt: skip
+        "--ignore-submodules=dirty", "--submodule=short",
+        "--src-prefix=a/", "--dst-prefix=b/")  # fmt: skip
 
 # Rules that match on a name (password=, Authorization:) rather than a credential's own
 # format: they fire on placeholders (API_KEY=changeme), so they do not block here. Skipped
@@ -321,7 +324,7 @@ def _wrapper_moves(words: Sequence[str]) -> bool:
 _ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 # Global options that take the next word: -C and the ones that move git elsewhere.
 _GLOBAL_VALUED = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env",
-                  "--exec-path", "--super-prefix", "--attr-source"}  # fmt: skip
+                  "--exec-path", "--super-prefix", "--attr-source", "--shallow-file"}  # fmt: skip
 
 
 # Folder changes (bash, cmd and PowerShell names and aliases, any case), the words in front
@@ -586,6 +589,7 @@ class _Hidden(NamedTuple):
     folders: list[set[str]]  # the ways to read the folder of each -C
     unknown: bool  # it runs in a folder or repository that cannot be told
     span: tuple[int, int]  # where its word git is
+    each: bool = False  # a git submodule foreach: it runs in every submodule
 
 
 _REACH = 2000  # how much is read after a git word; options that go on past it count as a commit
@@ -762,6 +766,23 @@ def _starts(before: str) -> tuple[bool | None, bool]:
     return True, False
 
 
+def _each_repository(tail: str) -> tuple[str, bool]:
+    """``foreach`` if ``tail``, the text after a word git, is a ``submodule foreach``,
+    ``for-each-repo`` if it is that (both run what follows in other repositories), else "";
+    and whether what follows, up to the end of the command, is a commit."""
+    masked = _QUOTED.sub(lambda q: re.sub(r"[\n;&|]", " ", q[0]), tail)
+    end = re.search(r"[\n;&|]", masked)
+    own = re.sub(_Q, "", masked[: end.start()] if end else masked)
+    kind = "foreach"
+    at = own.find(kind, own.find("submodule")) if "submodule" in own else -1
+    if at < 0 and (at := own.find(kind := "for-each-repo")) < 0:
+        return "", False
+    if len(tail) == _REACH:
+        return kind, True
+    words = re.split(r"[\s()`$=]+", own[at:])
+    return kind, any(w in ("commit", "git-commit") or _may_be(w, "commit") for w in words)
+
+
 def _hidden_commits(text: str, tool: str = "Bash") -> list[_Hidden]:
     """Every ``git [options] commit`` that ``text`` spells, quoted or not: ``bash -c '..'``,
     ``"$(..)"``, or what a comment's apostrophe makes the parser take for a string. ``text``
@@ -772,6 +793,7 @@ def _hidden_commits(text: str, tool: str = "Bash") -> list[_Hidden]:
     run it is named; nor where git itself is a glob too (ls g* c*), unless a command can
     start there."""
     found: list[_Hidden] = []
+    submodules: list[_Hidden] = []
     darks = (m for m in _DARK_WORD.finditer(text) if _dark_git(m[0]))
     for i, m in enumerate(chain(_GIT_WORD.finditer(text), darks)):
         if i == _MAX_GIT_WORDS:
@@ -786,6 +808,19 @@ def _hidden_commits(text: str, tool: str = "Bash") -> list[_Hidden]:
             begin += len(m[0]) - len(m[0].lstrip("'\""))
             if "{" in m[0] and _may_be(m[0], "commit"):
                 sub = _DARK_SUB  # {git,commit,-m,x}
+        if sub in (None, "submodule", "for-each-repo"):
+            each, commits = _each_repository(tail)
+            # The repositories of for-each-repo are named in the config: not known.
+            unknown = each == "for-each-repo"
+            if each and (commits or not unknown):
+                starts, moves = _starts(text[max(0, begin - _REACH_BACK) : begin])
+                folders = [_ways(raw) for name, raw in options if name == "-C"]
+                unknown |= moves or any(
+                    n in _MOVING or (n == "-C" and _VAGUE.search(raw)) for n, raw in options
+                )
+                (found if commits and unknown else submodules).append(
+                    _Hidden(bool(starts and commits), folders, unknown, m.span(), True)
+                )
         if sub not in (None, "commit", _DARK_SUB):
             continue  # git log --grep commit
         unknown = False
@@ -820,7 +855,7 @@ def _hidden_commits(text: str, tool: str = "Bash") -> list[_Hidden]:
             if globs or ((starts is None or opens) and not _SHELL.search(text)):
                 continue
         found.append(_Hidden(bool(starts), folders, unknown or moves, m.span()))
-    return found
+    return found + submodules if found else []  # submodule foreach git status is no commit
 
 
 # ---------------------------------------------------------------- git
@@ -874,8 +909,23 @@ def _git_program(
     return None
 
 
-def _git(cwd: str, *args: str, ok: tuple[int, ...] = (0,), config: Sequence[str] = ()) -> str:
+def _fs_name(raw: bytes) -> str:
+    """A file name as git gives it, which need not be UTF-8, as the ``os`` functions take it."""
+    try:
+        return os.fsdecode(raw)
+    except UnicodeDecodeError:  # Windows, which has no such names: no file is found, so it denies
+        return raw.decode("utf-8", "replace")
+
+
+def _git(
+    cwd: str,
+    *args: str,
+    ok: tuple[int, ...] = (0,),
+    config: Sequence[str] = (),
+    names: bool = False,
+) -> str:
     """Run git in ``cwd`` with the repository's programs off. Raises GitError on failure.
+    ``names``: the output is file names (:func:`_fs_name`).
 
     A worktree diff also runs the filter commands config names: see :func:`_filters_off`."""
     session, *folders = _FOLDERS.get() or (cwd,)
@@ -919,12 +969,12 @@ def _git(cwd: str, *args: str, ok: tuple[int, ...] = (0,), config: Sequence[str]
         if out.tell() > MAX_DIFF_BYTES:
             raise GitError(f"git {args[0]} output is over {MAX_DIFF_BYTES} bytes")
         out.seek(0)
-        return out.read().decode("utf-8", "replace")
+        return _fs_name(out.read()) if names else out.read().decode("utf-8", "replace")
 
 
 def _top(cwd: str) -> str:
     """The top folder of the worktree ``cwd`` is in. Raises GitError when there is none."""
-    top = _git(cwd, "rev-parse", "--show-toplevel").removesuffix("\n")
+    top = _git(cwd, "rev-parse", "--show-toplevel", names=True).removesuffix("\n")
     if not top:
         raise GitError("git rev-parse found no worktree")
     return top
@@ -938,7 +988,7 @@ _LFS_CLEAN = {
 }
 # A command line that can change which filter the commit runs, its quotes and escapes
 # removed: -c filter.lfs.clean=, git config, --config-env, GIT_CONFIG_*, --attr-source, -c $x.
-_SETS_FILTER = re.compile(r"(?i)filter|lfs\.|lfs\s+un|include|attr|GIT_CONFIG|-c\s*\S*\$")
+_SETS_FILTER = re.compile(r"(?i)filter|lfs\.|lfs\s+un|include|attr|GIT_CONFIG|-c\s*(?:(?!-c)\S)*\$")
 
 
 def _filters_off(cwd: str) -> tuple[list[str], bool]:
@@ -968,19 +1018,34 @@ def _filters_off(cwd: str) -> tuple[list[str], bool]:
 
 
 _HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)")
+_C_ESCAPE = re.compile(rb"\\([0-7]{3}|.)", re.DOTALL)
+_C_CHAR = dict(zip(b"abtnvfr", b"\a\b\t\n\v\f\r", strict=True))
+
+
+def _file_name(header: str) -> str:
+    """The file a ``+++`` line names, without its prefix. Git ends a name that holds a blank
+    with a TAB, and puts one that holds special characters in quotes, with C's escapes."""
+    raw = header.removesuffix("\t").encode()
+    if raw[:1] == b'"':
+        raw = _C_ESCAPE.sub(
+            lambda m: bytes([int(m[1], 8) if m[1].isdigit() else _C_CHAR.get(m[1][0], m[1][0])]),
+            raw[1:-1],
+        )
+    return _fs_name(raw.removeprefix(b"b/"))
 
 
 def _added_by_file(diff: str) -> dict[str, dict[int, str]]:
     """The added lines of a unified diff by their 1-based line number in the new file, by
-    the file they are added to."""
+    the file they are added to. Not those of a file with a conflict (``diff --cc``), whose
+    lines have no such numbers: see :func:`_unmerged`."""
     files: dict[str, dict[int, str]] = {}
     name, header, number = "", False, 0
     for line in diff.split("\n"):  # git counts lines at \n only
         hunk = _HUNK.match(line)
-        if line.startswith("diff --git "):
+        if line.startswith("diff --"):
             header = True
         elif header and line.startswith("+++ "):
-            name = line[4:].removeprefix("b/")
+            name = _file_name(line[4:])
         elif hunk:
             header, number = False, int(hunk[1])
         elif not header and line.startswith("+"):
@@ -991,27 +1056,30 @@ def _added_by_file(diff: str) -> dict[str, dict[int, str]]:
     return files
 
 
-# An added line that is bare base64, as in the body of a PEM key: alone it matches no rule.
-_BARE_BASE64 = re.compile(r"^[A-Za-z0-9+/=]{40,}\s*$")
+# An added line that is bare base64, as in the body of a PEM key (indented, in YAML): alone it
+# matches no rule.
+_BARE_BASE64 = re.compile(r"^\s*[A-Za-z0-9+/=]{40,}\s*$")
 
 
 def _whole_file_hits(cwd: str, diff: str, staged: bool) -> Iterator[tuple[str, str]]:
     """(file, kind) of each live credential in the whole new content of a changed file that
     touches an added line. A key whose body is replaced keeps its BEGIN and END lines, so the
     added lines alone hold bare base64 that no rule matches. Read only for a file with a
-    bare base64 line added; from the index (``git show :path``) or, for ``staged=False``,
+    bare base64 line added; from the index (``git show :0:path``) or, for ``staged=False``,
     the worktree. Raises GitError past MAX_DIFF_BYTES in all."""
     total, top = 0, ""
     for name, lines in _added_by_file(diff).items():
         if not any(_BARE_BASE64.match(text.replace("\0", "")) for text in lines.values()):
             continue
         if staged:
-            text = _git(cwd, "show", f":{name}")  # :path is read from the top of the repo
+            text = _git(cwd, "show", f":0:{name}")  # read from the top of the repo
         else:
             top = top or _top(cwd)
-            path = Path(top, name)
-            if not path.is_file() or path.is_symlink():
+            path = _worktree_path(top, name)
+            if path.is_symlink():
                 continue
+            if not path.is_file():
+                raise GitError(f"a changed file cannot be read: {_shown(name)}")
             text = path.read_bytes().decode("utf-8", "replace")
         total += len(text)
         if total > MAX_DIFF_BYTES:
@@ -1021,21 +1089,53 @@ def _whole_file_hits(cwd: str, diff: str, staged: bool) -> Iterator[tuple[str, s
                 yield name, kind
 
 
+def _worktree_path(top: str, name: str) -> Path:
+    path = os.path.join(top, name)
+    if os.name == "nt" and len(path) >= 248:  # longer ones may need the prefix to be found
+        path = "\\\\?\\" + os.path.abspath(path)
+    return Path(path)
+
+
+def _shown(name: str) -> str:
+    """``name`` for a message, any bytes that are not UTF-8 escaped, so that it can be printed."""
+    return name.encode("utf-8", "backslashreplace").decode()
+
+
 def _untracked(cwd: str) -> Iterator[tuple[str, list[str]]]:
-    """The repository's untracked, not ignored files, whole, within the same MAX_DIFF_BYTES
-    budget. From the top folder: ls-files lists only below the one it runs in, but ``git add
-    -A`` in a subfolder stages them all. One that cannot be read or does not fit raises at the
-    end, after the others."""
-    total, top = 0, _top(cwd)
+    """The repository's untracked, not ignored files, whole. From the top folder: ls-files
+    lists only below the one it runs in, but ``git add -A`` in a subfolder stages them all."""
+    top = _top(cwd)
+    names = _git(top, "ls-files", "--others", "--exclude-standard", "-z", names=True)
+    return _whole_files(top, names)
+
+
+# What git diff prints for a file with a conflict, in place of a plain diff.
+_CONFLICT = re.compile(r"^(?:diff --cc |\* Unmerged path )", re.MULTILINE)
+
+
+def _unmerged(cwd: str, config: list[str], paths: Sequence[str]) -> Iterator[tuple[str, list[str]]]:
+    """The files with a conflict, whole: git shows no plain diff of them, and nothing of one
+    that a side deleted."""
+    args = ("diff", *DIFF, "--name-only", "--diff-filter=U", "-z", *paths)
+    return _whole_files(_top(cwd), _git(cwd, *args, config=config, names=True), deleted=True)
+
+
+def _whole_files(top: str, names: str, deleted: bool = False) -> Iterator[tuple[str, list[str]]]:
+    """The lines of each file in the NUL-separated ``names``, within the same MAX_DIFF_BYTES
+    budget. One that cannot be read or does not fit raises at the end, after the others; so
+    does one that is not there, unless it may be ``deleted``."""
+    total = 0
     failed: Exception | None = None
-    for name in _git(top, "ls-files", "--others", "--exclude-standard", "-z").split("\0"):
-        path = Path(top, name)
+    for name in names.split("\0"):
+        path = _worktree_path(top, name)
         try:
             if not name or not path.is_file() or path.is_symlink():
+                if not os.path.lexists(path) and (not deleted or "\ufffd" in name):
+                    failed = GitError(f"a listed file cannot be found: {_shown(name)}")
                 continue
             size = path.stat().st_size
             if total + size > MAX_DIFF_BYTES:
-                failed = GitError(f"untracked files are over {MAX_DIFF_BYTES} bytes")
+                failed = GitError(f"files to read whole are over {MAX_DIFF_BYTES} bytes")
                 continue
             total += size
             lines = path.read_bytes().decode("utf-8", "replace").splitlines()
@@ -1052,8 +1152,30 @@ _MOVED = (
     r"GIT_(?:DIR|WORK_TREE|INDEX_FILE|COMMON_DIR|OBJECT_DIRECTORY|NAMESPACE"
     r"|CEILING_DIRECTORIES|ALTERNATE_OBJECT_DIRECTORIES)\b"
 )
-# VAR=x, export VAR=x, $env:VAR = x, Set-Item Env:VAR.
-_MOVES_GIT = re.compile(rf"\b{_MOVED}\s*\+?=|Env:\\?{_MOVED}", re.IGNORECASE)
+# VAR=x, export VAR=x, $env:VAR = x, Set-Item Env:VAR, export GIT_{DIR,X}=y.
+_MOVES_GIT = re.compile(
+    rf"\b{_MOVED}\s*[+:]?=|Env:[\\/]?(?:\s+(?:-\w+\s+){{0,3}})?{_MOVED}"
+    rf"|SetEnvironmentVariable\W{{1,9}}{_MOVED}"
+    rf"|\bGIT_\w*\{{[^\s{{}}]*\}}\w*\+?=|\{{(?=[^\s{{}}]*\b{_MOVED})[^\s{{}}]*\}}\w*\+?=",
+    re.IGNORECASE,
+)
+# What sets a variable with no = after its name (read X, printf -v X), or exports one. Only where
+# a command can start: a commit message may well say "export GIT_DIR".
+_SETTER = re.compile(
+    r"(?:^|[\n;&|(){}`]|-\w*c[ \t]|\b(?:then|do|else|if|while|until|builtin|command|eval)[ \t])"
+    r"[ \t]*(?:export|declare|typeset|local|readonly|read|printf[ \t]+-v|for)[ \t][^\n;&|]*"
+)
+_MOVED_NAME = re.compile(rf"(?<![\w$=])(?<!\$\{{){_MOVED}")
+# With CDPATH, cd sub may go to another folder's sub. CDPATH= and CDPATH=. turn that off.
+_CDPATH = re.compile(r"\bCDPATH[+:]?=(?!\.?(?:[\s;&|)]|$))")
+_CDPATH_NAME = re.compile(r"(?<![\w$=])(?<!\$\{)CDPATH\b(?!=)")
+
+
+def _sets(bare: str, spelled: re.Pattern[str], name: re.Pattern[str]) -> bool:
+    return spelled.search(bare) is not None or any(
+        name.search(m[0]) for m in _SETTER.finditer(bare)
+    )
+
 
 _COMMIT_VALUED = {"--message", "--file", "--reuse-message", "--reedit-message", "--fixup",
                   "--squash", "--author", "--date", "--template", "--cleanup", "--trailer",
@@ -1100,7 +1222,8 @@ def _commit_args(args: Sequence[str]) -> tuple[bool, list[str]]:
 
 _UNFOLLOWED = (
     "git commit after a folder change the hook does not follow (in a condition, a pipe or "
-    "the background, or to ~, -, a variable or popd): not checked"
+    "the background, with CDPATH, or to ~, -, a variable or popd), or in repositories that git "
+    "for-each-repo or submodule foreach names: not checked"
 )
 
 
@@ -1132,6 +1255,9 @@ def _check_folder(
             added.setdefault(name, []).extend(numbered.values())
         for name, kind in _whole_file_hits(here, text, staged):
             hits.setdefault(name, set()).add(kind)
+        if not staged and _CONFLICT.search(text):
+            for name, lines in _unmerged(here, config, paths):
+                added.setdefault(name, []).extend(lines)
 
     def untracked() -> None:
         # A command before the commit (git add f, echo > f) can stage what the index does not
@@ -1159,18 +1285,34 @@ def _check_folder(
     for name, lines in added.items():
         kinds = sorted({kind for kind, _ in live_secrets("\n".join(lines))} | hits.get(name, set()))
         if kinds:
-            reasons.append(f"git commit would record a credential in {name} ({', '.join(kinds)})")
+            reasons.append(
+                f"git commit would record a credential in {_shown(name)} ({', '.join(kinds)})"
+            )
     return reasons + failed
 
 
 def _toplevel(folder: str) -> str:
     """The repository's top folder, or "" when ``folder`` is not in one."""
     try:
-        return _git(folder, "rev-parse", "--show-toplevel").removesuffix("\n")
+        return _git(folder, "rev-parse", "--show-toplevel", names=True).removesuffix("\n")
     except GitError as exc:
         if exc.code != 128 or ("bare repository" in exc.detail and _checkouts(folder)):
             raise  # a bare repository among a checkout's files: SAFE keeps git out of it
         return ""
+
+
+def _submodules(top: str) -> list[str]:
+    """The folders of the submodules .gitmodules names. Git takes that file from the worktree,
+    else from the index or HEAD, and foreach stops at a submodule it does not name."""
+    listing = ("-z", "--get-regexp", r"^submodule\..*\.path$")
+    if os.path.lexists(file := os.path.join(top, ".gitmodules")):
+        found = _git(top, "config", "-f", file, *listing, ok=(0, 1), names=True)
+    else:
+        found = "".join(
+            _git(top, "config", f"--blob={rev}:.gitmodules", *listing, ok=(0, 1, 128), names=True)
+            for rev in ("", "HEAD")
+        )
+    return [os.path.join(top, e.partition("\n")[2]) for e in found.split("\0") if e]
 
 
 def commit_secrets(command: str, cwd: str | None, tool: str = "Bash") -> list[str]:
@@ -1207,7 +1349,8 @@ def _commit_secrets(command: str, cwd: str | None, tool: str) -> list[str]:
     # Set anywhere in the line (export, $env:, a prefix): the check would read another
     # repository or index than the commit does.
     moved_git = ["git commit: a GIT_* repository or index override is not checked for secrets"]
-    if spelled and _MOVES_GIT.search(both):
+    moves = _sets(f"{both}\n{bare}", _MOVES_GIT, _MOVED_NAME)  # also GIT_INDEX''_FILE=x
+    if spelled and moves:
         return moved_git
     unread = ["git commit: the command line could not be read to check it for secrets"]
     views = comment_views(command, tool)
@@ -1235,7 +1378,7 @@ def _commit_secrets(command: str, cwd: str | None, tool: str) -> list[str]:
             hidden += _hidden_commits(way, as_tool)
     if not commits and not hidden:
         return []
-    if _MOVES_GIT.search(both):
+    if moves:
         return moved_git
     # Whether a check that cannot be made denies: not for text that only talks about git
     # commit (grep "git commit").
@@ -1246,6 +1389,7 @@ def _commit_secrets(command: str, cwd: str | None, tool: str) -> list[str]:
     # The joined text and the raw one: a continuation the shell does not join cannot hide
     # a folder change.
     targets, steps, unknown = _chdir_targets(text + "\n" + command.replace("\r", "\n"))
+    unknown |= steps > 0 and _sets(bare, _CDPATH, _CDPATH_NAME)
     if starts:
         unknown |= any(h.unknown for h in hidden if h.starts)
         unknown |= any(_VAGUE.search(t) for t in targets)
@@ -1294,16 +1438,21 @@ def _commit_secrets(command: str, cwd: str | None, tool: str) -> list[str]:
     skip_lfs = not _SETS_FILTER.search(bare)
     if commits:
         reasons += _check_visible(primary, folders, skip_lfs)
+    each = any(h.each for h in hidden)
     seen = {""}
-    for folder in wide if hidden else ():
+    queue = list(wide) if hidden else []
+    for folder in queue:
+        more_reasons = []
         try:
             top = _toplevel(folder)
             if top in seen:
-                continue
+                continue  # also a submodule that is not checked out
             seen.add(top)
             more_reasons = _check_folder(folder, True, True, [], skip_lfs)
+            if each:
+                queue += _submodules(top)  # read in turn, so theirs too
         except (GitError, OSError) as exc:
-            more_reasons = [f"{_FAILED} ({exc})"]
+            more_reasons.append(f"{_FAILED} ({exc})")
         reasons += [
             f"{r} {_HIDDEN}"
             for r in more_reasons

@@ -111,6 +111,15 @@ def _outside_repo(path: str, *, tilde: bool) -> bool:
     return "." not in parts and ".." not in parts and parts[:2] not in (["", "proc"], ["", "dev"])
 
 
+def _names_repo_path(name: str, value: str) -> bool:
+    """Can the file variable ``name`` point into the repository? ``SSL_CERT_DIR`` is a list, split
+    at ``;`` or at a ``:`` that is not a first drive letter's. Empty and /dev/null load nothing."""
+    paths = [value]
+    if name == "SSL_CERT_DIR":
+        paths = re.split(r";|(?<!^[A-Za-z])(?<!;[A-Za-z]):", value)
+    return not all(p in ("", "/dev/null") or _outside_repo(p, tilde=False) for p in paths)
+
+
 def _bad_hook_args(line: str) -> bool:
     """Does the ``agentsec hook`` command line run a program or load a file the repository can
     replace, or pass an option the hook does not take (``-h``, ``--help``, ``--h``, any other
@@ -243,7 +252,7 @@ def _check_agentsec_hook(scan: ConfigScan, rel: str, data: Any) -> None:
         str(k)
         for k, v in env.items()
         if _HOOK_ENV.fullmatch(str(k))
-        or (str(k).upper() in files and not _outside_repo(str(v), tilde=False))
+        or (str(k).upper() in files and _names_repo_path(str(k).upper(), str(v)))
     )
     if risky:
         detail = f"settings env sets {show(', '.join(risky), 80)}, which decides what "

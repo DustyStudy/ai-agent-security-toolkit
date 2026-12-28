@@ -220,11 +220,20 @@ def test_a_ca_file_from_the_repository_is_a_finding_for_hook_remote(tmp_path):
     assert findings(tmp_path, "agentsec hook --policy /etc/p.yaml", own) == []
 
 
+def test_every_folder_of_a_ca_path_list_is_checked(tmp_path):
+    for value in ("/etc/ssl/certs:certs", "C:/certs;certs", "certs:/etc/ssl/certs", "/a:c:/b"):
+        assert findings(tmp_path, REMOTE, {"SSL_CERT_DIR": value}) == ["failopen"], value
+    for value in ("/etc/ssl/certs", "/etc/ssl/certs:/usr/share/ca:", "C:/certs", "C:/a;D:/b"):
+        assert findings(tmp_path, REMOTE, {"SSL_CERT_DIR": value}) == [], value
+
+
 @pytest.mark.parametrize("command", [REMOTE, "agentsec hook --policy /etc/p.yaml"])
 def test_an_openssl_config_from_the_repository_is_a_finding(tmp_path, command):
     for name in ("OPENSSL_CONF", "OPENSSL_MODULES", "OPENSSL_ENGINES"):
         assert findings(tmp_path, command, {name: "."}) == ["failopen"]
-        assert findings(tmp_path, command, {name: "/etc/ssl/fips"}) == []
+        assert findings(tmp_path, command, {name: "/dev/fd/3"}) == ["failopen"]
+        for value in ("/etc/ssl/fips", "/dev/null", ""):
+            assert findings(tmp_path, command, {name: value}) == []
 
 
 # ------------------------------------------------------------- X3: Poetry and PEP 735

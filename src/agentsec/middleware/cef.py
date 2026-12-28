@@ -291,8 +291,10 @@ def format_cef(
         fields.append(("act", data["verdict"]))
     if "tool" in data:
         fields += [("cs1", data["tool"]), ("cs1Label", "tool")]
-    if data.get("reasons"):
-        fields += [("cs2", "; ".join(map(str, data["reasons"]))), ("cs2Label", "reasons")]
+    if reasons := data.get("reasons"):
+        if not isinstance(reasons, list | tuple):  # the audit file was edited
+            reasons = [reasons]
+        fields += [("cs2", "; ".join(map(str, reasons))), ("cs2Label", "reasons")]
     if data.get("tool_session"):
         fields += [("cs5", data["tool_session"]), ("cs5Label", "guardSession")]
     if (code := outcome(record).get("reason_code")) is not None:

@@ -599,7 +599,13 @@ _REACH = 2000  # how much is read after a git word; options that go on past it c
 _REACH_BACK = 400
 _MAX_GIT_WORDS = 500  # past it the rest is not read, which counts as a commit
 _Q = r"""["'\\]*"""  # quotes and escapes inside a word: g''it, c\ommit
-_GIT_WORD = re.compile(rf"(?<![\w.-])(?i:g{_Q}i{_Q}t(?:{_Q}\.exe)?){_Q}(?=[ \t<>&-])")
+# Also $(which git), `which git` and PowerShell's (gcm git).Source, up to their end.
+_GIT_WORD = re.compile(
+    rf"(?<![\w.-])(?i:g{_Q}i{_Q}t(?:{_Q}\.exe)?){_Q}(?:[)`](?:\.\w+)?{_Q})?(?=[ \t<>&-])"
+)
+# git "$@", and a command that ends in git, whose arguments xargs may give.
+_GIT_ARGS = re.compile(r"(?i)(?<![\w.-])git(?:\.exe)?[ \t]+\$\{?[@*]")
+_GIT_LAST = re.compile(r"(?i)(?<![\w.-])git(?:\.exe)?$")
 # A redirection, or a word: quotes, substitutions and escapes are taken whole. The parts
 # exclude each other, so a text that does not close them is not tried in many ways.
 _PIECE = (
@@ -1788,6 +1794,14 @@ def _commit_secrets(command: str, cwd: str | None, tool: str) -> list[str]:
         hidden += spelt
         for way, as_tool in _loosened(rest, tool):
             hidden += _hidden_commits(way, as_tool)
+    if spelled and (
+        _GIT_ARGS.search(bare)
+        or any(
+            "xargs" in part and _GIT_LAST.search(part.rstrip())
+            for part in re.split(r"[\n;&|)]", bare)
+        )
+    ):
+        hidden.append(_Hidden(False, [], False, (0, 0)))
     if not commits and not hidden:
         return []
     if moves:

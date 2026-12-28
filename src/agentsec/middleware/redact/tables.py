@@ -600,10 +600,11 @@ def _line_tables(
                 if row_budget < 0 or nested >= _NESTED or j - gap > _GAP_LINES:
                     break
                 continue
-            if gap is not None or (first == last + 1 and not plain):
-                # A whole row by its count of cells, but the lines before it held none or the
-                # header is an odd one: is it written as a row? After a blank line prose or
-                # another table may start.
+            odd = first == last + 1 and not plain and len(cells) != len(header)
+            if gap is not None or odd:
+                # Enough cells for a row, but the lines before it held none, or it is the first
+                # under an odd header and has another count: is it written as a row? After a
+                # blank line prose or another table may start.
                 gap = first if gap is None else gap
                 blank = any(not x.strip() for x in lines[gap:first])
                 loose = plain and not blank and not _written(line, kind, header)

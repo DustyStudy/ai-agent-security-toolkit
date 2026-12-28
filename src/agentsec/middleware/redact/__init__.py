@@ -7,9 +7,9 @@ patch ``agentsec.middleware.redact.scan`` to change ``_PREFILTER_ON`` or ``check
 
 from __future__ import annotations
 
+from agentsec.middleware.redact.fold import _LOWER as _LOWER
 from agentsec.middleware.redact.fold import DEFAULT_MAX_SCAN_CHARS as DEFAULT_MAX_SCAN_CHARS
 from agentsec.middleware.redact.fold import MAX_FOLD_CHARS as MAX_FOLD_CHARS
-from agentsec.middleware.redact.fold import _LOWER as _LOWER
 from agentsec.middleware.redact.fold import _fold_char as _fold_char
 from agentsec.middleware.redact.fold import _folded as _folded
 from agentsec.middleware.redact.fold import _strip_char as _strip_char

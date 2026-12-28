@@ -83,7 +83,8 @@ MAX_USER_SESSIONS = 32  # open MCP sessions one user may hold, so no one fills M
 MAX_TOOLS = 1000  # tools one upstream may list, across pages
 MAX_PAGES = 20  # tools/list pages fetched from one upstream
 LISTING_S = 30.0  # to wait for an upstream, to connect and list: it delays the others' tools
-MAX_BLOCKS = MAX_RESULT_BLOCKS  # content blocks in one tool result, as MAX_EXTRA_PARTS
+LISTING_TRIES = 3  # listings a call makes when other requests' failures close its connection
+MAX_BLOCKS = MAX_RESULT_BLOCKS # content blocks in one tool result, as MAX_EXTRA_PARTS
 # What a withheld result's first reason starts with -> its reason code.
 _RESULT_CODES = (
     ("binary resource", "output.unscannable"),
@@ -326,8 +327,9 @@ class _State:
             self.drop(key)
 
     def prune(self, rev: Rev) -> None:
-        """Close guards built from other rules: a request only ever uses its own revision."""
-        for key in [k for k in self.connections if k[0] != rev]:
+        """Close guards built from other rules, but for one in use: two requests under different
+        rules would each close the other's for ever."""
+        for key in [k for k, c in self.connections.items() if k[0] != rev and not c._calls]:
             self.drop(key)
             self.locks.pop(key, None)
 
@@ -635,13 +637,18 @@ class McpGateway:
                 client = state.clients.get(key)
                 if client is None:
                     client = await self._connect(caller, state, rev, name, wire)
-                while not again and key not in state.listed:
-                    await pages(client)
-                    # Another request's failure may have dropped it meanwhile: list the next one.
-                    client = state.clients.get(key) or await self._connect(
-                        caller, state, rev, name, wire
-                    )
                 if not again:
+                    for _ in range(LISTING_TRIES):
+                        if key in state.listed:
+                            break
+                        await pages(client)
+                        idle = 0.0  # it answered, so it does not hang
+                        # Another request's failure may have dropped it meanwhile: list the next.
+                        client = state.clients.get(key) or await self._connect(
+                            caller, state, rev, name, wire
+                        )
+                    if key not in state.listed:
+                        raise ConnectionError("the connection was lost during every listing")
                     return client, []
             return client, await pages(client)
         except Exception:

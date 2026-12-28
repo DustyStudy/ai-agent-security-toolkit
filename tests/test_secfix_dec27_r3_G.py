@@ -10,6 +10,7 @@ import pytest
 pytest.importorskip("mcp")
 pytest.importorskip("uvicorn")
 
+from agentsec.gateway import mcp as gwmcp  # noqa: E402
 from tests.test_gateway_mcp import ctx  # noqa: E402
 from tests.test_gateway_mcp import run as run_async  # noqa: E402
 from tests.test_secfix_dec27_r2_F import Watched, call_only, g  # noqa: E402, F401
@@ -111,5 +112,84 @@ def test_a_listing_that_fails_or_is_cancelled_holds_no_connection(held):
         assert await names(held) == ["mail__send"]
         await asyncio.sleep(0.05)
         assert len(held.closed) == 2 and key not in state.clients
+
+    run_async(main())
+
+
+def docs_only(state):
+    """The next calls skip the first whole listing, under both sets of rules used here."""
+    group = next(iter(state.split))[1]
+    state.split = {(rev, group): set() for rev in ("r1", "r2")}
+
+
+def test_requests_under_two_sets_of_rules_do_not_cut_each_other_off(held):
+    """Two groups of one user, or a policy change between two calls."""
+
+    async def main():
+        state, key = await open_docs(held)
+        docs_only(state)
+        state.listed.clear()
+        opened = held.ups.opened
+        calls = []
+        for rev in ("r1", "r2"):
+            calls.append(asyncio.create_task(call_only(held, "docs__search", rev, q=rev)))
+            await held.asked.wait()
+            held.asked.clear()
+        held.answer.set()
+        assert await asyncio.gather(*calls) == ["results for r1", "results for r2"]
+        assert held.ups.opened == opened + 1
+        assert key in state.connections
+        # What no request uses still closes when the next rules connect.
+        assert await call_only(held, "docs__search", "r3", q="c") == "results for c"
+        await asyncio.sleep(0.05)
+        assert {rev for (rev, _), _ in state.connections} == {"r3"}
+        assert held.ups.opened - len(held.closed) == len(state.connections)
+
+    run_async(main())
+
+
+def test_a_call_whose_listings_keep_losing_their_client_gives_up(held, monkeypatch):
+    async def main():
+        state, key = await open_docs(held)
+        state.listed.clear()
+        held.answer.set()
+        listed, real = [], Watched.list_tools
+
+        async def dropped(self, **kwargs):
+            listed.append(self)
+            if len(listed) < 20:
+                state.failed(key, state.clients[key])
+            return await real(self, **kwargs)
+
+        monkeypatch.setattr(Watched, "list_tools", dropped)
+        assert await call_only(held, "docs__search", q="a") == "upstream error"
+        assert len(listed) == 3
+        monkeypatch.setattr(Watched, "list_tools", real)
+        assert not held.gw._hung
+        assert await call_only(held, "docs__search", q="b") == "results for b"
+
+    run_async(main())
+
+
+def test_listings_that_answered_do_not_make_an_upstream_a_hanging_one(held, monkeypatch):
+    monkeypatch.setattr(gwmcp, "LISTING_S", 2.0)  # hanging: no answer for half of this
+
+    async def main():
+        state, key = await open_docs(held)
+        state.listed.clear()
+        held.answer.set()
+        drops, real = [1, 1], Watched.list_tools
+
+        async def slow(self, **kwargs):
+            if not drops:
+                raise ConnectionError("restarting")
+            drops.pop()
+            await asyncio.sleep(0.9)
+            state.failed(key, state.clients[key])
+            return await real(self, **kwargs)
+
+        monkeypatch.setattr(Watched, "list_tools", slow)
+        assert await call_only(held, "docs__search", q="a") == "upstream error"
+        assert not drops and not held.gw._hung
 
     run_async(main())

@@ -178,3 +178,26 @@ STILL_TOOLS = {
 @pytest.mark.parametrize("code", STILL_TOOLS.values(), ids=list(STILL_TOOLS))
 def test_name_that_may_reach_the_tool_still_counts(code):
     assert "run_shell" in {n.rpartition(".")[2] for n in _names(_py(code))}
+
+
+# ---------------------------------------------------- r2-G4: the key pairs of known clients
+def test_key_pairs_of_known_clients_are_read():
+    for call in (
+        '{"thoughts": ["x"], "tool_name": "NAME", "tool_args": {"q": "id"}}',
+        '{"tool_uses": [{"recipient_name": "functions.NAME", "parameters": {"q": "id"}}]}',
+        '{"function_name": "NAME", "function_args": {"q": "id"}}',
+        '[{"command_name": "NAME", "args": {"q": "id"}}]',
+    ):
+        for text in (call, "I will check.\n\n" + call):
+            for name in ("run_shell", "search"):  # an allowed call stays readable
+                calls = text_calls([text.replace("NAME", name)], known=TOOLS, declared=True)
+                assert [(n.rpartition(".")[2], a) for n, a in calls] == [(name, {"q": "id"})], text
+
+
+def test_everyday_code_with_like_keys_is_not_a_call():
+    for text in (
+        "router.push({ name: 'search', params: { q } })",
+        '{"command": "search", "args": ["-y"]}',
+        '{"tool_name": "x", "tool_args": {"a": 1}}',
+    ):
+        assert not _names(text), text

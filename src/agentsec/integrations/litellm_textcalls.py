@@ -299,8 +299,15 @@ _QWEN = re.compile(
 )
 # The JSON keys agents write a call with besides name/arguments: LangChain action/action_input,
 # Command R tool_name/parameters, {"function": NAME, "args": ...}, tool/tool_input and the like.
-_NAME_KEYS = ("name", "tool", "action", "tool_name", "function", "function_name")
-_ARG_KEYS = ("arguments", "parameters", "action_input", "tool_input", "args", "input")
+# Agent Zero tool_name/tool_args, multi_tool_use recipient_name/parameters.
+_NAME_KEYS = (
+    *("name", "tool", "action", "tool_name", "function", "function_name"),
+    *("recipient_name", "command_name"),
+)
+_ARG_KEYS = (
+    *("arguments", "parameters", "action_input", "tool_input", "args", "input"),
+    *("tool_args", "function_args"),
+)
 _FINAL = frozenset({"final answer", "final_answer"})  # LangChain's answer, not a call
 # Functionary v3: ">>>NAME" on its own line, then the JSON arguments (">>>all" is its text).
 _FUNCTIONARY = re.compile(r"^>>>[ \t]*([^\s{(]{1,128})[ \t]*\r?\n", re.M)

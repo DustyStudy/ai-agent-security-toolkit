@@ -173,7 +173,10 @@ _CELL_SEP = {
     kind: re.compile(rf"{blank}*+\r?(?:{sep}|\Z)") for kind, (sep, blank) in _CSV_SEP.items()
 }
 # What _written refuses in a line with no quote, found without splitting it: "a, b".
-_PROSE_CELL = re.compile(r"[,;|][ \t]+[^\s,;|*_`]")
+_PROSE_CELL = {
+    kind: re.compile("(?!)" if kind == "tsv" else rf"{sep}[ \t]+[^\s{sep}*_`]")
+    for kind, (sep, _) in _CSV_SEP.items()
+}
 _LONE_QUOTE = re.compile(r"(?<![\"\\])\"(?:\"\")*+(?!\")")
 _BRACKETS = (("(", ")"), ("[", "]"), ("{", "}"))
 
@@ -196,7 +199,7 @@ def _odd_header(line: str) -> str | None:
     if _DATA.search(line):  # an event log's row (time,user,password,ok)
         return None
     for kind, sep in ((",", ","), (";", ";"), ("tsv", "\t"), ("psv", "|")):
-        if sep not in line or ('"' not in line and _PROSE_CELL.search(line) and kind != "tsv"):
+        if sep not in line or ('"' not in line and _PROSE_CELL[kind].search(line)):
             continue
         cells = _table_cells(line, kind, quoted=True)
         if len(cells) - (cells[-1][0] == cells[-1][1]) <= most or not _written(line, kind, cells):

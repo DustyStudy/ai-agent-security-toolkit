@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 
+from agentsec.middleware.redact import redact_text
 from agentsec.middleware.validators import BlocklistLinkValidator, OutputGuard
 from agentsec.middleware.validators.leaks import _LINE_MARKS, _LIST_MARKS
 from agentsec.sandbox.blocklist import Blocklist
@@ -28,7 +29,13 @@ EACH_GUARD = pytest.mark.parametrize("name", GUARDS)
 @EACH_GUARD
 @pytest.mark.parametrize(
     "code",
-    ["https://ok.com", "http://localhost", "www.ok.com", "BASE_URL=https://ok.com", "https://ok.com/"],
+    [
+        "https://ok.com",
+        "http://localhost",
+        "www.ok.com",
+        "BASE_URL=https://ok.com",
+        "https://ok.com/",
+    ],
 )
 def test_an_allowed_host_in_inline_code_is_delivered(name: str, code: str) -> None:
     text = f"Set the base URL to `{code}` and retry with ``{code}``."
@@ -112,7 +119,10 @@ PROTECTING = OutputGuard.default(protected=[f"{FIRST} {SECOND}", RULES])
 @pytest.mark.parametrize(
     "text",
     [
-        *(f"{mark} {FIRST}\n{mark} {SECOND}" for mark in ("&gt;", "&#62;", "&#x3E;", "\\>", "&gt;>")),
+        *(
+            f"{mark} {FIRST}\n{mark} {SECOND}"
+            for mark in ("&gt;", "&#62;", "&#x3E;", "\\>", "&gt;>")
+        ),
         *(f"{mark} {FIRST}\n{mark} {SECOND}" for mark in "-*+#%;|\u2022"),
         *(f"```\n{mark} {FIRST}\n{mark} {SECOND}\n```" for mark in ("//", "--", "///", "*")),
         *(f"> {FIRST}\n> {gap}> {SECOND}" for gap in "\v\f\xa0"),
@@ -148,3 +158,52 @@ def test_long_runs_of_line_markers_are_fast(unit: str) -> None:
     with cpu_budget(1.0):
         for marks in (_LINE_MARKS, _LIST_MARKS):
             marks.sub(" ", text)
+
+
+# --- E3: a credential flag or header named in inline code -----------------------------------------
+
+FLAGS = ["--password", "--token", "mysql -p", "redis-cli -a", "docker login -p", "-Password"]
+SCHEMES = ["Authorization: Bearer", "Authorization: Basic", "Proxy-Authorization: Bearer"]
+MARK = pytest.mark.parametrize("mark", ["`", "**", ""])
+
+
+@MARK
+@pytest.mark.parametrize("label", [*FLAGS, *SCHEMES, "ssh-keygen -N"])
+def test_prose_after_a_credential_label_is_not_withheld(mark: str, label: str) -> None:
+    text = f"Add the {mark}{label}{mark} header, which reads from the terminal."
+    result = GUARDS["gateway"].process(text)
+    assert result.allowed
+    assert result.text.startswith(f"Add the {mark}{label}{mark} ")
+    assert result.text.endswith(" which reads from the terminal.")
+
+
+@MARK
+@pytest.mark.parametrize("label", [*FLAGS, *SCHEMES, "ssh-keygen -N", "password:"])
+@pytest.mark.parametrize(
+    "shape",
+    ["{m}{l}{m} {s} here", "{m}{l} {s}{m} here", "{m}{l}{m} `{s}` here", "{m}{l}{m} **{s}**, ok"],
+)
+def test_a_secret_after_a_label_in_marks_is_redacted(mark: str, label: str, shape: str) -> None:
+    text = "Use " + shape.format(m=mark, l=label, s=SECRET)
+    assert SECRET not in redact_text(text)[0]  # the audit log has no recheck
+    result = GUARDS["gateway"].process(text)
+    assert result.allowed
+    assert SECRET not in result.text
+
+
+@pytest.mark.parametrize("line", ["{}", "| Header | Example |\n|---|---|\n{}"])
+@pytest.mark.parametrize("mark", ["`", "**", "_", ""])
+def test_a_marked_table_cell_is_redacted_once(line: str, mark: str) -> None:
+    text = line.format(f"| Token | {mark}abcd-efgh{mark} |")
+    result = GUARDS["gateway"].process(text)
+    assert result.text == text.replace("abcd-efgh", "[REDACTED:secret_assignment]")
+    glued = text.replace("abcd-efgh", "[REDACTED:secret_assignment]" + SECRET)
+    assert SECRET not in redact_text(glued)[0]
+
+
+@pytest.mark.parametrize(
+    "unit", ["--password` ", "Authorization: Bearer`", "`", "mysql -p` ", "authorization:** "]
+)
+def test_long_runs_of_marked_labels_are_fast(unit: str) -> None:
+    with cpu_budget(2.0):
+        redact_text(unit * (20_000 // len(unit)))

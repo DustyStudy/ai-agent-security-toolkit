@@ -29,6 +29,8 @@ from agentsec.middleware.redact.rule import (
 from agentsec.middleware.redact.rules_context import _CONTEXT_RULES
 from agentsec.middleware.redact.values import _list_rule, _not_a_reference
 
+# After a scheme: the marks that close Markdown around it, and those that open the value's own.
+_SCHEME_END = r"[*_`]{0,3}+\s+[*`]{0,3}+"
 # What a token goes on through after a character outside the token set (Laravel Sanctum's
 # "7|<token>"): only while more of it follows, so closing punctuation stays, and not into an
 # HTML reference or the next field (&user=, ,host:).
@@ -161,7 +163,9 @@ _VENDOR_RULES: tuple[_Rule, ...] = (
             + _EDGE_START
             + r"authorization"
             + _HDR_SEP
-            + r"basic\s+([A-Za-z0-9+/]{8,}={0,2})"
+            + "basic"
+            + _SCHEME_END
+            + r"([A-Za-z0-9+/]{8,}={0,2})"
         ),
         group=1,
     ),
@@ -175,7 +179,8 @@ _VENDOR_RULES: tuple[_Rule, ...] = (
             + _EDGE_START
             + r"(?:proxy-)?authorization"
             + _HDR_SEP
-            + r"(?:bearer|token|apikey|api-key|key|dpop|digest|hmac|negotiate|ntlm|sso-key)\s+"
+            + r"(?:bearer|token|apikey|api-key|key|dpop|digest|hmac|negotiate|ntlm|sso-key)"
+            + _SCHEME_END
             + _REDACTED
             + r"(?:\[REDACTED:[a-z0-9_]+\])*+("
             + _AUTH_PARAMS
@@ -194,7 +199,9 @@ _VENDOR_RULES: tuple[_Rule, ...] = (
             + _EDGE_START
             + r"authorization"
             + _HDR_SEP
-            + r"(?:[a-z][a-z0-9-]*\s+)?"
+            + r"(?:[a-z][a-z0-9-]*"
+            + _SCHEME_END
+            + ")?"
             + _REDACTED
             + r"(?:\[REDACTED:[a-z0-9_]+\])*+("
             + _AUTH_PARAMS

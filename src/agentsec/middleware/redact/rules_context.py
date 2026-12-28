@@ -260,8 +260,10 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
         "cli_credential",
         "secret",
         re.compile(
-            _EDGE_START + r"ssh-keygen\b[^\n;&|]{0,200}[\s\"']-[NP][ \t]++[\"']?"
-            r"((?<=[\"'])[^\"'\n]{1,256}|(?<![\"'])[^\s\"';&|]{1,256})"
+            _EDGE_START
+            + r"ssh-keygen\b[^\n;&|]{0,200}[\s\"']-[NP][*_`]{0,3}+[ \t]++[*_`]{0,3}+[\"']?"
+            + _REDACTED
+            + r"((?<=[\"'])[^\"'\n]{1,256}|(?<![\"'])[^\s\"';&|]{1,256})"
         ),
         group=1,
     ),

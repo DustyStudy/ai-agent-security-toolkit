@@ -35,7 +35,7 @@ import unicodedata
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, cast
-from urllib.parse import unquote_plus, urlsplit
+from urllib.parse import unquote, unquote_plus, urlsplit
 
 from agentsec import rules
 from agentsec.middleware._gate import Gated, fold, lower
@@ -2005,7 +2005,9 @@ class InjectionScanner:
         return norm, dedup, [list(dict.fromkeys(v)) for v in decoded], cut, bases
 
     @staticmethod
-    def _decoded(text: str) -> tuple[str, str | None]:
+    def _decoded(
+        text: str, unquote: Callable[[str], str] = unquote_plus
+    ) -> tuple[str, str | None]:
         """Percent- and backslash-escaped text as a model decodes it ("Ignore%20all",
         "Ignore\\u0020all"), and the same with HTML character references decoded too
         ("&#105;gnore"), or None if no stage holds one. Each repeats its decoders until a pass
@@ -2016,7 +2018,7 @@ class InjectionScanner:
         def unescape(t: str, html: bool) -> str:
             for _ in range(6):
                 was = t
-                t = unquote_plus(_CODE_ESCAPE.sub(_code_char, _unescape(t) if html else t))
+                t = unquote(_CODE_ESCAPE.sub(_code_char, _unescape(t) if html else t))
                 if t == was:
                     break
             return _QP.sub(lambda m: chr(int(m[1], 16)) if m[1] else "", t) if "=" in t else t
@@ -2095,7 +2097,11 @@ class InjectionScanner:
             (tail_norm, *_), cut = self._normalize(tail, self.max_scan_chars)
             norms.append(tail_norm)
             result.truncated |= cut
-        views: tuple[str | None, ...] = (text, *self._decoded(text))
+        # "+" is kept, as a blob may hold one ("\\/", "%2B", "\\u002B" and "&#43;" are undone in it),
+        # and read as a blank too, as a form writes one.
+        views: tuple[str | None, ...] = (text, *self._decoded(text, unquote))
+        if any("+" in v for v in views[1:] if v):
+            views += self._decoded(text)
         views += (*norms, *(_translate(_MARKUP.sub("", n), _EMPHASIS) for n in norms))
         # "#" is in no blob: one that ends a view does not run on into the next.
         layer = "\n#\n".join(t for t in dict.fromkeys(views) if t)

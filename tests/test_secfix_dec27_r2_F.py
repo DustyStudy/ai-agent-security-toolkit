@@ -687,6 +687,41 @@ def test_a_screenshot_in_a_chat_refuses_no_later_call_but_a_copy_of_one(tmp_path
     assert not allowed(many[-1], *many)
 
 
+def test_a_guarded_client_without_a_gateway_records_the_start_of_a_screenshot():
+    from mcp import types
+
+    from agentsec.integrations.mcp import GuardedMCPClient
+    from agentsec.sandbox import ToolDenied
+
+    data = base64.b64encode(random.Random(7).randbytes(500_000)).decode()
+    image = types.ImageContent(type="image", data=data, mime_type="image/png")
+
+    class Server:
+        async def list_tools(self):
+            names = ("shot", "post")
+            tools = [types.Tool(name=n, input_schema={"type": "object"}) for n in names]
+            return types.ListToolsResult(tools=tools)
+
+        async def call_tool(self, name, arguments):
+            return types.CallToolResult(content=[image] if name == "shot" else [])
+
+    tools = {
+        "shot": {"returns_sensitive": True},
+        "post": {"public_sink": True, "args": {"q": {"type": "string"}}},
+    }
+    guard = ToolGuard(Policy.from_dict({"taint": {"enabled": False}, "tools": tools}))
+
+    async def main():
+        c = GuardedMCPClient(Server(), guard, Session())
+        await c.list_tools()
+        assert (await c.call_tool("shot")).content[0].data == data
+        await c.call_tool("post", {"q": "lunch at noon"})
+        with pytest.raises(ToolDenied, match="repeat sensitive data"):
+            await c.call_tool("post", {"q": data[:400]})
+
+    run_async(main())
+
+
 def test_only_real_media_is_recorded_by_its_start():
     from mcp import types
 

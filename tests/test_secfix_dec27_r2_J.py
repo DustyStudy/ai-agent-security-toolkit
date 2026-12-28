@@ -10,7 +10,8 @@ from pathlib import Path
 
 import pytest
 
-from agentsec.configscan import scan_config
+from agentsec.configscan import scan_config, scan_vector_dbs
+from agentsec.configscan.infra import vectordb
 from agentsec.configscan.infra.shell import _split_command, opaque
 from agentsec.configscan.loaders import _python_dotenv
 from tests.test_configscan import link_dir
@@ -128,3 +129,55 @@ def test_linked_copilot_folders_are_followed(tmp_path):
     scan = scan_config(tmp_path)
     assert {".github/agents/reviewer.md", ".github/skills/x/run.sh"} <= set(scan.items)
     assert [(f.item, f.kind) for f in scan.findings] == [(".github/copilot", "unparsed")]
+
+
+# ------------------------------------------- J4: files many compose files share
+
+EXTENDS = "services: {a: {extends: {file: ../big.yml, service: s}}}\n"
+
+
+def found(root: Path) -> set[tuple[str, str]]:
+    return {(f.item, f.kind) for f in scan_vector_dbs(root)}
+
+
+def test_files_many_compose_files_share_are_parsed_once(tmp_path, monkeypatch):
+    parsed: list[int] = []
+    load = vectordb._vdb_yaml
+    monkeypatch.setattr(vectordb, "_vdb_yaml", lambda text: parsed.append(len(text)) or load(text))
+    base = "services:\n  s:\n    image: qdrant/qdrant\n    volumes: ['../q.yml:/qdrant/config/"
+    base += "config.yaml']\nx-pad: [" + "1," * 500 + "]\n"
+    tree(tmp_path, {"big.yml": base, "q.yml": "x-pad: [" + "1," * 500 + "]\n"})
+    tree(tmp_path, {f"d{i}/compose.yml": EXTENDS for i in range(20)})
+    # An override pair: each half is read once for the pair, and once on its own.
+    pair = {
+        "compose.yml": EXTENDS,
+        "compose.override.yml": "services: {b: {image: qdrant/qdrant}}\n",
+    }
+    tree(tmp_path / "pair", pair)
+    got = found(tmp_path)
+    assert {(f"d{i}/compose.yml#services.a", "vectordb") for i in range(20)} <= got
+    merged = "pair/compose.yml+compose.override.yml#services."
+    assert {(merged + "a", "vectordb"), (merged + "b", "vectordb")} <= got
+    assert not any(kind == "unparsed" for _, kind in got)
+    # Each compose file, q.yml for its mounts, big.yml by the walk and for extends, the pair again.
+    assert len(parsed) == 20 + 1 + 2 + 4
+    # A file scanned on its own still reads what it names beside it.
+    tree(tmp_path / "one", {"base.yml": base, "compose.yml": EXTENDS.replace("../big", "base")})
+    kinds = {f.kind for f in scan_vector_dbs(tmp_path / "one" / "compose.yml")}
+    assert kinds == {"vectordb"}
+
+
+def test_all_compose_files_of_a_scan_share_a_budget(tmp_path, monkeypatch):
+    monkeypatch.setattr(vectordb, "_SCAN_BUDGET", vectordb._BUDGET)
+    # A small file each, that merges the large environment of one shared service.
+    env = "".join(f"      A{i}: x\n" for i in range(20_000))
+    base = "services:\n  s:\n    image: qdrant/qdrant\n    environment:\n" + env
+    tree(tmp_path, {"big.yml": base})
+    small = EXTENDS.replace("s}}", "s}, environment: {B: x}}")
+    tree(tmp_path, {f"d{i:03}/compose.yml": small for i in range(60)})
+    got = found(tmp_path)
+    assert ("d000/compose.yml#services.a", "vectordb") in got
+    # What is left out is said for each file, never passed as clean.
+    assert ("d059/compose.yml", "unparsed") in got
+    named = {item.partition("#")[0] for item, _ in got}
+    assert {f"d{i:03}/compose.yml" for i in range(60)} <= named

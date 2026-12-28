@@ -118,6 +118,8 @@ def _assignment_rules(
     the unquoted value only: a quoted one is a literal, unless its "quote" closed the string
     the key is in (input("Password: ") leaves ")").
     """
+    # After a flag, `correct horse battery` is one value: to the mark that closes it.
+    marked = r"(`{1,3}|\*{1,3}|_{1,3})(?=\S)(?:(?!\2)[^\n]){1,256}\2[^\s\"'&,;]*+|"
     return (
         _Rule(
             kind,
@@ -127,7 +129,9 @@ def _assignment_rules(
                 key
                 + r"(?!\\{0,7}[\"'])"
                 + _REDACTED
-                + r"([^\s\"'&,;]{4,}|[^\s\"'&,;\\]{0,3}\\(?=\r?\n))"
+                + "("
+                + (marked if kind == "cli_credential" else "")
+                + r"[^\s\"'&,;]{4,}|[^\s\"'&,;\\]{0,3}\\(?=\r?\n))"
             ),
             check=check,
             group=1,

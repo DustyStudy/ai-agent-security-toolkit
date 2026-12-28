@@ -169,6 +169,13 @@ def test_a_string_with_doubled_quotes_is_read(text: str) -> None:
         assert S not in _streamed(text)
 
 
+@pytest.mark.parametrize("text", [x for x in DOUBLED if '""' in x and "[\n" not in x])
+def test_a_doubled_string_in_a_json_text_is_read_by_dlp_alone(text: str) -> None:
+    for whole in (json.dumps({"csv": text}), json.dumps([text, "x"])):
+        assert S not in DEFAULT_DLP.scan(whole, "output").text
+    assert not DEFAULT_DLP.scan(json.dumps({"a": "", "b": {"c": "", PW: ""}}), "output").matches
+
+
 def test_a_long_cell_is_not_streamed_before_its_secret() -> None:
     note = "a plain note of some words " * 40
     for cell in ({"note": note, PW: S}, {"note": note, "h": {"Authorization": "Bearer " + S}}):
@@ -214,6 +221,8 @@ COOKIES = [
     f'["HTTP_COOKIE"]=>\n  string(33) "sid={S}; csrf={T}"\nx: 1\n',
     f"<tr><td>HTTP_COOKIE</td><td>sid={S}; csrf={T}</td></tr>\nx: 1\n",
     f"<td class='e'>HTTP_COOKIE </td><td class=\"v\">sid={S}</td>\nx: 1\n",
+    f"<td>HTTP_COOKIE</td>\n<td class='code'><pre>'sid={S}; csrf={T}'</pre></td>\nx: 1\n",
+    f"<td>HTTP_COOKIE</td><td><pre>&#x27;sid={S}; csrf={T}&#x27;</pre></td>\nx: 1\n",
     f"Set-Cookie: sid ={S}; Path=/\nx: 1\n",
     f"Set-Cookie: sid = {S}; Path=/\nx: 1\n",
     f"Cookie: sid ={S}; csrf ={T}\nx: 1\n",
@@ -269,6 +278,7 @@ LINES = [
     f"DB_PASSWORD=`cat <<EOF\n{S}\n{T}\nEOF`\nx: 1\n",
     f"read -r DB_PASSWORD <<EOF\n{S}\n{T}\nEOF\nx: 1\n",
     f"IFS= read -r -d '' {KEY.upper()} << 'EOF'\n{S}\n{T}\nEOF\nx: 1\n",
+    f"mapfile -t DB_PASSWORD <<EOF\n{S}\n{T}\nEOF\nx: 1\n",
     f'${PW} = @"\n{S}\n{T}\n"@\nx: 1\n',
     f"$env:DB_PASSWORD = @'\n{S}\n{T}\n'@\nx: 1\n",
     f'DB_PASSWORD="\n{S}\n{T}\n"\nx: 1\n',
@@ -329,6 +339,7 @@ def test_a_long_value_is_not_streamed_before_its_end(text: str) -> None:
     "text",
     [
         f"FOO=1 DB_PASSWORD=$'{S}' ./run",
+        f'FOO=1 DB_PASSWORD=$"{S1} {S2}" ./run',
         f"docker run -e DB_PASSWORD=$'{S1}\\'{S2}' run",
         f"tool --{PW}=$'{S1} {S2}' run",
         f"tool --{PW} $'{S1}\\n{S2}' run",
@@ -357,6 +368,9 @@ def test_a_dollar_quoted_value_is_cut_whole(text: str) -> None:
         f"re.match(r'{PW}=$', line)",
         f"re.compile('{PW}=$').match('x')",
         f'var c = {PW}=$"{{x}}";',
+        f'var c = {PW} = $"{{user.Name}}-{{salt}}";',
+        f'FOO=1 {PW}=$"${{PW}}" ./run',
+        f'FOO=1 {PW}=$"$PW" ./run',
         f'("{PW}=$", "x")',
         'cmds = ("curl -u admin:", "x", " y")',
     ],
@@ -387,6 +401,14 @@ SPLIT = [
 def test_a_password_with_a_separator_inside_is_cut_whole(text: str, sep: str) -> None:
     out = _hidden(text.format(f"{PW}={S1}{sep}{S2}"))
     assert out == text.format(f"{PW}={MARK}")
+
+
+@pytest.mark.parametrize(
+    "flag", ["mysql -u root -p", f"tool --{PW} ", "tool --token ", "sshpass -p ", "mongosh -p "]
+)
+def test_a_comma_in_a_flags_value_is_cut_with_it(flag: str) -> None:
+    out = _hidden(f"{flag}{S1},{S2} run")
+    assert out.startswith(flag.strip()) and out.endswith("] run")
 
 
 def test_helm_takes_only_an_escaped_comma() -> None:
@@ -502,6 +524,13 @@ def test_labels_and_references_in_xml_stay(text: str) -> None:
         ("host=h ", f"{PW}=a,b "),
         ("h:1,", f"{PW}=a;b,"),
         ("-", f"-{PW}=a,b "),
+        (f"--{PW} a", ",b"),
+        ("", f"--{PW} a,b "),
+        ("mysql ", "-pa,b "),
+        ("", '\\"\\"'),
+        ('"x,', '\\"{\\"\\"a\\"\\":'),
+        (f'{PW}=$"', 'a\\"'),
+        ("", f'{PW}=$"'),
         ("--set ", f"{PW}=a\\,"),
         ("", "--set a"),
         ("", "<!--"),

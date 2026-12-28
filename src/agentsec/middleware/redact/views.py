@@ -175,7 +175,7 @@ def _esc_windows(
 # opens a string and what follows starts one, so the text between two strings is not read.
 _DOUBLED_STRING = tuple(
     re.compile(
-        rf"(?:(?<![\w{q}\\)\]}}.!?])|(?<=(?<!\w)[NnEeRrBbFfUu])){q}"
+        rf"{q}(?:(?<![\w{q}\\)\]}}.!?]{q})|(?<=(?<!\w)[NnEeRrBbFfUu]{q}))"
         rf"(?=(?:{q}{q})*+(?:\s*+[{{\[]|(?!\\\r?\n)[^\s,;:)\]}}|{q}]))((?:[^{q}]++|{q}{q})*+)"
     )
     for q in "\"'"

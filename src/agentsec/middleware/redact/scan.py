@@ -440,6 +440,10 @@ def find_sensitive(
     if builtin:
         for shown, starts, stops, _ in tuple(passes):
             passes.extend((*view, _SECRET_RULES) for view in _doubled_views(shown, starts, stops))
+        for shown, starts in () if escapes else folds:
+            # A JSON string that holds such a string: its doubled quotes are escaped too.
+            for decoded in _esc_windows(shown, starts, _ESC) if '\\"\\"' in shown else ():
+                passes.extend((*view, _SECRET_RULES) for view in _doubled_views(*decoded))
         # A vendor token base64-encoded, or spelled out with a space after every character.
         # shortcut: one decoding round at the run's own alignment; hex, base32 and nested
         # encodings are not read (docs/DETECTION.md).
@@ -472,6 +476,7 @@ def find_sensitive(
             analysis, needed = _analysis_by_id()
             present = frozenset(x for x in needed if x in low)
         at: dict[str, list[int] | None] = {}
+        leads: dict[int, list[int]] = {}
         for rule in rules:
             if rule.category == "pii" and not include_pii:
                 continue
@@ -485,6 +490,11 @@ def find_sensitive(
                     continue
                 search = gated
             checkpoint()  # an abandoned check stops here instead of scanning to the end
+            if rule.lead is not None:
+                if (spots := leads.get(id(rule.lead))) is None:
+                    spots = [m.start() for m in rule.lead.finditer(scanned)]
+                    leads[id(rule.lead)] = spots
+                search = functools.partial(_search_at, rule.pattern, spots)
             pos = 0
             while (m := search(scanned, pos)) is not None:
                 if rule.check and not rule.check(m):

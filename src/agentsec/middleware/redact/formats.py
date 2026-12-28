@@ -82,29 +82,33 @@ def _multi_line_rules(kind: str, key: str) -> tuple[_Rule, ...]:
 
 
 def _assignment_rules(
-    kind: str, key: str, check: Callable[[re.Match[str]], bool] | None
+    kind: str, key: str, check: Callable[[re.Match[str]], bool] | None, comma: bool = False
 ) -> tuple[_Rule, ...]:
-    """Unquoted, double-quoted and single-quoted values after ``key``.
+    """Unquoted, double-quoted and single-quoted values after ``key``. ``comma``: an unquoted one
+    is a shell word, so a comma inside it is its own (but not one before the next field, name=).
 
     Quoted values may hold spaces and escapes, so they get their own rules. ``check`` vets
     the unquoted value only: a quoted one is a literal, unless its "quote" closed the string
     the key is in (input("Password: ") leaves ")").
     """
+    more = r",++(?![\w.-]{1,64}[ \t]*[=:])[^\s\"'`<>&,;|)\]}\\]++" if comma else r"(?!)"
     return (
         _Rule(
             kind,
             "secret",
-            # A shorter first part counts when a backslash continues it (KEY=ab\, KEY=\).
+            # A shorter first part counts when a backslash continues it (KEY=ab\, KEY=\), or a
+            # comma and a digit follow.
             re.compile(
                 key
                 + r"(?!\\{0,7}[\"'])"
                 + _REDACTED
-                + r"([^\s\"'&,;]{4,}|[^\s\"'&,;\\]{0,3}\\(?=\r?\n))"
+                + r"([^\s\"'&,;]{4,}|[^\s\"'&,;\\]{0,3}\\(?=\r?\n)"
+                + (r"|[^\s\"'&,;\\]{1,3}(?=,[^\s\"'&;]*\d)(?=" + more + "))" if comma else ")")
             ),
             check=check,
             group=1,
             # A trailing backslash continues the value on the next line (shell, .properties).
-            rest=re.compile(r"(?:(?<=\\)\r?\n[ \t]*[^\s\"'&,;]*+)*+"),
+            rest=re.compile(r"(?:(?<=\\)\r?\n[ \t]*[^\s\"'&,;]*+|" + more + ")*+"),
         ),
         _Rule(
             kind,
@@ -290,9 +294,9 @@ def _beside(before: str, after: str) -> Callable[[re.Match[str]], bool]:
 _SPLIT_RUNS: tuple[tuple[str, str, Callable[[re.Match[str]], bool]], ...] = (
     # A URL's query or a form body: to the "&".
     (
-        r"(?<![\w.-])[\w.-]{0,64}?",
+        "",
         _split_run(r"\s\"'`<>#&)\\", ",;"),
-        _beside(r"[?&](?:amp;)?", r"&(?:amp;)?[\w.-]{1,64}="),
+        _beside(r"[?&](?:amp;)?[\w.-]{0,64}", r"&(?:amp;)?[\w.-]{1,64}="),
     ),
     (
         r"(?<![\w.-])",

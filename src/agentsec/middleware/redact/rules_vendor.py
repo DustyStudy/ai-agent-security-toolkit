@@ -544,12 +544,13 @@ _VENDOR_RULES: tuple[_Rule, ...] = (
     _Rule(
         "cookie_header",
         "secret",
-        # The CGI variable: HTTP_COOKIE=sid=..., PHP's [HTTP_COOKIE] => and var_dump, phpinfo().
+        # The CGI variable: HTTP_COOKIE=sid=..., PHP's [HTTP_COOKIE] => and var_dump, phpinfo(),
+        # Django's debug page.
         re.compile(
             r"(?i)"
             + _EDGE_START
             + r"http_cookie\\{0,7}[\"']?\]?(?:[ \t]*(?:=>?|:)\s*+"
-            + r"|\s*+</t[dh]>\s*+<td(?:\s[^<>]{0,256})?>\s*+)"
+            + r"|\s*+</t[dh]>\s*+<td(?:\s[^<>]{0,256})?>\s*+(?:<pre>\s*+)?)"
             + r"(?:string\(\d{1,9}\)[ \t]*)?"
             + _COOKIE_FIRST
         ),

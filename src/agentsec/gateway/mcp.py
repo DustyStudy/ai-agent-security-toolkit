@@ -71,6 +71,7 @@ _LOG = logging.getLogger("agentsec.gateway.mcp")
 
 SCOPE_KEY = "agentsec.mcp"  # where the gateway puts the caller's identity in the ASGI scope
 MAX_STATES = 1000  # users whose MCP state may be evicted; the least recently used go first
+SWEEP_EVERY_S = 1.0  # a sweep walks every active user's state on the event loop
 MAX_SESSIONS = 10000  # open MCP sessions, across all users
 MAX_USER_SESSIONS = 32  # open MCP sessions one user may hold, so no one fills MAX_SESSIONS
 MAX_TOOLS = 1000  # tools one upstream may list, across pages
@@ -241,14 +242,17 @@ class _State:
     # Taint sources the shared store already holds (written only when this grows).
     stored: frozenset[str] = frozenset()
     busy: int = 0  # requests being served: what they return is still to be recorded here
+    # Idle, closed and kept: nothing for a sweep to do until the user's next request.
+    parked: bool = False
 
     @contextlib.contextmanager
-    def serving(self) -> Iterator[None]:
+    def serving(self, clock: Callable[[], float]) -> Iterator[None]:
         self.busy += 1
         try:
             yield
         finally:
             self.busy -= 1
+            self.last_used = clock()  # a call longer than the idle time is not idling
 
     def has_data_flow(self) -> bool:
         """Whether the session holds data-flow records, which no store keeps."""
@@ -306,6 +310,7 @@ class McpGateway:
         self._blocklist = blocklist  # the gateway's current feeds, read on every call
         self._hook_args = hook_args  # ToolGuard arguments for the external policy service
         self._states: dict[str, _State] = {}  # by owner_key(user)
+        self._next_sweep = float("-inf")
         self._first_seen: dict[str, ToolPins] = {}  # per upstream without reviewed pins
         # MCP session id -> (the user who opened it, last seen). Kept until the SDK would have
         # expired the session too, so an id never becomes usable by someone else while alive.
@@ -337,7 +342,9 @@ class McpGateway:
     async def handle(self, scope: Any, receive: Any, send: Any, caller: Caller) -> None:
         """Serve one /mcp request for an authenticated caller."""
         await self._ensure_running()
-        self._sweep()
+        if (now := self._clock()) >= self._next_sweep:
+            self._next_sweep = now + SWEEP_EVERY_S
+            self._sweep()
         session_id = _header(scope, b"mcp-session-id")
         if session_id is not None and session_id in self._ended:
             await _plain(send, 404, b"Session not found")  # the client must sign in again
@@ -451,19 +458,18 @@ class McpGateway:
                 or st.has_data_flow()
             )
 
-        states = {u: st for u, st in self._states.items() if not st.busy}
-        for st in states.values():
-            if now - st.last_used > idle and keep(st):
+        stale: list[str] = []
+        clean: list[str] = []
+        for user, st in self._states.items():
+            if st.busy or st.parked:
+                continue
+            is_idle = now - st.last_used > idle
+            if not keep(st):
+                (stale if is_idle else clean).append(user)
+            elif is_idle:
                 st.close()
-                # The call budget starts again, as it does for a state that goes. Kept for ever
-                # with the taint, it would lock the user out until a restart.
-                st.session.calls.clear()
-                st.session.total_calls = 0
-        stale = [u for u, st in states.items() if now - st.last_used > idle and not keep(st)]
-        clean = sorted(
-            (u for u, st in states.items() if u not in stale and not keep(st)),
-            key=lambda u: self._states[u].last_used,
-        )
+                st.parked = True
+        clean.sort(key=lambda u: self._states[u].last_used)
         # Kept states do not count: MAX_STATES of them would leave the other users no room, so
         # each would lose their listing before the call that needs it.
         stale += clean[: max(len(clean) - MAX_STATES, 0)]
@@ -499,7 +505,14 @@ class McpGateway:
                 last_used=self._clock(),
             )
             self._states[key] = state
-        state.last_used = self._clock()
+        now = self._clock()
+        if not state.busy and now - state.last_used > self._config.mcp_session_idle_s:
+            # The call budget starts again, as it does for a state that was evicted. Kept for
+            # ever with the taint, it would lock the user out until a restart.
+            state.session.calls.clear()
+            state.session.total_calls = 0
+        state.last_used = now
+        state.parked = False
         return caller, state, (caller.policies.revision, caller.gp.group)
 
     def _reachable(self, caller: Caller) -> list[str]:
@@ -582,7 +595,7 @@ class McpGateway:
     async def _list_tools(self, ctx: Any, params: Any) -> Any:
         caller, state, rev = self._caller(ctx)
         # Off the event loop: a store round trip must not stall other users' requests.
-        with state.serving():
+        with state.serving(self._clock):
             await asyncio.to_thread(self._load_taint, state)
             try:
                 return await self._list_tools_for(caller, state, rev)
@@ -591,7 +604,7 @@ class McpGateway:
 
     async def _call_tool(self, ctx: Any, params: Any) -> Any:
         caller, state, rev = self._caller(ctx)
-        with state.serving():
+        with state.serving(self._clock):
             await asyncio.to_thread(self._load_taint, state)
             try:
                 return await self._call_tool_for(caller, state, rev, params)

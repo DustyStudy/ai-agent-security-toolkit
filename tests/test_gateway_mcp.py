@@ -750,7 +750,11 @@ def test_evicting_state_keeps_session_owners(tmp_path, monkeypatch):
     gw._owners["sid-1"] = ("alice", gw._clock())
     monkeypatch.setattr(gwmcp, "MAX_STATES", 0)
     gw._states["alice"] = SimpleNamespace(
-        last_used=0.0, close=lambda: None, busy=0, session=SimpleNamespace(tainted=False)
+        last_used=0.0,
+        close=lambda: None,
+        busy=0,
+        parked=False,
+        session=SimpleNamespace(tainted=False),
     )
     gw._sweep()
     assert gw._owners["sid-1"][0] == "alice"

@@ -301,6 +301,119 @@ def test_the_call_budget_starts_again_after_the_idle_time(tmp_path, stored, budg
     assert leak[0] == "denied" and "sensitive data" in leak[1]
 
 
+@pytest.mark.parametrize("stored", [False, True])
+@pytest.mark.parametrize("slow", ["_call_tool_for", "_list_tools_for", "failing"])
+@pytest.mark.parametrize("budget", ["max_calls", "max_total_calls"])
+def test_a_request_longer_than_the_idle_time_does_not_restart_the_budget(
+    tmp_path, monkeypatch, stored, slow, budget
+):
+    """F2-1: the user is idle from the end of a request, not from its start."""
+    search = {"returns_sensitive": True, **({"max_calls": 2} if budget == "max_calls" else {})}
+    top = {"max_total_calls": 2} if budget == "max_total_calls" else {}
+    g = Idle(tmp_path, stored, policy(search, dataflow={"action": "deny"}, **top))
+    name = "_call_tool_for" if slow == "failing" else slow
+    real = getattr(g.gw, name)
+
+    async def takes_long(*args):
+        result = await real(*args)
+        g.now += 10 * g.gw._config.mcp_session_idle_s
+        if slow == "failing":
+            raise RuntimeError("broken after the upstream ran it")
+        return result
+
+    async def next_request(handler, *args):
+        g.gw._sweep()
+        return await handler(ctx(g.cfg, g.rules), *args)
+
+    async def back_to_back():
+        await next_request(g.gw._list_tools, None)
+        try:
+            r = await next_request(g.gw._call_tool, tool_call("docs__search", q=ASK))
+        except RuntimeError:
+            return "ok"
+        return "denied" if r.is_error else "ok"
+
+    async def main():
+        monkeypatch.setattr(g.gw, name, takes_long)
+        first = [await back_to_back() for _ in range(2)]
+        monkeypatch.setattr(g.gw, name, real)
+        return [*first, await back_to_back()]
+
+    assert run_async(main()) == ["ok", "ok", "denied"]
+
+
+def test_the_budget_does_not_restart_beside_a_call_in_flight(tmp_path):
+    g = Idle(tmp_path, False, policy({}, max_total_calls=2))
+    _, state, _ = g.gw._caller(ctx(g.cfg, g.rules))
+    state.session.total_calls = 2
+    with state.serving(g.gw._clock):
+        g.pass_idle_time()
+        g.gw._caller(ctx(g.cfg, g.rules))
+        assert state.session.total_calls == 2
+    g.now += g.gw._config.mcp_session_idle_s + 1  # no sweep: the reset does not wait for one
+    g.gw._caller(ctx(g.cfg, g.rules))
+    assert state.session.total_calls == 0
+
+
+@pytest.mark.parametrize("stored", [False, True])
+def test_a_sweep_looks_at_an_idle_kept_state_once(tmp_path, monkeypatch, stored):
+    """F2-2: kept states last until a restart, so they must cost later sweeps nothing."""
+    g = Idle(tmp_path, stored, UNTRUSTED_VALUES)
+    closed = []
+    real = gwmcp._State.close
+    monkeypatch.setattr(gwmcp._State, "close", lambda self: closed.append(self.user) or real(self))
+
+    async def main():
+        assert (await g.use("docs__search", q=ASK))[0] == "ok"
+        state = g.gw._states["alice"]
+        for _ in range(2):  # a new request makes it a state to look at again
+            closed.clear()
+            g.gw._sweep()
+            assert not closed and state.connections
+            g.pass_idle_time()
+            g.gw._sweep()
+            assert closed == ["alice"] and not state.connections
+            assert (await g.use("mail__send", to=ASK))[0] == "denied"
+
+    run_async(main())
+
+
+def test_requests_in_the_same_second_share_one_sweep(tmp_path, monkeypatch):
+    g = Idle(tmp_path, False, SENSITIVE)
+    sweeps, sent = [], []
+    monkeypatch.setattr(g.gw, "_sweep", lambda: sweeps.append(g.now))
+    caller = ctx(g.cfg, g.rules).request.scope[gwmcp.SCOPE_KEY]
+
+    async def send(message):
+        sent.append(message)
+
+    async def main():
+        g.gw._running = asyncio.get_running_loop().create_future()
+        g.gw._running.set_result(None)
+        for now in (0.0, 0.1, 0.9, 1.0, 1.5, 7.0):
+            g.now = now
+            await g.gw.handle({"method": "GET", "headers": []}, None, send, caller)
+
+    run_async(main())
+    assert sweeps == [0.0, 1.0, 7.0]
+    assert [m["status"] for m in sent if "status" in m] == [405] * 6
+
+
+def test_an_unreadable_result_refuses_sinks_until_a_restart(tmp_path):
+    """F2-3, the limit docs/GATEWAY.md names: dropping the overflow when the user idles would
+    let through what the unreadable result held."""
+    g = Idle(tmp_path, True, UNTRUSTED_VALUES)
+
+    async def main():
+        assert (await g.use("docs__search", q="agenda"))[0] == "ok"
+        g.gw._states["alice"].session.flow.record("docs__search", "see %" + "25" * 12 + "41")
+        g.pass_idle_time()
+        return await g.use("mail__send", to="lunch at noon")
+
+    answer, why = run_async(main())
+    assert answer == "denied" and "flow.untrusted_to_sink" in why
+
+
 def test_records_survive_idling_over_http(tmp_path, monkeypatch):
     """The whole path: sessions, identity and the sweep handle() runs."""
     from agentsec.gateway import Gateway, load_config

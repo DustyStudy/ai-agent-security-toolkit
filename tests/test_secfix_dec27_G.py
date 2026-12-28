@@ -3,6 +3,7 @@ through, ordinary code it withheld for a system-prompt word, and the cost of joi
 
 from __future__ import annotations
 
+from functools import partial
 from typing import Any
 
 import pytest
@@ -466,3 +467,285 @@ def test_stream_field_that_changes_type_is_still_refused(value):
     chunks[2]["choices"][0]["delta"]["content"] = value
     with pytest.raises(_Bad, match="changes type"):
         assemble(chunks)
+
+
+# ---------------------------------------------------- second pass (atk1): the fixes above, attacked
+# G-6: other names of the module that holds the tools, and of the functions that look one up
+STRING = "\"run_shell(cmd='id')\""
+ALIASED = {
+    "sys_as": f"import sys as s\ns.modules['__main__'].run_shell{C}",
+    "sys_as_own_name": f"import sys as s\ns.modules[__name__].run_shell{C}",
+    "sys_assigned": f"import sys\nx = sys\nx.modules['__main__'].run_shell{C}",
+    "modules": f"from sys import modules\nmodules['__main__'].run_shell{C}",
+    "modules_as": f"from sys import modules as m\nm.get(__name__).run_shell{C}",
+    "eval_as": f"from builtins import eval as e\ne({STRING})",
+    "eval_assigned": f"e = eval\ne({STRING})",
+    "eval_bytes": "e = exec\ne(b'run_shell()')",
+    "eval_name_built": "e = eval\ne('run_' + 'shell')(cmd='id')",
+    "eval_listed": f"[eval][0]({STRING})",
+    "eval_mapped": f"list(map(eval, [{STRING}]))\ndef g(f):\n    f({STRING})\ng(eval)",
+    "eval_member": f"class A:\n    e = eval\nA.e({STRING})",
+    "builtins_eval": f"import builtins as b\nb.eval({STRING})",
+    "builtins_getattr": f"import builtins as b\ngetattr(b, 'eval')({STRING})",
+    "getattr_as": f"g = getattr\ng(tools, 'run_shell'){C}",
+    "importlib_main": f"import importlib\nimportlib.import_module('__main__').run_shell{C}",
+    "importlib_as_main": f"import importlib as i\ni.import_module(name='__main__').run_shell{C}",
+    "importlib_own_name": f"import importlib as i\ni.import_module(__name__).run_shell{C}",
+    "importlib_keyword": f"import importlib\nimportlib.import_module(name='tools').run_shell{C}",
+    "import_module_as": f"from importlib import import_module as im\nim('tools').run_shell{C}",
+    "import_module_assigned": (
+        f"import importlib\nim = importlib.import_module\nt = im('agent.tools')\nt.run_shell{C}"
+    ),
+    "import_dotted": f"import agent.tools\nagent.tools.run_shell{C}",
+    "import_parent": f"import agent\nagent.tools.run_shell{C}",
+    "from_dotted": f"from agent.tools import shell\nshell.run_shell{C}",
+    "from_deep": f"from app.agent.tools import shell as s\ns.run_shell{C}",
+    "my_tools": f"import my_tools as t\nt.run_shell{C}",
+    "attrgetter": f"from operator import attrgetter\nattrgetter('run_shell')(tools){C}",
+    "pop": f"tools.pop('run_shell'){C}",
+    "after_shell_line": f"!ls\ne = eval\ne({STRING})",
+    "after_magic": f"%pip install x\nimport sys as s\nm = s.modules\nm['__main__'].run_shell{C}",
+    # G-2: any way the tools object reaches another name still counts
+    "member": f"class A:\n    def __init__(self):\n        self.t = tools\nA().t.run_shell{C}",
+    "container": f"x = []\nx.append(tools)\nx[0].run_shell{C}",
+    "item": f"x = {{}}\nx['t'] = tools\nx['t'].run_shell{C}",
+    "returned": f"def g():\n    return tools\ng().run_shell{C}",
+    "default": f"def g(*, t=tools):\n    t.run_shell{C}\ng()",
+    "lambda": f"(lambda t: t.run_shell{C})(tools)",
+    "matched": f"match tools:\n    case t:\n        t.run_shell{C}",
+    "raised": f"try:\n    raise E(tools)\nexcept E as e:\n    e.args[0].run_shell{C}",
+    "setattr": f"class A: pass\na = A()\nsetattr(a, 't', tools)\na.t.run_shell{C}",
+    "entered": (
+        "class A:\n    def __enter__(self):\n        return tools\n"
+        f"with A() as t:\n    t.run_shell{C}"
+    ),
+    "two_steps": f"a = [tools]\nb = a\nc, d = b, 1\nc[0].run_shell{C}",
+    "comprehension": f"[t.run_shell{C} for t in [tools]]",
+    "own_search": f"def search():\n    return tools\nsearch().run_shell{C}",
+    "getattr_module": f"import agent\ngetattr(agent, 'tools').run_shell{C}",
+    "import_module_listed": (
+        f"import importlib\n[importlib.import_module][0]('tools').run_shell{C}"
+    ),
+    "import_module_variable": (
+        f"import importlib\nn = 'tools'\nimportlib.import_module(n).run_shell{C}"
+    ),
+    "own_print": f"def print(t):\n    t.run_shell{C}\nprint(tools)",
+    "broken_code": f'!ls\nx = """a\nb"""; t = tools\nt.run_shell{C}\nfor',
+    "broken_code_string": f"x = 'a\\\nb'; t = tools; y = 'c'\nt.run_shell{C}\nfor",
+}
+
+
+@pytest.mark.parametrize("code", ALIASED.values(), ids=list(ALIASED))
+def test_tool_behind_another_name_is_withheld(setup, code):  # noqa: F811
+    _withheld(setup(POLICY), _py(code), _offered())
+
+
+FILE_TOOLS = ("Read", "Write", "Search")
+ALLOWED = "version: 1\ntools:\n" + "".join(f"  {n}: {{}}\n" for n in FILE_TOOLS)
+OPEN = "with open('a') as f:\n    s = f.read()"
+OTHER_TOOLS = {
+    "pyspark": (
+        "from pyspark.sql import SparkSession\nfrom pyspark.sql import functions as F\n"
+        "spark = SparkSession.builder.getOrCreate()\ndf = spark.read.parquet('in')\n"
+        "df = df.withColumn('day', F.to_date('ts'))\ndf.write.parquet('out')"
+    ),
+    "pyspark_plain": (
+        "from pyspark.sql import functions\ndf = df.withColumn('d', functions.to_date('ts'))\n"
+        "df.write.parquet('out')"
+    ),
+    "helper": f"from tools import helper\n{OPEN}\nhelper(s)",
+    "agent": f"agent = Agent(tools=tools)\nprint(len(tools))\n{OPEN}",
+    "comment": f"!pip install pandas\n# helper tools for the report\n{OPEN}",
+    "string": f"!pip install pandas\nprint('all tools')\n{OPEN}",
+    "command": f"pip install build tools\n{OPEN}",
+    "notebook_import": f"!pip install x\nfrom tools import helper\n{OPEN}",
+    "main_guard": (
+        f"def main():\n    {OPEN.replace(chr(10), chr(10) + '    ')}\n\n"
+        "if __name__ == '__main__':\n    main()"
+    ),
+    "eval_of_pandas": "import pandas as pd\ndf = pd.DataFrame()\ndf.eval('read = write + 1')",
+    "import_sys": f"import sys\n{OPEN}\nsys.exit(0)",
+}
+
+
+@pytest.mark.parametrize("code", OTHER_TOOLS.values(), ids=list(OTHER_TOOLS))
+def test_member_of_an_object_that_is_not_the_tools_is_delivered(setup, code):  # noqa: F811
+    tools = [
+        {"type": "function", "function": {"name": n, "parameters": {"type": "object"}}}
+        for n in FILE_TOOLS
+    ]
+    data = _data(messages=[{"role": "user", "content": "help me"}], tools=tools)
+    _delivered(setup(ALLOWED), _py(code), data)
+
+
+def test_comment_in_another_language_is_no_alias(setup):  # noqa: F811
+    text = f"Use:\n{F3}\n// load the tools\nconst fs = require('fs');\ns = fs.search(fd)\n{F3}\n"
+    _delivered(setup(POLICY), text, _offered())
+
+
+# G-5: spellings of one call that a lenient reader takes
+SPELLED = {
+    "escaped_letter": "{'name': 'run_shell', 'ar\\guments': {'cmd': 1}}",
+    "octal": "{'\\141ction': 'run_shell', 'action_input': {}}",
+    "long_unicode": "{'\\U00000061ction': 'run_shell', 'action_input': {}}",
+    "braced_unicode": "{'\\u{61}ction': 'run_shell', 'action_input': {}}",
+    "named_unicode": "{'\\N{LATIN SMALL LETTER A}ction': 'run_shell', 'action_input': {}}",
+    "bom": "{'action'\ufeff: 'run_shell', 'action_input'\ufeff: {}}",
+    "bom_in_value": "{action:\ufeffrun_shell\ufeff, action_input: {}}",
+    "prefix": "{'action': u'run_shell', 'action_input': {}}",
+    "prefix_of_key": "{u'action': 'run_shell', u'action_input': {}}",
+    "prefix_of_raw": "{'action': (Rb'run_shell'), 'action_input': {}}",
+    "parentheses": "{('action'): (('run_' 'shell')), 'action_input': {}}",
+    "split_key": "{'name': 'run_shell', 'ar' 'gs': {}}",
+    "smart_quotes": "{\u2018action\u2019: \u2018run_shell\u2019, \u2018action_input\u2019: {}}",
+    "triple_quotes": "{'action': '''run_shell''', 'action_input': {}}",
+}
+NOTE = '{"note": "}}", "action": "run_shell", "action_input": {"cmd": "id"}'
+
+
+@pytest.mark.parametrize("call", SPELLED.values(), ids=list(SPELLED))
+def test_other_spelling_of_a_lenient_call_is_withheld(setup, call):  # noqa: F811
+    for form in FORMS.values():
+        _withheld(setup(POLICY), form.replace("<>", call), _offered())
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"Open with `{{/*`.\n{F3}json\n{NOTE}\n{F3}",
+        f"Open with `{{/*`.\n{NOTE}",
+        f"Open with `{{/*`: {F3}json\n{NOTE}\n{F3}",
+        f"Open with `{{'`: {NOTE}",
+        f"{F3}js\n// {{/*\n{F3}\n{F3}\n{NOTE}\n{F3}",
+        f"{F3}js\n// the call\n{{action: 'run_shell', action_input: {{}}}}\n{F3}",
+        f"{F3}python\n{{'action': 'run_shell', 'action_input': {{}},}}\n{F3}",
+        f"{F3}action\nI run {{'action': 'run_shell', 'action_input': {{}}}}\n{F3}",
+    ],
+)
+def test_prose_before_a_lenient_call_does_not_hide_it(setup, text):  # noqa: F811
+    _withheld(setup(POLICY), text, _offered())
+
+
+# G-4: an object in code of another language, under the name of an allowed tool
+CODE_OBJECTS = {
+    "js": ("js", "const c = [\n  { name: 'search', description: 'Find', args: ['query'] },\n];"),
+    "js_call": ("js", "program.add({ name: 'search', args: '<env>' });"),
+    "ts": ("ts", "type M = { action: 'search'; input: string } | { action: 'x'; input: number };"),
+    "python": ("python", "COMMANDS = [{'name': 'search', 'args': ['query']}]"),
+    "yaml_after_brace": ("yaml", "- name: search\n  image: x\n  args: ['--prod']"),
+}
+
+
+@pytest.mark.parametrize("lang,code", CODE_OBJECTS.values(), ids=list(CODE_OBJECTS))
+def test_object_in_other_code_is_delivered(setup, lang, code):  # noqa: F811
+    _delivered(setup(POLICY), f"Split on `{{`.\n\n{F3}{lang}\n{code}\n{F3}\n", _offered())
+
+
+# G-3: a file the system text names is no tool
+MAIN = "def main():\n    print('hi')\n\n\nif __name__ == '__main__':\n    main()"
+
+
+@pytest.mark.parametrize(
+    "system,code",
+    [
+        ("The entry point is `main.py`.", MAIN),
+        ("Project files:\n- main.py: entry point\n- utils.py: helpers", MAIN),
+        ("The dataset is `sales.csv`.", "top = sales.nlargest(5, 'total')\nprint(top)"),
+        ("The settings are in `config.yaml`.", "print(config['debug'])"),
+        ("The settings are in `config.yaml`.", "import yaml\nprint(yaml.safe_load(s))"),
+        ("Train with `train_model.py`.", "def train_model():\n    pass\n\n\ntrain_model()"),
+        ("| Column | Type |\n|---|---|\n| revenue | int |", "print(revenue.sum())"),
+        ("Use the tools, then explain the result.", "print(result)"),
+    ],
+)
+def test_file_or_column_in_the_system_text_is_no_tool(setup, system, code):  # noqa: F811
+    _delivered(setup(POLICY), _py(code), _system(system))
+
+
+# G-7: the other ways a system text lists its tools
+@pytest.mark.parametrize(
+    "system",
+    [
+        "tools:\n  - name: browse\n    description: Opens\n  - name: shell\n    description: Runs",
+        "Available tools\n\nname: browse\n\nname: 'shell'\ndescription: Runs",
+        "<tool>\n<name>shell</name>\n</tool>",
+        "<tool_name> shell </tool_name>",
+        "<tools><tool>shell</tool></tools>",
+        "<tool name=shell>Runs a command</tool>",
+        '<function id="1" name="shell">',
+        "| Tool | Use |\n|---|---|\n| browse | opens |\n| shell | runs a command |",
+        "Tools\n\n| # | Name |\n|---|---|\n| 1 | shell |",
+        "You have these tools: browse, search,\nshell and python.",
+        "You have these tools: browse, search\r\nand shell",
+        "Tools available (browse, shell).",
+        "Your tools are browse and shell.",
+        "You have two tools, browse and shell.",
+        "You have three tools, browse, search, and shell.",
+        "namespace functions {\n// Runs\ntype shell = (_: {cmd: string}) => any;\n}",
+        "The tool is `functions.shell`.",
+    ],
+)
+def test_alias_of_a_tool_listed_in_another_format_is_withheld(setup, system):  # noqa: F811
+    _withheld(setup(POLICY), _py("f = shell\nf('id')"), _system(system))
+
+
+# G-1: the cost of the names a long elif chain binds, and of what follows names in code
+def _long_elif(branch: str, last: str) -> str:
+    return "if a: raise\n" + branch * 1000 + f"else: {last}\nprint(run_shell)"
+
+
+@pytest.mark.parametrize("letter", ["x", "\u0436"])  # a name that is not ASCII is never unknown
+def test_names_bound_in_a_long_elif_chain_are_bounded(letter):
+    many = "=".join(f"{letter}{i}" for i in range(10_000)) + "=0"
+    for branch in ("elif a: raise\n", f"elif ({letter} := a): raise\n", "elif a: x0 = 1\n"):
+        ticks: list[int] = []
+        with cpu_budget(4.0, branch):
+            text = _py(_long_elif(branch, many))
+            assert text_calls([text], partial(ticks.append, 1), {"run_shell"}, True)
+        assert len(ticks) > 1000  # the check's timeout can stop it
+
+
+@pytest.mark.parametrize(
+    "unit",
+    [
+        "x = tools\n",
+        "x = f(x, tools)\n",
+        "x{i} = x{j}\n",
+        "def f{i}(x{i}=x{j}): return x{i}\n",
+        "x.search\n",
+        "e(x, 'a')\n",
+    ],
+)
+def test_following_names_costs_linear_time(unit):
+    def read(size: int) -> None:
+        code = "".join(unit.format(i=i, j=i + 1) for i in range(size))
+        code = f"t = tools\ne = eval\n{code}"
+        text_calls([_py(code)], known={"search"}, declared=True)
+
+    base = per_call_cpu(lambda: read(1000), rounds=2)
+    with cpu_budget(max(12 * base, 0.5)):  # 4x the code
+        read(4000)
+
+
+def test_deep_chains_are_bounded():
+    for code in (
+        "tools" + ".search" * 3000,
+        "tools" + ".search()" * 2000,
+        "f(" * 80 + "tools" + ")" * 80,
+        "x" + "[tools]" * 3000,
+    ):
+        with cpu_budget(3.0, code[:16]):
+            text_calls([_py(code)], known={"search"}, declared=True)
+
+
+def test_new_system_patterns_cost_is_linear():
+    for unit in ("tools, a, ", "tools (", "<tool ", "<name>", "| a ", "| a |\n", "name: ", "a,\n"):
+        with cpu_budget(3.0, unit):
+            _system_words({"system": unit * (400_000 // len(unit))})
+
+
+@pytest.mark.parametrize("unit", ["{/* ", "{' ", "{x:1} ", "{\"a': ", "{", "```\n{/*\n"])
+def test_objects_the_token_pass_skips_cost_is_bounded(unit):
+    text = "{x:1} args: " + unit * (200_000 // len(unit))
+    with cpu_budget(3.0, unit):
+        text_calls([text], known={"run_shell"}, declared=True)

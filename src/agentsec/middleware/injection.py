@@ -291,7 +291,10 @@ _WORD_SEP = re.compile(
     r"(?<=[^\W_])(?:[-.+~|:,;=*\u2010-\u2015\u00b7]++|[ \t]++[-\u2013\u2014][ \t]++)(?=[^\W_])"
 )
 # Not after "/": a path segment is code only by its extension ("uploads/Ignore_all_...txt").
-_CODE_BEFORE = re.compile(r"(?:(?<!\w)(?:def|class|fn|func|function)\s+|[.:])\Z")
+# One ":" is code only after a dotted name ("pkg.mod:func", "app.py:func"), else a label ("user:").
+_CODE_BEFORE = re.compile(
+    r"(?:(?<!\w)(?:def|class|fn|func|function)\s+|\.|::|\.\w{1,30}:)\Z",
+)
 # A lowercase attribute set or called; not ".You_are_now..." (a sentence).
 _CODE_AFTER = re.compile(r"\s*[(=]|\.[a-z_]\w*\s*[(=]")
 # A source file's extension: code for a chain of up to six words (a module, class or test
@@ -345,7 +348,7 @@ def _split_joined(m: re.Match[str]) -> str:
     )
     code = (
         m[0][:5].lower() == "test_"
-        or _CODE_BEFORE.search(m.string, max(0, m.start() - 12), m.start())
+        or _CODE_BEFORE.search(m.string, max(0, m.start() - 32), m.start())
         or _CODE_AFTER.match(m.string, m.end())
         or (len(words) <= 6 and file_code)
     )

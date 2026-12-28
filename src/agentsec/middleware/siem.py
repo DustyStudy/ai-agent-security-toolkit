@@ -79,6 +79,10 @@ class RecordRejected(OSError):
     """The collector refused this record itself (400, 413, 422); it is dropped, not retried."""
 
 
+class _Unrenderable(RecordRejected):
+    """The record has no form in the feed's format: that says nothing about the endpoint."""
+
+
 # Under the 1 MB request cap common to HTTP collectors (Azure Monitor Logs Ingestion, others).
 MAX_BODY_BYTES = 512 * 1024
 # Stub data keeps scalars that rank or explain the event, never caller text such as tool names.
@@ -142,10 +146,9 @@ def _render(record: dict[str, Any], fmt: str) -> str:
             record = to_ocsf(record)
         return json.dumps(record, sort_keys=True, separators=(",", ":"), default=str)
     except Exception as e:  # noqa: BLE001 - it depends on the record alone
-        # Retrying cannot help (an int past the digit limit, reasons not a list, anything an
-        # edit of the audit file put there): dropped and counted, so it does not hold up every
-        # record behind it.
-        raise RecordRejected(f"record cannot be rendered ({type(e).__name__})") from None
+        # Retrying cannot help (an int past the digit limit, anything an edit of the audit
+        # file put there): dropped and counted, so it does not hold up every record behind it.
+        raise _Unrenderable(f"record cannot be rendered ({type(e).__name__})") from None
 
 
 def _token(value: Any, limit: int = 32) -> str:
@@ -568,7 +571,8 @@ class BackgroundSink:
     refuses as such (:class:`RecordRejected`) is dropped and counted in ``dropped`` (the audit
     file still has it), so it cannot hold the records behind it, unless more than
     ``MAX_CONSECUTIVE_REJECTS`` in a row are refused: then the endpoint is taken to be
-    misconfigured and the records are kept and retried like any other failure.
+    misconfigured and the records are kept and retried like any other failure. A record that
+    cannot be rendered in the feed's format is always dropped and counted.
 
     On its own the backlog is in memory: a restart loses it, and past *max_backlog* records
     (100,000) the oldest are dropped and counted. With *journal*, the audit file these records
@@ -852,8 +856,9 @@ class BackgroundSink:
             try:
                 self._sink.write(record)
             except RecordRejected as e:
-                self._rejected_in_a_row += 1
-                if self._rejected_in_a_row > MAX_CONSECUTIVE_REJECTS:
+                refused = not isinstance(e, _Unrenderable)
+                self._rejected_in_a_row += refused
+                if refused and self._rejected_in_a_row > MAX_CONSECUTIVE_REJECTS:
                     _LOG.error(
                         "SIEM delivery via %s: %d records in a row rejected (%s); keeping them "
                         "and retrying, check the endpoint",

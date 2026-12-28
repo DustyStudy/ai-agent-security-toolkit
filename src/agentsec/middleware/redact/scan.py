@@ -61,7 +61,6 @@ try:  # private modules: a Python without them scans unfiltered
     _REPEATS = (_c.MAX_REPEAT, _c.MIN_REPEAT, _c.POSSESSIVE_REPEAT)
 except Exception:  # pragma: no cover
     _PREFILTER_ON = False
-_PREFILTER_MIN = 24  # below this its setup (finding ~290 literals) costs more than it saves
 _MAX_SET = 64
 _Lits = frozenset[str] | None
 
@@ -665,8 +664,9 @@ def find_sensitive(
         # shortcut: the tail of a token split by a NUL past its shortest valid form stays; it
         # reads the same as a next field.
         whole = {(f.kind, f.start) for f in found} if n >= vendor else ()
-        # A short text costs the rules little: there the prefilter's own work would dominate.
-        filtered = _PREFILTER_ON and len(scanned) >= _PREFILTER_MIN
+        # On short texts too: a request holds dozens (keys, ids), and each rule that is not skipped
+        # costs a checkpoint(), which reads two clocks in the gateway.
+        filtered = _PREFILTER_ON
         low: str | None = None
         present: frozenset[str] = frozenset()  # the needed literals in low, found once
         place: dict[int, int] = {}  # see _heads: the rules tried only where their head matches

@@ -19,7 +19,6 @@ from tests.timing import cpu_budget
 
 @pytest.fixture(autouse=True)
 def _always_by_line(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(scan, "_PREFILTER_MIN", 0)
     monkeypatch.setattr(scan, "_LINES_MIN", 0)
     monkeypatch.setattr(scan, "_LINES_ALONE", 0)
 

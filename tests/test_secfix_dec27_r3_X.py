@@ -50,6 +50,9 @@ ORDINARY = [
     ".github/copilot.yml",
     ".github/workflows-disabled/ci.yml",
     "src/agents/helper.py",
+    "src/Contoso.Agents/Foo.cs",
+    "src/my-app.devcontainer/x",
+    "templates/base.devcontainer.json",
     "docs/agents.txt",
     "docs/devcontainer.json",
     "src/pkg/skills/a.py",
@@ -111,6 +114,7 @@ def test_steering_files_scan_config_pins_are_refused(tools, path):
         "if true; then install a .agents/x; fi",
         "find . -name a -exec install {} .agents/x ;",
         "bash -c 'install a .agents/x'",
+        'echo x > "$PWD/.agents/x"',
     ],
 )
 def test_a_copy_into_a_steering_folder_is_refused(tools, command):
@@ -147,6 +151,11 @@ def test_ordinary_files_still_pass(tools, path):
         "npm --prefix ../ install ./.agents/plugin",
         "pip install x --log /tmp/pip.log --prefix build",
         "install -m 644 .agents/x /tmp/x",
+        "sed -i s/a/b/ src/Contoso.Agents/Foo.cs",
+        "git mv a.cs src/Contoso.Agents/Foo.cs",
+        "rm -r src/Contoso.Agents/bin",
+        "echo x | tee src/Contoso.Agents/a.txt",
+        "dd if=a of=src/Contoso.Agents/a.bin",
     ],
 )
 def test_reading_and_staging_steering_files_still_pass(tools, command):

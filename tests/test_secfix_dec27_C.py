@@ -12,7 +12,7 @@ import pytest
 
 from agentsec.gateway.holdback import Holdback
 from agentsec.middleware.dlp import DEFAULT_DLP
-from agentsec.middleware.redact import redact_text
+from agentsec.middleware.redact import find_sensitive, redact_text, scan
 from agentsec.middleware.validators import OutputGuard
 from tests.timing import cpu_budget
 
@@ -485,6 +485,16 @@ def test_a_named_element_loses_its_text(text: str, wrap: type[str]) -> None:
 )
 def test_labels_and_references_in_xml_stay(text: str) -> None:
     assert redact_text(text)[0] == text
+
+
+@pytest.mark.parametrize("before", ["", "\u00e9", "\u00e9 ", "\uff50 "])
+def test_the_shared_starts_change_no_finding(before: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    flags = [f"tool --{PW} {S}", f"mysql -p{S}", f"tool --token {S1},{S2}"]
+    texts = [before + x for x in (*LINES, *COOKIES, *DOUBLED, *HEADERS.values(), *flags)]
+    texts += [before + t.format(f"{PW}={S1}{c}{S2}") for t, seps in SPLIT for c in seps]
+    found = [find_sensitive(x, raw=True) for x in texts]
+    monkeypatch.setattr(scan, "_PREFILTER_ON", False)
+    assert [find_sensitive(x, raw=True) for x in texts] == found
 
 
 # --- Cost -----------------------------------------------------------------------------------------

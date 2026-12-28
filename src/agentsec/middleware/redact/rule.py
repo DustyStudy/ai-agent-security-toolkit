@@ -91,8 +91,8 @@ class _Rule:
     # group's end: a long secret is redacted whole, not only its first 4096 characters. A
     # function of the match when the closer is one of its groups (see _rest_to).
     rest: re.Pattern[str] | Callable[[re.Match[str]], re.Pattern[str]] | None = None
-    # A lookahead for a costly start that several rules share: where it matches is found once
-    # per text, and each rule is tried only there.
+    # The start of ``pattern``, when several rules share it: where it matches is found once per
+    # text, and each rule is tried only there.
     lead: re.Pattern[str] | None = None
 
 

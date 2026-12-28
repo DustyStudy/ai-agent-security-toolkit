@@ -172,6 +172,8 @@ def _written(line: str, kind: str, cells: list[tuple[int, int]], skip: Container
 _CELL_SEP = {
     kind: re.compile(rf"{blank}*+\r?(?:{sep}|\Z)") for kind, (sep, blank) in _CSV_SEP.items()
 }
+# What _written refuses in a line with no quote, found without splitting it: "a, b".
+_PROSE_CELL = re.compile(r"[,;|][ \t]+[^\s,;|*_`]")
 _LONE_QUOTE = re.compile(r"(?<![\"\\])\"(?:\"\")*+(?!\")")
 _BRACKETS = (("(", ")"), ("[", "]"), ("{", "}"))
 
@@ -186,7 +188,7 @@ def _odd_header(line: str) -> str | None:
     its own. Of two separators, the one that makes more cells."""
     best, most = None, 1
     for kind, sep in ((",", ","), (";", ";"), ("tsv", "\t"), ("psv", "|")):
-        if sep not in line:
+        if sep not in line or ('"' not in line and _PROSE_CELL.search(line) and kind != "tsv"):
             continue
         cells = _table_cells(line, kind, quoted=True)
         if len(cells) - (cells[-1][0] == cells[-1][1]) <= most or not _written(line, kind, cells):

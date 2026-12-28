@@ -221,8 +221,10 @@ def _prefixes(lits: frozenset[str]) -> frozenset[str]:
 def _builtin_keys() -> list[tuple[re.Pattern[str], tuple[str, int]]]:
     # re.ASCII (and re.UNICODE) change no literal: _RAW_RULES share _RULES' analysis.
     return [
-        (r.pattern, (r.pattern.pattern, r.pattern.flags & ~(re.ASCII | re.UNICODE)))
+        (p, (p.pattern, p.flags & ~(re.ASCII | re.UNICODE)))
         for r in (*_RULES, *_RAW_RULES, _EMAIL)
+        for p in (r.pattern, r.lead)
+        if p is not None
     ]
 
 
@@ -322,6 +324,14 @@ def _search_at(
         if (m := pattern.match(text, spots[j])) is not None:
             return m
     return None
+
+
+def _matches_at(search: Callable[[str, int], re.Match[str] | None] | None, text: str) -> list[int]:
+    """Every position where a match starts, overlaps too."""
+    out: list[int] = []
+    while search is not None and (m := search(text, out[-1] + 1 if out else 0)) is not None:
+        out.append(m.start())
+    return out
 
 
 _SPOT_RATE = 8
@@ -485,16 +495,18 @@ def find_sensitive(
                 # Most rules stop here on most texts: the per-rule cost is this check.
                 if known[0] is not None and known[0].isdisjoint(present):
                     continue
-                gated = _gate(rule.pattern, *known, low, present, at)
-                if gated is None:
+                if rule.lead is not None:
+                    if (spots := leads.get(id(rule.lead))) is None:
+                        gated = _gate(rule.lead, *analysis[id(rule.lead)], low, present, at)
+                        spots = leads[id(rule.lead)] = _matches_at(gated, scanned)
+                    if not spots:
+                        continue
+                    search = functools.partial(_search_at, rule.pattern, spots)
+                elif (gated := _gate(rule.pattern, *known, low, present, at)) is not None:
+                    search = gated
+                else:
                     continue
-                search = gated
             checkpoint()  # an abandoned check stops here instead of scanning to the end
-            if rule.lead is not None:
-                if (spots := leads.get(id(rule.lead))) is None:
-                    spots = [m.start() for m in rule.lead.finditer(scanned)]
-                    leads[id(rule.lead)] = spots
-                search = functools.partial(_search_at, rule.pattern, spots)
             pos = 0
             while (m := search(scanned, pos)) is not None:
                 if rule.check and not rule.check(m):

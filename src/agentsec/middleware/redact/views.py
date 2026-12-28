@@ -176,7 +176,7 @@ def _esc_windows(
 _DOUBLED_STRING = tuple(
     re.compile(
         rf"{q}(?:(?<![\w{q}\\)\]}}.!?]{q})|(?<=(?<!\w)[NnEeRrBbFfUu]{q}))"
-        rf"(?=(?:{q}{q})*+(?:\s*+[{{\[]|(?!\\\r?\n)[^\s,;:)\]}}|{q}]))((?:[^{q}]++|{q}{q})*+)"
+        rf"(?=(?:{q}{q})*+(?:\s*+[{{\[]|(?!\\\r?\n)[^\s,;:)\]}}|{q}]))([^{q}]*+(?:{q}{q}[^{q}]*+)++)"
     )
     for q in "\"'"
 )
@@ -215,8 +215,6 @@ def _undoubled(
     e: list[int] = []
     for m in string.finditer(text):
         a, b = m.span(1)
-        if q not in m[1]:
-            continue
         while (at := text.find(q + q, a, b)) >= 0:
             out.append(text[a : at + 1])
             s.extend(starts[a : at + 1])

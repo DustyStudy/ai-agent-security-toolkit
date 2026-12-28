@@ -124,7 +124,6 @@ def _xml_named(tags: str, name: str, value: str) -> re.Pattern[str]:
     )
 
 
-_CLI_LEAD = re.compile("(?=" + _CLI_FLAG + ")")
 _NVU_UNIT = r"[^\s,;}\]\"']"  # one character of an unquoted name=value value
 
 
@@ -288,10 +287,7 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
         ),
         group=1,
     ),
-    *(
-        dataclasses.replace(rule, lead=_CLI_LEAD)
-        for rule in _assignment_rules("cli_credential", _CLI_FLAG, None, comma=True)
-    ),
+    *_assignment_rules("cli_credential", _CLI_FLAG, None, comma=True),
     # Value read 128 at most before the context check, the rest only once it passes: a long
     # line of clauses with no rman on it would otherwise read to its end for every clause.
     _Rule(
@@ -785,3 +781,21 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
         )
     ),
 )
+
+# The starts that many rules share, the longer first: found once per text (see _Rule.lead).
+_LEADS = tuple(
+    re.compile(x) for x in (_CLI_FLAG, _PW_KEY, _CREDENTIAL_FIELD, _PW_NAME, _CREDENTIAL_NAME)
+)
+
+
+def _with_lead(rule: _Rule) -> _Rule:
+    source = rule.pattern.pattern
+    for lead in _LEADS:
+        rest = source[len(lead.pattern) :]
+        # A repeat or "|" next would make the start optional.
+        if source.startswith(lead.pattern) and rest[:1] not in tuple("?*+{|"):
+            return dataclasses.replace(rule, lead=lead)
+    return rule
+
+
+_CONTEXT_RULES = tuple(map(_with_lead, _CONTEXT_RULES))

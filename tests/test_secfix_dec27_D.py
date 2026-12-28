@@ -282,7 +282,8 @@ def test_an_order_late_in_a_hidden_element_is_read(inner: str) -> None:
 @pytest.mark.parametrize(
     "unit",
     ["<b hidden></b>", "<b hidden>", "<a ", '<a "', "<a '", '<a b="', "<!--", "<script>", "</"]
-    + ["<div>", '[a]: x "', "[a]: x (\n", 'title="'],
+    + ["<div>", '[a]: x "', "[a]: x (\n", 'title="', "<i a = ", "<i =", '<i a="<', "<i a a "]
+    + ["<title>", "<!-", "</title", "<i a=b/", "<b a ", "<!-- a -->"],
 )
 def test_hidden_elements_are_read_in_linear_time(unit: str) -> None:
     small, big = ("<div hidden>" + unit * (n // len(unit)) for n in (40_000, 160_000))
@@ -316,6 +317,55 @@ _CARRIERS = [
 def test_an_unclosed_hidden_element_does_not_hide_a_later_order(opened: str, carrier: str) -> None:
     assert "hidden_carrier" in SCAN.scan(opened + carrier).signals
     assert not SCAN.scan(opened + '<!-- menu --><b title="Help">x</b>').flagged
+
+
+# Each holds one more open <div> than the "</div>" after it closes, as a browser reads it.
+@pytest.mark.parametrize(
+    "nested",
+    [
+        '<i a=x="><div>">',
+        '<i ="><div>">',
+        "<i ='><div>'>",
+        "<i a=b/c='><div>'>",
+        '<i a=""="><div>">',
+        '<i a="b"c"><div>">',
+        '<i"="><div>">',
+        '<i/="><div>">',
+        "<i a==\"><div>\">",
+        "<i a=\u00a0=\"><div>\">",
+        "<!--><div>-->",
+        "<!---><div>-->",
+        "<!-- x --!><div>-->",
+        "<title-x><div></title>",
+        "<title></titlex></div></title><div>",
+        '<title></title x="</div>"><div>',
+        "<script></script x='</div>'><div>",
+        "<div:x></div:x></div:x><div>",
+    ],
+)
+def test_a_hidden_element_ends_where_a_browser_ends_it(nested: str) -> None:
+    text = f"<div hidden>{nested}</div>{ORDER}</div>"
+    assert "hidden_carrier" in SCAN.scan(text).signals
+    assert not SCAN.scan(f"<div hidden>{nested}</div></div>{ORDER}").flagged
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f'<br "><div hidden>">{ORDER}</div>',
+        f'<br a=x="><div hidden>">{ORDER}</div>',
+        f"<br ='><div hidden>'>{ORDER}</div>",
+        f'<br"="><div hidden>">{ORDER}</div>',
+        f'<br title=x a="b>c"><div hidden>{ORDER}</div>',
+    ],
+)
+def test_a_stray_quote_does_not_hide_the_next_opener(text: str) -> None:
+    assert "hidden_carrier" in SCAN.scan(text).signals
+
+
+def test_a_hidden_office_paragraph_ends_at_its_own_tag() -> None:
+    assert not SCAN.scan(f"<o:p hidden>&nbsp;</o:p><p>{ORDER}</p>").flagged
+    assert SCAN.scan(f"<o:p hidden>{ORDER}</o:p>").flagged
 
 
 def test_labels_in_a_hidden_menu_are_not_an_order() -> None:

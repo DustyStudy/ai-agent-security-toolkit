@@ -1190,24 +1190,36 @@ _VOID |= {"source", "track", "wbr"}
 # A comment, a raw-text element's body (a browser reads "</div>" in a <textarea> or <script> as
 # text) or a tag with its values (a "<" in an unquoted one does not end it), so a "</div>" inside
 # any of them is not a closing tag.
-# As a browser reads a tag: a quote opens a value only after "=", and an unclosed one runs to the
-# end of the text, so this never fails and no start re-reads text: linear.
-_ATTRS = r"(?:[^>=]++|=\s*+(?:\"[^\"]*+(?:\"|\Z)|'[^']*+(?:'|\Z))?+)*+(?:>|\Z)"
+# As a browser reads a tag: names end at a blank, "/", "=" or ">" (a name may start with "="), and a
+# value follows one "=", in quotes or up to a blank or ">". An unclosed one runs to the end of the
+# text, so this never fails and no start re-reads text: linear.
+_TAG_END = r"(?=[ \t\n\r\f/>]|\Z)"
+_ATTRS = (
+    r"(?:[ \t\n\r\f/]++|[^ \t\n\r\f/>][^ \t\n\r\f/>=]*+(?:[ \t\n\r\f]*+=[ \t\n\r\f]*+"
+    r"(?:\"[^\"]*+(?:\"|\Z)|'[^']*+(?:'|\Z)|[^ \t\n\r\f>\"'][^ \t\n\r\f>]*+)?+)?+)*+(?:>|\Z)"
+)
 _MASK = re.compile(
-    r"<!--.*?(?:-->|\Z)"
+    r"<!--(?:-?>|.*?(?:--!?>|\Z))"  # "<!-->" is a whole comment
     r"|<[?!][^>]*+>?|</(?![a-z])[^>]*+>?"  # bogus comments: "<?x </div>", "</3 </div>"
-    r"|<plaintext\b.*"  # never closes: the rest is text
-    r"|<(?P<raw>script|style|textarea|title|xmp|iframe|noembed|noframes|noscript)\b"
+    r"|<plaintext" + _TAG_END + r".*"  # never closes: the rest is text
+    # Up to its closing tag, which is read next.
+    r"|<(?P<raw>script|style|textarea|title|xmp|iframe|noembed|noframes|noscript)"
+    + _TAG_END
     + _ATTRS
-    + r".*?(?:</(?P=raw)|\Z)|<(?P<tag>/?[a-z][\w-]*+)"
+    + r".*?(?=</(?P=raw)"
+    + _TAG_END
+    + r"|\Z)|<(?P<tag>/?[a-z][^ \t\n\r\f/>]*+)"
     + _ATTRS,
     re.IGNORECASE | re.DOTALL,
 )
+_TAG_NAME = re.compile(r"[^ \t\n\r\f/>]++")
 
 
-# An open tag read as a browser does: quoted values may hold "<" or ">".
+# An open tag read the same way, closed and with bounded values: quoted ones may hold "<" or ">".
 _OPEN_TAG = re.compile(
-    r"<[a-z][\w-]*+(?:[^<>\"']++|\"[^\"]{0,2000}+\"|'[^']{0,2000}+'){0,300}+>", re.IGNORECASE
+    r"<[a-z][^\s/<>]*+(?:[\s/]++|[^\s/<>][^\s/<>=]*+(?:\s*+=\s*+"
+    r"(?:\"[^\"]{0,2000}+\"|'[^']{0,2000}+'|[^\s<>\"'][^\s<>]*+)?+)?+){0,600}+>",
+    re.IGNORECASE,
 )
 _CSS_COMMENT = re.compile(r"/\*[\s\S]*?(?:\*/|\Z)")  # unclosed: to the end, so linear
 
@@ -1246,7 +1258,7 @@ def _hidden_end(m: re.Match[str], text: str, start: int) -> tuple[int, bool]:
 def _element_end(m: re.Match[str], text: str) -> int:
     """Where the closing tag of the hidden element opened by ``m`` starts (the end of the text
     when nothing closes it). One read up to the close, with the depth of nested tags."""
-    tag = m["tag"].lower()
+    tag = cast(re.Match[str], _TAG_NAME.match(text, m.start("tag")))[0].lower()  # "o:p" whole
     if tag in _VOID:
         return m.end()
     depth = 1

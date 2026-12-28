@@ -128,7 +128,7 @@ mw = AgentMiddleware(scanner=..., output_guard=..., plugins=plugins.allow_list(c
 
 | Group | The object must provide | Used by |
 |---|---|---|
-| `agentsec.scanners` | `scan(text)`, returning an object with `flagged`, `score` and `signals` | `AgentMiddleware.screen_input` (any flag blocks) |
+| `agentsec.scanners` | `scan(text)`, returning an object with `flagged`, `score` and `signals`, and optionally `truncated` (true when only part of the text was read) | `AgentMiddleware.screen_input` (any flag or `truncated` blocks) |
 | `agentsec.validators` | `name`, `check(text)` and `sanitize(text)`, as in `OutputValidator` | `AgentMiddleware.screen_output` |
 | `agentsec.redactors` | `redact(text) -> str`, or a plain function | `AgentMiddleware.screen_output` |
 | `agentsec.sinks`, `agentsec.targets`, `agentsec.approvers` | see the audit, fuzzer and approval docs | those components |

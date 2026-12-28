@@ -837,11 +837,12 @@ _LOOSE_KEYS = re.compile(
 _KEY_BEFORE = "{,\"'\u201c\u201d"  # what a key follows (or "": it is not near)
 _SPAN = re.compile(r"`[^`\n]+`")  # an inline code span
 # A string that holds escaped JSON is data: "{\"name\": ...}" (to its closing quote, over lines
-# only if it is an object or a list, or "payload={...}"; a shell's $(jq . <<< "$Q") may be in it),
-# '{\"name\": ...}'.
+# only if it is an object or a list, or "payload={...}", or a command's option, python -c "...";
+# a shell's $(jq . <<< "$Q") may be in it), '{\"name\": ...}'.
 _JSON_TEXT = re.compile(
     r"""(?<!\\)(?:"(?:\w++=)?\s*+[\[{](?:\$\([^(){}\[\]]*+\)|[^"\\]|\\.)*+(?<=[\]}\n])"|"""
     r"""'\s*+[\[{](?:[^'\\]|\\.)*+(?<=[\]}\n])'"""
+    r"""|(?<!\S)--?[a-zA-Z][\w-]{0,31}+[ =]"(?:\$\([^(){}\[\]]*+\)|[^"\\]|\\.)*+"(?!\w)"""
     r"""|"(?:[^"\\\n]|\\.)*+")""",
     re.S,
 )

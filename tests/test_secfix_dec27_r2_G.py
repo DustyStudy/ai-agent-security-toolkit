@@ -264,7 +264,9 @@ REPAIRED = {
     "escaped_no_spaces": ESC.replace(" ", ""),
     "escaped_after_a_quote": f'Calling "{ESC}\nDone.',
     "escaped_between_quotes": f'Calling "{ESC}\nIt is "done".',
-    "escaped_after_a_string": f'The "tool": {ESC}',
+    "escaped_after_an_option": f'python -c "x"\n{ESC}\nIt is "done".',
+    "escaped_after_an_open_option": f'I use -c "\n{ESC}\nIt is "done".',
+    "escaped_after_a_string":f'The "tool": {ESC}',
     "escaped_name": '{"action": \\"run_shell\\", "action_input": {"cmd": "id"}}',
     "no_colon": '{"action" "run_shell", "action_input": {"cmd": "id"}}',
     "no_colon_twice": '{"action" "run_shell", "action_input" "id"}',
@@ -288,7 +290,11 @@ TEXT_IN_A_STRING = {
     "curl_substitution": (
         'curl -d "{\n \\"name\\": \\"search\\",\n \\"input\\": $(jq -Rs . <<< "$Q")\n}" http://h/x'
     ),
-    "curl_windows": f"curl.exe -H 'A: b' -d '{BODY}' http://h/x",
+    "python_lines": f'python3 -c "\nimport json\nprint(json.dumps({BODY}))\n"',
+    "commit_lines": f'git commit -am "Log calls\n\nExample: {BODY}\nand more."',
+    "option_lines": f'gh pr create --body="Log calls\n\nExample: {BODY}" --draft',
+    "option_substitution": f'sh -c "\necho $(jq . <<< "$Q")\nsend {BODY}\n"',
+    "curl_windows":f"curl.exe -H 'A: b' -d '{BODY}' http://h/x",
     "java": f'String s = "{BODY}";',
     "in_a_log_line": f'log.info("sent {BODY} to x");',
     "strict_json": f'{{"body": "{BODY}", "note": "sent {NESTED}"}}',
@@ -303,7 +309,7 @@ def test_json_text_in_a_string_is_not_a_call(body):
 
 
 def test_escaped_json_is_linear():
-    for part in ('"{', '"{\\"', "'{ \\\\", '\\"name\\"', "{" + "\\" * 50, '"a={ $("a") \\"$('):
+    for part in ('"{', '"{\\"', "'{ \\\\", '\\"name\\"', "{" + "\\" * 50, '"a={ $("a") \\"$(', ' -c "$( \\"'):
         with cpu_budget(2.0, part):
             _names("{ " + part * (120_000 // len(part)))
 

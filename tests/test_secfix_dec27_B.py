@@ -211,6 +211,12 @@ FOREACH = [
     'bash -c "git submodule foreach \\"git add -A; git commit -m x\\""',
     "true && git submodule foreach git {commit,-m,x}",
     "git -c a.b=c submodule foreach 'g\\it com\\mit -m x'",
+    "git {submodule,foreach,git,commit,-m,x}",
+    "git {submodule,foreach} git commit -m x",
+    "{git,submodule,foreach,git,commit,-m,x}",
+    "git submodul{e..e} foreach git com{mit,} -m x",
+    "git -c a.b=" + "c" * 2100 + " submodule foreach git commit -m x",
+    "git submodule " + " " * 2100 + "foreach git commit -m x",
 ]
 
 
@@ -277,6 +283,8 @@ def test_for_each_repo_commit_is_denied(repo):  # noqa: F811
         "git -c x.repo=/r for-each-''repo --config=x.repo com\"mit\" -m x",
         "bash -c 'git for-each-repo --config=x.repo commit -m x'",
         "git for-each-repo --config=x.repo {commit,-m,x}",
+        "git {for-each-repo,--config=x.repo,commit,-m,x}",
+        "git -c a.b=" + "c" * 2100 + " for-each-repo --config=x.repo commit -m x",
     ):
         assert "for-each-repo" in commit_secrets(command, str(repo))[0], command
     for command in (
@@ -284,6 +292,7 @@ def test_for_each_repo_commit_is_denied(repo):  # noqa: F811
         "git for-each-repo --config=x.repo commit-graph write",
         "git log --grep 'for-each-repo commit'",
         "git commit -m 'git for-each-repo can commit'",
+        "git commit -m x -m 'Run `git for-each-repo --config=a commit` by hand'",
         "git for-each-repo --config=x.repo status; git commit -m x",
     ):
         assert commit_secrets(command, str(repo)) == [], command
@@ -294,7 +303,9 @@ def test_for_each_repo_commit_is_denied(repo):  # noqa: F811
 @pytest.mark.parametrize(
     "unit",
     ["-c", "export ", "(export ", "-c export ", "{GIT_DIR,", "GIT_{", "GIT_DIR ", "Env: -a ",
-     "CDPATH=", "git submodule ", "git submodule foreach ", "for-each-repo "],
+     "CDPATH=", "git submodule ", "git submodule foreach ", "for-each-repo ", "'a'", '"', "$(",
+     "(", "echo 'a' | ", "echo 'a' $(", "a\\nE\\n", "$", "{a,b}= ", "export {a,b} ", "a=1 ",
+     "git gi? {a,b} ", "!"],
 )  # fmt: skip
 def test_long_commit_line_stays_fast(repo, tool, unit):  # noqa: F811
     command = "git commit -m x # pwsh ^ `u{41} $'\\x41' " + unit * (190_000 // len(unit))
@@ -351,6 +362,42 @@ MOVED = [
     ("Bash", "set -a; : ${GIT_INDEX_FILE:=.git/alt}; git commit -m x"),
     ("Bash", "for GIT_DIR in ../o/.git; do export GIT_DIR; done; git commit -m x"),
     ("Bash", "bash -c 'read GIT_DIR < f; export GIT_DIR; git commit -m x'"),
+    ("Bash", "export {GIT,X}_INDEX_FILE=.git/alt; git commit -m x"),
+    ("Bash", "export G{IT_INDEX_FILE,X}=.git/alt; git commit -m x"),
+    ("Bash", "export {X,GIT}_INDEX_{FILE,Y}=.git/alt; git commit -m x"),
+    ("Bash", "export G{I..I}T_DIR=../o/.git; git commit -m x"),
+    ("Bash", "GIT_DIR=x; export {GIT,X}_DIR; git commit -m x"),
+    ("Bash", "set -a; IFS= read -r GIT_INDEX_FILE <<< .git/alt; git commit -m x"),
+    ("Bash", "set -a; IFS=$' \\n' X=1 read -r GIT_INDEX_FILE <<< .git/alt; git commit -m x"),
+    ("Bash", "set -a; ! read -r GIT_INDEX_FILE <<< .git/alt; git commit -m x"),
+    ("Bash", "for v in a; do export GIT_DIR; done; git commit -m x"),
+    # Quoted text that something runs, or that may not be quoted text at all.
+    ("Bash", "echo 'export GIT_DIR=../o/.git' > f; . ./f; git commit -m x"),
+    ("Bash", "eval \"$(cat <<'E'\nread GIT_DIR < f\nE\n)\"; git commit -m x"),
+    ("Bash", "eval \"$(echo 'true; read GIT_DIR < f')\"; git commit -m x"),
+    ("Bash", ". <(echo 'export GIT_DIR=../o/.git'); git commit -m x"),
+    ("Bash", "source /dev/stdin <<'E'\nread GIT_DIR < f\nE\ngit commit -m x"),
+    ("Bash", "echo 'read GIT_DIR < f; export GIT_DIR; git commit -m x' | bash"),
+    ("Bash", "{ echo 'read GIT_DIR < f; export GIT_DIR; git commit -m x'; } | bash"),
+    ("Bash", "(echo 'read GIT_DIR < f; export GIT_DIR; git commit -m x') | bash"),
+    ("Bash", "echo 'read GIT_DIR < f; export GIT_DIR; git commit -m x' > >(bash)"),
+    ("Bash", "cat <<'E' | bash\nread GIT_DIR < f\ngit commit -m x\nE"),
+    ("Bash", "bash <<'E'\nread GIT_DIR < f\ngit commit -m x\nE"),
+    ("Bash", "git() { eval \"$3\"; }; git commit -m 'export GIT_DIR=x; command git commit -m x'"),
+    ("Bash", "alias z=git; git commit -m 'export GIT_DIR=x'"),
+    ("Bash", "git log 'GIT_INDEX_FILE=.git/alt'; env $_ git commit -m x"),
+    ("Bash", "git -c commit submodule foreach 'export GIT_DIR=x; git commit -m x'"),
+    ("Bash", "git {commit,submodule,foreach} 'export GIT_DIR=x; git commit -m x'"),
+    ("Bash", "git commit -m 'a'; export GIT_DIR=x; git commit -m 'b'"),
+    ("Bash", 'git commit -m "$(export GIT_DIR=x; git commit -m y)"'),
+    ("Bash", 'git commit -m "${GIT_DIR:=x}"'),
+    ("Bash", "cat <<'E' > f \\\n && true\na \\\nE\nexport GIT_DIR=x\ngit commit -F f\nE\n"),
+    ("Bash", "cat <<'E' > f\r\na\nE\nb '\nE\r\nexport GIT_DIR=x; git commit -m 'x'"),
+    ("PowerShell", "bash -c 'read GIT_DIR < f; export GIT_DIR; git commit -m x'"),
+    ("PowerShell", "Remove-Item Env:/X; $env:GIT_DIR = 'x'; git commit -m x"),
+    ("PowerShell", "Remove-Item Env:GIT_DIR; Set-Item Env:GIT_DIR x; git commit -m x"),
+    ("PowerShell", "[Environment]::SetEnvironmentVariable('GIT_DIR', $null + 'x'); git commit"),
+    ("PowerShell", "[Environment]::SetEnvironmentVariable('GIT_DIR', $x); git commit"),
     ("PowerShell", "Set-Item Env:/GIT_INDEX_FILE .git/alt; git commit -m x"),
     ("PowerShell", "Set-Item Env:\\GIT_INDEX_FILE .git/alt; git commit -m x"),
     ("PowerShell", "New-Item -Path Env: -Name GIT_INDEX_FILE -Value a; git commit -m x"),
@@ -372,13 +419,45 @@ def test_cdpath_makes_a_folder_change_unknown(repo):  # noqa: F811
         "export CDPATH=:../other; cd sub; git commit -m x",
         "read CDPATH <<< ../other; cd sub && git commit -m x",
         "printf -v CDPATH ../other; cd sub && git commit -m x",
+        "IFS= read -r CDPATH <<< ../other; cd sub && git commit -m x",
+        "CDPATH[0]=../other; cd sub && git commit -m x",
+        "export {CD,X}PATH=../other; cd sub && git commit -m x",
+        "CDPATH=../other; cd .\\sub; cd .''sub; git commit -m x",
+        "CDPATH=../other; cd ./sub; cd sub; git commit -m x",
     ):
         assert "CDPATH" in commit_secrets(command, str(repo))[0], command
+
+
+def heredoc(body: str, delimiter: str = "'EOF'") -> str:
+    return f'git commit -am "$(cat <<{delimiter}\n{body}\nEOF\n)"'
 
 
 @pytest.mark.parametrize(
     "command",
     [
+        heredoc("hook: say why\n\nfor GIT_INDEX_FILE or an exported one"),
+        heredoc("hook: it doesn't\nlocal GIT_DIR settings\n# read GIT_DIR"),
+        heredoc("hook: do not\nread GIT_DIR from it (fixes #12)", "EOF"),
+        heredoc('say "x"\nexport GIT_DIR=x before `git commit`') + " && git log -1",
+        "git add . && " + heredoc("docs\n\nexport CDPATH=/x; cd /y") + " 2>&1 | tail -3",
+        "git commit -aF - <<'EOF'\nread GIT_DIR from it\nEOF\ngit status",
+        "cat <<'EOF' | git commit -aF -\nread GIT_DIR from it\nEOF",
+        "git commit -am 'ci: do not read GIT_DIR (read GIT_WORK_TREE instead)'",
+        "git commit -am 'docs: explain that we do export GIT_DIR in hooks'",
+        'git commit -am "read the config; export GIT_DIR for $USER"',
+        "git commit -am 'docs: GIT_DIR=x, and GIT_{DIR,WORK_TREE}= forms'",
+        "echo 'export GIT_DIR' > /dev/null; git commit -am x",
+        "gh pr create --title x --body 'so:\nread GIT_DIR'; git commit -am x",
+        "for v in GIT_DIR GIT_WORK_TREE; do unset $v; done; git commit -am x",
+        'for v in GIT_DIR GIT_INDEX_FILE; do unset "$v"; done && git commit -am x',
+        "export -n GIT_DIR; git commit -am x",
+        "declare -p GIT_DIR; git commit -am x",
+        "awk '{n=1} END{print n}' README; X={a,b}; git commit -am x",
+        "cd . && git commit -am 'docs: explain CDPATH=/srv/www'",
+        "cd sub && git commit -am 'docs: explain CDPATH=/srv/www'",
+        "cd sub && " + heredoc("shell: tidy\n\nexport CDPATH only when interactive"),
+        "export CDPATH=/srv; cd ./sub && git commit -am x",
+        "export CDPATH=/srv; cd {top} && git commit -am x",
         "CDPATH= cd sub && git commit -m x",
         "CDPATH='' cd sub && git commit -m x",
         "export CDPATH=; cd sub && git commit -m x",
@@ -394,7 +473,39 @@ def test_cdpath_makes_a_folder_change_unknown(repo):  # noqa: F811
 )
 def test_commits_that_move_nothing_still_pass(repo, command):  # noqa: F811
     (repo / "sub").mkdir()
+    command = command.replace("{top}", repo.as_posix())
     assert commit_secrets(command, str(repo)) == []
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "Remove-Item Env:GIT_DIR -ErrorAction SilentlyContinue; git commit -am x",
+        "Remove-Item Env:/GIT_DIR; git commit -am x",
+        "if (Test-Path Env:/GIT_DIR) { 'set' }; git commit -am x",
+        "[Environment]::SetEnvironmentVariable('GIT_DIR', $null); git commit -am x",
+        "@'\nhook: say why\n\nexport GIT_DIR is refused\n'@ | git commit -a -F -",
+        "cd sub; git commit -am 'docs: CDPATH=/x'",
+    ],
+)
+def test_powershell_commits_that_move_nothing_pass(repo, command):  # noqa: F811
+    (repo / "sub").mkdir()
+    assert commit_secrets(command, str(repo), "PowerShell") == []
+
+
+def test_a_message_is_still_checked_for_a_secret(repo):  # noqa: F811
+    for command in (heredoc(f"read GIT_DIR\n{TOKEN}"), f"git commit -am 'read GIT_DIR {TOKEN}'"):
+        assert "github_token" in commit_secrets(command, str(repo))[0]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows paths")
+def test_long_path_on_a_share():
+    end = "\\".join(["d" * 60] * 5)
+    for top, start in (
+        ("//server/share/r", "\\\\?\\UNC\\server\\share\\r\\"),
+        ("C:/r", "\\\\?\\C:\\r\\"),
+    ):
+        assert str(claude_code_git._worktree_path(top, end.replace("\\", "/"))) == start + end
 
 
 # ------------------------------------------------- B7: the example policy's shell rules
@@ -436,6 +547,23 @@ DENY = [
     ">x r" + "m -rf /",
     "r" + "m 2>x -rf /",
     "r" + "m -rf />x",
+    # An escaped blank, which these split again.
+    *(front + PUSH.replace(" ", "\\ ") for front in ("env -S ", "env --split-string=", "watch ",
+                                                    "script -c ", "parallel ", "eval ")),
+    "env -S " + RESET.replace(" ", "\\\t"),
+    "env -S r" + "m\\ -rf\\ /",
+    "env A=1 -S " + PUSH,
+    "env -i A=1 -S '" + PUSH + "'",
+    "env A=1 --split-string=" + PUSH,
+    *(PUSH.replace(" push", f" {r} push") for r in (
+        "2> >(cat)", "> >(tee >(cat))", "<<<''", '<<<""', "<<< ''", ">''", ">a\\;b", ">a\\(b",
+        ">\\&", "2>$(echo x)", "2>`echo x`", '>"$(echo "x y")"', ">'a;b'", "{a[$i]}>x")),
+    *(f"{r} {c}" for r in ("<<<''", '<<<""', "> >(cat)") for c in (PUSH, RESET, "r" + "m -rf /")),
+    "cat<.env",
+    "<.env cat",
+    "0<.env cat",
+    "<'.env' sudo cat",
+    "head -1<a/key.pem",
     "echo x > .claude/settings.json",
     "cat i >/dev/sda",
 ]  # fmt: skip
@@ -447,6 +575,13 @@ ALLOW = [
     "gi" + "t push origin main 2>&1 | tail -3",
     "gi" + "t -C. status",
     "cat < f > /dev/null",
+    "cat<.env.example",
+    "<f cat && ls .env",
+    "gh pr create --title 'read <.env with cat'",
+    "<cert.pem openssl x509 -noout",
+    "ls 2> >(cat) >'a;b' <<<''",
+    f"gh pr create --title 'a > b' --body 'x {RESET}'",
+    "env -S python\\ x.py",
     "cat <<EOF > notes.txt\nhello\nEOF",
     "diff <(sort a) <(sort b)",
     "tee >(wc -l) < f",
@@ -505,6 +640,7 @@ def test_views_without_redirections_and_escaped_blanks():
     "unit",
     ["git -Ca ", "-Ca ", "git -C -Ca ", "a[0]=1 ", "a=/sudo ", "sudo -u /usr/bin/env ",
      "/usr/bin/env ", "/env -u /env ", "coproc sudo { ", "coproc X ", "timeout .5 ", "/", "a/",
+     "(", ")", "`", "`/", ")/", "env -S ", "/env -S /", "/env A=1 -S", "<.env ", "\\ ",
      "`git push ", "timeout -s /timeout ", "flock -n /flock x ", "a[", "a+=1 ", "/find -exec "],
 )  # fmt: skip
 def test_example_rules_stay_fast(unit):
@@ -515,7 +651,28 @@ def test_example_rules_stay_fast(unit):
     assert time.perf_counter() - start < 5.0
 
 
-@pytest.mark.parametrize("unit", ["1", "{a", "{a}", "> ", ">", "<", "2>", ">x"])
+@pytest.mark.parametrize(
+    "unit",
+    [
+        "1",
+        "{a",
+        "{a}",
+        "> ",
+        ">",
+        "<",
+        "2>",
+        ">x",
+        ">'",
+        '>"',
+        '>"$(',
+        ">$(",
+        "> >(",
+        ">`",
+        ">\\",
+        ">$(a(b)",
+        "{a[",
+    ],
+)
 def test_redirection_pattern_is_linear(unit):
     start = time.perf_counter()
     _REDIRECTION.sub(" ", unit * (200_000 // len(unit)))

@@ -1026,9 +1026,7 @@ def host_overrides(value: Any, arg: str = "", depth: int = 0) -> list[str]:
     out: list[str] = []
     if isinstance(value, dict):
         named = _HEADERS_ARG.search(_snake(arg))
-        headers = named or any(
-            isinstance(k, str) and _HEADER_KEY.fullmatch(k) for k in value
-        )
+        headers = named or any(isinstance(k, str) and _HEADER_KEY.fullmatch(k) for k in value)
         for k, v in value.items():
             if isinstance(k, str) and host_override(k) and (headers or k != "host"):
                 out.append(k)

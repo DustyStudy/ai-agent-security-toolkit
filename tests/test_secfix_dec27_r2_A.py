@@ -4,11 +4,13 @@ scp-form remotes, connection settings) and `off` in YAML."""
 from __future__ import annotations
 
 import functools
+import json
 import time
 
 import pytest
 
 from agentsec.sandbox import Policy, ToolGuard, argchecks
+from agentsec.sandbox.policy import PolicyError, load_yaml_strict
 from agentsec.types import ToolCall
 
 PROFILES = ["strict", "balanced"]
@@ -55,3 +57,189 @@ def test_escaped_braces_cost_linear_time(unit):
 )
 def test_a_pattern_behind_a_backslash_from_a_pattern_is_expanded(value):
     assert _refused("scan", "url", value)
+
+
+# ------------------------------------------------------------------ A2: numbers in a path
+@pytest.mark.parametrize(
+    "value",
+    [
+        "https://docs.example.com/10.4/install",
+        "https://docs.rs/serde/0.9.1/serde/",
+        "https://github.com/org/repo/releases/download/0.21.3/x.tar.gz",
+        "https://stackoverflow.com/questions/12345678/how-to-x",
+        "https://api.example.com/v1/operations/12345678:cancel",
+        "https://unpkg.com/htmx.org@0.4.1/dist/htmx.js",
+        "https://example.com/dist/foo-0.12.1/x.tar.gz",
+        "https://example.com/release-10.4/notes",
+        "node_modules/.pnpm/htmx.org@0.4.1/node_modules/x.js",
+    ],
+)
+def test_a_version_or_number_in_a_path_is_no_address(value):
+    assert _passes("fetch_url", "url", value)
+    assert _passes("open_page", "page", value)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "https://ok.example/r?u=http://127.1/",
+        "https://ok.example/r?u=127.1:8080/x",
+        "https://ok.example/r?u=127.1/x",
+        "https://ok.example/r?u=//127.1/x",
+        "https://ok.example/127.1:8080/x",
+        "https://ok.example/10.0.0.5/x",
+        "https://ok.example/http://127.1/x",
+        "https://ok.example//127.1/x",
+        "http://127.1/x",
+        "http://2130706433/x",
+        "http:///127.1/x",
+        # A number does not hide the URL behind it.
+        "https://ok.example/3.4/r?u=http://10.0.0.5/",
+        "https://ok.example/8.8.8.8/r?u=http://10.0.0.5/",
+        "https://ok.example/r?v=3.4/&u=//10.0.0.5/",
+        "8.8.8.8/r?u=http://10.0.0.5/",
+    ],
+)
+def test_an_address_in_a_url_is_still_found(value):
+    assert _refused("fetch_url", "page", value)
+
+
+@pytest.mark.parametrize("value", ["git@127.1:org/x", "git@2130706433:org/x"])
+def test_a_short_address_behind_a_user_is_still_found(value):
+    assert _refused("clone", "repository", value)
+    assert _refused("curl", "target", "u:p@127.1/x")
+    assert _codes("note", "title", "see 127.1:8080/admin")[0] == "arg.ssrf"
+
+
+@pytest.mark.parametrize("unit", ["a@1.2/", "1.2/", "@1.2/", "1.2.3.4/", "/1.2:", "1."])
+def test_addresses_cost_linear_time(unit):
+    text = (unit * 199_000)[:199_000]
+    start = time.process_time()
+    argchecks.ssrf_reasons(text)
+    assert time.process_time() - start < 2
+
+
+# ------------------------------------------------------------------ A3, A4: hosts by place
+@pytest.mark.parametrize(
+    ("tool", "arg", "value"),
+    [
+        ("check_all", "hosts", {"primary": INTERNAL}),
+        ("check_all", "hosts", {"loc": INTERNAL + "/x"}),
+        ("check_all", "hosts", {"primary": [INTERNAL]}),
+        ("check_all", "hosts", [{"primary": "foo.localhost:8080/x"}]),
+        ("check_all", "hosts", json.dumps({"primary": INTERNAL})),
+        ("check_all", "config", {"hosts": {"primary": INTERNAL}}),
+        ("check_all", "config", json.dumps({"hosts": {"primary": INTERNAL}})),
+        ("curl", "target", {"a": INTERNAL + "/x"}),
+        ("health_check", "host", 2130706433),
+        ("health_check", "host", 127.1),
+        ("health_check", "hosts", [2130706433]),
+        ("health_check", "config", {"host": 2130706433}),
+    ],
+)
+def test_a_host_in_a_mapping_or_as_a_number_is_judged(tool, arg, value):
+    assert _refused(tool, arg, value)
+
+
+@pytest.mark.parametrize(
+    ("tool", "arg", "value"),
+    [
+        ("connect", "server", {"name": "kubernetes", "version": "10.4", "user": "a@corp.local"}),
+        ("connect", "server", {"path": "/x.local", "description": "runs db.local"}),
+        ("connect", "servers", {"primary": {"region": "eu.local"}}),
+        ("connect", "hosts", {"primary": "a.example.com", "weight": 10.5}),
+        ("connect", "servers", 3),
+        ("connect", "host", True),
+        ("curl", "max_time", 2130706433),
+        ("connect", "port", 5432),
+        ("send", "data", {"primary": INTERNAL}),
+    ],
+)
+def test_settings_and_numbers_that_are_no_hosts_pass(tool, arg, value):
+    assert _passes(tool, arg, value)
+
+
+# ------------------------------------------------------------------ A5: scp-form remotes
+@pytest.mark.parametrize("arg", ["repository", "remote", "src", "url"])
+@pytest.mark.parametrize(
+    "value",
+    [
+        f"git@{INTERNAL}:org/x",
+        f"git@{INTERNAL}:org/my repo",
+        f"git@{INTERNAL}:123/x",
+        f"git@{INTERNAL}: org/x",
+        f"{INTERNAL}:org/x",
+        "git@10.0.0.5: org/x",
+        "10.0.0.5:org/x",
+    ],
+)
+def test_the_host_of_an_scp_form_remote_is_judged(arg, value):
+    assert _refused("clone", arg, value)
+    assert _refused("clone", "options", {arg: value})
+
+
+@pytest.mark.parametrize(
+    ("arg", "value"),
+    [
+        ("repository", "git@github.com:org/x"),
+        ("repository", "github.com:org/x"),
+        ("target", "C:\\work\\x.local"),
+        ("target", "note: see x.local"),
+        ("role", "alice@corp.local:admin"),
+        ("title", "ops@corp.local:hello"),
+    ],
+)
+def test_public_remotes_and_text_with_a_colon_pass(arg, value):
+    assert _passes("clone", arg, value)
+
+
+def test_a_sentence_with_an_address_and_a_colon_passes_in_balanced():
+    assert _codes("note", "title", "me@10.0.0.5: hello")[1] is None
+
+
+# ------------------------------------------------------------------ A6: connection settings
+@pytest.mark.parametrize(
+    ("arg", "value"),
+    [
+        ("config", {"host": "db.example.com", "port": 5432, "database": "crm"}),
+        ("config", json.dumps({"host": "db.example.com", "user": "u"})),
+        ("services", [{"name": "web", "host": "web.example.com"}]),
+    ],
+)
+def test_the_host_of_a_connection_setting_is_no_header(arg, value):
+    assert _passes("db_connect", arg, value)
+
+
+@pytest.mark.parametrize(
+    ("arg", "value"),
+    [
+        ("config", {"host": "10.0.0.5", "port": 5432}),
+        ("config", {"host": "localhost"}),
+        ("headers", {"host": "admin.corp"}),
+        ("extraHeaders", json.dumps({"host": "admin.corp"})),
+        ("options", {"headers": {"host": "admin.corp"}}),
+        ("options", {"headers": [{"host": "admin.corp"}]}),
+        ("options", {"Host": "admin.corp"}),
+        ("options", {"host": "admin.corp", "User-Agent": "x"}),
+        ("options", {"host": "admin.corp", "authorization": "x"}),
+        ("options", {"x-forwarded-host": "admin.corp"}),
+        ("options", [["host", "admin.corp"]]),
+        ("options", {"name": "host", "value": "admin.corp"}),
+    ],
+)
+def test_host_headers_and_internal_settings_are_refused(arg, value):
+    assert _refused("http_request", arg, value)
+
+
+# ------------------------------------------------------------------ A7: `off` in YAML
+def test_a_bare_off_in_yaml_turns_a_check_off():
+    text = "arg_checks: {sql: off, ssrf: deny}\ntools: {query: {arg_checks: {sql: off}}}\n"
+    policy = Policy.from_dict(load_yaml_strict(text))
+    assert policy.arg_checks == {"sql": "off", "ssrf": "deny"}
+    assert policy.tools["query"].arg_checks == {"sql": "off"}
+
+
+@pytest.mark.parametrize("value", [True, None, 0, "no"])
+def test_other_values_of_a_check_stay_errors(value):
+    with pytest.raises(PolicyError):
+        Policy.from_dict({"arg_checks": {"sql": value}})

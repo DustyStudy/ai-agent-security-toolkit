@@ -294,7 +294,8 @@ def _segments(command: str) -> list[tuple[str, list[_Word]]]:
         elif out[-1][1]:
             out.append((word, []))
         else:
-            out[-1] = (out[-1][0] + word, [])
+            # The blank stays: "& >f" is not "&>f".
+            out[-1] = (f"{out[-1][0]} {word}".lstrip(" "), [])
     return [s for s in out if s[1]]
 
 
@@ -482,8 +483,10 @@ def _git_calls(command: str, cwd: str) -> Iterator[_Call]:
     tick = chain = False  # chain: here_ holds only while the commands are joined by &&
     segments = _segments(command)
     for n, (ops, words) in enumerate(segments):
+        if n and _REDIRECT.fullmatch(ops):
+            continue  # read with the command before it
         fresh, sep = n == 0, ""
-        for op in re.findall(r"&>|>&|&&|\|\||[^&|]|[&|]", ops):
+        for op in re.findall(r"&>|>&|&&|\|\||[^&| ]|[&|]", ops):
             if op == "(" or (op == "`" and not tick):
                 stack.append((here_, chain))
                 fresh, chain = True, False  # first in a subshell
@@ -495,20 +498,20 @@ def _git_calls(command: str, cwd: str) -> Iterator[_Call]:
                     here_, chain = None, False
             tick ^= op == "`"
         fresh |= sep in (";", "\n", "&")
+        j = n + 1
+        while j < len(segments) and _REDIRECT.fullmatch(segments[j][0]):
+            if words[-1:] and words[-1].isdigit():
+                words.pop()  # the 2 of 2>/dev/null is a stream, not an argument
+            words += segments[j][1][1:]  # the first word is the redirect's file
+            j += 1
         env = []
         while words and _ASSIGN.match(words[0]):
             env.append(words.pop(0))
         if not words:
             continue
-        j = n + 1
-        while j < len(segments) and _REDIRECT.fullmatch(segments[j][0]):
-            if words[-1:] and words[-1].isdigit():
-                words = words[:-1]  # the 2 of 2>/dev/null is a stream, not an argument
-            words = words + segments[j][1][1:]  # the first word is the redirect's file
-            j += 1
         moves, keyword, target = _folder_change(words)
         if moves:
-            after = re.sub(r"[()`]", "", segments[j][0]) if j < len(segments) else ""
+            after = re.sub(r"[()` ]", "", segments[j][0]) if j < len(segments) else ""
             piped = after[:1] in ("&", "|") and after[:2] not in ("&&", "||")  # runs apart
             if keyword or piped or target is None or not (fresh or sep == "&&"):
                 here_, chain = None, False

@@ -207,7 +207,7 @@ def test_langgraph_handoff_does_not_record_the_conversation(run):
     into its Command. Only its own reply is a tool result (dataflow.dlp_results)."""
     pytest.importorskip("langgraph.types")
     from langchain_core.messages import HumanMessage, ToolMessage
-    from langgraph.types import Command, Send
+    from langgraph.types import Command, Overwrite, Send
 
     ssn, other = "-".join(["536", "22", "8" + "417"]), "-".join(["536", "22", "8" + "418"])
     said = [
@@ -224,6 +224,8 @@ def test_langgraph_handoff_does_not_record_the_conversation(run):
         """Every place a Command can hold the reply, beside the conversation."""
         msgs = [*said, ToolMessage(text, tool_call_id="t1")]
         as_dict = {"role": "tool", "content": [{"type": "text", "text": text}]}
+        kwargs = {"content": text, "tool_call_id": "t1"}
+        lc = {"lc": 1, "type": "constructor", "id": ["ToolMessage"], "kwargs": kwargs}
         return [
             Command(goto="hr", graph=Command.PARENT, update={"messages": msgs}),
             Command(update={"messages": [*said, {**as_dict, "tool_call_id": "t1"}]}),
@@ -237,6 +239,13 @@ def test_langgraph_handoff_does_not_record_the_conversation(run):
             Command(goto=["log", Send("hr", State(msgs))], update={"messages": said}),
             [Command(update={"messages": said}), msgs[-1]],
             [Command(goto="hr"), Command(update={"messages": msgs})],
+            # Overwrite, "replace the history", in each form LangGraph reads
+            Command(update={"messages": Overwrite(msgs)}),
+            Command(graph=Command.PARENT, update={"messages": {"__overwrite__": msgs}}),
+            Command(update={"messages": {"type": "__overwrite__", "value": msgs}}),
+            Command(goto=Send("hr", {"messages": {"__overwrite__": msgs[-1]}})),
+            Command(update={"messages": {"__overwrite__": [*said, lc]}}),
+            Command(update={"messages": [*said, lc]}),
         ]
 
     tools = {"handoff": {}, "file": {"side_effects": True, "args": {"value": {"type": "string"}}}}

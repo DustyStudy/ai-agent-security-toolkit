@@ -32,6 +32,17 @@ from agentsec.types import ToolCall
 __all__ = ["GuardedToolCalls"]
 
 
+def _unwrapped(value: Any) -> Any:
+    """``value``, or what it holds if it is any form of LangGraph's Overwrite ("replace the
+    history"): the object, ``{"__overwrite__": x}`` or ``{"type": "__overwrite__", "value": x}``."""
+    if not isinstance(value, dict):
+        return value.value if type(value).__name__ == "Overwrite" else value
+    kind = value.get("type")
+    if isinstance(kind, str) and kind == "__overwrite__":
+        return value.get("value")
+    return value.get("__overwrite__", value)
+
+
 def _replies(item: Any, call_id: Any) -> list[Any]:
     """The content of ``item`` (a message), or of the messages in a Command that answer the call:
     in the state it updates, or in the input of a node it sends to."""
@@ -41,8 +52,11 @@ def _replies(item: Any, call_id: Any) -> list[Any]:
     sent = [type(item)(update=send.arg) for send in goto if hasattr(send, "arg")]
     out = []
     for command in (item, *sent):
-        for _key, value in command._update_as_tuples():
+        for _key, held in command._update_as_tuples():
+            value = _unwrapped(held)
             for msg in value if isinstance(value, list | tuple) else [value]:
+                if isinstance(msg, dict) and "lc" in msg and isinstance(msg.get("kwargs"), dict):
+                    msg = msg["kwargs"]  # a serialized message, which LangChain also reads
                 read = msg.get if isinstance(msg, dict) else partial(getattr, msg)
                 if str(read("tool_call_id", None)) == str(call_id):
                     out.append(read("content", None))

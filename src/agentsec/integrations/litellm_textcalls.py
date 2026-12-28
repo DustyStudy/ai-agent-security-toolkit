@@ -771,8 +771,17 @@ def _prompted(
 # A lenient reading of one JSON object that strict JSON refuses (JSON5, single quotes, comments, a
 # trailing comma, cut off). By its raw text: braces, a name key with its value, an arguments key.
 _LOOSE_KEYS = re.compile(
-    rf"""[{{}}]|(?<![\w$])(?:({"|".join(_NAME_KEYS)})|{"|".join(_ARG_KEYS)})["'`\u201c\u201d]?\s*+:"""
-    r"""(?(1)\s*+(["'`\u201c]?)([^"'`\u201d\n,{}]{1,128}))"""
+    rf"""[{{}}]|(?<![\w$])(?:({"|".join(_NAME_KEYS)})|{"|".join(_ARG_KEYS)})"""
+    # Quotes escaped once too often, and a colon left out between two strings, as JSON repair reads.
+    r"""\\*+["'`\u201c\u201d]?(?:\s*+:|(?<=["'])\s*+(?=["']))"""
+    r"""(?(1)\s*+\\*+(["'`\u201c]?)([^"'`\u201d\n,{}]{1,128}))"""
+)
+# A string that holds escaped JSON is data: "{\"name\": ...}" (to its closing quote, over lines
+# only if it is an object or a list), '{\"name\": ...}'.
+_JSON_TEXT = re.compile(
+    r"""(?<!\\)(?:"\s*+[\[{](?:[^"\\]|\\.)*+(?<=[\]}\s])"|'\s*+[\[{](?:[^'\\]|\\.)*+(?<=[\]}\s])'"""
+    r"""|"(?:[^"\\\n]|\\.)*+")""",
+    re.S,
 )
 # By its tokens: a string (to its line's end if unclosed), a comment, punctuation, a bare word.
 _LOOSE_TOKEN = re.compile(
@@ -891,7 +900,7 @@ def _lenient_calls(
         return k >= 0 and at < blocks[k][1] and which[k]
 
     def call(at: int, name: str, quoted: bool) -> tuple[str, Any] | None:
-        name = name.strip()
+        name = name.strip().rstrip("\\")  # of an escaped closing quote
         if "\\" in name:
             return _BROKEN  # an escape readers take differently
         norm = _norm(name)
@@ -903,6 +912,12 @@ def _lenient_calls(
             return None
         return name, _UNPARSED
 
+    data = [m.span() for m in _JSON_TEXT.finditer(text)] if "\\" in text else []
+
+    def in_string(at: int) -> bool:
+        k = bisect.bisect_right(data, (at, len(text))) - 1
+        return k >= 0 and at < data[k][1]
+
     # Open objects: where each starts, the call it names, whether it has an arguments key.
     stack: list[tuple[int, list[tuple[str, Any]], list[bool]]] = []
     for m in _LOOSE_KEYS.finditer(text, first):
@@ -913,6 +928,8 @@ def _lenient_calls(
                 stack.pop()
         elif stack and stack[-1][0] in broken and not inside(m.start(), code):
             at, names, args = stack[-1]
+            if "\\" in m.group() and in_string(m.start()):
+                continue
             if m.group(1) is None:
                 args += [] if _LEFT_OUT.match(text, m.end()) else [True]
             elif found := call(at, m.group(3), bool(m.group(2))):

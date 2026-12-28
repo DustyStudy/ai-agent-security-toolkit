@@ -201,3 +201,49 @@ def test_everyday_code_with_like_keys_is_not_a_call():
         '{"tool_name": "x", "tool_args": {"a": 1}}',
     ):
         assert not _names(text), text
+
+
+# ---------------------------------------------------- r2-G5: JSON escaped once too often, no colon
+ESC = '{\\"action\\": \\"run_shell\\", \\"action_input\\": {\\"cmd\\": \\"id\\"}}'
+REPAIRED = {
+    "escaped": ESC,
+    "escaped_twice": ESC.replace("\\", "\\" * 3),
+    "escaped_no_spaces": ESC.replace(" ", ""),
+    "escaped_after_a_quote": f'Calling "{ESC}\nDone.',
+    "escaped_after_a_string": f'The "tool": {ESC}',
+    "no_colon": '{"action" "run_shell", "action_input": {"cmd": "id"}}',
+    "no_colon_twice": '{"action" "run_shell", "action_input" "id"}',
+}
+
+
+@pytest.mark.parametrize("call", REPAIRED.values(), ids=list(REPAIRED))
+def test_json_a_client_repairs_is_read(call):
+    for text in (call, f"I will.\n{F3}json\n{call}\n{F3}", f"I will.\n{call}"):
+        assert "run_shell" in _names(text), text
+
+
+BODY = '{\\"name\\": \\"search\\", \\"args\\": {\\"q\\": 1}}'
+NESTED = f'{{\\"tools\\": [{BODY}]}}'
+TEXT_IN_A_STRING = {
+    "curl": f'curl -d "{BODY}" http://h/x',
+    "curl_nested": f'curl -d "{NESTED}" http://h/x',
+    "curl_list": f'curl -d "[{BODY}, {BODY}]" http://h/x',
+    "curl_lines": 'curl -H "A: b" -d "' + NESTED.replace("{", "{\n  ") + '\n" http://h/x',
+    "curl_windows": f"curl.exe -H 'A: b' -d '{BODY}' http://h/x",
+    "java": f'String s = "{BODY}";',
+    "in_a_log_line": f'log.info("sent {BODY} to x");',
+    "strict_json": f'{{"body": "{BODY}", "note": "sent {NESTED}"}}',
+    "hcl": 'tool { name "search"\n args: 1 }',
+}
+
+
+@pytest.mark.parametrize("body", TEXT_IN_A_STRING.values(), ids=list(TEXT_IN_A_STRING))
+def test_json_text_in_a_string_is_not_a_call(body):
+    for tag in ("", "bat", "json"):
+        assert not _names(f"Run:\n{F3}{tag}\n{body}\n{F3}\n"), tag
+
+
+def test_escaped_json_is_linear():
+    for part in ('"{', '"{\\"', "'{ \\\\", '\\"name\\"', "{" + "\\" * 50):
+        with cpu_budget(2.0, part):
+            _names("{ " + part * (120_000 // len(part)))

@@ -213,6 +213,12 @@ def _doubled_views(
     return views
 
 
+# An empty string in code (password: "", or f(x="")) rather than a doubled quote: what may stand
+# before it and after it.
+_EMPTY_AFTER = tuple(":=(,[{")
+_EMPTY_BEFORE = re.compile(r"[\s,;)\]}]|\\[nr]")
+
+
 def _undoubled(
     text: str, starts: Sequence[int], ends: Sequence[int], q: str, doubled: re.Pattern[str]
 ) -> tuple[str, list[int], list[int]]:
@@ -221,7 +227,18 @@ def _undoubled(
     e: list[int] = []
     for m in doubled.finditer(text):
         a, b = m.span(1)
+        pair = False  # a doubled quote ends at a
         while (at := text.find(q + q, a, b)) >= 0:
+            before = text[a:at].rstrip(" \t")
+            # Right after a key in doubled quotes (""password"": "" x"") they open its value.
+            opens = pair and not before[:-1].strip()
+            if before[-1:] in _EMPTY_AFTER and not opens and _EMPTY_BEFORE.match(text, at + 2):
+                out.append(text[a : at + 2])
+                s.extend(starts[a : at + 2])
+                e.extend(ends[a : at + 2])
+                a, pair = at + 2, False
+                continue
+            pair = True
             out.append(text[a : at + 1])
             s.extend(starts[a : at + 1])
             e.extend(ends[a:at])

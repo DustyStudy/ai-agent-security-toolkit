@@ -346,12 +346,14 @@ def test_a_listing_never_cuts_off_a_running_call(g, monkeypatch):
 
     @contextlib.asynccontextmanager
     async def blocked(upstream, *args):
-        await free.wait()
+        if upstream.name == "docs":
+            await free.wait()
         async with connect(upstream, *args) as inner:
             yield inner
 
     async def list_tools(self, **kwargs):
-        await free.wait()
+        if self.name == "docs":
+            await free.wait()
         return await self.inner.list_tools(**kwargs)
 
     async def call_tool(self, *args, **kwargs):

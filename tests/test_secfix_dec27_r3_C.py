@@ -367,3 +367,86 @@ def test_a_view_s_padding_makes_no_finding() -> None:
         assert len(found) == 1
         assert shown.endswith(text[text.index("EOT") + 5 :].lstrip("\\n")), shown
         assert GUARD.process(text).allowed
+
+
+@pytest.mark.parametrize(
+    "page",
+    [
+        html.escape(f"<{PW}>{S}</{PW}>"),
+        html.escape(json.dumps({PW: S})),
+        f"&#112;{PW[1:]}={S}",
+        f"{PW}&#58; {S}",
+    ],
+)
+def test_a_page_far_inside_json_in_json_is_hidden(page: str) -> None:
+    fill = "an ordinary line of the log with words in it. " * 30
+    inner = {"log": "a\nb", "key": "K-1", "a": fill, "page": page, "b": fill}
+    _hidden(json.dumps({"content": [{"type": "text", "text": json.dumps(inner)}]}))
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        f'<input type="{PW}" name="{PW}" value="@">',
+        f'<input name="{PW}" value="@">',
+        f'<input type="{PW}" name="{PW}" required value="@">',
+        f'<input type="{PW}" required value="@">',
+        f'<input type="{PW}" id="p" readonly="readonly" disabled value="@">',
+        f'<input type="{PW}" data-x="1" aria-label="Sign in" tabindex="1" value="@">',
+        f'<input type="text" name="api_key" autofocus :class="wide" value="@">',
+    ],
+)
+def test_a_page_with_a_filled_field_is_delivered_without_its_value(field: str) -> None:
+    text = f"<p>Sign in</p>\n{field}\n"
+    for shape in (text, json.dumps({"o": text}), json.dumps({"r": json.dumps({"o": text})})):
+        for value in (S, "demo1234"):
+            _hidden(shape.replace("@", value))
+            guard = GUARD.process(shape.replace("@", value))
+            assert guard.allowed
+            assert value not in guard.text
+            assert GUARD.process(guard.text).text == guard.text
+    # A placeholder in front of a value hides none of it.
+    _hidden(field.replace("@", f"[REDACTED:x] {S}"))
+
+
+def test_a_skipped_attribute_is_not_a_value() -> None:
+    _kept(f'<input type="{PW}" name="{PW}" required data-x="1" aria-label="Sign in">\n')
+    _kept(f'<input type="{PW}" required>\n<input type="text" value="al">\n')
+    _hidden(f'<field type="{PW}" default="{S}" label="x"/>\n')
+
+
+@pytest.mark.parametrize(
+    ("text", "secret"),
+    [
+        (f"ssid: home\npsk: {S}\n", S),
+        (f'network={{\n\tssid="home"\n\tpsk="{S}"\n}}\n', S),
+        ("user: al\npin: 483920\n", "483920"),
+    ],
+)
+def test_a_psk_or_a_pin_in_a_json_string_is_hidden(text: str, secret: str) -> None:
+    for shape in (text, json.dumps({"o": text})):
+        assert secret not in redact_text(shape)[0]
+        assert secret not in DEFAULT_DLP.scan(shape, "output").text
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "TOKEN=$(jq -r \".data[0].token\" <<< \"$RESPONSE\" | tr -d '\"')",
+        f"{PW.upper()}=$(tr -d '\\n' <<< \"$1\")",
+        f'{PW.upper()}=$(cat /run/secrets/db | tr -d "\\n")',
+    ],
+)
+def test_a_script_in_json_is_delivered(line: str) -> None:
+    text = json.dumps({"o": f"cd /srv\n{line}\necho done\n"})
+    guard = GUARD.process(text)
+    assert guard.allowed
+    assert GUARD.process(guard.text).text == guard.text
+
+
+def test_a_command_in_backquotes_behind_a_here_string_is_kept() -> None:
+    _kept("SECRET=$(base64 -d <<< `kubectl get secret x -o yaml`)\n")
+    _kept(f"{PW.upper()}=$(cut -d: -f2 <<< `grep admin users.txt`)\n")
+    _hidden(f"{PW.upper()}=$(base64 -d <<< {S} 2>/dev/null)\n")
+    _hidden(f"{PW.upper()}={S}}}\n")
+    _hidden(f"{PW.upper()}=[REDACTED:x]}}{S}\n")

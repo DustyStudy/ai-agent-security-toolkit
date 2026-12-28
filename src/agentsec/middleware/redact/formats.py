@@ -280,11 +280,11 @@ _CONN_KEY = (
     r"|dsn|initial catalog|driver|provider|encrypt|trusted_connection"
     r"|(?:integrated|persist) security(?: info)?)[ \t]*="
 )
-# The value runs to a blank, so after redaction only a blank or the end follows the placeholder,
-# or the other fields of a connection string whose password _CONN_PASSWORD cut. Each must be
+# The value runs to a blank, so after redaction only a blank or the end follows the placeholder
+# (or the brackets of the JSON it was in), or the other fields of a connection string whose password _CONN_PASSWORD cut. Each must be
 # name=value up to one of _CONN_KEY: a placeholder written before a bare secret hides nothing.
 _LINE_VALUE = (
-    r"(?!\\{0,7}[\"'])(?!\[REDACTED:[a-z0-9_]+\](?:\s|$|;(?:[ \t]*+[A-Za-z][\w. -]{0,31}="
+    r"(?!\\{0,7}[\"'])(?!\[REDACTED:[a-z0-9_]+\](?:[)}\]]{0,8}(?:\s|$)|;(?:[ \t]*+[A-Za-z][\w. -]{0,31}="
     r"[^;\"'\r\n]{0,256}+;){0,16}?[ \t]*+" + _CONN_KEY + r"))(\S{4,})"
 )
 _CONN_BEFORE = re.compile(r"(?<![\w-])" + _CONN_KEY + r"[^\"'\r\n]*;[ \t]*\Z")

@@ -736,7 +736,9 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
             *_assignment_rules(
                 kind,
                 f"(?:{_READ}{name}{_READ_MORE}|{name}={_ESC_QUOTE}"
-                r"(?:\$\(|`)[^()`<\n]{0,128}+)[ \t]*+<<<[ \t]*+"
+                r"(?:\$\(|`)[^()`<\n]{0,128}+"
+                # Not <<< `grep x f` as rendered, without its marks: a command and its argument.
+                r"(?!<<<[ \t]*+[a-z-]{2,16}+[ \t]+[A-Za-z$/.]))[ \t]*+<<<[ \t]*+"
                 + _NOT_VARIABLES
                 # The rule above reads a command, whole.
                 + r"(?!\$\(|`)",

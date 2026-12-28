@@ -35,7 +35,7 @@ from agentsec.middleware.validators.markdown import (
     _md_urls,
     _no_browser_host,
 )
-from agentsec.middleware.validators.tags import _html_attrs
+from agentsec.middleware.validators.tags import _closed_tags, _html_attrs
 
 _RULES = rules.load("detection", "validators")
 
@@ -101,6 +101,9 @@ _PLAIN_AUTHORITY = re.compile(
     ),
     re.IGNORECASE,
 )
+# A plain authority that some client links nothing at: micromark needs a letter or digit first and
+# no "_" in the name it reads up to a sign, linkify-it a label of at most 63 characters.
+_UNLINKED_AUTHORITY = re.compile(r"[^a-z0-9]|[\w.-]*_|.*[a-z0-9-]{64}", re.IGNORECASE)
 # Where a bare URL starts, inside a longer match of _URL or _WWW too.
 _URL_START = re.compile("https?://|" + _WWW.pattern.partition("www")[0] + r"www\.", re.IGNORECASE)
 # What may end a bare URL's path in some client: a Unicode space or control character, U+FF5C, a
@@ -122,8 +125,18 @@ _MARKED_WORDS = re.compile(
 _DELIMITER_ROW = re.compile(
     r"(?:(?m:^)|(?<=\r))(?=[^\r\n|:]*+[|:])(?=[^\r\n-]*+-)[ \t>|:-]++(?=[\r\n]|\Z)"
 )
-# A character that keeps micromark or markdown-it from linking the URL after it.
-_NO_URL_AFTER = frozenset(string.ascii_letters + string.digits + "+-.\\")
+# What keeps micromark or markdown-it from linking the URL after it. markdown-it reads the "https"
+# of "ftp://https://ok.com" and "mailto:x@https://ok.com" as the first link's host.
+_NO_URL_AFTER = (*string.ascii_lowercase, *string.digits, *"+-.\\@", "//", "mailto:", "ftp:")
+# An <a> tag, and what follows one that every client closes: words and plain tags, over a line
+# break only with no character reference.
+_LINK_TAG = re.compile(r"<a[\s>]", re.IGNORECASE)
+_LINK_CLOSED = re.compile(
+    r"(?:(?:[^SIGNS\r\n]|TAG)*+|(?:[^SIGNS&]|TAG)*+)</a\s*>".replace("SIGNS", r"<>`|\\$\[").replace(
+        "TAG", r"</?(?!a\b)[a-z][a-z0-9]*+(?: [a-z-]++=\"[^\"<>`\r\n]*+\")*+ ?/?>"
+    ),
+    re.IGNORECASE,
+)
 _NAME_END = frozenset("Pc Pd Ps Pe Pi Pf Po Zs Zl Zp Cc".split())
 
 
@@ -258,7 +271,7 @@ def _flanks(text: str, m: re.Match[str]) -> tuple[bool, bool]:
 
 def _end_marks(text: str) -> Callable[[int, int, int], bool]:
     """Whether a client may end the bare URL text[start:stop], part of a longer one that starts
-    at ``first``, at a "|" or a mark (see _MARK). Each paragraph is read once."""
+    at ``first``, at a "|", a mark (see _MARK) or, in an open <a>, a reference. Each paragraph is read once."""
     bounds = functools.cache(
         lambda: [0, *(m.start() for m in _BLANK_LINE.finditer(text)), len(text)]
     )
@@ -298,8 +311,22 @@ def _end_marks(text: str) -> Callable[[int, int, int], bool]:
                 loose.setdefault(c, at)
         return loose, opener, closer
 
+    # Where the text of each <a> that may stay open starts. In one, markdown-it links the text on
+    # each side of a character reference on its own.
+    links = functools.cache(
+        lambda: sorted(
+            end
+            for at, end in _closed_tags(text).items()
+            if _LINK_TAG.match(text, at) and not _LINK_CLOSED.match(text, end)
+        )
+    )
+
     def ends(first: int, start: int, stop: int) -> bool:
         i = bisect.bisect_right(bounds(), start) - 1
+        if _REFERENCE.search(text, start, stop):
+            link = bisect.bisect_left(links(), bounds()[i])
+            if link < len(links()) and links()[link] <= first:
+                return True
         if text.find("|", start, stop) != -1 and table(i):
             return True
         for m in _MARK.finditer(text, start, stop):
@@ -346,10 +373,11 @@ def _joined_urls(text: str, read: Iterable[re.Match[str]]) -> list[re.Match[str]
                 ended = text[start] in "wW"  # linkify-it: a "www." link holds no "https://"
                 unread = (
                     unread
-                    or text[max(start - 1, 0) : start] in _NO_URL_AFTER
+                    or text[max(start - 7, 0) : start].lower().endswith(_NO_URL_AFTER)
                     or url.end(1) == stop  # the host runs into the next URL
                     or not url[1][-1:].isalnum()
                     or not _PLAIN_AUTHORITY.fullmatch(url[1])
+                    or bool(_UNLINKED_AUTHORITY.match(url[1]))
                     # linkify-it reads "?" and "#" in userinfo
                     or "@" in text[url.end(1) : stop].partition("/")[0]
                 )
@@ -401,7 +429,11 @@ def _linked_urls(text: str, renderer: str = "python-markdown") -> list[str]:
         if name in ("href", "ping"):
             urls += [u for v in _md_urls(value) for u in (v, *v.split())]
     authorities = list(_BARE_AUTHORITY.finditer(text))
-    urls += _URL.findall(text) + _WWW.findall(text)
+    # Emphasis that closes right after a host is no part of it: "__www.ok.com__".
+    urls += [
+        u if re.search("[/?#]", u.partition("//")[2] or u) else u.rstrip("*_~.,:;!?")
+        for u in _URL.findall(text) + _WWW.findall(text)
+    ]
     joined = _joined_urls(text, authorities)
     # As _URL ends one, and a table cell's or emphasis' end is no part of a host.
     urls += [re.split("[\"')\\]]", m[0], maxsplit=1)[0].rstrip("|*_~`") for m in joined]

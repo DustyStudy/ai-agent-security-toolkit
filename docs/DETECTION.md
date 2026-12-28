@@ -186,7 +186,7 @@ OutputGuard.default(egress_allowlist=["docs.yourco.example", "*.github.io"])
 ```
 
 Tested against every URL string in the test suite: whatever the allowlist lets through, the
-markup-based validator finds no external URL in. Punctuation after a URL is trimmed only when the URL has a path, so a bare "(https://ok.com)" in prose is removed (a browser would read "ok.com)" as the host in an href). It costs utility where answers cite the web:
+markup-based validator finds no external URL in. Punctuation after a URL is trimmed only when the URL has a path, so a bare "(https://ok.com)" in prose is removed (a browser would read "ok.com)" as the host in an href). One in inline code (`` `https://ok.com`, ``) passes when a space, or ASCII sentence punctuation and then a space, follows the code. With other text, a dash, a non-ASCII sign or a tag such as `<br>` and more text directly after the code, the host is still cut: end it with a "/" to keep it. It costs utility where answers cite the web:
 list the domains they may cite. Reason code: `egress.not_allowlisted`.
 
 ## Profile settings

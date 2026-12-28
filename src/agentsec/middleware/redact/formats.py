@@ -161,6 +161,8 @@ def _assignment_rules(
     the key is in (input("Password: ") leaves ")").
     """
     more = r",++(?![\w.-]{1,64}[ \t]*[=:])[^\s\"'`<>&,;|)\]}\\]++" if comma else r"(?!)"
+    # After a flag, `correct horse battery` is one value: to the mark that closes it.
+    marked = r"(`{1,3}|\*{1,3}|_{1,3})(?=\S)(?:(?!\2)[^\n]){1,256}\2[^\s\"'&,;]*+|"
     return (
         _Rule(
             kind,
@@ -171,7 +173,9 @@ def _assignment_rules(
                 key
                 + r"(?!\\{0,7}[\"'])"
                 + _REDACTED
-                + r"([^\s\"'&,;]{4,}|[^\s\"'&,;\\]{0,3}\\(?=\r?\n)"
+                + "("
+                + (marked if kind == "cli_credential" else "")
+                + r"[^\s\"'&,;]{4,}|[^\s\"'&,;\\]{0,3}\\(?=\r?\n)"
                 + (r"|[^\s\"'&,;\\]{1,3}(?=,[^\s\"'&;]{0,64}\d)(?=" + more + "))" if comma else ")")
             ),
             check=check,

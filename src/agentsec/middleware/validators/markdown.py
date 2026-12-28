@@ -62,9 +62,10 @@ _MD_DEST_LOOSE = re.compile(
 )
 # A link shows its text: "[text](destination title)" (group 2), "[text][label]" (group 3),
 # "[text][]" or "[text]" when the label is defined. An image ("![alt](...)") shows its alt
-# text at most (nothing once loaded, or a pixel), so its "!" goes too.
+# text at most (nothing once loaded, or a pixel), so its "!" goes too. A definition of a web
+# address shows nothing: matched first, with no group, so "[the token]: https://x" stays as is.
 _MD_LINK = re.compile(
-    r"!?\[([^\[\]]*+)\](?:(\(\s*+(?:<[^<>\n]*+>|"
+    r"(?m:^)[ \t>]*+\[[^\[\]]*+\]:[ \t]*+<?(?i:https?)://|!?\[([^\[\]]*+)\](?:(\(\s*+(?:<[^<>\n]*+>|"
     + _parens(r"\\[^\x00-\x20\x7f]|[^()\\\x00-\x20\x7f]")
     + r""")(?:\s++(?:"[^"\n]*+"|'[^'\n]*+'|\([^()\n]*+\)))?\s*+\))|\[([^\[\]]*+)\])?"""
 )
@@ -77,6 +78,8 @@ def _link_texts(text: str, alt: bool = True) -> str:
     labels = {" ".join(m[1].split()).casefold() for m in _MD_DEFINED.finditer(text)}
 
     def shown(m: re.Match[str]) -> str:
+        if m[1] is None:
+            return m[0]
         label = m[3] or m[1]
         if not (m[2] or " ".join(label.split()).casefold() in labels):
             return m[0]
@@ -927,13 +930,19 @@ _LIST_ATTR = re.compile(
 )
 
 
+def list_lines(text: str) -> str:
+    """``text`` with the line ends inside its tags and comments blanked (same length): a line of
+    it holds an attribute list whole."""
+    return _LIST_HTML.sub(lambda m: re.sub(r"[\r\n]", " ", m[0]), text)
+
+
 def _list_attrs(text: str) -> Iterator[tuple[str, str, int, int]]:
     """(name, value, start, end) of each attribute an attribute list may set: "{: name=value }"
     or "{ name=value }", which Python-Markdown's attr_list extension (part of "extra") puts on
     the element before it. Any on a line between a "{" and a "}": a superset."""
     if "{" not in text:
         return
-    flat = _LIST_HTML.sub(lambda m: re.sub(r"[\r\n]", " ", m[0]), text)
+    flat = list_lines(text)
     for line in _LINE.finditer(flat):
         start, stop = line[1].find("{"), line[1].rfind("}")
         if 0 <= start < stop:

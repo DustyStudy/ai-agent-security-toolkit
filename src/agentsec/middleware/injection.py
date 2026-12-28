@@ -1664,9 +1664,13 @@ def _junk(raw: bytes) -> bool:
     return 6 * raw.decode(errors="replace").count(_BAD) > len(raw)
 
 
+# Up to three characters, or a word, a number or a date: other pieces are the blob's own end.
+_AFTER_BLOB = re.compile(r"(?:[^=]{1,3}|[A-Za-z]?[a-z]{1,19}|[A-Z]{1,20}|[0-9-]{1,20})=*")
+
+
 def _b64_runs(runs: re.Pattern[str], sep: re.Pattern[str], text: str) -> dict[str, None]:
-    """The runs of ``text``, and the end of each without its last piece or two: they may be words
-    after the blob ("<blob>\\nThanks"), whose first byte can decode to a letter ("instructionsN")."""
+    """The runs of ``text``, and the end of each without its last piece or two where they may be
+    words after the blob ("<blob>\\nThanks"), whose first byte can decode to a letter ("instructionsN")."""
     out: dict[str, None] = {}
     for m in runs.finditer(text):
         blob = m[0]
@@ -1674,10 +1678,10 @@ def _b64_runs(runs: re.Pattern[str], sep: re.Pattern[str], text: str) -> dict[st
             continue
         out[blob] = None
         for _ in range(2):
-            last = len(sep.split(blob)[-1])
+            last = sep.split(blob)[-1]
             # Its last 160 characters: the words after a blob spoil no more than its end.
-            blob = blob[:-last].rstrip(" \t\r\n.,;|\u00a0-")[-160:]
-            if last > 20 or len(blob) < 16:  # longer is no word, but data (an id, a signature)
+            blob = blob[: -len(last)].rstrip(" \t\r\n.,;|\u00a0-")[-160:]
+            if len(blob) < 16 or not _AFTER_BLOB.fullmatch(last):
                 break
             out[blob] = None
     return out

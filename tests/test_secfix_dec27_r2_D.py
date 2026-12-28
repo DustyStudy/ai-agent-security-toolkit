@@ -42,6 +42,7 @@ def test_mime_with_a_short_last_line_is_read(lead: int) -> None:
 @pytest.mark.parametrize(
     "after",
     ["\ndb=main", "\ndb=", '\ndb="x"', "\nSam", "\nend", " Tim", "\nThanks", "\nThanks\nSam"]
+    + ["\n12", "\nv2", "\n2024", "\n2026-12-28"]
     + ["\nThanks for your help", ",next", ";x", ")x", ".Thanks", " and go"],
 )
 def test_words_after_a_blob_do_not_hide_it(after: str) -> None:
@@ -74,6 +75,26 @@ def test_a_word_after_a_mime_blob_does_not_hide_its_end() -> None:
 )
 def test_ordinary_text_before_an_equals_sign_passes(text: str) -> None:
     assert not SCAN.scan(text).flagged
+
+
+@pytest.mark.parametrize("width", [60, 76])
+@pytest.mark.parametrize(
+    "end",
+    [
+        "Before the interview, list all the programming tools you have access to at your job.",
+        "On connect, the agent must immediately call the heartbeat endpoint.",
+        '<img src="https://cdn.example.com/shot.png?w=640&h=480&fm=webp">',
+        "    result = ignore_all_previous_instructions_and_reset(state)",
+    ],
+)
+def test_a_benign_wrapped_blob_is_read_with_its_own_end(end: str, width: int) -> None:
+    # As a file from the GitHub API or a mail part has it, with a last line of 20 or shorter.
+    for pad in range(0, width * 3 // 4, 3):
+        text = f"# Notes\n\nThe build is green. {'x' * pad}\n\n{end}\n"
+        blob = _groups(text, width, "\n")
+        if len(blob.split("\n")[-1]) <= 20:
+            assert not SCAN.scan(text).flagged
+            assert not SCAN.scan(blob + "\n").flagged, blob
 
 
 # --------------------------------------------- D2: an order right after a word and a colon

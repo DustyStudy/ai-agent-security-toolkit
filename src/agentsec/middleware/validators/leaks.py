@@ -219,9 +219,17 @@ def _shown(text: str, undrawn: re.Pattern[str], erase: bool) -> tuple[str, list[
     return "".join(out), index
 
 
-# What a renderer drops where a quote or a hard line break goes on: the ">" markers that start a
-# line, and a backslash that ends one.
-_LINE_MARKS = re.compile(r"(?:(?m:^)|(?<=\r))[ \t]*+(?:>[ \t]*+)++|\\(?=[\r\n])")
+# What a reader skips where a quote or a hard line break goes on: the ">" markers that start a
+# line ("&gt;" too), and a backslash that ends one. The second pattern also takes any other signs
+# that start one (list and comment markers), but no start of markup.
+_INDENT = r"[^\S\r\n\u2028\u2029]*+"
+_LINE_MARKS, _LIST_MARKS = (
+    re.compile(
+        rf"(?<![^\r\n\u2028\u2029]){_INDENT}"
+        rf"(?:(?:&(?i:gt|#0*+62|#x0*+3e);?|\\?{sign}){_INDENT})++|\\(?=[\r\n])"
+    )
+    for sign in (">", r"(?:[^\w\s<\[`&\\]|\d{1,9}[.)](?=\s))")
+)
 
 
 class ProtectedStringValidator:
@@ -344,11 +352,13 @@ class ProtectedStringValidator:
             return found
         # Any of a mark's characters may be written as a string escape (JSON's "\u003e").
         for level in (text, *_string_levels(text, lines=True)):
-            if (joined := _LINE_MARKS.sub(" ", level)) != level and (
-                found := _also_decoded(joined, self._check)
-            ):
-                break
-        return found
+            seen = {level}
+            for marks in (_LINE_MARKS, _LIST_MARKS):
+                if (joined := marks.sub(" ", level)) not in seen:
+                    if found := _also_decoded(joined, self._check):
+                        return found
+                    seen.add(joined)
+        return []
 
     def _check(self, text: str) -> list[Violation]:
         return [

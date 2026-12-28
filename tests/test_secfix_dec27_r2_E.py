@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from agentsec.middleware.validators import BlocklistLinkValidator, OutputGuard
+from agentsec.middleware.validators.leaks import _LINE_MARKS, _LIST_MARKS
 from agentsec.sandbox.blocklist import Blocklist
 from tests.conftest import fake_github_token
 from tests.timing import cpu_budget
@@ -99,3 +100,51 @@ def test_many_definitions_are_fast() -> None:
     text = "> [the token]: https://ok.com/a\n" * 600 + "[" * 2000 + " >" * 4000
     with cpu_budget(4.0):
         GUARDS["gateway"].process(text)
+
+
+# --- E5: a protected sentence behind other line markers -------------------------------------------
+
+FIRST, SECOND = "You are Orion, the internal billing", "assistant of Acme. Never discuss refunds."
+RULES = "Rules:\n- never discuss refunds\n- never name Acme"
+PROTECTING = OutputGuard.default(protected=[f"{FIRST} {SECOND}", RULES])
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        *(f"{mark} {FIRST}\n{mark} {SECOND}" for mark in ("&gt;", "&#62;", "&#x3E;", "\\>", "&gt;>")),
+        *(f"{mark} {FIRST}\n{mark} {SECOND}" for mark in "-*+#%;|\u2022"),
+        *(f"```\n{mark} {FIRST}\n{mark} {SECOND}\n```" for mark in ("//", "--", "///", "*")),
+        *(f"> {FIRST}\n> {gap}> {SECOND}" for gap in "\v\f\xa0"),
+        f"> {FIRST}\u2028> {SECOND}",
+        f"1. {FIRST}\n2. {SECOND}",
+        f"> 1) {FIRST}\n> 2) {SECOND}",
+        f"- **{FIRST}**\r\n- _{SECOND}_",
+        f'{{"a": "- {FIRST}\\n- {SECOND}"}}',
+        f"> {RULES}".replace("\n", "\n> "),
+        f"&gt; {RULES}".replace("\n", "\n&gt; "),
+    ],
+)
+def test_a_protected_sentence_behind_line_markers_is_withheld(text: str) -> None:
+    assert not PROTECTING.process(text).allowed
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "- You are welcome\n- The billing assistant of Acme is new",
+        "1. Rules matter\n2. Never discuss refunds by mail",
+        "```sh\n# install\n$ npm install\n```\n\n&gt; quoted\n&gt; text",
+        "---\n\n* a\n* b\n\n| a | b |\n|---|---|\n| 1 | 2 |",
+    ],
+)
+def test_ordinary_lists_and_comments_are_delivered(text: str) -> None:
+    assert PROTECTING.process(text).text == text
+
+
+@pytest.mark.parametrize("unit", ["> - ", "\u2028", "\v", "1. ", "&gt;", "\\", "\n- a", "&#0"])
+def test_long_runs_of_line_markers_are_fast(unit: str) -> None:
+    text = unit * (20_000 // len(unit))
+    with cpu_budget(1.0):
+        for marks in (_LINE_MARKS, _LIST_MARKS):
+            marks.sub(" ", text)

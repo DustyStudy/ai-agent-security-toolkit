@@ -22,7 +22,7 @@ import tempfile
 from collections.abc import Iterator, Sequence
 from contextvars import ContextVar
 from functools import lru_cache, partial
-from itertools import chain
+from itertools import accumulate, chain
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -766,10 +766,18 @@ def _starts(before: str) -> tuple[bool | None, bool]:
     return True, False
 
 
-def _each_repository(tail: str) -> tuple[str, bool]:
+# What foreach runs may not be in its own words: a variable (not one of those git sets for it) or
+# a substitution, and quotes in quotes, which may go on past the end read here. Nor is it when
+# it runs a shell, which reads its input.
+_ELSEWHERE = re.compile(
+    r"""\$(?!\{?(?:name|sm_path|displaypath|sha1|toplevel|path)\b)|`|\\['"]|"'"|'"'"""
+)
+
+
+def _each_repository(tail: str) -> tuple[str, bool | None]:
     """``foreach`` if ``tail``, the text after a word git, is a ``submodule foreach``,
     ``for-each-repo`` if it is that (both run what follows in other repositories), else "";
-    and whether what follows, up to the end of the command, is a commit."""
+    and whether what follows, up to the end of the command, is a commit (None: not known)."""
     masked = _QUOTED.sub(lambda q: re.sub(r"[\n;&|]", " ", q[0]), tail)
     end = re.search(r"[\n;&|]", masked)
     own = re.sub(_Q, "", masked[: end.start()] if end else masked)
@@ -794,7 +802,11 @@ def _each_repository(tail: str) -> tuple[str, bool]:
     if "for-each-repo" in own and commits(other):
         return "for-each-repo", True
     if (at := find("submodule")) >= 0 and ((at := find(kind, at)) >= 0 or cut):
-        return kind, commits(at)
+        raw = tail[: end.start()] if end else tail
+        raw = raw[max(raw.find(kind), 0) :]
+        body = own[max(own.find(kind), 0) :]
+        unclear = _ELSEWHERE.search(raw) or _SHELL.search(body)
+        return kind, commits(at) or (None if unclear else False)
     return ("for-each-repo", commits(other)) if other >= 0 else ("", False)
 
 
@@ -828,7 +840,7 @@ def _hidden_commits(text: str, tool: str = "Bash") -> list[_Hidden]:
             each, commits = _each_repository((m[0] if m.re is _DARK_WORD else "") + tail)
             # The repositories of for-each-repo are named in the config: not known.
             unknown = each == "for-each-repo"
-            if each and (commits or not unknown):
+            if each and (commits or (commits is None and not unknown)):
                 starts, moves = _starts(text[max(0, begin - _REACH_BACK) : begin])
                 folders = [_ways(raw) for name, raw in options if name == "-C"]
                 unknown |= moves or any(
@@ -873,7 +885,7 @@ def _hidden_commits(text: str, tool: str = "Bash") -> list[_Hidden]:
             if globs or ((starts is None or opens) and not _SHELL.search(text)):
                 continue
         found.append(_Hidden(bool(starts), folders, unknown or moves, m.span(), far))
-    return found + submodules if found else []  # submodule foreach git status is no commit
+    return found + submodules if found else []  # foreach "$x" alone names no commit
 
 
 # ---------------------------------------------------------------- git
@@ -941,8 +953,10 @@ def _git(
     ok: tuple[int, ...] = (0,),
     config: Sequence[str] = (),
     names: bool = False,
+    limit: int | None = None,
 ) -> str:
-    """Run git in ``cwd`` with the repository's programs off. Raises GitError on failure.
+    """Run git in ``cwd`` with the repository's programs off. Raises GitError on failure, or
+    past ``limit`` bytes of output (MAX_DIFF_BYTES).
     ``names``: the output is file names (:func:`_fs_name`).
 
     A worktree diff also runs the filter commands config names: see :func:`_filters_off`."""
@@ -984,8 +998,8 @@ def _git(
             last = (detail.splitlines()[-1:] or [""])[0][:200]
             message = f"git {args[0]} exited {done.returncode}: {last}"
             raise GitError(message, done.returncode, detail)
-        if out.tell() > MAX_DIFF_BYTES:
-            raise GitError(f"git {args[0]} output is over {MAX_DIFF_BYTES} bytes")
+        if out.tell() > (limit := limit or MAX_DIFF_BYTES):
+            raise GitError(f"git {args[0]} output is over {limit} bytes")
         out.seek(0)
         return _fs_name(out.read()) if names else out.read().decode("utf-8", "replace")
 
@@ -1076,7 +1090,11 @@ def _added_by_file(diff: str) -> dict[str, dict[int, str]]:
 
 # An added line that is bare base64, as in the body of a PEM key (indented, in YAML): alone it
 # matches no rule.
-_BARE_BASE64 = re.compile(r"^\s*[A-Za-z0-9+/=]{40,}\s*$")
+_BARE_BASE64 = re.compile(r"^(\s*)[A-Za-z0-9+/=]{40,}\s*$")
+# Of a file too large to scan whole, whose base64 is all indented (a .resx or YAML with an image
+# in it), this many characters around the changed base64 are scanned: a key is far shorter.
+_KEY_REACH = 128 * 1024
+_MAX_PART_BYTES = 64 * 1024 * 1024  # of a file read for that
 
 
 def _whole_file_hits(cwd: str, diff: str, staged: bool) -> Iterator[tuple[str, str]]:
@@ -1084,13 +1102,18 @@ def _whole_file_hits(cwd: str, diff: str, staged: bool) -> Iterator[tuple[str, s
     touches an added line. A key whose body is replaced keeps its BEGIN and END lines, so the
     added lines alone hold bare base64 that no rule matches. Read only for a file with a
     bare base64 line added; from the index (``git show :0:path``) or, for ``staged=False``,
-    the worktree. Raises GitError past MAX_DIFF_BYTES in all."""
+    the worktree. Raises GitError past MAX_DIFF_BYTES in all, of which a large file whose
+    base64 is indented counts only the part around the change."""
     total, top = 0, ""
     for name, lines in _added_by_file(diff).items():
-        if not any(_BARE_BASE64.match(text.replace("\0", "")) for text in lines.values()):
+        base64 = {
+            n: m[1] for n, t in lines.items() if (m := _BARE_BASE64.match(t.replace("\0", "")))
+        }
+        if not base64:
             continue
+        limit = _MAX_PART_BYTES if all(base64.values()) else MAX_DIFF_BYTES
         if staged:
-            text = _git(cwd, "show", f":0:{name}")  # read from the top of the repo
+            text = _git(cwd, "show", f":0:{name}", limit=limit)  # read from the top of the repo
         else:
             top = top or _top(cwd)
             path = _worktree_path(top, name)
@@ -1098,12 +1121,20 @@ def _whole_file_hits(cwd: str, diff: str, staged: bool) -> Iterator[tuple[str, s
                 continue
             if not path.is_file():
                 raise GitError(f"a changed file cannot be read: {_shown(name)}")
+            if path.stat().st_size > limit:
+                raise GitError(f"changed files are over {limit} bytes")
             text = path.read_bytes().decode("utf-8", "replace")
+        before = 0  # lines left out in front
+        if limit > MAX_DIFF_BYTES < total + len(text):
+            ends = list(accumulate(len(line) + 1 for line in text.split("\n")))
+            begin = max(ends[min(min(base64), len(ends)) - 1] - _KEY_REACH, 0)
+            before = text.count("\n", 0, begin)
+            text = text[begin : ends[min(max(base64), len(ends)) - 1] + _KEY_REACH]
         total += len(text)
         if total > MAX_DIFF_BYTES:
             raise GitError(f"changed files are over {MAX_DIFF_BYTES} bytes")
         for kind, first, last in _live_spans(text):
-            if any(first <= n <= last for n in lines):
+            if any(first <= n - before <= last for n in lines):
                 yield name, kind
 
 
@@ -1185,24 +1216,34 @@ _INDEXED = r"(?:\[[^\s\]]*\])?"
 # VAR=x, VAR[0]=x, export VAR=x, $env:VAR = x, Set-Item Env:VAR. Not SetEnvironmentVariable to
 # $null or "", which removes it.
 _MOVES_GIT = re.compile(
-    rf"\b{_MOVED}{_INDEXED}\s*[+:]?=|Env:[\\/]?(?:\s+(?:-\w+\s+){{0,3}})?{_MOVED}"
+    rf"\b{_MOVED}{_INDEXED}\s*[+:]?=|Env(?:ironment:)?:[\\/]?(?:\s+(?:-\w+\s+){{0,3}})?{_MOVED}"
     rf"|SetEnvironmentVariable\W{{1,9}}{_MOVED}(?!['\"]?\s*,\s*(?:\$null|''|\"\"|)\s*[,)])",
     re.IGNORECASE,
 )
 _ENV_KEPT = re.compile(
     r"\b(?:Remove-Item|ri|rm|del|Test-Path)\s+(?:-\w+\s+){0,3}['\"]?Env:[\\/]?\w+", re.IGNORECASE
 )
+# PowerShell commands that take the name of an Env: item in another word, in any order.
+_NEW_ITEM = re.compile(r"(?i)(?<![\w-])(?:New-Item|ni|Rename-Item|rni|ren)(?![\w-])")
+_ENV_DRIVE = re.compile(r"(?i)\bEnv(?:ironment:)?:")
+_MOVED_WORD = re.compile(rf"(?i)(?<![\w-]){_MOVED}")
+# A quoted string, escaped characters taken along: a blank or ; in it separates nothing.
+_ONE_WORD = re.compile(r"""\\.|'[^']*'|"(?:\\.|[^"\\])*["]""", re.DOTALL)
 # What sets a variable with no = after its name (read X, printf -v X), or exports one. Only where
 # a command can start. Not export -n X or declare -p X, and of a for only its own variable.
 _SETTER = re.compile(
     r"(?:^|[\n;&|(){}`]|-\w*c[ \t]|![ \t]"
-    r"|\b(?:then|do|else|if|elif|while|until|builtin|command|eval|time)[ \t])[ \t]*"
-    r"(?:[A-Za-z_]\w*(?:\[[^\s\]]*\])?\+?=[^\s;&|(){}`]*[ \t]+)*+"
+    r"|\b(?:then|do|else|if|elif|while|until|eval|(?:builtin|command|time)(?:[ \t]+-[\w-]*)*+)"
+    r"[ \t])[ \t]*"
+    r"(?:(?:[A-Za-z_]\w*(?:\[[^\s\]]*\])?\+?=[^\s;&|(){}`]*"
+    r"|\d*(?:<<<|<<-?|<>|[<>]&|>>|>\||[<>])[ \t]*[^\s;&|(){}`]+)[ \t]+)*+"
     r"(?:(?:for|select)[ \t]+[^\s;&|]+"
     r"|(?:export(?![ \t]+-[A-Za-z]*[np])"
     r"|(?:declare|typeset|local|readonly)(?![ \t]+-[A-Za-z]*p)"
-    r"|read|getopts|mapfile|readarray|printf[ \t]+-v)[ \t][^\n;&|]*)"
+    r"|read|getopts|mapfile|readarray)[ \t][^\n;&|]*|printf[ \t]+-v[^\n;&|]*)"
 )
+# declare -n r=X, after which r=.. sets X.
+_NAMEREF = re.compile(r"\b(?:declare|typeset|local)(?=[ \t])([^=]*)")
 _MOVED_NAME = re.compile(rf"(?<![\w$=])(?<!\$\{{){_MOVED}")
 # With CDPATH, cd sub may go to another folder's sub. CDPATH= and CDPATH=. turn that off.
 _CDPATH = re.compile(rf"\bCDPATH{_INDEXED}[+:]?=(?!\.?(?:[\s;&|)]|$))")
@@ -1219,7 +1260,12 @@ def _sets(bare: str, name: re.Pattern[str], names: Sequence[str], tool: str) -> 
     with no ``=`` right after it or with braces in it."""
     if tool == "PowerShell" and not _SHELL.search(bare):
         return False
-    setters = [m[0] for m in _SETTER.finditer(bare)]
+    setters = []
+    for m in _SETTER.finditer(bare):
+        setter = re.sub(r"(printf[ \t]+-v)", r"\1 ", m[0])  # also printf -vX
+        ref = _NAMEREF.search(setter)
+        named = ref is not None and re.search(r"-\w*n", ref[1])
+        setters.append(setter.replace("=", " ") if named else setter)
     if any(name.search(s) for s in setters):
         return True
     braced = {m[1] for m in _BRACED.finditer(bare) if m[2]}
@@ -1233,6 +1279,22 @@ def _sets(bare: str, name: re.Pattern[str], names: Sequence[str], tool: str) -> 
     return len(words) > _MAX_BRACED or any(_may_be(w, n) for w in words for n in names)
 
 
+def _one_word(text: str) -> str:
+    """``text`` with the blanks and separators in its quoted strings made ``_``."""
+    return _ONE_WORD.sub(
+        lambda m: re.sub(r"[\s;&|(){}`]", "_", m[0]) if m[0][0] != "\\" else m[0], text
+    )
+
+
+def _names_env_item(text: str) -> bool:
+    """Whether a PowerShell command in ``text`` makes or renames an Env: item to a name of
+    _MOVED_NAMES: ni Env: -Value x -Name GIT_DIR, Rename-Item Env:X GIT_DIR."""
+    return any(
+        _NEW_ITEM.search(line) and _ENV_DRIVE.search(line) and _MOVED_WORD.search(line)
+        for line in re.split(r"[\n;|]", _bare(f"{text}\n{_one_word(text)}"))
+    )
+
+
 # ---------------------------------------------------------------- text a line only quotes
 # One token of a bash line outside double quotes, and one inside them. What neither reads (a
 # backtick, >(cmd), f(), $((1)), a blank bash does not split at) ends the reading.
@@ -1240,7 +1302,8 @@ _LEX = re.compile(
     r"(?P<lit>'[^']*'|\$'(?:\\.|[^'\\])*+')|(?P<quote>\$?\")"
     r"|(?P<word>\\.|\$\{[^\s{}'\"\\`$()]*\}|\$(?![({\['\"])|[^\s;&|()<>`'\"\\$#]+"
     r"|(?<=[^\s;&|()<>`])\#)|(?P<note>\#[^\n]*)"
-    r"|<<(?P<tabs>-?)(?!<)[ \t]*(?P<delim>(?:'[^'\n]*'|\"[^\"\\$`\n]*\"|\\.|[^\s;&|()<>`'\"\\$])+)"
+    r"|<<(?P<tabs>-?)(?!<)[ \t]*(?P<delim>(?:'[^'\n]*'|\"[^\"\\$`\n]*\"|\\.|[^\s;&|()<>`'\"\\$])++)"
+    r"(?=[ \t\n;&|()<>]|\Z)"
     r"|(?P<open>[$<]?\()(?!\(|[ \t]*\))|(?P<close>\))"
     r"|(?P<other>[ \t]+|<<<|&>>?|[<>]&|>>|>\||<>|[<>](?![<(]))|(?P<end>\|[|&]?|&&?|;|\n)",
     re.DOTALL,
@@ -1257,56 +1320,79 @@ _QUOTES_ONLY = re.compile(
     r"(?:(?P<git>(?:[\w./:~+-]*/)?git(?:\.exe)?"
     r"(?:[ \t]+(?:-[cC][ \t]+[\w./:=,~+@%-]+|--no-pager|--[\w-]+=[\w./:=,~+@%-]*))*"
     rf"[ \t]+(?:{'|'.join(sorted(_INERT))}))"
-    r"|(?P<text>echo|cat|grep|printf(?![ \t]+-)|gh[ \t]+(?:pr|issue|release))|(?P<group>\())"
+    r"|(?P<text>echo|cat|grep|head|tail|wc|printf(?![ \t]+-)|gh[ \t]+(?:pr|issue|release))|(?P<group>\())"
     r"(?=[ \t]|$)"
 )
-_COMPOUND_END = re.compile(r"[ \t]*(?:\}|fi|done|esac)(?![\w-])")
+_COMPOUND_END = re.compile(r"[ \t]*(?:\}|fi|done|esac|exec)(?![\w-])")
+# A redirection of output that writes no file.
+_NO_FILE = re.compile(
+    r"(?:>&[ \t]*(?:\d+|-)|(?:&>>?|>&|>>|>\||>)[ \t]*/dev/(?:null|stdout|stderr|tty))"
+    r"(?=[ \t\n;&|()<>]|\Z)"
+)
+# A git command that may print what an earlier one stored (git log, git tag -l, git cat-file).
+_PRINTS = re.compile(
+    r"(?<![\w.-])git(?:\.exe)?(?![\w.])"
+    r"(?!(?:[ \t]+(?:-[cC][ \t]+\S+|--no-pager|--[\w-]+=\S*))*[ \t]+(?:add|branch[ \t]+--show-current"
+    r"|diff|fetch|ls-files|merge-base|mv|pull|push|restore|rev-parse|rm|status|symbolic-ref)"
+    r"(?:[ \t]|$))"
+)
 # What can run quoted text later, or give git, echo or another command a new meaning.
 _REBINDS = re.compile(
     r"(?<![\w./-])(?:alias|case|coproc|enable|eval|fc|function|hash|history|shopt|source|trap)"
     r"(?![\w./=-])|(?:^|[\n;&|({]|\b(?:then|do|else|if|while|until)[ \t])[ \t]*\.[ \t]"
     r"|\$\{?_(?!\w)|BASH_COMMAND"
 )
+# What can run a message from the file git keeps it in: a shell, or an editor git starts. And the
+# option that writes git's output to a file (also shortened).
+_RUNS_KEPT = re.compile(
+    r"(?i)(?<![\w.-])(?:(?:ba|da|z|k|a)?sh|pwsh|powershell|cmd|wsl|iex|invoke-expression|xargs)"
+    r"(?:\.exe)?(?![\w./=-])|(?:core|sequence)\.editor|(?:editor|visual)\+?=|EDITMSG"
+)
+_OUTPUT_FILE = re.compile(r"(?<![\w-])--ou")
 
 
 class _Simple:
     """A simple command as :func:`_literals` reads it."""
 
-    __slots__ = ("head", "into", "kind", "parent")
+    __slots__ = ("file", "head", "into", "kind", "parent")
 
     def __init__(self, parent: _Simple | None) -> None:
         self.head = ""  # its start, quoted text and "$x" as _
         self.kind = ""  # the group of _QUOTES_ONLY that head matches
         self.parent = parent  # whose $(..), <(..) or (..) it is in
         self.into: _Simple | None = None  # what its output is piped into
+        self.file = False  # whether its output goes to a file
 
     def add(self, text: str) -> None:
-        if not self.kind and len(self.head) < _REACH:
+        if len(self.head) < _REACH:
             self.head += text
-            found = _QUOTES_ONLY.match(self.head) if text[-1] in " \t(" else None
-            self.kind = (found.lastgroup or "") if found else ""
+            if not self.kind and text[-1] in " \t(" and (found := _QUOTES_ONLY.match(self.head)):
+                self.kind = found.lastgroup or ""
 
 
 _RUNS = _Simple(None)  # stands for any command that may run what it is given
 
 
-def _literals(text: str) -> tuple[str, str]:
+def _literals(text: str) -> tuple[str, str] | None:
     """Bash ``text`` with the quoted text and here-doc bodies that nothing runs made ``_``:
     first those that end up in a git command (a commit message), then also those that echo,
-    cat or gh take. ``text`` itself, twice, unless it can be read to its end with no doubt."""
-    unsure = (text, text)
+    cat or gh take. None unless it can be read to its end with no doubt, and nothing in it may
+    run what git has stored or written to a file."""
     stack: list[tuple[_Simple, bool]] = []
     commands = [here := _Simple(None)]
     spans: list[tuple[int, int, _Simple]] = []
     docs: list[tuple[str, bool, bool, _Simple]] = []  # delimiter, <<-, quoted, its command
-    pos, quoted = 0, False
+    pos, quoted, last = 0, False, None
     while pos < len(text):
         m = (_LEX_QUOTED if quoted else _LEX).match(text, pos)
         if m is None:
-            return unsure
-        kind, pos = m.lastgroup, m.end()
+            return None
+        previous, last = last, m.lastgroup
+        kind, pos = last, m.end()
+        if kind == "note" and previous in ("word", "open", "close"):
+            return None  # \\ #, $(x)#: no comment, but part of a word
         if docs and (kind in ("open", "close") or (kind == "lit" and "\n" in m[0])):
-            return unsure  # where the here-doc starts depends on the shell's version
+            return None  # where the here-doc starts depends on the shell's version
         if kind == "lit":
             if here.kind:
                 spans.append((m.start(), pos, here))
@@ -1316,10 +1402,14 @@ def _literals(text: str) -> tuple[str, str]:
             here.add("_")
         elif kind in ("word", "other"):
             here.add("_" if quoted else m[0])
+            if kind == "other" and ">" in m[0] and not _NO_FILE.match(text, m.start()):
+                if _COMPOUND_END.match(here.head):
+                    return None  # { git log; } > f
+                here.file = True
         elif kind == "delim":
             name = re.sub(r"['\"]", "", m["delim"])
             if "\\" in name:
-                return unsure
+                return None
             docs.append((name, bool(m["tabs"]), name != m["delim"], here if here.kind else _RUNS))
             here.add(" ")
         elif kind == "open":
@@ -1330,7 +1420,7 @@ def _literals(text: str) -> tuple[str, str]:
             quoted = False
         elif kind == "close":
             if not stack:
-                return unsure
+                return None
             here, quoted = stack.pop()
             here.add("_")
         elif kind == "end":
@@ -1338,7 +1428,7 @@ def _literals(text: str) -> tuple[str, str]:
             commands.append(here)
             if m[0] in ("|", "|&"):
                 if _COMPOUND_END.match(before.head):
-                    return unsure  # { echo x; } | sh
+                    return None  # { echo x; } | sh
                 before.into = here
             if m[0] != "\n":
                 continue
@@ -1350,14 +1440,25 @@ def _literals(text: str) -> tuple[str, str]:
                     if (line.lstrip("\t") if tabs else line) == name:
                         break
                     if end < 0:
-                        return unsure
+                        return None
                     pos = end + 1
                 if command.kind and (plain or not re.search(r"[$`\\]", text[start:pos])):
                     spans.append((start, pos, command))
                 pos = end + 1 if end >= 0 else len(text)
             docs = []
     if stack or quoted or docs:
-        return unsure
+        return None
+    # Whether the output of each command goes only to commands that print it, and to no file.
+    shown: dict[_Simple | None, bool] = {None: True, _RUNS: False}
+    for c in reversed(commands):  # what a command is piped into comes after it
+        c.add(" ")  # it may end right after its name: | cat
+        if c.into is not None and c.into.kind in ("", "group"):
+            c.into = _RUNS
+        shown[c] = shown[c.into] and not c.file
+    for c in commands:  # what it is in, before it
+        shown[c] = shown[c] and shown[c.parent]
+        if not shown[c] and (_PRINTS.search(c.head) or len(c.head) >= _REACH):
+            return None
     # Where the text of each command ends up: "git", "text" or "" (in what may run it).
     ends: dict[_Simple | None, str] = {None: "text", _RUNS: ""}
     for c in reversed(commands):  # what a command is piped into comes after it
@@ -1365,10 +1466,14 @@ def _literals(text: str) -> tuple[str, str]:
     for c in commands:  # what it is in, before it
         ends[c] = ends[c] and _joined(ends[c], ends[c.parent])
     git, both = (
-        _blanked(text, [(b, e) for b, e, c in spans if ends[c] in wanted])
+        _blanked(
+            text,
+            [(b, e) for b, e, c in spans if ends[c] in wanted and (shown[c] or ends[c] == "text")],
+        )
         for wanted in (("git",), ("git", "text"))
     )
-    return unsure if _REBINDS.search(_bare(_all_ways(both, "Bash"))) else (git, both)
+    code = _bare(_all_ways(both, "Bash"))
+    return None if _REBINDS.search(code) or _RUNS_KEPT.search(code) else (git, both)
 
 
 def _joined(one: str, other: str) -> str:
@@ -1565,12 +1670,19 @@ def _commit_secrets(command: str, cwd: str | None, tool: str) -> list[str]:
     moved_git = ["git commit: a GIT_* repository or index override is not checked for secrets"]
     # Not in a commit message. With a line continuation it is not sure where a string ends.
     joins = tool != "Bash" or "\\\n" in command or "\r" in command
-    no_messages, no_literals = (text, text) if joins else _literals(text)
+    literals = None if joins or _OUTPUT_FILE.search(bare) else _literals(text)
+    no_messages, no_literals = literals or (text, text)
     said = both if no_messages == text else _all_ways(no_messages, tool)
-    code = bare if no_literals == text else _bare(_all_ways(no_literals, tool))
-    moves = _MOVES_GIT.search(
-        _ENV_KEPT.sub("", f"{said}\n{_bare(said)}")  # also GIT_INDEX''_FILE=x
-    ) is not None or _sets(code, _MOVED_NAME, _MOVED_NAMES, tool)
+    run = both if no_literals == text else _all_ways(no_literals, tool)
+    code = f"{_bare(run)}\n{_bare(_one_word(run))}"  # also a='1 2' read X
+    moves = (
+        _MOVES_GIT.search(
+            _ENV_KEPT.sub("", f"{said}\n{_bare(said)}")  # also GIT_INDEX''_FILE=x
+        )
+        is not None
+        or _names_env_item(said)
+        or _sets(code, _MOVED_NAME, _MOVED_NAMES, tool)
+    )
     if spelled and moves:
         return moved_git
     unread = ["git commit: the command line could not be read to check it for secrets"]
@@ -1578,6 +1690,7 @@ def _commit_secrets(command: str, cwd: str | None, tool: str) -> list[str]:
     if views is None:
         return unread if spelled or "git" in bare.lower() else []
     sure = tool in _UNSURE and not _UNSURE[tool].search(command)
+    sure &= joins or literals is not None
     commits: list[_Call] = []
     hidden: list[_Hidden] = []
     for reading in dict.fromkeys(_shell_text(v, tool) for v in (command, *views)):

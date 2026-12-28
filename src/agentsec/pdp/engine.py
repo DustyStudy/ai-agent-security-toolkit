@@ -26,7 +26,7 @@ import logging
 import os
 import re
 from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -159,7 +159,8 @@ class _ResultLabels(ValueLabels):
     def record_fingerprints(
         self, label: Label, found: set[bytes] | None, windows: set[bytes], urls: set[bytes] | None
     ) -> None:
-        self.found.append((label, found, windows, urls))
+        if found is None or found or windows or urls:
+            self.found.append((label, found, windows, urls))
 
 
 @dataclass(frozen=True)
@@ -488,23 +489,26 @@ class Engine:
         if not isinstance(arguments, dict):
             raise BadRequest("'arguments' must be an object")
         rules = self.rules(caller)
+        key = self._session(caller, session)
         event = {
             "hook_event_name": "PreToolUse",
-            "session_id": self._session(caller, session),
+            "session_id": key,
             "tool_name": tool,
             "tool_input": arguments,
             "tool_use_id": _opt_str(body, "call_id") or "",
         }
-        result = handle(
-            event,
-            rules.policy,
-            self.state_dir,
-            audit=self.audit,
-            block_approvals=rules.block_approvals,
-            local_checks=False,
-            sessions=self.sessions.with_labels() if tool in rules.label_sinks else self.sessions,
-            report_only=not profiles.enforcing(rules.profile),  # as _finish answers
-        )
+        labeled = tool in rules.label_sinks
+        with self.sessions.labels_turn(key) if labeled else nullcontext():
+            result = handle(
+                event,
+                rules.policy,
+                self.state_dir,
+                audit=self.audit,
+                block_approvals=rules.block_approvals,
+                local_checks=False,
+                sessions=self.sessions.with_labels() if labeled else self.sessions,
+                report_only=not profiles.enforcing(rules.profile),  # as _finish answers
+            )
         if result.exit_code == BLOCK:
             reason = result.stderr.removeprefix("agentsec policy: ")
             reasons = [r for r in reason.split("; ") if r]
@@ -568,7 +572,8 @@ class Engine:
         ToolGuard(rules.policy).record_result(tool, body["result"], results)
         if results.found or fresh.found:
             key = event["session_id"]
-            with self.sessions.locked(key):
+            turn = self.sessions.labels_turn(key) if fresh.found else nullcontext()
+            with turn, self.sessions.locked(key):
                 if results.found:
                     state = self.sessions.load(key)
                     before = _flow_state(state)

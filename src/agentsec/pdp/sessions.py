@@ -83,15 +83,20 @@ class StoreSessions:
         # Entered around a wait that uses no CPU: gives this thread's slot for large checks back
         # and takes a new one after. Its value is true if there was one. The server sets it.
         self.idle: Callable[[], AbstractContextManager[object]] = nullcontext
+        # Entered, before a session's lease, around a check that reads labels of this many bytes:
+        # waits for a slot for large checks if they are many. The server sets it.
+        self.turn: Callable[[int], AbstractContextManager[object]] = nullcontext
         # session id -> [lock, users]; an entry lives only while some thread wants the session
         self._local: dict[str, list[Any]] = {}
         self._local_guard = threading.Lock()
         # session id -> this instance's lease token (one thread per session holds it)
         self._held: dict[str, bytes] = {}
         self._with_labels = False
+        self._parsed: tuple[bytes, ValueLabels] | None = None
 
     def with_labels(self) -> StoreSessions:
-        """These sessions (same locks and leases), whose :meth:`load` also reads value labels."""
+        """These sessions (same locks and leases), whose :meth:`load` also reads value labels. For
+        one check: labels that did not change since it last read them are not parsed again."""
         out = copy.copy(self)
         out._with_labels = True
         return out
@@ -229,7 +234,18 @@ class StoreSessions:
     def load_labels(self, session_id: str) -> ValueLabels:
         """What the session's untrusted results held (``flow.value_labels``)."""
         raw = self._store.get(f"labels:{session_id}")
-        return ValueLabels() if raw is None else ValueLabels.from_record(json.loads(raw))
+        if raw is None:
+            return ValueLabels()
+        if self._parsed is not None and self._parsed[0] == raw:
+            return self._parsed[1]
+        labels = ValueLabels.from_record(json.loads(raw))
+        if self._with_labels:
+            self._parsed = raw, labels
+        return labels
+
+    def labels_turn(self, session_id: str) -> AbstractContextManager[object]:
+        """:attr:`turn` for the labels the session has now. Enter it before :meth:`locked`."""
+        return self.turn(len(self._store.get(f"labels:{session_id}") or b""))
 
     def save_labels(self, session_id: str, labels: ValueLabels) -> None:
         """Store what :meth:`load_labels` gave and more was recorded in (under :meth:`locked`)."""

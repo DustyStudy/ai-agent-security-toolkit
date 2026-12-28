@@ -93,6 +93,7 @@ def _folds_to(method: str, target: str = "tools/call") -> bool:
 # flooding at once the rest slow down; run checks in a process pool if that is not enough.
 HEAVY_BYTES = 2048
 HEAVY_BYTES_CLASSIFIER = 32 * 1024  # for a scan that mostly waits for its classifier
+LABEL_BYTES = 128 * 1024  # value labels a small check reads: a few ms, up to 0.1 s for 3 MB
 HEAVY_SLOTS = 2
 HEAVY_WAIT_S = 30.0
 
@@ -114,7 +115,8 @@ class _HeavyChecks:
         # sending one check at a time would then always go before one with several in flight.
         self._served: dict[str, float] = {}
         self._turns = 0
-        self._here = threading.local()  # .caller: whose slot this thread runs in, if any
+        # .caller: whose slot this thread runs in, if any. .client: whose check it runs.
+        self._here = threading.local()
 
     def _next(self) -> str | None:
         if len(self._running) >= HEAVY_SLOTS:
@@ -153,6 +155,7 @@ class _HeavyChecks:
     def slot(self, caller: str, size: int, limit: int = HEAVY_BYTES) -> Iterator[bool]:
         """Whether ``caller`` may run a check of ``size`` bytes now; over ``limit``, in its turn.
         Never ask for a slot under a session's lease: the wait can outlast it."""
+        self._here.client = caller
         if size <= limit:
             yield True
             return
@@ -162,6 +165,19 @@ class _HeavyChecks:
         finally:
             if mine and self._here.caller is not None:  # None: idle() got no slot back
                 self._leave(caller)
+
+    @contextmanager
+    def turn(self, size: int) -> Iterator[None]:
+        """A slot for a check whose body was small but which reads ``size`` bytes of value labels,
+        unless this thread has one (:class:`_NoSlot` if none comes). Never under a lease."""
+        client = getattr(self._here, "client", None)
+        if client is None or getattr(self._here, "caller", None) is not None:
+            yield
+            return
+        with self.slot(client, size, LABEL_BYTES) as mine:
+            if not mine:
+                raise _NoSlot("no slot for a check that reads many labels")
+            yield
 
     @contextmanager
     def idle(self) -> Iterator[bool]:
@@ -221,6 +237,7 @@ class PdpServer(CappedServer):
         self.requests_per_minute = requests_per_minute
         self.heavy = _HeavyChecks()
         engine.sessions.idle = self.heavy.idle
+        engine.sessions.turn = self.heavy.turn
         super().__init__(address, _Handler, max_concurrent=max_concurrent)
 
     def get_request(self) -> tuple[Any, Any]:

@@ -339,6 +339,51 @@ def test_a_conversion_that_fails_leaves_the_old_table(tmp_path):
     db.close()
 
 
+def test_a_check_parses_the_labels_once_unless_they_change(store, tmp_path, monkeypatch):
+    engine = _engine(store, tmp_path)
+    _result(engine)
+    parsed = []
+    real = ValueLabels.from_record
+    monkeypatch.setattr(ValueLabels, "from_record", lambda r: parsed.append(1) or real(r))
+    assert _call(engine, "comment", OWN) == OK and len(parsed) == 1
+    _result(engine, "ok")  # holds nothing to label
+    assert len(parsed) == 1
+    # Another replica records a page between this check's two reads: the second sees it.
+    sessions, sid = engine.sessions.with_labels(), session_key("ci")
+    assert not sessions.load(sid).flow.label("QQ-12345-WW-7788").untrusted
+    _result(engine, "order QQ-12345-WW-7788")
+    assert sessions.load(sid).flow.label("QQ-12345-WW-7788").untrusted
+
+
+def test_a_small_check_that_reads_many_labels_waits_for_its_turn(
+    serve,  # noqa: F811
+    store,
+    tmp_path,
+    monkeypatch,
+):
+    monkeypatch.setattr(server_mod, "HEAVY_WAIT_S", 0.05)
+    srv = serve(_engine(store, tmp_path))
+    sessions = srv.engine.sessions
+
+    def ask(tool: str, client: str = "mallory", **pad: str) -> int:
+        return req(srv, "POST", MCP, rpc(tool, {"body": "hello", **pad}), _as(client))[0]
+
+    labels = ValueLabels()
+    labels.record("fetch", PAGE)
+    for client in ("mallory", "alice"):
+        with sessions.locked(session_key("ci", client)):
+            sessions.save_labels(session_key("ci", client), labels)
+    with srv.heavy.slot("ci\0mallory", 10**6):
+        assert ask("comment") == 200  # few labels: no turn
+        monkeypatch.setattr(server_mod, "LABEL_BYTES", 10)
+        assert ask("comment") == 429
+        assert ask("note") == 200  # reads none
+        assert ask("comment", "alice") == 200
+    assert ask("comment") == 200
+    assert ask("comment", pad="x" * 3000) == 200  # has a turn for its body: does not ask again
+    assert not srv.heavy._running and not srv.heavy._waiting
+
+
 # -- I3 ----------------------------------------------------------------------------------------
 @pytest.fixture
 def gateway_config(tmp_path, monkeypatch):

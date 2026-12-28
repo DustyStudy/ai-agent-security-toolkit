@@ -402,7 +402,8 @@ class _Collector:
         text = "\n".join(lines).casefold()
         found: list[int | None] = []
         for needle in needles[:MAX_LINE_LOOKUPS]:
-            m = re.search(rf"(?<![\w-]){re.escape(needle.casefold())}(?![\w-])", text)
+            word = re.escape(needle.casefold())  # first in the pattern: re then skips to it fast
+            m = re.search(rf"{word}(?<![\w-]{word})(?![\w-])", text)
             found.append(None if m is None else text.count("\n", 0, m.start()) + 1)
         if len(needles) > MAX_LINE_LOOKUPS:
             detail = f"over {MAX_LINE_LOOKUPS} AI dependencies: the rest are listed with no line"

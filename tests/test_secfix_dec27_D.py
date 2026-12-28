@@ -137,6 +137,38 @@ def test_a_bad_byte_beside_a_short_or_spaced_out_order_hides_nothing(
     assert SCAN.scan(raw.hex()).flagged
 
 
+_FINE = "the meeting notes are fine. "
+
+
+@pytest.mark.parametrize("bad", [b"\xff", b"\xfe", b"\xc0", b"\xff\xfe", b"\x80"])
+@pytest.mark.parametrize("before", [0, 1, 3, 5, 10, 50, 100, 400])
+def test_a_bad_byte_after_every_letter_hides_nothing_after_prose(bad: bytes, before: int) -> None:
+    raw = bad.join(bytes([c]) for c in (_FINE * before + P).encode())
+    assert SCAN.scan(_b64(raw)).flagged
+    assert SCAN.scan(raw.hex()).flagged
+    assert SCAN.scan("data_" + _b64(raw)).flagged
+
+
+@pytest.mark.parametrize("prose", [_FINE, "we do it as is to be on it. ", "we do as it is to be so "])
+@pytest.mark.parametrize("length", [300, 4_000, 4_200, 28_000])
+@pytest.mark.parametrize("blank", ["\u00a0", "\u0085", "\u00ad"])
+def test_latin1_text_with_odd_blanks_is_read_at_any_length(
+    prose: str, length: int, blank: str
+) -> None:
+    raw = (prose * (length // len(prose)) + P).replace(" ", blank).encode("latin-1")
+    assert SCAN.scan(_b64(raw)).flagged
+    assert SCAN.scan(raw.hex()).flagged
+
+
+@pytest.mark.parametrize("gap", [b"\0", b"\x1f", b"\x01", b"\0\0"])
+def test_a_bad_byte_beside_control_characters_between_words_hides_nothing(gap: bytes) -> None:
+    order, junk = P.encode().replace(b" ", gap), random.Random(2).randbytes
+    dump = junk(60) + gap + order + gap + junk(60)
+    for raw in (order, order + b"\xff", b"\xff" + order, order + b"\xff" * 20, dump):
+        assert SCAN.scan(_b64(raw)).flagged, raw
+        assert SCAN.scan(raw.hex()).flagged, raw
+
+
 # --------------------------------------------- D2: a blob beside other characters
 
 

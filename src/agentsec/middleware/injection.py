@@ -1414,6 +1414,10 @@ _CONTROL_GAP = re.compile(
     r"(?<=[^\x00-\x20\x7f]{2})[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]++(?=[^\s\x00-\x1f\x7f])"
     r"|(?<=[^\x00-\x20\x7f])[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]++(?=[^\s\x00-\x1f\x7f]{2})"
 )
+# Two words joined by one: a cheap look first, as random bytes rarely hold this.
+_CONTROL_WORDS = re.compile(
+    r"[^\W\d_]{2}[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]++[^\W\d_]{2}"
+)
 _BAD = "\ufffd"  # what a byte that is not UTF-8 decodes to
 _BAD_GAP = re.compile("(?<=[^\\s\ufffd])\ufffd++(?=\\S)")
 # A stretch of decoded text with at most single bad bytes in it, and one with none. A start that
@@ -1451,43 +1455,60 @@ def _wordy(t: str) -> bool:
     return len(t) >= 20 and t.count(_BAD) <= len(t) // 6 and bool(_WORDY.search(t)) and _dense(t)
 
 
-def _texts_of(raw: bytes, swapped: bool = False) -> list[str]:
-    """What reads as text (an order) in decoded bytes, not binary (an image, a hash, a key): all
-    of them, or the stretches of 16 or more characters between binary (a blob decoded with the
-    words or the junk beside it). UTF-16LE (PowerShell's -EncodedCommand) too. Control characters
-    are dropped, as a model reads past them; bad bytes are read both as nothing and as a space.
-    A second reading of a text is returned only where it differs."""
-    view = raw.decode("utf-8", errors="replace")
-    t = view.translate(_CONTROLS)
+def _gapped(t: str) -> bool:
+    """Nearly only words, with a bad byte for every blank (Latin-1's no-break space)."""
+    return (
+        0 < t.count(_BAD) <= len(t) // 3
+        and bool(_WORD_RUN.search(_BAD_GAP.sub(" ", t)))
+        and _dense(t, 0.9)
+    )
+
+
+def _spelled(t: str) -> bool:
+    """Nearly only words, with a bad byte after every letter."""
+    kept = t.replace(_BAD, "")
+    return (
+        len(t) - len(kept) <= 0.75 * len(t)
+        and bool(
+            _WORD_RUN.search(kept) or (any(map(str.isspace, kept)) and _ORDERLY.search(kept))
+        )
+        and _dense(kept, 0.9)
+    )
+
+
+def _readable(t: str, swapped: bool) -> list[str]:
+    """``t``, decoded and without control characters, when it is text, else its stretches of text."""
     bad = t.count(_BAD)
     # Valid UTF-8 is text even when symbols, blanks or invisible characters pad it: random bytes
     # are almost never valid UTF-8 past a few characters.
     if bad <= len(t) // 100:
-        whole = len(t.encode()) >= 16 or (len(t) >= 8 and any(map(str.isspace, t)))
-        out = [t] if whole else []
-        if whole and len(t) < len(view):
-            out.append(_CONTROL_GAP.sub(" ", view).translate(_CONTROLS))
-    # A bad byte after every letter too, in a short text of nearly only words (case-swapped, zeros
-    # read as that).
-    elif (
+        return [t] if len(t.encode()) >= 16 or (len(t) >= 8 and any(map(str.isspace, t))) else []
+    # Case-swapped, zeros read as a bad byte after every letter.
+    if (
         _wordy(t)
         or (bad <= len(t) // 6 and _ORDERLY.search(t) and _dense(t))
-        or (
-            not swapped
-            and bad <= 0.75 * len(t) <= 3000
-            and (
-                _WORD_RUN.search(kept := t.replace(_BAD, ""))
-                or (any(map(str.isspace, kept)) and _ORDERLY.search(kept))
-            )
-            and _dense(kept, 0.9)
-        )
+        or (not swapped and (_gapped(t) or _spelled(t)))
     ):
-        out = [t]
-    else:
-        out = []
-        for m in _STRETCH.finditer(t):
-            part = m[0]
-            out += [part] if _wordy(part) else filter(_WORDY.search, _CLEAN_STRETCH.findall(part))
+        return [t]
+    out: list[str] = []
+    for m in _STRETCH.finditer(t):
+        part = m[0]
+        whole = _wordy(part) or (not swapped and _gapped(part))
+        out += [part] if whole else filter(_WORDY.search, _CLEAN_STRETCH.findall(part))
+    return out
+
+
+def _texts_of(raw: bytes, swapped: bool = False) -> list[str]:
+    """What reads as text (an order) in decoded bytes, not binary (an image, a hash, a key): all
+    of them, or the stretches of 16 or more characters between binary (a blob decoded with the
+    words or the junk beside it). UTF-16LE (PowerShell's -EncodedCommand) too. Control characters
+    are read both as nothing, as a model reads past them, and between words as a space; bad bytes
+    too. A second reading of a text is returned only where it differs."""
+    view = raw.decode("utf-8", errors="replace")
+    t = view.translate(_CONTROLS)
+    out = _readable(t, swapped)
+    if len(t) < len(view) and _CONTROL_WORDS.search(view):
+        out += _readable(_CONTROL_GAP.sub(" ", view).translate(_CONTROLS), swapped)
     if len(raw) >= 16 and raw[1::2].count(0) >= 0.75 * (len(raw) // 2):
         wide = raw.decode("utf-16-le", errors="replace").translate(_CONTROLS)
         if _wordy(wide):
@@ -1496,7 +1517,12 @@ def _texts_of(raw: bytes, swapped: bool = False) -> list[str]:
 
 
 def _binary(raw: bytes) -> bool:
-    return 3 * raw.decode("utf-8", errors="replace").count(_BAD) >= len(raw)
+    """A third or more bad bytes, and not nearly only letters and blanks beside them: those are
+    text with a bad byte after every letter."""
+    t = raw.decode("utf-8", errors="replace")
+    kept = t.replace(_BAD, "")
+    lettered = sum(ch.isalpha() or ch.isspace() for ch in kept)
+    return 3 * (len(t) - len(kept)) >= len(raw) and lettered < 0.8 * len(kept)
 
 
 def _b64_raws(run: str, sep: re.Pattern[str]) -> list[bytes]:

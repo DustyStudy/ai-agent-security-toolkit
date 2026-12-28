@@ -1762,8 +1762,9 @@ def _commit_secrets(command: str, cwd: str | None, tool: str) -> list[str]:
     views = comment_views(command, tool)
     if views is None:
         return unread if spelled or "git" in bare.lower() else []
-    sure = tool in _UNSURE and not _UNSURE[tool].search(command)
-    sure &= joins or literals is not None
+    unsure = _UNSURE[tool].search(command) is not None if tool in _UNSURE else True
+    sure = not unsure and (joins or literals is not None)
+    unpaired = False
     commits: list[_Call] = []
     hidden: list[_Hidden] = []
     for reading in dict.fromkeys(_shell_text(v, tool) for v in (command, *views)):
@@ -1772,9 +1773,11 @@ def _commit_secrets(command: str, cwd: str | None, tool: str) -> list[str]:
             # No word commit in the line: there is none to place, only one to expand to.
             calls = list(_git_calls(parsed, cwd or "")) if spelled else []
         except ValueError:
-            # Unbalanced quotes (a heredoc with an apostrophe): unreadable, so a commit in it
-            # cannot be ruled out.
-            return unread
+            if not unsure:
+                return unread  # a quote that is not closed
+            # An apostrophe in a comment, a here-doc or a here-string: nothing is placed, so
+            # every commit the text spells is over-scanned.
+            calls, unpaired = [], True
         commits += [c for c in calls if c.args[:1] == ["commit"]]
         # Of the same length, or what the parser placed is elsewhere in it.
         same = not joins and len(parsed) == len(no_messages)
@@ -1791,7 +1794,7 @@ def _commit_secrets(command: str, cwd: str | None, tool: str) -> list[str]:
         return moved_git
     # Whether a check that cannot be made denies: not for text that only talks about git
     # commit (grep "git commit").
-    starts = any(h.starts for h in hidden)
+    starts = unpaired or any(h.starts for h in hidden)
     strict = bool(commits) or starts
     if cwd is None:
         return ["git commit: the hook input has no cwd to check it in"] if strict else []
@@ -1807,6 +1810,9 @@ def _commit_secrets(command: str, cwd: str | None, tool: str) -> list[str]:
         unknown |= any(h.unknown for h in hidden if h.starts)
         unknown |= any(_VAGUE.search(t) for t in targets)
     reasons = [_UNFOLLOWED] if unknown and strict else []
+    # Its message is not known either.
+    if unpaired and (kinds := sorted({kind for kind, _ in live_secrets(f"{both}\n{bare}")})):
+        reasons.append(f"git commit would record a credential of its line ({', '.join(kinds)})")
     primary: list[tuple[str, bool, bool, list[str]]] = []
     seen_commits: set[tuple[str, bool, bool, tuple[str, ...]]] = set()
     for call in commits:

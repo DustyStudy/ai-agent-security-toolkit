@@ -375,8 +375,10 @@ def _agent_steps(text: str, lines: list[str]) -> list[tuple[str, str, int]]:
             first, last = value.start_mark.line, value.end_mark.line
             below = value.style in ("|", ">")  # the marker's line holds no script
             held = range(first + below, min(last + 1, len(lines)))
-            at = next((n for n in held if _AGENT.search(lines[n])), first)
-            name = value.value if first == last else lines[at]
+            # Many steps can share one line: it is not searched again for each.
+            one = first == last
+            at = first if one else next((n for n in held if _AGENT.search(lines[n])), first)
+            name = value.value if one else lines[at]
             found.append((key.value, name[:300], at + 1))
     return found
 

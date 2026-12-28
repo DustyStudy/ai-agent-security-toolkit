@@ -397,12 +397,13 @@ class _Collector:
         self.findings: list[ConfigFinding] = []
 
     def _lines_of(self, lines: list[str], needles: list[str], rel: str) -> list[int | None]:
-        """The first line holding each needle, in any case; None where there is none."""
+        """The first line holding each needle, in any case and not as part of a longer name;
+        None where there is none."""
         text = "\n".join(lines).casefold()
         found: list[int | None] = []
         for needle in needles[:MAX_LINE_LOOKUPS]:
-            at = text.find(needle.casefold())
-            found.append(None if at < 0 else text.count("\n", 0, at) + 1)
+            m = re.search(rf"(?<![\w-]){re.escape(needle.casefold())}(?![\w-])", text)
+            found.append(None if m is None else text.count("\n", 0, m.start()) + 1)
         if len(needles) > MAX_LINE_LOOKUPS:
             detail = f"over {MAX_LINE_LOOKUPS} AI dependencies: the rest are listed with no line"
             self.findings.append(ConfigFinding(rel, "oversized", detail))

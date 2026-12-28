@@ -268,6 +268,27 @@ version = "*"
     ]
 
 
+def test_a_dependency_is_not_placed_on_the_line_of_a_longer_name(tmp_path):
+    text = """[project]
+dependencies = [
+  "langchain-openai>=0.2",
+  "openai-agents",
+  "openai",
+]
+[tool.poetry]
+dependencies.langchain-anthropic = "*"
+dependencies.anthropic = "*"
+"""
+    lines = {name: line for name, line, _ in dependencies(tmp_path, text)}
+    assert lines == {
+        "langchain-openai": 3,
+        "openai-agents": 4,
+        "openai": 5,
+        "langchain-anthropic": 8,
+        "anthropic": 9,
+    }
+
+
 def test_dependency_groups_are_listed(tmp_path):
     text = """[project]
 name = "x"

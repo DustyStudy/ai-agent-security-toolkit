@@ -66,6 +66,8 @@ NAMES = [
 ]
 ODD_NAMES = [b'q"t.pem', b"t\tb.pem", b"b\\s.pem", b"n\nl.pem", b"cl\xe9.pem", b"d\xe9/k.pem",
              b'a "b.pem', b"2:x", b"t\t", b"\\303.pem"]  # fmt: skip
+if sys.platform == "darwin":  # its file systems refuse a name that is not UTF-8
+    ODD_NAMES = [n for n in ODD_NAMES if b"\xe9" not in n]
 
 
 def replaced_key_is_found(repo, name, config):  # noqa: F811
@@ -113,6 +115,7 @@ def test_untracked_file_with_an_odd_name_is_read(repo, name):  # noqa: F811
     reason.encode()
 
 
+@pytest.mark.skipif(sys.platform == "darwin", reason="macOS refuses the name")
 @posix
 def test_repository_in_a_folder_whose_name_is_not_utf8(tmp_path):
     top = Path(os.fsdecode(os.path.join(os.fsencode(tmp_path), b"d\xe9")))

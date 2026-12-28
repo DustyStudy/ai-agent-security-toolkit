@@ -577,10 +577,12 @@ def _build_arg_checks(raw: Any, where: str) -> dict[str, str]:
     if not isinstance(raw, dict):
         raise PolicyError(f"{where} must be a mapping of check -> off|approve|deny")
     _reject_unknown(raw, set(CHECKS), where)
-    for key, action in raw.items():
+    # YAML 1.1 reads a bare `off` as False.
+    checks = {key: "off" if action is False else action for key, action in raw.items()}
+    for key, action in checks.items():
         if action not in ACTIONS:
             raise PolicyError(f"{where}.{key} must be one of {', '.join(ACTIONS)}")
-    return dict(raw)
+    return checks
 
 
 def _build_tool(name: str, raw: Any) -> ToolRule:

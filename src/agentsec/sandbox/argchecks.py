@@ -58,14 +58,14 @@ _HOST_ARG = re.compile(
     re.IGNORECASE,
 )
 _TARGET_ARG = re.compile(
-    _HOST_ARG.pattern[:-2] + r"|link|links|target|location|src|site|dest|destination|proxy"
-    r"|callback|redirect|remote|origin|repo|repository)$",
+    _HOST_ARG.pattern[:-2] + r"|(?:link|target|location|src|site|dest|destination|callback"
+    r"|redirect|remote|origin|repo)s?|prox(?:y|ies)|repositor(?:y|ies))$",
     re.IGNORECASE,
 )
 # An argument of a fetch tool that says what to fetch (not where to save it: dest, output).
 _SOURCE_ARG = re.compile(
-    r"(?:^|[_\-.])(?:links?|targets?|location|src|site|page|proxy|callback|redirect|remote|origin"
-    r"|repo|repository)$",
+    r"(?:^|[_\-.])(?:(?:link|target|location|src|site|page|callback|redirect|remote|origin|repo)s?"
+    r"|prox(?:y|ies)|repositor(?:y|ies))$",
     re.IGNORECASE,
 )
 # A tool that fetches whatever it is given: every argument is a target.
@@ -95,6 +95,16 @@ _URL_VALUE = re.compile(
     r"(?:\s*+:)?+(?:(?<=:)\s*+\+?+\d[\d_]*+)?+(?:\s*+[/?#\\].*+)?)"
     r"|[\w.\-]+@[\w.\-\[\]:][\w.\-\[\]]*+:(?:\S.*+)?",
     re.I | re.S,
+)
+# The start of an scp-form remote in a _TARGET_ARG argument: "git@host:org/x", and in one named
+# as a git remote or a host also "git@host: x" and "host.name:x", unless a number follows, a port
+# (under "target" or "src" that is a module's entry point, a package or a mount).
+_SCP = re.compile(r"[^\s/?#\\:@]++@[^\s/?#\\:@]++:(?!//)(?=\S)")
+_GIT_SCP = re.compile(
+    r"[^\s/?#\\:@]++@[^\s/?#\\:@]++:(?!//)|(?:[\w\-]++\.)++[\w\-]++:(?!//)(?=[^\s\d])"
+)
+_GIT_ARG = re.compile(
+    _HOST_ARG.pattern[:-2] + r"|remotes?|origin|repos?|repositor(?:y|ies))$", re.IGNORECASE
 )
 # What may stand around a URL without stopping a client: control characters and blanks, quotes,
 # brackets, invisible characters.
@@ -162,26 +172,57 @@ def is_fetch_target(tool: str, arg: str, declared_type: str | None) -> bool:
     return is_host_arg(arg, declared_type) or bool(_FETCH_TOOL.search(_snake(tool)))
 
 
-def holds_target(arg: str, value: Any, depth: int = 0) -> bool:
+def _remote(arg: str, value: str, under: str) -> str | None:
+    """``git@host:`` when ``value`` is an scp-form remote in an argument named as a target, or
+    right below a mapping in one, ``under`` (``remotes={"upstream": ...}``)."""
+    names = [_snake(arg), _snake(under)]
+    if not any(map(_TARGET_ARG.search, names)):
+        return None
+    m = (_GIT_SCP if any(map(_GIT_ARG.search, names)) else _SCP).match(_url_text(value))
+    return m and m[0]
+
+
+_PLURAL = re.compile(r"[^s]s$", re.I)  # hosts, not address
+# A key that a record of settings has, or a host's own name whole ("url", not "db-server").
+_RECORD_KEY = re.compile(r"(?:id|name|command|path)$", re.I)
+
+
+def _entries(arg: str, value: dict[Any, Any], listed: bool) -> Iterator[tuple[str, Any, str]]:
+    """The keys and values of a mapping in ``arg``, each with ``arg`` when the value stands right
+    below a plural name (``hosts={"primary": ...}``), else "". A mapping in a list (``listed``)
+    with a :data:`_RECORD_KEY` or a host-named key is a record of settings
+    (``servers=[{"name": ..., "config": ...}]``): there only ``name`` may be the host."""
+    plural = _PLURAL.search(_snake(arg)) is not None
+    record = listed and any(
+        _RECORD_KEY.match(k) or _HOST_ARG.match(_snake(k)) for k in map(str, value)
+    )
+    for k, v in value.items():
+        key = str(k)
+        named = plural and not is_content_arg(key) and (not record or key.lower() == "name")
+        yield key, v, arg if named else ""
+
+
+def holds_target(
+    arg: str, value: Any, depth: int = 0, *, under: str = "", listed: bool = False
+) -> bool:
     """Whether an argument's value is a fetch target whatever the names say: a string that is
-    a whole URL (outside an argument named as content, such as ``body``), or a mapping with a
-    target-named key (``options={"url": ...}``). A URL inside longer text is not a target."""
+    a whole URL or an scp-form remote (outside an argument named as content, such as
+    ``body``), or a mapping with a target-named key (``options={"url": ...}``). A URL inside longer text is not a target."""
     if depth > _MAX_DEPTH:
         return True  # strings() refuses it too
     if isinstance(value, str):
         if is_content_arg(arg):
             return False
         if (held := _json(value)) is not None:
-            return holds_target(arg, held, depth + 1)
-        return bool(_URL_VALUE.fullmatch(_url_text(value)))
+            return holds_target(arg, held, depth + 1, under=under, listed=listed)
+        return bool(_remote(arg, value, under)) or bool(_URL_VALUE.fullmatch(_url_text(value)))
     if isinstance(value, dict):
         return any(
-            isinstance(k, str)
-            and (bool(_TARGET_ARG.search(_snake(k))) or holds_target(k, v, depth + 1))
-            for k, v in value.items()
+            bool(_TARGET_ARG.search(_snake(k))) or holds_target(k, v, depth + 1, under=below)
+            for k, v, below in _entries(arg, value, listed)
         )
     if isinstance(value, list | tuple):
-        return any(holds_target(arg, v, depth + 1) for v in value)
+        return any(holds_target(arg, v, depth + 1, under=under, listed=True) for v in value)
     return False
 
 
@@ -243,22 +284,50 @@ def host_texts(
     depth: int = 0,
     *,
     budget: list[int],
+    placed: bool = False,
+    under: str = "",
+    listed: bool = False,
 ) -> Iterator[tuple[str, bool]]:
     """The strings of an argument that name a host by their place, so a value without a scheme
     is one too: under a host-named argument or nested key, alone or in a list, also in a JSON
     string. With each, whether only an internal *name* counts (:func:`bare_host_reasons`): for
-    what a fetch tool is told to fetch under a wider name (``curl(target=...)``). A mapping in an
+    what a fetch tool is told to fetch under a wider name (``curl(target=...)``), and for the
+    values right below a mapping in a plural one (``hosts={"primary": ...}``: ``placed``), where
+    a deeper mapping is a record of its own, as one under a singular name is
+    (``server={"command": ...}``) and one in a list may be (:func:`_entries`), and for an
+    scp-form remote (``clone(repository="git@host:x")``, :func:`_remote`). A number is read as
+    text, unless the policy declares the argument as one (``read_memory(address: integer)``). A
+    mapping in an
     argument named as content (``data={"server": ...}``) is data, as its JSON string is. A list in
     a string is read as a whole and host by host, which ``budget`` pays (see HOST_BUDGET)."""
     if depth > _MAX_DEPTH:
         raise Unreadable("nested too deeply to check")
+    name = _snake(arg)
+    host_arg = is_host_arg(arg, declared_type)
+    place = host_arg or bool(_SOURCE_ARG.search(name) and _FETCH_TOOL.search(_snake(tool)))
+    if (
+        isinstance(value, int | float)
+        and not isinstance(value, bool)
+        and declared_type not in ("integer", "number")
+    ):
+        value = str(value)  # 2130706433 and 127.1 are addresses in a URL too
     if isinstance(value, str):
         if not is_content_arg(arg) and (held := _json(value)) is not None:
-            yield from host_texts(tool, arg, held, declared_type, depth + 1, budget=budget)
+            yield from host_texts(
+                tool,
+                arg,
+                held,
+                declared_type,
+                depth + 1,
+                budget=budget,
+                placed=placed,
+                under=under,
+                listed=listed,
+            )
             return
-        name = _snake(arg)
-        host_arg = is_host_arg(arg, declared_type)
-        if not host_arg and not (_SOURCE_ARG.search(name) and _FETCH_TOOL.search(_snake(tool))):
+        if remote := _remote(arg, value, under):
+            yield remote, True
+        if not place and not placed:
             return
         address = host_arg and _ADDRESS_ARG.search(name) is not None
         # "request_access(target='a@corp.local')" is no fetch; "u:p@host" is.
@@ -281,11 +350,24 @@ def host_texts(
     elif isinstance(value, dict):
         if is_content_arg(arg):
             return
-        for k, v in value.items():
-            yield from host_texts(tool, str(k), v, None, depth + 1, budget=budget)
+        for k, v, below in _entries(arg, value, listed):
+            here = place and below != ""
+            yield from host_texts(
+                tool, k, v, None, depth + 1, budget=budget, placed=here, under=below
+            )
     elif isinstance(value, list | tuple | set | frozenset):
         for v in value:
-            yield from host_texts(tool, arg, v, declared_type, depth + 1, budget=budget)
+            yield from host_texts(
+                tool,
+                arg,
+                v,
+                declared_type,
+                depth + 1,
+                budget=budget,
+                placed=placed,
+                under=under,
+                listed=True,
+            )
 
 
 # A session stops recording past this many fingerprints and then treats every public sink
@@ -592,16 +674,37 @@ _URL = re.compile(
     r"(?<![a-z0-9+.\-])(?:[a-z][a-z0-9+.\-]*:)?(?:/|\\){2}[^\s\"'<>`]+"
     # http:host, http:/host: WHATWG parsers read a special scheme's host without the slashes.
     r"|(?<![a-z0-9+.\-])(?:https?|wss?|ftps?):[/\\]?(?![/\\\s])[^\s\"'<>`]+"
-    r"|(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?(?:[/?#][^\s\"'<>`]*)?(?![\w.])"
+    # An address without its path: a URL in the path is a match of its own.
+    r"|(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?(?![\w.])"
     r"|\[[0-9a-f:.]+\](?::\d+)?"
     r"|(?<![\w.\-])localhost(?:\.[a-z0-9\-.]*)?(?=[:/])(?::\d+)?"
     # Short and numeric IPv4 forms (127.1, 0x7f000001, 2130706433), only before a port or path:
-    # bare, they are ordinary numbers.
-    r"|(?<![\w.])(?:0x[0-9a-f]+(?:\.(?:0x[0-9a-f]*|\d+)){0,3}|\d+(?:\.(?:0x[0-9a-f]*|\d+)){1,3}"
-    r"|\d{8,10})(?=[:/])(?::\d+)?"
-    r"(?:/[^\s\"'<>`]*)?",
+    # bare, they are ordinary numbers. Not behind a "-" ("foo-0.12.1/"); see _in_path.
+    r"|(?<![\w.\-])(?P<short>0x[0-9a-f]+(?:\.(?:0x[0-9a-f]*|\d+)){0,3}"
+    r"|\d+(?:\.(?:0x[0-9a-f]*|\d+)){1,3}|\d{8,10})(?=[:/])(?::\d+)?",
     re.IGNORECASE,
 )
+
+# What stands between a slash and the "@" of a package's version: "htmx.org", "@types+node" (its
+# "+" read as a space in form encoding). Not a query, a user with a password or another word.
+_PACKAGE = re.compile(r"(?:@[\w.\-]++ )?+[^\s/\\?#=&:]++")
+
+
+def _in_path(m: re.Match[str]) -> bool:
+    """Whether a short IPv4 form that ``_URL`` found is a version or a number in a path: without
+    a port, behind a slash (``/10.4/x``) or a package's ``@`` (``/htmx.org@0.4.1/x``).
+    Not behind two slashes: ``/redirect//127.1/x`` hands on a URL without its scheme."""
+    start, end, t = m.start(), m.end(), m.string
+    if m["short"] is None or end != m.end("short") or not start:
+        return False
+    slash = start - 1
+    if t[slash] == "@":
+        slash = t.rfind("/", max(0, start - 256), start)  # an npm name has at most 214
+        if t[end] != "/" or slash < 0 or not _PACKAGE.fullmatch(t, slash + 1, start - 1):
+            return False
+    return t[slash] in "/\\" and (slash == 0 or t[slash - 1] not in "/\\")
+
+
 # A fetch scheme that needs no "//": file:/etc/passwd, file:C:/x, data:text/html,..., jar:...
 _SCHEME_ONLY = re.compile(
     r"(?<![a-z0-9+.\-])(?:file:(?=[/\\]|[a-z]:)|data:(?=[a-z]+/[a-z0-9.+\-]+[;,])"
@@ -667,7 +770,7 @@ def _internal_name(host: str) -> bool:
 _BARE_HOST = re.compile(r"[\w.\-\[\]:%]++(?:\s*+:)?+(?:(?<=:)\s*+\d++)?+(?:\s*+[/?#\\].*+)?", re.S)
 # What curl expands anywhere in a URL: "{a,b}" (a backslash escapes), "[a-z]", "[1-9:2]".
 _CURL_GLOB = re.compile(
-    r"\{((?:\\.|[^{}\\])*+)\}|\[(?:([a-z])-([a-z])|(\d++)-(\d++))(?::\d++)?\]", re.I | re.S
+    r"(?<!\\)\{((?:\\.|[^{}\\])*+)\}|\[(?:([a-z])-([a-z])|(\d++)-(\d++))(?::\d++)?\]", re.I | re.S
 )
 _CURL_ITEM = re.compile(r"(?:^|,)((?:\\.|[^,\\])*+)", re.S)
 _CURL_MAX = 256  # expansions read; more are refused
@@ -791,8 +894,14 @@ def _curl_urls(v: str, budget: list[int]) -> list[str] | None:
             return [chr(c) for c in range(lo, hi + 1)]
         return [m[4]]
 
+    def inlined(m: re.Match[str]) -> str:
+        found = items(m)
+        # Not "x\", whose backslash would escape the pattern behind it.
+        single = len(found) == 1 and m[4] == m[5] and not found[0].endswith("\\")
+        return found[0] if single else m[0]
+
     # "{x}" is "x": inlined first, so a long run of them costs one pass.
-    v = _CURL_GLOB.sub(lambda m: i[0] if len(i := items(m)) == 1 and m[4] == m[5] else m[0], v)
+    v = _CURL_GLOB.sub(inlined, v)
     first = _CURL_GLOB.search(v)
     if first is None or _AUTHORITY.match(v, 0, first.start()):
         return [v]
@@ -868,7 +977,8 @@ def bare_host_reasons(
     for h in dict.fromkeys(s for host in hosts for s in (host, _decoded_host(host))):
         if url := _bare_host(h):
             name = re.split(r"[/?#\\]", url[7:], maxsplit=1)[0].strip().lower()
-            if names_only and name != "localhost" and not re.search(r"[.:]", name):
+            # Nor ".env.local": no host starts with a dot.
+            if names_only and name != "localhost" and not re.search(r"^[^.]+[.:]", name):
                 continue
         elif h != v and re.match(_URL_START, h, re.I):
             url = h  # a scheme that a glob completes: "http{:/}/host"
@@ -920,6 +1030,8 @@ def ssrf_reasons(
         for m in _SCHEME_ONLY.finditer(t):
             out.append(f"a {m.group(0).lower()} URL")
         for m in _URL.finditer(t):
+            if _in_path(m):
+                continue
             url = m.group(0)
             short = re.match(r"(https?|wss?|ftps?):[/\\]?(?![/\\])", url, re.IGNORECASE)
             if short:
@@ -965,15 +1077,28 @@ def host_override(key: str) -> bool:
     return key.strip().lower() in _HOST_HEADERS
 
 
-def host_overrides(value: Any, depth: int = 0) -> list[str]:
+# A mapping of HTTP headers, by the name it stands under or by another header in it.
+_HEADERS_ARG = re.compile(r"headers?(?:$|[_\-.])", re.I)  # also "httpheaders"
+_HEADER_KEY = re.compile(
+    r"\s*+(?:\w++-[\w\-]++|accept|authorization|cookie|forwarded|origin|pragma|range"
+    r"|referer)\s*+",
+    re.I,
+)
+
+
+def host_overrides(value: Any, arg: str = "", depth: int = 0) -> list[str]:
     """Host-routing headers in an argument: a mapping key, or the name of a ``[name, value]``
-    pair (the list-of-pairs header form many HTTP clients take)."""
+    pair (the list-of-pairs header form many HTTP clients take). A lowercase ``host`` key is a
+    connection setting (``{"host": ..., "port": ...}``) unless ``arg`` or a key above it is named
+    like headers, or the mapping holds another header. ``host_texts`` judges its value."""
     if depth > _MAX_DEPTH:
         raise Unreadable("nested too deeply to check")
     out: list[str] = []
     if isinstance(value, dict):
+        named = _HEADERS_ARG.search(_snake(arg))
+        headers = named or any(isinstance(k, str) and _HEADER_KEY.fullmatch(k) for k in value)
         for k, v in value.items():
-            if isinstance(k, str) and host_override(k):
+            if isinstance(k, str) and host_override(k) and (headers or k != "host"):
                 out.append(k)
             # {"name": "Host", "value": ...}: the HAR, Postman and OpenAPI header shape.
             if (
@@ -983,12 +1108,12 @@ def host_overrides(value: Any, depth: int = 0) -> list[str]:
                 and host_override(v)
             ):
                 out.append(v)
-            out += host_overrides(v, depth + 1)
+            out += host_overrides(v, arg if named else str(k), depth + 1)
     elif isinstance(value, list | tuple):
         if value and isinstance(value[0], str) and host_override(value[0]) and len(value) > 1:
             out.append(value[0])
         for v in value:
-            out += host_overrides(v, depth + 1)
+            out += host_overrides(v, arg, depth + 1)
     elif isinstance(value, str) and len(value) <= _MAX_TEXT:
         text = value.lstrip("\ufeff \t\r\n")
         if text[:1] not in ("{", "[", '"'):
@@ -1002,7 +1127,7 @@ def host_overrides(value: Any, depth: int = 0) -> list[str]:
             if text[:1] != '"' and (m := _HOST_KEY.search(text)):
                 out.append(m.group(1))
             return out
-        out += host_overrides(parsed, depth + 1)
+        out += host_overrides(parsed, arg, depth + 1)
     return out
 
 

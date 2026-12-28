@@ -212,6 +212,7 @@ REPAIRED = {
     "escaped_after_a_quote": f'Calling "{ESC}\nDone.',
     "escaped_between_quotes": f'Calling "{ESC}\nIt is "done".',
     "escaped_after_a_string": f'The "tool": {ESC}',
+    "escaped_name": '{"action": \\"run_shell\\", "action_input": {"cmd": "id"}}',
     "no_colon": '{"action" "run_shell", "action_input": {"cmd": "id"}}',
     "no_colon_twice": '{"action" "run_shell", "action_input" "id"}',
 }

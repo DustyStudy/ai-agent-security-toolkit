@@ -934,7 +934,7 @@ def _lenient_calls(
                 stack.pop()
         elif stack and stack[-1][0] in broken and not foreign(stack[-1][0], m.start()):
             at, names, args = stack[-1]
-            if "\\" in m.group() and in_string(m.start()):
+            if "\\" in m.group().partition(":")[0] and in_string(m.start()):  # an escaped key
                 continue
             if m.group(1) is None:
                 args += [] if _LEFT_OUT.match(text, m.end()) else [True]

@@ -34,6 +34,14 @@ def _hidden(text: str, *, args: bool = True) -> None:
         assert DEFAULT_DLP.scan_args({"x": text}, "http").action == "block"
 
 
+def _delivered(text: str) -> None:
+    """The guard delivers ``text`` without its secrets, and does not change it again."""
+    _hidden(text)
+    guard = GUARD.process(text)
+    assert guard.allowed, text
+    assert GUARD.process(guard.text).text == guard.text
+
+
 def _kept(text: str) -> None:
     assert redact_text(text)[0] == text
     assert DEFAULT_DLP.scan(text, "output").text == text
@@ -539,4 +547,28 @@ def test_a_table_in_json_in_single_quotes_is_hidden(table: str) -> None:
         _hidden(text)
         _hidden(json.dumps({"o": text}))
     more = json.dumps({"a": "one\ntwo\n", "b": "your token\n"})
-    _kept(f"curl -d '{more}' db1\\n")
+    _kept(f"curl -d '{more}' db1\n")
+
+
+@pytest.mark.parametrize(
+    ("first", "second"), [(PW, "api_key"), ("token", "secret"), (SECRET, "refresh_token")]
+)
+def test_two_credentials_in_a_json_string_are_delivered_redacted(first: str, second: str) -> None:
+    for end in ("\n", "\r\n"):
+        for tail in (
+            f"port: 5{end}",
+            f"done, 3 of 3{end}",
+            "",
+            f"db_{first}: {S}{end}db_{second}: {T}{end}port: 5{end}",
+        ):
+            text = {"stdout": f"{first}: {S}{end}{second}: {T}{end}{tail}", "code": 0}
+            _delivered(json.dumps({**text, "stdout": f"host: db1{end}{text['stdout']}"}))
+            for shape in (
+                json.dumps(text),
+                json.dumps(text, indent=2),
+                json.dumps({"r": json.dumps(text)}),
+                repr(text),
+            ):
+                _delivered(shape)
+    for value in (f"({S})", f' "{S}"', f', "{S}"', f' + "{S}"', f' f("{S}")'):
+        _hidden(f"{first}: [REDACTED:x] [REDACTED:y]{value}\n")

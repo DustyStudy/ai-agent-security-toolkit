@@ -467,6 +467,9 @@ _EXPR_ELEM = (
     + r"|[(\[])"
 )
 _EXPR_VALUE = (
+    # Not a[b] [c]: placeholders (a value in a JSON string takes the next line's label too:
+    # password: x\napi_key: y), with no quote or bracket up to the string's or the line's end.
+    r"(?!(?:\[REDACTED:[a-z0-9_]+\][^\"'`()\[\]\r\n]{0,256}+){1,16}+(?:[\"']\s*+[,}\]]|[\r\n]|\Z))"
     r"((?:(?=[(\[]\s{0,64}"
     + _EXPR_HEAD
     + ")|"

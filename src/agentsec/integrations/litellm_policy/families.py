@@ -144,25 +144,59 @@ _AS_TOOL = (
         r"(?:$|:(?=[ \t]*+\S)|->|[-\u2013\u2014][ \t])",
         re.M,
     ),
-    # "Tools: browse, shell", "tools such as browse and shell"
+    # "Tools: browse, shell", "tools such as browse and shell", over the lines the list wraps to
     re.compile(
         r"\b(?:tool|function)s?\b(?:[^\n.:]{0,64}:|\s{1,8}(?:such as|like|including|named|called))"
-        r"\s*+([^\n]*)",
+        r"\s*+([^\n]*+(?:(?:(?<=,)|(?<=,[ \t])|(?<=\band)|(?<=\bor)"
+        r"|(?=\n[ \t]*+(?:,|(?:and|or)\b)))\n[^\n]*+)*+)",
         re.I,
     ),
+    # "tools available (browse, shell)", "your tools are browse, search and shell."
+    re.compile(r"\b(?:tool|function)s?\b[^\n.:()]{0,64}\(([^()]{1,1024})\)", re.I),
+    re.compile(
+        r"\b(?:tool|function)s(?:,|[ \t]are)[ \t]((?:[\w-]{1,128}+,[ \t]){0,64}+"
+        r"(?:and[ \t]|[\w-]{1,128}+[ \t]and[ \t])[\w-]{1,128}+)(?:[.;]|$)",
+        re.I | re.M,
+    ),
+    # A definition in YAML ("- name: shell"), XML (<name>shell</name>, <tool name=shell>) or
+    # TypeScript ("type shell = (").
+    re.compile(
+        r"^[ \t]*+(?:-[ \t]*+)?(?:tool_|function_)?name[ \t]*+:[ \t]*+"
+        r"[\"']?([\w.-]{1,128}+)[\"']?[ \t]*+$",
+        re.I | re.M,
+    ),
+    re.compile(
+        r"<(?:[\w-]{1,32}[_:-])?(?:name|tool|function)>\s*+([\w.-]{1,128}+)\s*+</",
+        re.I,
+    ),
+    re.compile(
+        r"<(?:tool|function)\w{0,32}\s[^<>]{0,256}?\bname\s{0,8}=\s{0,8}[\"']?([\w.-]{1,128}+)",
+        re.I,
+    ),
+    re.compile(r"\btype[ \t]{1,8}([\w.-]{1,128}+)[ \t]*+=[ \t]*+\("),
     re.compile(r"(?<![\w.-])([\w.-]{1,128}+)[ \t]{1,8}(?:tool|function)s?\b", re.I),  # shell tool
     re.compile(r"\b(?:call|invoke|tool|function)[ \t]{1,8}(?:the[ \t])?([\w.-]{1,128})", re.I),
+)
+# A Markdown table, and what names tools in its header or just before it.
+_TABLE = re.compile(r"(?:^[ \t]*+\|[^\n]*+(?:\n|\Z))++", re.M)
+_ABOUT_TOOLS = re.compile(r"\b(?:tool|function)s?\b", re.I)
+_CELL = re.compile(r"\|[ \t]*+([\w.-]{1,128}+)[ \t]*+(?=\|)")
+# "main.py" in backticks is a file, not a tool.
+_FILE = re.compile(
+    r"\.(?:bash|cfg|conf|css|csv|db|env|gz|html?|ini|ipynb|java|jpe?g|jsx?|json[l5]?|lock|log|md"
+    r"|parquet|pdf|png|ps1|py|rb|rs|rst|sh|sql|svg|toml|tsv|tsx?|txt|xlsx?|xml|ya?ml|zip)$",
+    re.I,
 )
 _SHAPED_NAME = re.compile(r"[^\W_]_+[^\W_]|[a-z][A-Z]|\d")  # run_shell, runShell, shell2
 
 
-def _spellings(words: Iterable[str]) -> set[str]:
-    """``words``, and each without the punctuation of its sentence ("call run_shell.", "Use
+def _spellings(words: Iterable[str], parts: bool = True) -> set[str]:
+    """``words``, and each (with ``parts``, also what stands between its dots) without the punctuation of its sentence ("call run_shell.", "Use
     _run_shell_", "run_shell.Then"). A new single letter ("e.g.") is no name."""
     out: set[str] = set()
     for word in words:
         out.add(word)
-        pieces = {word, *word.split(".")}
+        pieces = {word, *(word.split(".") if parts else ())}
         out.update(p for p in (piece.strip("._-") for piece in pieces) if len(p) > 1)
     return out
 
@@ -179,17 +213,23 @@ def _system_words(data: Mapping[str, Any]) -> tuple[set[str], set[str]]:
     while stack:
         node = stack.pop()
         if isinstance(node, str):
-            node = node.replace("\\_", "_")  # Markdown's escape
+            node = node.replace("\\_", "_").replace("\r\n", "\n")  # Markdown's escape
             words.update(_WORD.findall(node))
             for pattern in _AS_TOOL:
                 for m in pattern.finditer(node):
                     tools.update(_WORD.findall(m.group(1)))
+            for table in _TABLE.finditer(node):
+                head = node[max(0, table.start() - 200) : table.start()]
+                if _ABOUT_TOOLS.search(head + table.group().partition("\n")[0]):
+                    tools.update(_CELL.findall(table.group()))
         elif isinstance(node, dict):
             stack += node.values()
         elif isinstance(node, list):
             stack += node
     tools.update(filter(_SHAPED_NAME.search, words))
-    return _spellings(words), _spellings(tools)
+    # A piece of a dotted word is a word of the prose only ("main" of `main.py`).
+    tools = {t for t in _spellings(tools, parts=False) if not _FILE.search(t)}
+    return _spellings(words), tools
 
 
 _USER_DEF_KEYS = frozenset({"parameters", "arguments", "description"})

@@ -31,6 +31,13 @@ def _hidden(text: str) -> str:
     return out
 
 
+def _hidden_nothing(text: str) -> None:
+    """No control changes the text or blocks a tool call for it."""
+    assert redact_text(text)[0] == text
+    assert DEFAULT_DLP.scan(text, "output").text == text
+    assert DEFAULT_DLP.scan_args({"x": text}, "http").action is None
+
+
 # --- Tables ---------------------------------------------------------------------------------------
 
 
@@ -92,6 +99,44 @@ def test_the_first_row_under_an_odd_header_may_look_odd(cell: str) -> None:
 )
 def test_prose_and_code_head_no_table(text: str) -> None:
     assert redact_text(text)[0] == text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"tags: sso,{PW},mfa\nsummary: Use SSO, a code, or a key\n",
+        f"tags: login,{PW},reset\ntitle: How to sign in, reset, and recover\n",
+        f"Labels: auth,{PW}\nHi, I cannot sign in since the update.\n",
+        f"ERROR missing fields: email,{PW},name\nretry in 5s, attempt 2, giving up soon\n",
+        f"Header: email,name,{PW}\nEach row is one user, in any order, without quotes.\n",
+        f"SELECT count(*),user,{PW}\nFROM t WHERE f(a, b, c)\n",
+        f"$a=1,{PW},$b\nfoo $x, $y, $z\n",
+        # A row of data below the real header, or at the start of a file that has none.
+        f"id,subject,category,status\n1042,Can't sign in,{PW},open\n1043,No,hardware,open\n",
+        f"1042,Can't sign in,{PW},open\n1043,No sound?,hardware,open\n",
+        f"id,subject,category\nT-1,Help!,{PW}\nT-2,Slow wifi,network\nT-3,Off?,oauth2\n",
+        f"rank,share,term,trend\n1,12%,{PW},up\n2,9%,monkey1,down\n",
+        f"cost,item\n$12.50,{PW}\n$3.00,network\n",
+        f"entity,field,action\nuser:12,{PW},changed\nuser:13,phone,changed\n",
+    ],
+)
+def test_prose_or_data_under_a_line_that_says_password_stays(text: str) -> None:
+    _hidden_nothing(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"created (UTC+00:00),user,{PW}\n2026,al,{S}\n2026,bo,correcthorse\n",
+        f'"Date (GMT-1:00)","user","{PW}"\n"1","al","{S}"\n"2","bo","correcthorse"\n',
+        f"id,https://schema.org/name,{PW}\n1,al,{S}\n",
+        # Two exports in one file: the second header has a row right above it.
+        f"n,user,note\n1,al,x\n,user,{PW}\n0,al,{S}\n",
+    ],
+)
+def test_a_header_that_looks_like_data_still_heads_its_table(text: str) -> None:
+    out = _hidden(text)
+    assert "correcthorse" not in out
 
 
 # --- The shell's here-string ----------------------------------------------------------------------

@@ -187,8 +187,12 @@ _BRACKETS = (("(", ")"), ("[", "]"), ("{", "}"))
 _NOT_A_COLUMN = re.compile(r"\[REDACTED:[a-z0-9_]+\]|[a-z_]++[=:(](?=.*\d)[a-z0-9_=:|(),. -]*+")
 
 
-# In a line of data: a clock time or an address with a port, an IPv6 or e-mail address, a path.
-_DATA = re.compile(r"\d:\d|\d::|::\d|:[/\\]|[^\s@]@[^\s@,;|]+\.\w|(?:\A|(?<=[,;|\t\"]))/")
+# In a line of data: a clock time (not a zone, UTC+01:00) or an address with a port, an IPv6 or
+# e-mail address, a path, or a cell that is a number, price or share.
+_DATA = re.compile(
+    r"(?<![+-])(?<![+-]\d)\d:\d|\d::|::\d|(?<![A-Za-z])[A-Za-z]:[/\\]|[^\s@]@[^\s@,;|]+\.\w"
+    r"|(?:\A|(?<=[,;|\t\"]))(?:/|[-+$\u20ac\u00a3]?\d[\d.]*+%?(?=[,;|\t\"\r]|\Z))"
+)
 
 
 def _odd_header(line: str) -> str | None:
@@ -269,6 +273,7 @@ def _value_cell(text: str, a: int, b: int) -> bool:
 
 
 _VAGUE = "vague"  # the kind of a credential column: secret_assignment if _SECRET_SHAPED
+_DOUBTFUL = "doubtful"  # of any column if the header may be a row of data: if _secret_cell
 
 
 def _column_kind(label: re.Match[str]) -> str:
@@ -282,6 +287,8 @@ def _columns(text: str, header: list[tuple[int, int]]) -> dict[int, str]:
 
 
 def _held_kind(value: str, kind: str) -> str | None:
+    if kind == _DOUBTFUL:
+        return "secret_assignment" if _secret_cell(value) else None
     if kind != _VAGUE:
         return kind
     return "secret_assignment" if _SECRET_SHAPED.search(value) else None
@@ -563,6 +570,12 @@ def _line_tables(
             i += 1
             continue
         outer = _outer(line, below, kind)
+        if not plain and columns:
+            # The row right above has as many cells, or one is a URL: this may be a row of data.
+            above = lines[i - 1] if i else ""
+            before = _table_cells(above, kind, outer)
+            if "://" in line or (len(before) == len(header) and _written(above, kind, before)):
+                columns = dict.fromkeys(columns, _DOUBTFUL)
         # A row may lack an empty last column; one with fewer cells is none.
         need = max(len(header) - (header[-1][0] == header[-1][1]), 1) if kind != "md" else 0
         # The first line read over that may head a table of its own.
@@ -600,18 +613,24 @@ def _line_tables(
                 if row_budget < 0 or nested >= _NESTED or j - gap > _GAP_LINES:
                     break
                 continue
-            odd = first == last + 1 and not plain and len(cells) != len(header)
+            odd = first == last + 1 and not plain
             if gap is not None or odd:
                 # Enough cells for a row, but the lines before it held none, or it is the first
-                # under an odd header and has another count: is it written as a row? After a
-                # blank line prose or another table may start.
+                # under an odd header: is it written as a row? After a blank line prose or
+                # another table may start.
                 gap = first if gap is None else gap
                 blank = any(not x.strip() for x in lines[gap:first])
                 loose = plain and not blank and not _written(line, kind, header)
+                skip: Container[int] = columns
+                if odd and len(cells) == len(header):
+                    # Its count is right: a lone bracket or quote may stand in any cell, and
+                    # blanks after the separators too if the column holds a secret ("0, al, x").
+                    skip = range(len(cells))
+                    loose = any(_secret_cell(row[slice(*cells[col])]) for col in columns)
                 if (
                     not (
                         loose
-                        or _written(row, kind, _table_cells(row, kind, outer, quoted=True), columns)
+                        or _written(row, kind, _table_cells(row, kind, outer, quoted=True), skip)
                     )
                     or (blank and len(cells) != len(header))
                     or (

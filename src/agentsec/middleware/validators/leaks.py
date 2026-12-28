@@ -221,14 +221,21 @@ def _shown(text: str, undrawn: re.Pattern[str], erase: bool) -> tuple[str, list[
 
 # What a reader skips where a quote or a hard line break goes on: the ">" markers that start a
 # line ("&gt;" too), and a backslash that ends one. The second pattern also takes any other signs
-# that start one (list and comment markers), but no start of markup.
+# that start one (list and comment markers, a task's box), but no start of markup, and the "|"
+# that ends a table row.
 _INDENT = r"[^\S\r\n\u2028\u2029]*+"
 _LINE_MARKS, _LIST_MARKS = (
     re.compile(
         rf"(?<![^\r\n\u2028\u2029]){_INDENT}"
-        rf"(?:(?:&(?i:gt|#0*+62|#x0*+3e);?|\\?{sign}){_INDENT})++|\\(?=[\r\n])"
+        rf"(?:(?:&(?i:gt|#0*+62|#x0*+3e);?|\\?{sign}){_INDENT})++|\\(?=[\r\n]){end}"
     )
-    for sign in (">", r"(?:[^\w\s<\[`&\\]|\d{1,9}[.)](?=\s))")
+    for sign, end in (
+        (">", ""),
+        (
+            r"(?:[^\w\s<\[`&\\]|\d{1,9}[.)](?=\s)|\[[ xX]\](?=\s))",
+            rf"|\|{_INDENT}(?=[\r\n\u2028\u2029])",
+        ),
+    )
 )
 
 

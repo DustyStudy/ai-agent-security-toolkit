@@ -186,6 +186,10 @@ PROTECTING = OutputGuard.default(protected=[f"{FIRST} {SECOND}", RULES])
         f"1. {FIRST}\n2. {SECOND}",
         f"> 1) {FIRST}\n> 2) {SECOND}",
         f"- **{FIRST}**\r\n- _{SECOND}_",
+        f"| {FIRST} |\n| {SECOND} |",
+        f"|{FIRST}| \r\n|:---|\r\n|{SECOND}|",
+        f"- [ ] {FIRST}\n- [x] {SECOND}",
+        f'{{"a": "| {FIRST} |\\n|---|\\n| {SECOND} |"}}',
         f'{{"a": "- {FIRST}\\n- {SECOND}"}}',
         f"> {RULES}".replace("\n", "\n> "),
         f"&gt; {RULES}".replace("\n", "\n&gt; "),
@@ -202,13 +206,16 @@ def test_a_protected_sentence_behind_line_markers_is_withheld(text: str) -> None
         "1. Rules matter\n2. Never discuss refunds by mail",
         "```sh\n# install\n$ npm install\n```\n\n&gt; quoted\n&gt; text",
         "---\n\n* a\n* b\n\n| a | b |\n|---|---|\n| 1 | 2 |",
+        "- [ ] You are welcome\n- [x] Never discuss refunds\n\n| Rules |\n|---|\n| name Acme |",
     ],
 )
 def test_ordinary_lists_and_comments_are_delivered(text: str) -> None:
     assert PROTECTING.process(text).text == text
 
 
-@pytest.mark.parametrize("unit", ["> - ", "\u2028", "\v", "1. ", "&gt;", "\\", "\n- a", "&#0"])
+@pytest.mark.parametrize(
+    "unit", ["> - ", "\u2028", "\v", "1. ", "&gt;", "\\", "\n- a", "&#0", "| ", "[ ] "]
+)
 def test_long_runs_of_line_markers_are_fast(unit: str) -> None:
     text = unit * (20_000 // len(unit))
     with cpu_budget(1.0):

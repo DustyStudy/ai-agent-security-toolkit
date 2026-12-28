@@ -193,12 +193,18 @@ def test_phps_heredoc_is_still_cut() -> None:
         "${x:0:8}",
         '"$user1:$pw"',
         '"$DB_USER ${DB_PASS}"',
+        '"${CREDS:-$DEFAULT_CREDS}"',
+        '"${1:-${DB_CREDS}}"',
+        '"${a:-$(pass show x1)}"',
+        '"$DB_USER-$DB_PASS"',
         "`pass show db1`",
         '"`pass show db1`"',
     ],
 )
 def test_a_here_string_of_a_variable_stays(word: str) -> None:
-    _hidden_nothing(f"read -r user {PW} <<< {word}\necho one\n")
+    text = f"read -r user {PW} <<< {word}\necho one\n"
+    _hidden_nothing(text)
+    _hidden_nothing(json.dumps({"text": text}))
 
 
 @pytest.mark.parametrize(
@@ -206,6 +212,10 @@ def test_a_here_string_of_a_variable_stays(word: str) -> None:
     [
         f'"${{DB_PASS:-{S}}}"',
         f'"${{DB_PASS-{S}}}"',
+        f'"${{DB_PASS:-$x{S1}-{S2}}}"',
+        f'"${{DB_PASS:-$(echo {S})}}"',
+        f'"$(true; echo {S})-$x"',
+        f'"$user1-{S}"',
         f'"$user1:{S}"',
         f'"$user1 {S}"',
         f'"{S}:$user1"',

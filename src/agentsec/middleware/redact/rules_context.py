@@ -171,13 +171,17 @@ def _secret_word(m: re.Match[str]) -> bool:
 # The shell's read, up to the name of the variable it sets.
 _READ = r"(?<![\w-])(?:read|mapfile|readarray)[ \t](?:[^\n;|&<>]{0,128}?[^\w\n;|&<>])??\w{0,64}?"
 # Not a here-string of variables only, in small letters too: "$x", "$user:$pw", "${line#*=}",
-# "${creds[0]}", `pass show db`. ${x:-y} and `echo y` hold a literal.
-_VARIABLES = (
-    r"(?:\$\w++|\$\{!?\w++(?:\[[^\]\n]{0,64}\])?"
-    r"(?::?[-=+]|(?::[\d?]|[#%/^,])[^}\n]{0,64})?\}"
-    r"|`(?![ \t]*+(?:echo|printf)\b)[^`\n]{1,256}`|[ \t:;,/@|](?=[$`]))++"
+# "${creds[0]}", `pass show db`, "${x:-$y}". ${x:-y} and `echo y` hold a literal.
+_VARIABLE = (
+    r"\$\w++|\$\{\w++\}|`(?![^`\n]{0,256}?(?:\b(?:echo|printf)\b|<<<))[^`\n]{1,256}`"
+    r"|\$\((?![^()\n]{0,256}?(?:\b(?:echo|printf)\b|<<<))[^()\n]{1,256}\)"
 )
-_NOT_VARIABLES = rf"(?!\"{_VARIABLES}(?:\"|\Z)|{_VARIABLES}(?:[\s)]|\Z))"
+_VARIABLES = (
+    r"(?:" + _VARIABLE + r"|\$\{!?\w++(?:\[[^\]\n]{0,64}\])?"
+    r"(?::?[-=+](?:" + _VARIABLE + r")?|(?::[\d?]|[#%/^,])[^}\n]{0,64})?\}"
+    r"|[ \t:;,/@|-](?=[$`]))++"
+)
+_NOT_VARIABLES = rf"(?!\\{{0,7}}\"{_VARIABLES}(?:\\{{0,7}}\"|\Z)|{_VARIABLES}(?:[\s)]|\\{{1,7}}[nr]|\Z))"
 _NVU_UNIT = r"[^\s,;}\]\"']"  # one character of an unquoted name=value value
 
 

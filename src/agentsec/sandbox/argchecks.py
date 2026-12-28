@@ -667,7 +667,7 @@ def _internal_name(host: str) -> bool:
 _BARE_HOST = re.compile(r"[\w.\-\[\]:%]++(?:\s*+:)?+(?:(?<=:)\s*+\d++)?+(?:\s*+[/?#\\].*+)?", re.S)
 # What curl expands anywhere in a URL: "{a,b}" (a backslash escapes), "[a-z]", "[1-9:2]".
 _CURL_GLOB = re.compile(
-    r"\{((?:\\.|[^{}\\])*+)\}|\[(?:([a-z])-([a-z])|(\d++)-(\d++))(?::\d++)?\]", re.I | re.S
+    r"(?<!\\)\{((?:\\.|[^{}\\])*+)\}|\[(?:([a-z])-([a-z])|(\d++)-(\d++))(?::\d++)?\]", re.I | re.S
 )
 _CURL_ITEM = re.compile(r"(?:^|,)((?:\\.|[^,\\])*+)", re.S)
 _CURL_MAX = 256  # expansions read; more are refused
@@ -791,8 +791,14 @@ def _curl_urls(v: str, budget: list[int]) -> list[str] | None:
             return [chr(c) for c in range(lo, hi + 1)]
         return [m[4]]
 
+    def inlined(m: re.Match[str]) -> str:
+        found = items(m)
+        # Not "x\", whose backslash would escape the pattern behind it.
+        single = len(found) == 1 and m[4] == m[5] and not found[0].endswith("\\")
+        return found[0] if single else m[0]
+
     # "{x}" is "x": inlined first, so a long run of them costs one pass.
-    v = _CURL_GLOB.sub(lambda m: i[0] if len(i := items(m)) == 1 and m[4] == m[5] else m[0], v)
+    v = _CURL_GLOB.sub(inlined, v)
     first = _CURL_GLOB.search(v)
     if first is None or _AUTHORITY.match(v, 0, first.start()):
         return [v]

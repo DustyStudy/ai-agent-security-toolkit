@@ -21,14 +21,18 @@ import json
 import os
 import re
 import stat
-import tomllib
 from dataclasses import asdict, dataclass, field
+from operator import itemgetter
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+import yaml
+
 from agentsec import __version__
 from agentsec.configscan import ConfigFinding, scan_config, show, through_link, walk
+from agentsec.configscan._base import BoundedYamlLoader
+from agentsec.configscan.loaders import _load_toml
 from agentsec.sarif import INFORMATION_URI, SARIF_SCHEMA, clean
 from agentsec.workflowscan import AGENT as _AGENT
 from agentsec.workflowscan import scan_workflows
@@ -340,6 +344,43 @@ def _credential(token: str) -> bool:
 MAX_LINE_LOOKUPS = 1000
 
 
+def _agent_steps(text: str, lines: list[str]) -> list[tuple[str, str, int]]:
+    """(``uses`` or ``run``, what it holds, its line) for each one in a workflow that names an
+    agent, however YAML writes it. In a value of several lines, the first line that does."""
+    if not _AGENT.search(text):
+        return []
+    try:
+        root = yaml.compose(text, Loader=BoundedYamlLoader)
+    except (ValueError, RecursionError, yaml.YAMLError):  # read what can be, line by line
+        steps = ((i, _WORKFLOW_STEP.match(s)) for i, s in enumerate(lines, 1))
+        return [(m[1], m[2], i) for i, m in steps if m and _AGENT.search(m[2])]
+    found = []
+    seen = set()  # an alias is the node it names
+    left = [root]
+    while left:
+        node = left.pop()
+        if id(node) in seen or not isinstance(node, yaml.MappingNode | yaml.SequenceNode):
+            continue
+        seen.add(id(node))
+        if isinstance(node, yaml.SequenceNode):
+            left += node.value
+            continue
+        for key, value in node.value:
+            left.append(value)
+            if key.value not in ("uses", "run") or not isinstance(value, yaml.ScalarNode):
+                continue
+            if id(value) in seen or not _AGENT.search(value.value):
+                continue
+            seen.add(id(value))
+            first, last = value.start_mark.line, value.end_mark.line
+            below = value.style in ("|", ">")  # the marker's line holds no script
+            held = range(first + below, min(last + 1, len(lines)))
+            at = next((n for n in held if _AGENT.search(lines[n])), first)
+            name = value.value if first == last else lines[at]
+            found.append((key.value, name[:300], at + 1))
+    return found
+
+
 class _Collector:
     def __init__(self) -> None:
         self.entries: dict[tuple[str, str, str, int | None], InventoryEntry] = {}
@@ -409,14 +450,16 @@ class _Collector:
         if modelfile:
             src = next((m.group(1) for s in lines if (m := _FROM_LINE.match(s))), "")
             self.add("model_server", "ollama Modelfile", rel, None, f"FROM {show(src, 120)}")
+        for key, held, i in (
+            sorted(_agent_steps(text, lines), key=itemgetter(2)) if workflow else ()
+        ):
+            self.add("agent_workflow", show(held.strip(), 120), rel, i, key)
         image = _IMAGE_LINE if yaml_file else _FROM_LINE if docker else None
         for i, s in enumerate(lines, 1):
             m = image.match(s) if image else None
             if m and (server := _SERVER_IMAGE.search(m.group(1))):
                 kind = "image" if yaml_file else "base image"
                 self.add("model_server", show(m.group(1), 120), rel, i, f"{server.group(1)} {kind}")
-            if workflow and (step := _WORKFLOW_STEP.match(s)) and _AGENT.search(step.group(2)):
-                self.add("agent_workflow", show(step.group(2).strip(), 120), rel, i, step.group(1))
             if yaml_file or docker or name in _ENV_EXAMPLES:
                 for token in _ENV_TOKEN.findall(s):
                     if _credential(token):
@@ -433,7 +476,7 @@ class _Collector:
 
     def _pyproject(self, text: str, lines: list[str], rel: str) -> None:
         try:
-            project = tomllib.loads(text).get("project", {})
+            project = _load_toml(text).get("project", {})
         except (ValueError, RecursionError):
             self.findings.append(ConfigFinding(rel, "unparsed", "not valid TOML"))
             return

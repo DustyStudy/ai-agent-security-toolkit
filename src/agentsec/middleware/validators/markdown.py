@@ -930,13 +930,19 @@ _LIST_ATTR = re.compile(
 )
 
 
+def list_lines(text: str) -> str:
+    """``text`` with the line ends inside its tags and comments blanked (same length): a line of
+    it holds an attribute list whole."""
+    return _LIST_HTML.sub(lambda m: re.sub(r"[\r\n]", " ", m[0]), text)
+
+
 def _list_attrs(text: str) -> Iterator[tuple[str, str, int, int]]:
     """(name, value, start, end) of each attribute an attribute list may set: "{: name=value }"
     or "{ name=value }", which Python-Markdown's attr_list extension (part of "extra") puts on
     the element before it. Any on a line between a "{" and a "}": a superset."""
     if "{" not in text:
         return
-    flat = _LIST_HTML.sub(lambda m: re.sub(r"[\r\n]", " ", m[0]), text)
+    flat = list_lines(text)
     for line in _LINE.finditer(flat):
         start, stop = line[1].find("{"), line[1].rfind("}")
         if 0 <= start < stop:

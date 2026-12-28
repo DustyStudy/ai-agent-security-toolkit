@@ -5,6 +5,7 @@ the output guard finds nothing in the window around it (the released tail plus e
 not yet released). The window is checked once per step of ``max(64, hold // 4)`` visible
 characters (``hold`` if smaller), not per chunk, so a release can lag that much. Everything after an unclosed ``[``, ``![``, ``<`` or code fence is held,
 so a link or a fenced block is checked whole. A link closes at its own ``)``, as in cmark.
+With the python-markdown renderer, so is the rest of a line from a ``{`` that a ``=`` follows.
 A code span is released whole, and a backtick with no closer is held to the end of its
 paragraph (see _code_cut). A line with right-to-left letters is released whole (_bidi_cut).
 
@@ -87,6 +88,7 @@ from agentsec.middleware.validators import (
     variants as _variants,
 )
 from agentsec.middleware.validators.bidi import _bidi_rtl
+from agentsec.middleware.validators.markdown import list_lines as _list_lines
 
 FENCE = "```"
 _SPACES = re.compile(r"\s+")
@@ -764,6 +766,10 @@ class Holdback:
         self._overflow: list[str] = []  # once buffering: everything else, unjoined
         self._fence_open = False  # whether the released text ends inside a code fence
         self._line = ""  # released text after the last line read for a table header
+        self._lists = any(
+            getattr(v, "markdown_renderer", "") == "python-markdown" for v in guard.validators
+        )
+        self._brace = False  # whether the released part of the last line holds a "{"
         self.buffering = False
 
     def feed(self, piece: str) -> str:
@@ -804,6 +810,17 @@ class Holdback:
             unclosed(self._pending, self._fence_open),
             _bidi_cut(self._pending, mask[len(self._tail) :]),
         )
+        if self._lists:
+            # A Python-Markdown attribute list runs from a line's first "{" to its last "}", and
+            # sets something only with a "=": such a line is not split after the "{" (a line with
+            # no "=" yet is, or one-line JSON would never stream).
+            flat = _list_lines(self._pending)
+            if self._brace and "=" in flat.partition("\n")[0]:
+                self.buffering = True
+                return ""
+            brace = flat.find("{", flat.rfind("\n", 0, limit) + 1, limit)
+            if brace != -1 and ("\n" in flat[limit:] or "=" in flat[brace:]):
+                limit = brace
         while limit > 0 and self._pending[limit - 1] in "`\\":
             limit -= 1  # never split a fence, so fence parity stays countable, nor "\" and "`"
         limit = _code_cut(self._pending, limit)
@@ -840,6 +857,9 @@ class Holdback:
             self.buffering = True
             return ""
         self._line = line[-8192:]
+        if self._lists:
+            _, end, last = _list_lines(out).rpartition("\n")
+            self._brace = "{" in last or (self._brace and not end)
         self._pending = self._pending[limit:]
         self._base += limit
         del self._seen[: bisect_left(self._seen, self._base)]

@@ -248,6 +248,9 @@ def _run_then(
     return ok
 
 
+# A call's quoted first argument: setHeader("...
+_CALL_QUOTE = r"[\w$]\(\s*(\\{0,7}[\"'])(?!-)"
+
 _CONTEXT_RULES: tuple[_Rule, ...] = (
     _Rule(
         "aws_access_key_id",
@@ -659,7 +662,8 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
             ),
             (  # Adjacent literals in a call: define('DB_PASSWORD', 'x'), Header.Set("Authorization", "x")
                 re.compile(
-                    r"[\w$]\(\s*(\\{0,7}[\"'])(?!-)[\w.:/-]{0,64}?"
+                    _CALL_QUOTE
+                    + r"[\w.:/-]{0,64}?"
                     + name
                     + r"\1\s*,\s*(\\{0,7}[\"'])"
                     + _REDACTED
@@ -971,7 +975,7 @@ def _alternatives(source: str) -> list[str]:
 # The starts that many rules share, the longer first: found once per text (see _Rule.lead).
 _LEADS = tuple(
     (x, tuple(map(re.compile, _alternatives(x) if x is _CLI_FLAG else [x])))
-    for x in (_CLI_FLAG, _PW_KEY, _CREDENTIAL_FIELD, _PW_NAME, _CREDENTIAL_NAME)
+    for x in (_CLI_FLAG, _CALL_QUOTE, _PW_KEY, _CREDENTIAL_FIELD, _PW_NAME, _CREDENTIAL_NAME)
 )
 
 

@@ -658,6 +658,4 @@ def _ascii_lead(lead: tuple[re.Pattern[str], ...]) -> tuple[re.Pattern[str], ...
     return tuple(map(_ascii, lead))
 
 
-_RAW_RULES = tuple(
-    replace(r, pattern=_ascii(r.pattern), lead=_ascii_lead(r.lead)) for r in _RULES
-)
+_RAW_RULES = tuple(replace(r, pattern=_ascii(r.pattern), lead=_ascii_lead(r.lead)) for r in _RULES)

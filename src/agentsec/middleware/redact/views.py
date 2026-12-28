@@ -7,7 +7,7 @@ import functools
 import re
 import string
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from typing import Any
+from typing import Any, Literal
 
 from agentsec.middleware.redact.fragments import _AUTH_SEP
 
@@ -177,7 +177,9 @@ class _Map(Sequence[int]):
     """One of the offset lists that ``make`` returns, made when first read: most views hold no
     finding, and then nobody asks where their characters stand."""
 
-    def __init__(self, make: Callable[[], tuple[Sequence[int], ...]], which: int) -> None:
+    def __init__(
+        self, make: Callable[[], tuple[str, list[int], list[int]]], which: Literal[1, 2]
+    ) -> None:
         self.make, self.which = make, which
 
     def __getitem__(self, at: Any) -> Any:
@@ -260,10 +262,10 @@ _DOUBLED_STRING = tuple(
 
 def _doubled_views(
     text: str, starts: Sequence[int] | None, ends: Sequence[int] | None
-) -> list[tuple[str, list[int], list[int]]]:
+) -> list[tuple[str, Sequence[int], Sequence[int]]]:
     """The strings of ``text`` with doubled quotes inside (JSON in a CSV column) read once more
     with each pair as one quote, one string a line; up to 3 levels, for a CSV in a CSV."""
-    views: list[tuple[str, list[int], list[int]]] = []
+    views: list[tuple[str, Sequence[int], Sequence[int]]] = []
     for q, doubled in zip("\"'", _DOUBLED_STRING, strict=True):
         if q + q not in text:
             continue
@@ -281,7 +283,7 @@ def _doubled_views(
                 break
             view = _undoubled(*view, q, doubled)
             if view[0]:
-                views.append((view[0], list(view[1]), list(view[2])))
+                views.append(view)
     return views
 
 
@@ -296,9 +298,9 @@ _EMPTY_BEFORE = re.compile(
 
 def _undoubled(
     text: str, starts: Sequence[int], ends: Sequence[int], q: str, doubled: re.Pattern[str]
-) -> tuple[str, list[int], list[int]]:
+) -> tuple[str, Sequence[int], Sequence[int]]:
     out: list[str] = []
-    s: list[int] = []
+    s: list[int] = []  # each character's first and last place in text
     e: list[int] = []
     for m in doubled.finditer(text):
         a, b = m.span(1)
@@ -309,21 +311,29 @@ def _undoubled(
             opens = pair and not before[:-1].strip(" \t=<-")
             if before[-1:] in _EMPTY_AFTER and not opens and _EMPTY_BEFORE.match(text, at + 2):
                 out.append(text[a : at + 2])
-                s.extend(starts[a : at + 2])
-                e.extend(ends[a : at + 2])
+                s.extend(range(a, at + 2))
+                e.extend(range(a, at + 2))
                 a, pair = at + 2, False
                 continue
             pair = True
             out.append(text[a : at + 1])
-            s.extend(starts[a : at + 1])
-            e.extend(ends[a:at])
-            e.append(ends[at + 1])
+            s.extend(range(a, at + 1))
+            e.extend(range(a, at))
+            e.append(at + 1)
             a = at + 2
         # A key at one string's end does not read the next string as its value.
         out.append(text[a:b] + "\n;\n")
-        s.extend((*starts[a:b], *[ends[b - 1]] * 3))
-        e.extend((*ends[a:b], *[ends[b - 1]] * 3))
-    return "".join(out), s, e
+        s.extend(range(a, b))
+        e.extend(range(a, b))
+        # The three that end it stand for nothing: they start where the string ends.
+        s.extend([~(b - 1)] * 3)
+        e.extend([b - 1] * 3)
+
+    def view() -> tuple[str, list[int], list[int]]:
+        first, last = starts[:], ends[:]
+        return "", [first[i] if i >= 0 else last[~i] for i in s], [last[i] for i in e]
+
+    return _mapped("".join(out), view)
 
 
 def _windows(

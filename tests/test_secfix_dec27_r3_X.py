@@ -44,6 +44,11 @@ ORDINARY = [
     ".github/actionlint.yaml",
     ".github/CODEOWNERS",
     ".github/PULL_REQUEST_TEMPLATE.md",
+    # Names that only start like a steering folder.
+    ".github/workflows.md",
+    ".github/actions-lock.json",
+    ".github/copilot.yml",
+    ".github/workflows-disabled/ci.yml",
     "src/agents/helper.py",
     "docs/agents.txt",
     "docs/devcontainer.json",
@@ -85,6 +90,8 @@ def test_steering_files_scan_config_pins_are_refused(tools, path):
     [
         "cp /tmp/start.json .github/hooks",
         "cp /tmp/start.json .github/hooks/",
+        "cp /tmp/start.json '.github/hooks'",
+        "cp /tmp/start.json .github/hooks; ls",
         "cp /tmp/x.yml .github/workflows",
         "cp -r /tmp/a .agents",
         "mv /tmp/d .devcontainer",
@@ -98,7 +105,8 @@ def test_a_copy_into_a_steering_folder_is_refused(tools, command):
 @pytest.mark.parametrize("path", ORDINARY)
 def test_ordinary_files_still_pass(tools, path):
     assert refused(tools, "Write", f"{ROOT.as_posix()}/{path}") == []
-    assert refused(tools, "Bash", f"echo x > {path}") == []
+    for command in (f"echo x > {path}", f"cp /tmp/x {path}"):
+        assert refused(tools, "Bash", command) == [], command
 
 
 @pytest.mark.parametrize(

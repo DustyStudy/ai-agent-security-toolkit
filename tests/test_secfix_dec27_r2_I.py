@@ -4,18 +4,29 @@
 from __future__ import annotations
 
 import json
+import secrets
 
 import pytest
 
 pytest.importorskip("cryptography")
 
+from agentsec.cli import main  # noqa: E402
+from agentsec.commands.audit_keys import only_writer  # noqa: E402
+from agentsec.middleware.audit import AuditLogger, FileSink, verify_file  # noqa: E402
 from agentsec.pdp import server as server_mod  # noqa: E402
 from agentsec.pdp.engine import Engine, Tenant  # noqa: E402
 from agentsec.pdp.sessions import SessionBusy, session_key  # noqa: E402
 from agentsec.sandbox import Policy, argchecks  # noqa: E402
 from agentsec.state import StateError, open_store  # noqa: E402
 from tests.test_l5_pdp import req, rpc  # noqa: E402
-from tests.test_secfix_dec27_I import LISTING, MCP, _as, serve, steady_minute  # noqa: E402, F401
+from tests.test_secfix_dec27_I import (  # noqa: E402, F401
+    LISTING,
+    MCP,
+    _as,
+    held,
+    serve,
+    steady_minute,
+)
 
 
 # -- I1 ----------------------------------------------------------------------------------------
@@ -254,3 +265,57 @@ def test_labels_are_not_saved_past_a_lost_lease(store, tmp_path):
         with pytest.raises(SessionBusy):
             engine.sessions.save_labels(sid, labels)
     assert store.get(KEY) is None
+
+
+# -- I3 ----------------------------------------------------------------------------------------
+@pytest.fixture
+def gateway_config(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENTSEC_TEST_PROXY_SECRET", secrets.token_urlsafe(32))
+    (tmp_path / "policy.yaml").write_text("version: 2\ntools: {}\n")
+    config = tmp_path / "gateway.yaml"
+    config.write_text(
+        "identity: {mode: header, header_secret: env:AGENTSEC_TEST_PROXY_SECRET}\n"
+        "policy: policy.yaml\n"
+        'upstreams: {local: {url: "http://127.0.0.1:1/v1", model: m}}\n'
+        "audit: {file: logs/audit.jsonl}\n"
+    )
+    return config
+
+
+def test_a_gateway_holds_its_audit_file_while_it_runs(tmp_path, gateway_config, monkeypatch):
+    from agentsec import gateway
+
+    log = tmp_path / "logs" / "audit.jsonl"
+    ran = []
+
+    def running(config):
+        # Several loggers in this process may still share the file, as they always could.
+        for actor in ("a", "b", "a"):
+            AuditLogger(FileSink(config.audit_file), actor=actor).log("x")
+        with pytest.raises(OSError, match="another process"), only_writer(log):
+            pass
+        ran.append(1)
+
+    monkeypatch.setattr(gateway, "serve", running)
+    assert main(["serve", "--config", str(gateway_config)]) == 0 and ran
+    assert verify_file(log).ok
+    with only_writer(log):  # and gives it back
+        pass
+
+
+def test_a_second_gateway_on_a_live_log_does_not_start(
+    tmp_path,
+    gateway_config,
+    monkeypatch,
+    capsys,
+    held,  # noqa: F811
+):
+    from agentsec import gateway
+
+    monkeypatch.setattr(gateway, "serve", lambda _config: pytest.fail("started"))
+    log = tmp_path / "logs" / "audit.jsonl"
+    held(log)
+    assert main(["serve", "--config", str(gateway_config)]) == 2
+    err = capsys.readouterr().err
+    assert err.startswith("invalid gateway config: audit: another process") and not log.exists()
+    assert main(["serve", "--config", str(gateway_config), "--check"]) == 0  # takes no lock

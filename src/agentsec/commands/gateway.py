@@ -3,21 +3,25 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import math
 import sys
 import time
 from collections import Counter
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from agentsec import profiles
 from agentsec.sandbox import PolicyError
+
+if TYPE_CHECKING:
+    from agentsec.gateway import GatewayConfig
 
 ORDER = 80
 
 
 def cmd_serve(args: argparse.Namespace) -> int:
-    from agentsec.gateway import ConfigError, load_config, serve
+    from agentsec.gateway import ConfigError, load_config
     from agentsec.sandbox.policy import PolicyError
 
     if args.allow_monitor:
@@ -49,6 +53,20 @@ def cmd_serve(args: argparse.Namespace) -> int:
             return 2
         print(f"config ok: {len(config.upstreams)} upstream(s), policy {config.policies.revision}")
         return 0
+    from agentsec.commands.audit_keys import only_writer
+
+    with contextlib.ExitStack() as held:
+        try:
+            held.enter_context(only_writer(config.audit_file))
+        except OSError as e:
+            print(f"invalid gateway config: audit: {e}", file=sys.stderr)
+            return 2
+        return _serve(config)
+
+
+def _serve(config: GatewayConfig) -> int:
+    from agentsec.gateway import ConfigError, serve
+
     if config.bundle is not None and config.bundle.state_file is not None:
         from agentsec.gateway.bundle import write_state
 

@@ -84,13 +84,27 @@ _OVERLAP = 2_000  # characters shared by neighbouring pieces, so an order across
 SHELL_TOOLS = frozenset({"Bash", "PowerShell"})  # their git commits are checked for secrets
 
 
-def unquoted(command: str, comments: bool = False) -> str:
+# A redirection and its file, which may stand anywhere in a command: >x, 2>/dev/null, &>>x, 2>&1,
+# {fd}>x, <<<'', > >(cmd), 2>$(cmd), and the operator of a here-doc. Not >(cmd) alone. The parts
+# of the file exclude each other, so an open quote or ( is not tried in many ways.
+_GROUP = r"\((?:[^()]|\([^()]*\))*+\)"
+_REDIRECTION = re.compile(
+    r"(?:\{\w+(?:\[[^\s{\]]*\])?\}|(?<![^\s;&|()<>`])\d+)?"
+    r"(?:&>>?|[<>]&|<<<|<<-?|<>|>>|>\||<|>)[ \t]*"
+    rf"(?:[<>]{_GROUP}|(?:\\.|'[^']*'|\"(?:\\.|\$\([^()]*\)|[^\"\\])*+\"|\${_GROUP}|`[^`]*`"
+    r"|[^\s;&|()<>`'\"\\])++)",
+    re.DOTALL,
+)
+
+
+def unquoted(command: str, comments: bool = False, redirections: bool = True) -> str:
     """``command`` with bash's quotes and backslash escapes removed, as the program sees its
     words: ``ma''in`` is ``main``, ``"git"`` is ``git``, ``\\rm`` is ``rm``. Blanks and
     operators inside quotes, and an escaped blank, become ``_``, so a quoted message cannot
     start a command here.
     ``comments``: a ``#`` that starts a word runs to the end of its line, quotes and all, so
     the apostrophe in ``# don't`` does not quote the next line.
+    ``redirections``: False makes each a blank.
 
     shortcut: no expansion ($'\\x41', variables, globs); the raw command is checked as well.
     """
@@ -103,6 +117,10 @@ def unquoted(command: str, comments: bool = False) -> str:
             end = n if end < 0 else end
             out.append(command[i:end])
             i = end
+            continue
+        if not redirections and c in "<>&{0123456789" and (m := _REDIRECTION.match(command, i)):
+            out.append(" ")
+            i = m.end()
             continue
         if c == "\\":
             ch = command[i + 1 : i + 2]
@@ -127,14 +145,6 @@ def unquoted(command: str, comments: bool = False) -> str:
     return "".join(out)
 
 
-# A redirection and its file, which may stand anywhere in a command: >x, 2>/dev/null, &>>x, 2>&1,
-# {fd}>x, <<<x, and the operator of a here-doc. Not a process substitution: >(cmd).
-_REDIRECTION = re.compile(
-    r"(?:\{[\w\[\]]+\}|(?<![^\s;&|()<>`])\d+)?(?:&>>?|[<>]&|<<<|<<-?|<>|>>|>\||<|>)"
-    r"[ \t]*[^\s;&|()<>`]+"
-)
-
-
 def _other_readings(policy: Policy, name: str, raw: str, joined: str) -> list[str]:
     """What the policy's ``command`` rule says of the other ways the shell may read ``raw``;
     the policy itself checks ``joined``. This only adds denials, so a wrong guess about a
@@ -146,7 +156,8 @@ def _other_readings(policy: Policy, name: str, raw: str, joined: str) -> list[st
       here-doc cannot make the lines after it look quoted. Where all three can be wrong (a
       here-doc, a quote that is open at a line's end) also with only the quote characters and
       backslashes dropped, which no quote state changes. So is a command with ``eval``,
-      which runs its quoted text.
+      which runs its quoted text. And one with an escaped blank read as a blank, since
+      ``env -S git\\ push`` splits it.
     * Each of those also without its redirections (``>x git push``): ``deny_patterns``.
     """
     rule = policy.tools.get(name)
@@ -159,12 +170,20 @@ def _other_readings(policy: Policy, name: str, raw: str, joined: str) -> list[st
     errors = [f"{e} (with a line break kept)" for v in views for e in _rule_errors(v, arg)]
     if name == "Bash":
         texts = dict.fromkeys([joined, *views])
-        plain = dict.fromkeys(
-            p
-            for t in texts
-            for p in (unquoted(t), unquoted(t, True), "\n".join(map(unquoted, t.split("\n"))))
+        split = dict.fromkeys(re.sub(r"(\\\\)|\\(?=[ \t])", r"\1", t) for t in texts)
+        plain, bare = (
+            dict.fromkeys(
+                p
+                for t in texts | split
+                for p in (
+                    unquoted(t, False, kept),
+                    unquoted(t, True, kept),
+                    "\n".join(unquoted(x, False, kept) for x in t.split("\n")),
+                )
+            )
+            for kept in (True, False)
         )
-        plain |= dict.fromkeys(
+        loose = dict.fromkeys(
             dropped
             for t in texts
             for dropped in [re.sub(r"\$(?=['\"])|['\"\\]", "", t)]
@@ -172,7 +191,8 @@ def _other_readings(policy: Policy, name: str, raw: str, joined: str) -> list[st
             or re.search(r"\beval\b", dropped)
             or any(x.count("'") % 2 or x.count('"') % 2 for x in t.split("\n"))
         )
-        bare = dict.fromkeys(_REDIRECTION.sub(" ", p) for p in plain)
+        plain |= loose
+        bare |= dict.fromkeys(_REDIRECTION.sub(" ", p) for p in loose)
         errors += [
             f"{e} ({what} removed)"
             for what, ways, read in (

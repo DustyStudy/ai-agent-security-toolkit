@@ -9,13 +9,17 @@ import time
 
 import pytest
 
+from agentsec.integrations.claude_code import BLOCK
 from agentsec.integrations.claude_code_git import _git_calls, commit_secrets
+from agentsec.sandbox.validators import check_arg
 from tests.conftest import fake_github_token
 from tests.test_claude_code_hook_events import (
     git,
     hermetic_git,  # noqa: F401 - autouse fixture
     init_repo,
 )
+from tests.test_claude_code_shell_rules import RULE
+from tests.test_secfix_dec27_B import PUSH, example
 
 pytestmark = pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
 
@@ -109,3 +113,96 @@ def test_apostrophe_outside_a_string_is_over_scanned_not_refused(repos, tool, co
 )
 def test_apostrophe_does_not_open_what_cannot_be_checked(repos, line, reason):
     assert reason in reasons(line, repos[0])
+
+
+# ------------------------------------------------- B3: git, or its words, from the shell
+@pytest.mark.parametrize(
+    "tool, command",
+    [
+        ("Bash", "$(which git) commit -am x"),
+        ("Bash", '"$(command -v git)" -C . commit -am x'),
+        ("Bash", "`which git` commit -am x"),
+        ("Bash", "bash -c 'git \"$@\"' _ commit -am x"),
+        ("Bash", "set -- commit -am x; git ${@}"),
+        ("Bash", "echo commit -am x | xargs git"),
+        ("Bash", "echo commit -am x | xargs -n 9 /usr/bin/git; ls"),
+        ("PowerShell", "& (Get-Command git) commit -am x"),
+        ("PowerShell", "& (gcm git.exe).Source commit -am x"),
+    ],
+)
+def test_git_or_its_words_from_the_shell_are_seen(repos, tool, command):
+    assert reasons(command, repos[0], tool) == ""
+    assert "credential in f.txt" in reasons(command, repos[1], tool)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "$(which git) status; echo commit",
+        "git log --format=%H --grep commit | xargs git show",
+        "ls commit | xargs grep digit",
+    ],
+)
+def test_other_git_from_the_shell_is_no_commit(repos, command):
+    assert reasons(command, repos[1]) == ""
+
+
+# ------------------------------------------------- B5: names Windows drops the end of
+@pytest.mark.parametrize("name", ["a.", "a "])
+def test_untracked_file_with_a_dot_or_a_blank_at_its_end_is_read(tmp_path, name):
+    init_repo(tmp_path)
+    path = ("\\\\?\\" if os.name == "nt" else "") + os.path.join(tmp_path, name)
+    for text, found in (("ok\n", False), (TOKEN + "\n", True)):
+        with open(path, "w") as fh:
+            fh.write(text)
+        said = reasons("git add ok.txt && git commit -m x", tmp_path)
+        assert said.startswith(f"git commit would record a credential in {name} (") == found
+        assert found or not said
+
+
+# ------------------------------------------------- B4: the example policy's shell rules
+FORCE = PUSH.removesuffix(" main")
+DELETE = "r" + "m -rf "
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        *(f"{FORCE} {ref}" for ref in ("@", "HEAD", "x:@", "+@")),
+        "gi" + "t push origin +@",
+        *(DELETE + home for home in ("~root", "~root/", "~bob/*", "~a.b-c")),
+        *(f"timeout {t} {PUSH}" for t in ("infinity", "0x5", "5e0", "+5", "-k 5 1h", "$T")),
+        f"/usr/bin/timeout -s KILL inf sudo {PUSH}",
+        *(f"watch {q}{PUSH}{q}" for q in ("'", '"')),
+        f"watch -n1 '{DELETE}/'",
+    ],
+)
+def test_example_rules_deny_plain_spellings(tmp_path, command):
+    assert example(command, tmp_path) == BLOCK
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        *(f"{FORCE} {ref}" for ref in ("@{u}", "user@feat", "feat", "@feat")),
+        "gi" + "t push origin @",
+        *(DELETE + path for path in ("~bob/build", "~/.cache/pip", "src/old~", "a~b")),
+        "timeout 5 npm test",
+        "timeout 1m gi" + "t push origin main",
+        "watch -n 5 'kubectl get pods'",
+    ],
+)
+def test_example_rules_allow_near_misses(tmp_path, command):
+    assert example(command, tmp_path) == 0
+
+
+@pytest.mark.parametrize(
+    "unit", ["timeout ", "timeout x ", "timeout -k x ", "timeout flock ", "~a", "~a.", "@ "]
+)
+def test_example_rules_stay_fast(unit):
+    command = unit * (7980 // len(unit))
+    start = time.perf_counter()
+    check_arg(command + " push", RULE)
+    check_arg(f"{DELETE}{command}", RULE)
+    check_arg(f"{FORCE} {command}", RULE)
+    assert time.perf_counter() - start < 5

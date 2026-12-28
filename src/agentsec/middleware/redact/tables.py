@@ -182,11 +182,19 @@ _BRACKETS = (("(", ")"), ("[", "]"), ("{", "}"))
 _NOT_A_COLUMN = re.compile(r"\[REDACTED:[a-z0-9_]+\]|[a-z_]++[=:(](?=.*\d)[a-z0-9_=:|(),. -]*+")
 
 
+# In a line of data: a clock time or an address with a port, an IPv6 or e-mail address, a path.
+_DATA = re.compile(
+    r"\d:\d|\d::|::\d|:[/\\]|[^\s@]@[^\s@,;|]+\.\w|(?:\A|(?<=[,;|\t\"]))/"
+)
+
+
 def _odd_header(line: str) -> str | None:
     """The kind of a header with a cell that is no plain name (empty, "usage %", "site:url",
     "last, first", more than 4 words), as pandas and R write one: a credential's name is a cell of
     its own. Of two separators, the one that makes more cells."""
     best, most = None, 1
+    if _DATA.search(line):  # an event log's row (time,user,password,ok)
+        return None
     for kind, sep in ((",", ","), (";", ";"), ("tsv", "\t"), ("psv", "|")):
         if sep not in line or ('"' not in line and _PROSE_CELL.search(line) and kind != "tsv"):
             continue

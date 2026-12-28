@@ -500,11 +500,13 @@ def _yaml_block(indicator: str, indent: str = "") -> str:
 _YAML_BLOCK = _yaml_block(r"[|>][1-9+-]{0,2}")
 
 # A heredoc (HCL, Ruby, PHP, Perl, the shell's $(cat <<'EOF'): <<EOT, <<-EOT, <<~EOT.chomp,
-# <<<'EOT', then up to 256 lines (group 3) to the one that is the word alone. With no such line
-# (a text cut short) the value is the next 16. PowerShell's here-string (@" to a line that starts
-# with "@) is read the same way. In each, group 2 is what ends it.
+# PHP's <<<'EOT' (the shell's <<< is a here-string), then up to 256 lines (group 3) to the one that
+# is the word alone. With no such line (a text cut short) the value is the next 16. PowerShell's
+# here-string (@" to a line that starts with "@) is read the same way. In each, group 2 is what
+# ends it.
 _HEREDOC_OP = (
-    r"[ \t]*+(?:[:?]?=>?|:)[ \t]*+(?:\\{0,7}[\"']?(?:\$\(|`)[ \t]*+cat[ \t]*+(?:-[ \t]++)?)?"
+    r"[ \t]*+(?:[:?]?=>?|:)[ \t]*+"
+    r"(?:\\{0,7}[\"']?(?:\$\(|`)[ \t]*+cat[ \t]*+(?:-[ \t]++)?(?!<<<))?"
 )
 _HEREDOC_WORD = r"<<<?[-~]?[ \t]*+\\?([\"']?)([A-Za-z_]\w{0,63}+)\1"
 HEREDOC_OPEN = _HEREDOC_OP + _HEREDOC_WORD

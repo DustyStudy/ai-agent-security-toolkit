@@ -1,0 +1,127 @@
+"""Redaction after round 2 of the Dec 27 review: log rows read as table headers, odd headers that
+hid their table, the shell's <<<, highlighted HTML, label strings and cut here-strings."""
+
+from __future__ import annotations
+
+import pytest
+
+from agentsec.middleware.dlp import DEFAULT_DLP
+from agentsec.middleware.redact import redact_text
+
+# Fake secrets, joined at runtime.
+S1, S2 = "Zq9v" + "Tmx4", "Lp7R" + "w2Kd"
+S = S1 + S2
+T = "Hj3n" + "Xc8b" + "Vf5g" + "Ys1m"
+PW = "pass" + "word"
+MARK = f"[REDACTED:{PW}_assignment]"
+
+
+def _hidden(text: str) -> str:
+    """The redacted text: no part of either secret is left in it, DLP cuts them from an answer,
+    and blocks a tool argument."""
+    out = redact_text(text)[0]
+    for reader in (out, DEFAULT_DLP.scan(text, "output").text):
+        assert not [p for p in (S1, S2, T) if p in reader], reader
+    assert DEFAULT_DLP.scan_args({"x": text}, "http").action == "block"
+    return out
+
+
+# --- Tables ---------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("sep", [",", ";", "\t", "|", '","'])
+@pytest.mark.parametrize(
+    "first",
+    [
+        "2026-12-01T10:00:00Z",
+        "2026-12-01 10:00",
+        "12/1/2026 9:05:01 AM",
+        "[01/Dec/2026:10:00:00 +0000]",
+        "al@example.org",
+        "10.0.0.1:52344",
+        "2001:db8::1",
+        "::1",
+        "/login?a=b",
+        "https://example.org/login",
+        "C:\\Users\\al",
+    ],
+)
+def test_a_log_row_that_says_password_heads_no_table(sep: str, first: str) -> None:
+    rows = [(first, "al", PW, "ok"), (first, "bo", "publickey", "ok"), (first, "cy", "totp", "no")]
+    text = "\n".join(sep.join(row) for row in rows)
+    text = '"' + text.replace("\n", '"\n"') + '"\n' if sep == '","' else text + "\n"
+    head = sep.join(("time", "user", "method", "result"))
+    for whole in (text, f"{head}\n{text}"):
+        assert redact_text(whole)[0] == whole
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"id;last, first;{PW}\n1;x;{S}\n2;Doe, Jo;{T}\n",
+        f"id,a; b,{PW}\n1,x,{S}\n",
+        f"id,usage | limit,{PW}\n1,x,{S}\n",
+        f"id|last, first|{PW}\n1|x|{S}\n",
+        f"user@host,@timestamp,{PW}\nal,1,{S}\n",
+        f"id,site:url,ratio (1/2),{PW}\n1,x,2,{S}\n",
+    ],
+)
+def test_a_header_cell_may_hold_another_separator(text: str) -> None:
+    _hidden(text)
+
+
+@pytest.mark.parametrize("cell", ["a (b", '5"', " x", "[x", "it's"])
+def test_the_first_row_under_an_odd_header_may_look_odd(cell: str) -> None:
+    out = _hidden(f",user,{PW},note\n0,al,{S},{cell}\n1,bo,{T},x\n")
+    assert out == f",user,{PW},note\n0,al,{MARK},{cell}\n1,bo,{MARK},x\n"
+    _hidden(f",user,{PW}\n0, al, {S}\n")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"Set the host, {PW}; then the port, user, and db.\nThen save; restart, and retry.\n",
+        f"f(a:b,{PW},c)\ng(d:e,h,i)\n",
+        f"{{a:1,{PW},c}}\n{{b:2,user,d}}\n",
+    ],
+)
+def test_prose_and_code_head_no_table(text: str) -> None:
+    assert redact_text(text)[0] == text
+
+
+# --- The shell's here-string ----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "value", [f"'{S}'", f'"{S}"', S, f"'bob {S}'", f"$'{S1}\\'{S2}'", f"{S1},{S2}"]
+)
+@pytest.mark.parametrize(
+    "line",
+    [
+        "read -r DB_PASSWORD <<< {}",
+        "read -r DB_PASSWORD <<<{}",
+        f"IFS=: read -r user {PW} <<< {{}}",
+        "DB_PASSWORD=$(cat <<< {} )",
+        'DB_PASSWORD="$(cat <<< {} )"',
+    ],
+)
+def test_a_here_string_is_cut_and_the_next_lines_stay(line: str, value: str) -> None:
+    out = _hidden(line.format(value) + "\necho one\necho two\n")
+    assert out.endswith("\necho one\necho two\n")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f'read -r user {PW} <<<"$creds"\necho one\necho two\n',
+        f'read -r {PW} <<< "$(vault read x)"\necho one\n',
+        f"read -r {PW} <<< $CREDS\necho one\n",
+        "cat <<< hello\necho one\n",
+    ],
+)
+def test_a_here_string_with_no_secret_stays(text: str) -> None:
+    assert redact_text(text)[0] == text
+
+
+def test_phps_heredoc_is_still_cut() -> None:
+    assert _hidden(f"${PW} = <<<EOT\n{S}\n{T}\nEOT;\n$x = 1;\n").endswith("$x = 1;\n")

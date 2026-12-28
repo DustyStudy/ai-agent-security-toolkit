@@ -124,6 +124,8 @@ def _xml_named(tags: str, name: str, value: str) -> re.Pattern[str]:
     )
 
 
+# The shell's read, up to the name of the variable it sets.
+_READ = r"(?<![\w-])(?:read|mapfile|readarray)[ \t](?:[^\n;|&<>]{0,128}?[^\w\n;|&<>])??\w{0,64}?"
 _NVU_UNIT = r"[^\s,;}\]\"']"  # one character of an unquoted name=value value
 
 
@@ -611,6 +613,15 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
         )
         for rule in (
             _Rule(kind, "secret", re.compile(name + _ESC_QUOTE + _YAML_BLOCK), group=2),
+            # The shell's here-string: read NAME <<< x, NAME=$(cat <<< x). A "$x" is a variable there,
+            # in small letters too.
+            *_assignment_rules(
+                kind,
+                f"(?:{_READ}{name}|{name}=[\"']?(?:\\$\\(|`)[ \\t]*+cat)[ \\t]*+<<<[ \\t]*+"
+                + r"(?!\"?\$(?:\w++|\{\w++\})(?:[\"\s)]|\Z))",
+                _holds_value,
+                comma=True,
+            ),
             *(
                 _Rule(
                     kind,
@@ -623,12 +634,7 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
                     (name + _ESC_QUOTE + _HEREDOC_OP, _HEREDOC),
                     (name + _ESC_QUOTE + r"[ \t]*+=[ \t]*+", _HERE_STRING),
                     # The shell's read NAME <<EOF, mapfile NAME <<EOF.
-                    (
-                        r"(?<![\w-])(?:read|mapfile|readarray)[ \t](?:[^\n;|&<>]{0,128}?[^\w\n;|&<>])??\w{0,64}?"
-                        + name
-                        + r"[ \t]*+",
-                        _HEREDOC,
-                    ),
+                    (_READ + name + r"[ \t]*+(?!<<<)", _HEREDOC),
                 )
             ),
         )

@@ -186,9 +186,7 @@ _NOT_A_COLUMN = re.compile(r"\[REDACTED:[a-z0-9_]+\]|[a-z_]++[=:(](?=.*\d)[a-z0-
 
 
 # In a line of data: a clock time or an address with a port, an IPv6 or e-mail address, a path.
-_DATA = re.compile(
-    r"\d:\d|\d::|::\d|:[/\\]|[^\s@]@[^\s@,;|]+\.\w|(?:\A|(?<=[,;|\t\"]))/"
-)
+_DATA = re.compile(r"\d:\d|\d::|::\d|:[/\\]|[^\s@]@[^\s@,;|]+\.\w|(?:\A|(?<=[,;|\t\"]))/")
 
 
 def _odd_header(line: str) -> str | None:

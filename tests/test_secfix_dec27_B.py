@@ -160,6 +160,37 @@ def test_key_indented_in_yaml_is_found(repo):  # noqa: F811
     assert "private_key_block" in commit_secrets("git commit -am x", str(repo))[0]
 
 
+def test_large_file_with_indented_base64_is_read_around_the_change(repo, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(claude_code_git, "MAX_DIFF_BYTES", 40_000)
+    monkeypatch.setattr(claude_code_git, "_KEY_REACH", 8_000)
+    rows = [f"    iVBORw0K{i:056}\n" for i in range(1500)]
+    image, other = "".join(rows), "".join(rows).replace("w0K", "x1L")
+    old, new = pem(indent="    "), pem(indent="    ")
+    add_file(repo, "big.resx", image + old + other)
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "big")
+    for change, reasons in (
+        (image.replace("iVBOR", "iVBOX", 1) + old + other, 0),  # the key did not change
+        (image + new + other, 1),
+        (image + old + other.replace("iVBOR", "iVBOX", 1), 0),
+    ):
+        git(repo, "read-tree", "HEAD")
+        (repo / "big.resx").write_text(change, newline="\n")
+        found = commit_secrets("git commit -am x", str(repo))
+        assert len(found) == reasons and all("big.resx" in f for f in found)
+        git(repo, "add", "-A")
+        found = commit_secrets("git commit -m x", str(repo))
+        assert len(found) == reasons and all("big.resx" in f for f in found)
+    # Changes far apart are not read in part, and neither is a file past the hard limit.
+    far = "    iVBOX\n".replace("X", "X" * 50)
+    far = far + image + old + other + far
+    (repo / "big.resx").write_text(far, newline="\n")
+    assert "are over 40000 bytes" in commit_secrets("git commit -am x", str(repo))[0]
+    monkeypatch.setattr(claude_code_git, "_MAX_PART_BYTES", 100_000)
+    (repo / "big.resx").write_text(image + new + other, newline="\n")
+    assert "over 100000 bytes" in commit_secrets("git commit -am x", str(repo))[0]
+
+
 def conflict(repo, name, ours, theirs):  # noqa: F811
     stage(repo, name, pem())
     git(repo, "commit", "-qm", "base")
@@ -264,8 +295,21 @@ def test_other_foreach_commands_are_not_held_to_it(nested):
         "git commit -m 'run git submodule foreach git commit'",
         "git log --grep 'submodule foreach git commit'",
         'git -C "$X" submodule foreach git pull',
+        "git submodule foreach 'echo $name ${sm_path}'; bash -c 'git commit -am x'",
+        'git submodule foreach git pull; test -n "$(git commit -am x)"',
+        "git submodule foreach git status; ssh h 'cd /srv && git commit -am x'",
+        'git submodule foreach git pull; echo "now run git commit"',
+        'git submodule foreach git pull; git commit -am x -m "then `date` git commit"',
     ):
         assert commit_secrets(command, str(nested)) == [], command
+    for command in (  # what foreach runs is not in its own words
+        "X='git commit -am x'; git submodule foreach \"$X\"",
+        "echo 'git commit -am x' | git submodule foreach bash",
+        "git submodule foreach 'echo '\\''a'\\''; git commit -am x'",
+        "git submodule foreach \"$(echo 'git commit -am x')\"",
+        "git submodule foreach git pull; git submodule foreach 'git commit -am x'",
+    ):
+        assert "k.txt" in commit_secrets(command, str(nested))[0], command
     # Many clean submodules are no reason to deny.
     (nested / "a sub" / "k.txt").unlink()
     names = "".join(f'[submodule "s{i}"]\n\tpath = s{i}\n\turl = x\n' for i in range(12))
@@ -305,13 +349,31 @@ def test_for_each_repo_commit_is_denied(repo):  # noqa: F811
     ["-c", "export ", "(export ", "-c export ", "{GIT_DIR,", "GIT_{", "GIT_DIR ", "Env: -a ",
      "CDPATH=", "git submodule ", "git submodule foreach ", "for-each-repo ", "'a'", '"', "$(",
      "(", "echo 'a' | ", "echo 'a' $(", "a\\nE\\n", "$", "{a,b}= ", "export {a,b} ", "a=1 ",
-     "git gi? {a,b} ", "!"],
+     "git gi? {a,b} ", "!", "command -p ", "declare -n ", "ni Env: ", "git log | ",
+     "git submodule foreach $x ", "a='1 2' ", '\\"'],
 )  # fmt: skip
 def test_long_commit_line_stays_fast(repo, tool, unit):  # noqa: F811
     command = "git commit -m x # pwsh ^ `u{41} $'\\x41' " + unit * (190_000 // len(unit))
     start = time.perf_counter()
     commit_secrets(command, str(repo), tool)
     assert time.perf_counter() - start < 12.0
+
+
+@pytest.mark.parametrize(
+    "unit",
+    ["<a ", "&>x ", ">|x ", "2>&1 ", "a=1 <a ", "'a' > ", "1", "<", "command -p ", "time -a",
+     "declare -n a=b ", "declare -", "printf -v", '\\"', "$(git log 'a') ", "git log 'a' | cat | ",
+     "git --no-pager ", "git -C a "],
+)  # fmt: skip
+def test_reading_a_long_line_is_linear(unit):
+    text = "git commit -m 'x' ; " + unit * (190_000 // len(unit))
+    start = time.perf_counter()
+    claude_code_git._literals(text)
+    claude_code_git._names_env_item(text)
+    code = f"{claude_code_git._bare(text)} {claude_code_git._one_word(text)}"
+    names = claude_code_git._MOVED_NAMES
+    claude_code_git._sets(code, claude_code_git._MOVED_NAME, names, "Bash")
+    assert time.perf_counter() - start < 6.0
 
 
 @pytest.mark.parametrize("tool", ["Bash", "PowerShell"])
@@ -393,6 +455,73 @@ MOVED = [
     ("Bash", 'git commit -m "${GIT_DIR:=x}"'),
     ("Bash", "cat <<'E' > f \\\n && true\na \\\nE\nexport GIT_DIR=x\ngit commit -F f\nE\n"),
     ("Bash", "cat <<'E' > f\r\na\nE\nb '\nE\r\nexport GIT_DIR=x; git commit -m 'x'"),
+    # Behind a redirection, an option of the keyword, or a value with a blank in it.
+    ("Bash", "set -a; <.git/p read GIT_INDEX_FILE; git commit -m x"),
+    ("Bash", "set -a; <<<.git/alt read -r GIT_INDEX_FILE; git commit -m x"),
+    ("Bash", "set -a; 2>/dev/null <'my p' read GIT_INDEX_FILE; git commit -m x"),
+    ("Bash", "set -a; 2>&1 X=1 0< .git/p read GIT_INDEX_FILE; git commit -m x"),
+    ("Bash", "set -a; >|x &>x <.git/p read GIT_INDEX_FILE; git commit -m x"),
+    ("Bash", "set -a; time -p read GIT_INDEX_FILE <.git/p; git commit -m x"),
+    ("Bash", "set -a; time -p -- read GIT_INDEX_FILE <.git/p; git commit -m x"),
+    ("Bash", "set -a; command -p -- read GIT_INDEX_FILE <.git/p; git commit -m x"),
+    ("Bash", "set -a; builtin -- read GIT_INDEX_FILE <.git/p; git commit -m x"),
+    ("Bash", "set -a; a='1 2' read GIT_INDEX_FILE <.git/p; git commit -m x"),
+    ("Bash", 'set -a; IFS="$x;y" read GIT_INDEX_FILE <.git/p; git commit -m x'),
+    ("Bash", "set -a; a=\"\\\" '\" b='(' read GIT_INDEX_FILE <.git/p; git commit -m x"),
+    ("Bash", "set -a; declare -n r=GIT_INDEX_FILE; r=.git/alt; git commit -m x"),
+    ("Bash", "set -a; a=1 typeset -gn q=x r=GIT_INDEX_FILE; r=.git/alt; git commit -m x"),
+    ("Bash", "set -a; printf -vGIT_INDEX_FILE .git/alt; git commit -m x"),
+    # A # inside a word, and a here-doc whose delimiter goes on after a $.
+    ("Bash", ": $(true)#'\ngit commit -m '; export GIT_DIR=x; git commit -m x #' # '"),
+    ("Bash", ": <(true)#'\ngit commit -m '; export GIT_DIR=x; git commit -m x #' # '"),
+    ("Bash", ": \\ #'\ngit commit -m '; export GIT_DIR=x; git commit -m x #' # '"),
+    ("Bash", ": \\;#'\ngit commit -m '; export GIT_DIR=x; git commit -m x #' # '"),
+    ("Bash", ": \\\\#'\ngit commit -m '; export GIT_DIR=x; git commit -m x #' # '"),
+    ("Bash", "cat <<E$x\nE\ngit commit -m '\nE$x\nexport GIT_DIR=x; git commit -m x #'"),
+    ("Bash", "cat <<E${x}\nE\ngit commit -m '\nE${x}\nexport GIT_DIR=x; git commit -m x #'"),
+    ("Bash", "cat <<E\"$x\"\nE\ngit commit -m '\nE$x\nexport GIT_DIR=x; git commit #'"),
+    ("Bash", ": a$(true)$(true)#'\ngit commit -m '; export GIT_DIR=x; git commit -m x #' # '"),
+    ("Bash", ": $(# it\n)'\ngit commit -m '; export GIT_DIR=x; git commit -m x #' # '"),
+    ("Bash", "cat <<-E$\nE\ngit commit -m '\nE$\nexport GIT_DIR=x; git commit -m x #'"),
+    ("Bash", "set -a; {fd}<p read GIT_INDEX_FILE <&$fd; git commit -m x"),
+    ("Bash", "set -a; <&3 >&2 b[1]='x y' read GIT_INDEX_FILE 3<p; git commit -m x"),
+    ("Bash", "set -a; if ! time -p <p read GIT_INDEX_FILE; then :; fi; git commit -m x"),
+    ("Bash", "set -a; command -p builtin read GIT_INDEX_FILE <p; git commit -m x"),
+    ("Bash", 'pwsh -c "ni Env: -Value a -Name GIT_INDEX_FILE; git commit -m x"'),
+    # Text git stores or writes out, which something in the line may run.
+    *(
+        ("Bash", command.replace("RUN", "GIT_INDEX_FILE=.git/alt git commit -m y"))
+        for command in (
+            "git rev-parse 'RUN' > .git/f; bash .git/f",
+            "git rev-parse 'RUN' > .git/f; .git/f",
+            "git rev-parse 'RUN' 2>.git/f; .git/f",
+            "git rev-parse 'RUN' > 2; ./2",
+            "git log -1 --format='tformat:RUN' >.git/f; .git/f",
+            "git log -1 '--output=.git/f' --format='tformat:RUN'; .git/f",
+            "git log -1 --outp''ut .git/f --format='tformat:RUN'; .git/f",
+            "git log -1 --format='tformat:RUN' | cat > .git/f; .git/f",
+            "git log -1 --format='tformat:RUN' | tee .git/f; .git/f",
+            "git log -1 --format='tformat:RUN' | (while read -r l; do env $l; done)",
+            "(git log -1 --format='tformat:RUN') > .git/f; .git/f",
+            "{ git log -1 --format='tformat:RUN'; } > .git/f; .git/f",
+            "exec 3>.git/f; git log -1 --format='tformat:RUN' >&3; .git/f",
+            "git tag -a -m 'RUN' v1; git tag -l --format='%(contents)' v1 | bash",
+            "git tag -a -m 'RUN' v1; git for-each-ref --format='%(contents)' | sh",
+            "git tag -a -m 'RUN' v1; git cat-file tag v1 | while read -r l; do env $l; done",
+            "git commit -m 'RUN'; git show -s --format=%B | awk '{system($0)}'",
+            "git commit -m 'RUN'; while read -r l; do env $l; done < <(git log -1 --format=%B)",
+            "git notes add -m 'RUN'; git -c a.b=" + "c" * 2100 + " notes show >&f; ./f; git commit",
+            "git stash push -m 'RUN'; git stash list --format=%gs > f; ./f; git commit",
+            "git commit -m 'env RUN'; $(git log -1 --format=%B)",
+            "git commit -m 'env RUN'; x=$(git log -1 --format=%B); $x",
+            "git commit -m 'RUN'; git log -1 --format=%B > .git/f; .git/f",
+            "git commit -m 'RUN'; ba''sh .git/COMMIT*",
+            "git commit -m 'RUN'; .git/COMMIT_EDITMSG",
+            "git -c core.editor=bash commit -e -m 'RUN'",
+            "git config core.editor bash; git commit -e -m 'RUN'",
+            "EDITOR=bash git tag -a -e -m 'RUN' v1; git commit -m x",
+        )
+    ),
     ("PowerShell", "bash -c 'read GIT_DIR < f; export GIT_DIR; git commit -m x'"),
     ("PowerShell", "Remove-Item Env:/X; $env:GIT_DIR = 'x'; git commit -m x"),
     ("PowerShell", "Remove-Item Env:GIT_DIR; Set-Item Env:GIT_DIR x; git commit -m x"),
@@ -402,6 +531,12 @@ MOVED = [
     ("PowerShell", "Set-Item Env:\\GIT_INDEX_FILE .git/alt; git commit -m x"),
     ("PowerShell", "New-Item -Path Env: -Name GIT_INDEX_FILE -Value a; git commit -m x"),
     ("PowerShell", "[Environment]::SetEnvironmentVariable('GIT_INDEX_FILE', 'a'); git commit"),
+    ("PowerShell", "ni Env: -Value .git/alt -Name GIT_INDEX_FILE; git commit -m x"),
+    ("PowerShell", "ni Env: -Value 'a;b c' -Name 'GIT_INDEX_FILE'; git commit -m x"),
+    ("PowerShell", "New-Item -Name GIT_INDEX_FILE -Value .git/alt -Path Env:/; git commit -m x"),
+    ("PowerShell", "Rename-Item Env:MY GIT_INDEX_FILE; git commit -m x"),
+    ("PowerShell", "rni -NewName GIT_INDEX_FILE -Path Env:/MY; git commit -m x"),
+    ("PowerShell", "Set-Item Environment::GIT_INDEX_FILE .git/alt; git commit -m x"),
 ]
 
 
@@ -469,6 +604,14 @@ def heredoc(body: str, delimiter: str = "'EOF'") -> str:
         'for f in "$GIT_DIR"/hooks; do echo $f; done; git commit -m x',
         'export ROOT="${GIT_WORK_TREE}/x"; git commit -m x',
         "printf '%s' $GIT_DIR; git commit -m x",
+        "git status --short | head -5; git commit -am 'docs: GIT_DIR=x' && git log -1 | cat",
+        "git commit -am 'docs: GIT_DIR=x' > /dev/null 2>&1; git push -u origin "
+        '"$(git branch --show-current)" 2>&1 | tail -3',
+        "git add tools/check.sh cmd/main.go; git commit -am 'docs: GIT_DIR=x' # done",
+        'top="$(git rev-parse --show-toplevel)" && ' + heredoc("fix #1\n\nread GIT_DIR"),
+        "2>/dev/null read -r line < f; git commit -am x",
+        "declare -n r=GIT_X; declare -x ROOT=GIT_DIR; git commit -am x",
+        "time -p git log --grep GIT_DIR; git commit -am x",
     ],
 )
 def test_commits_that_move_nothing_still_pass(repo, command):  # noqa: F811
@@ -486,11 +629,31 @@ def test_commits_that_move_nothing_still_pass(repo, command):  # noqa: F811
         "[Environment]::SetEnvironmentVariable('GIT_DIR', $null); git commit -am x",
         "@'\nhook: say why\n\nexport GIT_DIR is refused\n'@ | git commit -a -F -",
         "cd sub; git commit -am 'docs: CDPATH=/x'",
+        "New-Item a.txt; Get-ChildItem Env: ; 'GIT_DIR'; git commit -am x",
+        "Rename-Item Env:GIT_X MY; git commit -am x",
     ],
 )
 def test_powershell_commits_that_move_nothing_pass(repo, command):  # noqa: F811
     (repo / "sub").mkdir()
     assert commit_secrets(command, str(repo), "PowerShell") == []
+
+
+def test_text_a_git_command_stores_or_prints_is_searched_where_it_may_run(repo):  # noqa: F811
+    (repo / "k.txt").write_text(TOKEN)
+    run = "'tformat:git add -A; git commit -m y'"
+    for command in (
+        f"git log -1 --format={run} > .git/f; bash .git/f",
+        f"git tag -a -m {run} v1; git tag -l --format='%(contents)' v1 | bash",
+        f"git tag -a -m {run} v1; git tag -l --format='%(contents)' v1 | bash; echo $?",
+    ):
+        assert "k.txt" in commit_secrets(command, str(repo))[0], command
+    for command in (  # a message that only names git commit, as docs/REFERENCE.md says
+        "git commit --allow-empty -m 'fix git commit' $X",
+        "git log --grep 'git commit' $X",
+        "git log --grep 'git commit' # x",
+        "git log --grep 'git commit' | head -3",
+    ):
+        assert commit_secrets(command, str(repo)) == [], command
 
 
 def test_a_message_is_still_checked_for_a_secret(repo):  # noqa: F811

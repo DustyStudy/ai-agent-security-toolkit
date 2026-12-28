@@ -345,7 +345,7 @@ def test_a_long_value_is_not_streamed_before_its_end(text: str) -> None:
         f"tool --{PW} $'{S1}\\n{S2}' run",
         f"mysql -u root -p$'{S}' run",
         f"sshpass -p $'{S}' ssh run",
-        f"curl -u $'bob:{S1}\\'{S2}' https://x/run",
+        "curl -u" + f" $'bob:{S1}\\'{S2}' https://x/run",
         f"curl -u bob:$'{S1} {S2}' https://x/run",
         f"curl -u bob:'{S1} {S2}' https://x/run",
         f'curl -u bob:"{S1} {S2}" https://x/run',

@@ -283,6 +283,9 @@ What the verifier says when files are missing:
 Each replica writes its own chain to its own file. Set `AGENTSEC_REPLICA_ID` (Helm: the pod name);
 every record and checkpoint then carries `replica_id`. Verify one replica file at a time against that
 replica's anchor directory. Never point two processes at one file: the chain forks.
+`agentsec pdp serve`, `pdp clear-session --audit` and `audit-rotate` refuse (exit 2) a file that
+another of them is writing, by a lock on `<file>.lock`. The gateway, the LiteLLM plugin and your own
+`FileSink` take no such lock: stop them before `audit-rotate`.
 
 ## 5. Record fields (0.26)
 

@@ -13,6 +13,7 @@ from agentsec.flow.labels import UNREADABLE, Label, label_of
 UNTRUSTED_TO_SINK = "flow.untrusted_to_sink"
 SENSITIVE_TO_SINK = "flow.sensitive_to_sink"
 TOGETHER = "(arguments read together)"
+_FP_BYTES = 8  # argchecks._fp's digest size
 
 
 @dataclass(frozen=True)
@@ -97,24 +98,36 @@ class ValueLabels:
         of labelling every later argument with it."""
         from agentsec.sandbox import argchecks
 
-        label = Label(frozenset({source}), untrusted=untrusted, sensitive=sensitive)
         if not (untrusted or sensitive):
             return
         windows: set[bytes] = set()
         # URLs only as untrusted: a public post may name a public page a ticket names too.
         urls: set[bytes] | None = set() if untrusted else None
-        url_label = Label(label.sources, untrusted=True)
         try:
             found = argchecks.value_fingerprints(value, windows=windows, urls=urls)
         except argchecks.Unreadable:
             if strict:
                 raise
             found = None
+        label = Label(frozenset({source}), untrusted=untrusted, sensitive=sensitive)
+        self.record_fingerprints(label, found, windows, urls)
+
+    def record_fingerprints(
+        self, label: Label, found: set[bytes] | None, windows: set[bytes], urls: set[bytes] | None
+    ) -> None:
+        """Store what :meth:`record` computed (``found`` None: unreadable). The PDP computes
+        outside its session lease and calls this under it. Changes ``found``."""
+        from agentsec.sandbox import argchecks
+
+        url_label = Label(label.sources, untrusted=True)
         with self._lock:
             kept = len(self._fps) - self._windows
             new_fps = () if found is None else (found | (urls or set())) - self._fps.keys()
-            if found is None or kept + len(new_fps) > self._max:
-                self._overflow = self._overflow | label
+            over = self._overflow
+            # Once every argument has the label, one more fingerprint of it changes no answer.
+            full = over.untrusted >= label.untrusted and over.sensitive >= label.sensitive
+            if found is None or full or kept + len(new_fps) > self._max:
+                self._overflow = over | label
                 return
             added = len(windows - self._fps.keys() - found)
             if self._windows + added <= argchecks.MAX_WINDOWS:
@@ -128,6 +141,46 @@ class ValueLabels:
                 if new != old:
                     self._fps[fp] = new
                     self._version += 1
+
+    def to_record(self) -> dict[str, Any]:
+        """Labels that are all untrusted, as JSON data for :meth:`from_record`. Which source a
+        fingerprint came from is not kept: each gets all of them. After an overflow there are no
+        fingerprints either: every argument is labeled already."""
+        with self._lock:
+            full = self._overflow.untrusted
+            labels = {self._overflow, *self._fps.values()}
+            return {
+                # one string: far faster to read than a list
+                "fps": "" if full else b"".join(self._fps).hex(),
+                "windows": 0 if full else self._windows,
+                "overflow": full,
+                "sources": sorted(frozenset().union(*(label.sources for label in labels))),
+            }
+
+    @classmethod
+    def from_record(cls, record: Any) -> ValueLabels:
+        """What :meth:`to_record` stored. ValueError if it cannot be that: a damaged record must
+        never read as no labels."""
+        fps, windows, overflow, sources = (
+            record.get(k) if isinstance(record, dict) else None
+            for k in ("fps", "windows", "overflow", "sources")
+        )
+        if not (
+            isinstance(fps, str)
+            and type(windows) is int
+            and type(overflow) is bool
+            and isinstance(sources, list)
+            and all(isinstance(s, str) for s in sources)
+        ):
+            raise ValueError("value-label record is malformed")
+        data = bytes.fromhex(fps)
+        if len(data) % _FP_BYTES or not 0 <= windows <= len(data) // _FP_BYTES:
+            raise ValueError("value-label record is malformed")
+        out, label = cls(), Label(frozenset(sources), untrusted=True)
+        out._fps = {data[i : i + _FP_BYTES]: label for i in range(0, len(data), _FP_BYTES)}
+        out._windows = windows
+        out._overflow = label if overflow else Label()
+        return out
 
     @property
     def state(self) -> tuple[int, Label]:

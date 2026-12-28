@@ -36,9 +36,10 @@ ORDER = 110
 @contextlib.contextmanager
 def only_writer(path: str | Path) -> Iterator[None]:
     """Be the one process that writes the audit log ``path``, or raise OSError: two would fork its
-    chain. An OS lock on ``<path>.lock``, which a crash cannot leave held. ``pdp serve``,
-    ``pdp clear-session`` and ``audit-rotate`` take it. FileSink does not: the Claude Code hook
-    runs one process per call on one file, under its own lock."""
+    chain. An OS lock on ``<path>.lock``, which a crash cannot leave held. ``serve``, ``pdp serve``,
+    ``pdp clear-session`` and ``audit-rotate`` take it. FileSink does not: several in one process
+    may share a file, and the Claude Code hook runs one process per call on one file, under its
+    own lock."""
     from agentsec.integrations.claude_code import _try_lock
 
     log = Path(os.path.realpath(path))
@@ -46,7 +47,7 @@ def only_writer(path: str | Path) -> Iterator[None]:
         yield  # /dev/stdout, a pipe: no chain to resume
         return
     _files.make_dirs(log.parent, 0o750)
-    # Private: any account that can open the file can hold its lock, and keep the PDP down.
+    # Private: any account that can open the file can hold its lock, and keep the server down.
     flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(f"{log}.lock", flags | os.O_CREAT | os.O_EXCL, _files.PRIVATE)

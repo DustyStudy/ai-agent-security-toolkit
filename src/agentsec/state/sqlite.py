@@ -42,10 +42,10 @@ PURGE_EVERY = 256  # writes between sweeps of expired rows
 CHECKPOINT_EVERY_S = 0.5  # how often the background thread checkpoints the WAL
 WAL_BACKSTOP_PAGES = 10_000  # about 40 MB of WAL: past it, a commit checkpoints itself
 
-_SCHEMA = (
-    "CREATE TABLE IF NOT EXISTS kv ("
-    "key TEXT PRIMARY KEY, value BLOB NOT NULL, expires REAL) WITHOUT ROWID"
-)
+# A rowid table, with ``expires`` before ``value``: the PDP keeps values of several MB, and a key
+# lookup or a purge must not read them. WITHOUT ROWID, as before 1.3, a lookup read each large row
+# it passed on the way to its own.
+_SCHEMA = "CREATE TABLE {} (key TEXT PRIMARY KEY NOT NULL, expires REAL, value BLOB NOT NULL)"
 
 
 class SqliteStore:
@@ -278,7 +278,7 @@ def _setup(db: sqlite3.Connection, path: str) -> None:
                 db.execute("PRAGMA synchronous=NORMAL")
                 # The background thread checkpoints; this is only the backstop.
                 db.execute(f"PRAGMA wal_autocheckpoint={WAL_BACKSTOP_PAGES}")
-                db.execute(_SCHEMA)
+                _create_table(db)
                 return
             error = f"journal mode is {mode!r}, not WAL"  # another process held the file
         except sqlite3.OperationalError as exc:
@@ -290,6 +290,32 @@ def _setup(db: sqlite3.Connection, path: str) -> None:
         if time.monotonic() >= deadline:
             raise StateError(f"sqlite state store {path!r}: {error}")
         time.sleep(0.005 + random.random() * 0.02)  # noqa: S311 - jitter, not a secret
+
+
+def _create_table(db: sqlite3.Connection) -> None:
+    """Create ``kv``, or copy one made WITHOUT ROWID into the present form. The name and columns
+    stay, so an older process that has the file open, or opens it later, goes on working."""
+    found = "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'kv'"
+    row = db.execute(found).fetchone()
+    if row is not None and "WITHOUT ROWID" not in row[0]:
+        return
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        row = db.execute(found).fetchone()  # again: another process may have just done it
+        if row is None:
+            db.execute(_SCHEMA.format("kv"))
+        elif "WITHOUT ROWID" in row[0]:
+            db.execute(_SCHEMA.format("kv_new"))
+            db.execute(
+                "INSERT INTO kv_new (key, value, expires) SELECT key, value, expires FROM kv"
+            )
+            db.execute("DROP TABLE kv")
+            db.execute("ALTER TABLE kv_new RENAME TO kv")
+        db.execute("COMMIT")
+    except BaseException:
+        if db.in_transaction:
+            db.execute("ROLLBACK")
+        raise
 
 
 def _create_private(path: Path) -> None:

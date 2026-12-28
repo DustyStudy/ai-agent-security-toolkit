@@ -32,6 +32,8 @@ from pathlib import Path
 from typing import Any
 
 from agentsec import profiles
+from agentsec.flow.check import ValueLabels
+from agentsec.flow.labels import Label
 from agentsec.integrations.claude_code import BLOCK, handle
 from agentsec.integrations.claude_code_git import prompt_secrets
 from agentsec.middleware.audit import AuditLogger, FileSink
@@ -90,6 +92,8 @@ def _tool_reason_code(reasons: list[str]) -> str:
         ("sensitive data in arguments", "tool.secret_in_args"),
         ("git commit", "tool.secret_in_args"),
         ("untrusted content", "flow.untrusted_to_sink"),
+        ("(flow.untrusted_to_sink)", "flow.untrusted_to_sink"),  # value labels
+        ("(flow.sensitive_to_sink)", "flow.sensitive_to_sink"),  # arguments nobody could read
         ("repeat sensitive data", "flow.sensitive_to_sink"),
         ("requires human approval", "tool.approval_required"),
     ):
@@ -137,6 +141,27 @@ class _Results(Session):
         self.found.append((source, found, windows, any_sink))
 
 
+class _ResultLabels(ValueLabels):
+    """The same for ``flow.value_labels``: untrusted data only (:class:`_Results` has the
+    sensitive), and none if ``wanted`` is false."""
+
+    def __init__(self, wanted: bool) -> None:
+        super().__init__()
+        self.wanted = wanted
+        self.found: list[tuple[Label, set[bytes] | None, set[bytes], set[bytes] | None]] = []
+
+    def record(
+        self, source: str, value: Any, *, untrusted: bool = True, sensitive: bool = False
+    ) -> None:
+        if untrusted and self.wanted:
+            super().record(source, value)
+
+    def record_fingerprints(
+        self, label: Label, found: set[bytes] | None, windows: set[bytes], urls: set[bytes] | None
+    ) -> None:
+        self.found.append((label, found, windows, urls))
+
+
 @dataclass(frozen=True)
 class Tenant:
     """One caller's own settings. ``None``: the server's.
@@ -160,6 +185,7 @@ class Rules:
     block_approvals: bool
     output_guard: OutputGuard
     scanner: InjectionScanner
+    label_sinks: frozenset[str]
 
 
 TENANTS_VERSION = 1
@@ -281,24 +307,19 @@ def _warn_v026_sessions(state_dir: Path) -> None:
         )
 
 
-def _warn_value_labels(policy: Policy, whose: str) -> None:
-    """The one check ToolGuard makes that the PDP does not (docs/PDP.md, Limits): it keeps no
-    ``flow.value_labels``. Said only where the session taint does not cover the tool instead."""
-    rules = {name: r for name, r in policy.tools.items() if r.allow}
-    if not policy.flow.value_labels or not any(r.returns_untrusted for r in rules.values()):
-        return
-    open_ = sorted(
+def _label_sinks(policy: Policy, block_approvals: bool) -> frozenset[str]:
+    """The tools ``flow.value_labels`` can refuse a call to that session taint does not refuse as
+    firmly. Only for these are labels kept and read: they cost more than the rest of a check."""
+    if not policy.flow.value_labels:
+        return frozenset()
+    # Taint may only ask where flow.action denies, unless asking blocks here anyway.
+    only_asks = policy.taint.action != "deny" and not block_approvals
+    taint = policy.taint.enabled and not (only_asks and policy.flow.action == "deny")
+    return frozenset(
         name
-        for name, r in rules.items()
-        if (r.public_sink or r.side_effects) and not (r.side_effects and policy.taint.enabled)
+        for name, r in policy.tools.items()
+        if r.allow and (r.public_sink or r.side_effects) and not (r.side_effects and taint)
     )
-    if open_:
-        _LOG.warning(
-            "pdp: %s policy: flow.value_labels is not checked here, so untrusted data may reach "
-            "%s; mark public_sink tools side_effects too, and keep taint on",
-            whose,
-            ", ".join(open_),
-        )
 
 
 @contextmanager
@@ -360,10 +381,6 @@ class Engine:
         self._checks: dict[str, tuple[OutputGuard, InjectionScanner]] = {}
         self._default = self._rules_for(self.policy, self.profile)
         self._rules = {caller: self._resolve(t) for caller, t in self.tenants.items()}
-        _warn_value_labels(self.policy, "the server's")
-        for caller, tenant in self.tenants.items():
-            if tenant.policy is not None:
-                _warn_value_labels(tenant.policy, f"{caller}'s")
         self.output_guard = self._default.output_guard
         self.scanner = self._default.scanner
 
@@ -386,7 +403,8 @@ class Engine:
             # Enforcing in monitor too: check_output then reports what would have been done.
             guard = self._explicit_guard or OutputGuard.default(profile=profile, report_only=False)
             self._checks[profile] = (guard, build_scanner(profile=profile))
-        return Rules(policy, profile, self._approvals(profile), *self._checks[profile])
+        block = self._approvals(profile)
+        return Rules(policy, profile, block, *self._checks[profile], _label_sinks(policy, block))
 
     def rules(self, caller: str) -> Rules:
         """The policy, profile and approval setting ``caller`` is checked under."""
@@ -484,7 +502,7 @@ class Engine:
             audit=self.audit,
             block_approvals=rules.block_approvals,
             local_checks=False,
-            sessions=self.sessions,
+            sessions=self.sessions.with_labels() if tool in rules.label_sinks else self.sessions,
             report_only=not profiles.enforcing(rules.profile),  # as _finish answers
         )
         if result.exit_code == BLOCK:
@@ -542,19 +560,29 @@ class Engine:
             profile=rules.profile,
         )
         # Write-back data flow, as ToolGuard.record_result does in process: a later call that
-        # sends this result to a public sink is refused, on any replica. Only the merge holds
-        # the session lease: fingerprinting a large result can outlast it.
-        results = _Results()
+        # sends this result to a public sink is refused, on any replica. So are the value labels
+        # of an untrusted one. Only the merge holds the session lease: fingerprinting a large
+        # result can outlast it.
+        fresh = _ResultLabels(bool(rules.label_sinks))
+        results = _Results(flow=fresh)
         ToolGuard(rules.policy).record_result(tool, body["result"], results)
-        if results.found:
+        if results.found or fresh.found:
             key = event["session_id"]
             with self.sessions.locked(key):
-                state = self.sessions.load(key)
-                before = _flow_state(state)
-                for source, found, windows, any_sink in results.found:
-                    state.record_fingerprints(source, found, windows, any_sink=any_sink)
-                if _flow_state(state) != before:
-                    self.sessions.save_flow(key, state)
+                if results.found:
+                    state = self.sessions.load(key)
+                    before = _flow_state(state)
+                    for source, found, windows, any_sink in results.found:
+                        state.record_fingerprints(source, found, windows, any_sink=any_sink)
+                    if _flow_state(state) != before:
+                        self.sessions.save_flow(key, state)
+                if fresh.found:
+                    labels = self.sessions.load_labels(key)
+                    known = labels.state
+                    for one in fresh.found:
+                        labels.record_fingerprints(*one)
+                    if labels.state != known:
+                        self.sessions.save_labels(key, labels)
         if result.stdout:
             context = json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"]
             return self._finish(

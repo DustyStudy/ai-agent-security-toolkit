@@ -1,5 +1,5 @@
 """PDP and integration fixes, Dec 27: a body the upstream decodes another way (I1), quotas per client
-behind Envoy (I3), value labels at the PDP (I4), a store outage on the Envoy path (I5), empty flag
+behind Envoy (I3), a store outage on the Envoy path (I5), empty flag
 values (I6), paging a real ClientSession (I7) and a second writer on one audit file (H2). The
 LangGraph Command fix (I2) is tested in test_l6_integrations.py."""
 
@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import logging
 import os
 import socket
 import subprocess
@@ -223,46 +222,6 @@ def test_without_an_identity_header_envoy_shares_the_callers_quota(serve, steady
     assert req(srv, "POST", MCP, LISTING, ENVOY)[0] == 200
     assert req(srv, "POST", "/v1/check/output", {"text": "x"}, AUTH)[0] == 200
     assert req(srv, "POST", MCP, LISTING, ENVOY)[0] == 429
-
-
-# -- I4 ----------------------------------------------------------------------------------------
-FETCH = {"returns_untrusted": True}
-
-
-@pytest.mark.parametrize(
-    ("policy", "warned"),
-    [
-        ({"tools": {"fetch": FETCH, "post": {"public_sink": True}}}, True),
-        (
-            {
-                "tools": {"fetch": FETCH, "post": {"side_effects": True}},
-                "taint": {"enabled": False},
-            },
-            True,
-        ),
-        ({"tools": {"fetch": FETCH, "post": {"public_sink": True, "side_effects": True}}}, False),
-        ({"tools": {"fetch": FETCH, "post": {"public_sink": True, "allow": False}}}, False),
-        ({"tools": {"crm": {}, "post": {"public_sink": True}}}, False),
-        (
-            {
-                "tools": {"fetch": FETCH, "post": {"public_sink": True}},
-                "flow": {"value_labels": False},
-            },
-            False,
-        ),
-    ],
-)
-def test_the_pdp_says_which_tools_it_does_not_check_value_labels_for(
-    tmp_path, caplog, policy, warned
-):
-    with caplog.at_level(logging.WARNING, logger="agentsec.pdp"):
-        Engine(Policy.from_dict(policy), tmp_path / "a")
-    assert ("value_labels" in caplog.text and "post" in caplog.text) is warned
-    caplog.clear()
-    tenants = {"bot": Tenant(policy=Policy.from_dict(policy))}
-    with caplog.at_level(logging.WARNING, logger="agentsec.pdp"):
-        Engine(Policy.from_dict(POLICY), tmp_path / "b", tenants=tenants)
-    assert ("bot's policy" in caplog.text) is warned
 
 
 # -- I5 ----------------------------------------------------------------------------------------

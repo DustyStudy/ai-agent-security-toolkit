@@ -3,7 +3,9 @@ restart and that every replica sharing the store sees.
 
 Each session is one JSON record (``{"calls": {tool: n}, "total": n, "taint": [source]}``,
 plus ``times``, the wall-clock times of the calls inside the ``rate_limit`` window, and ``flow``,
-the write-back data-flow fingerprints of sensitive results, hex-encoded).
+the write-back data-flow fingerprints of sensitive results, hex-encoded). The fingerprints of
+untrusted results (``flow.value_labels``) have a record of their own, ``labels:<id>``, which only
+the calls they can refuse read: it grows with every page the session fetched.
 A session is changed only under its lease (``set_if_absent`` with a TTL, so a crashed
 replica's lease runs out), which threads, processes and replicas all honour. The lease is
 fenced: each write is ``set_fenced`` on the lease's own token, and release is
@@ -17,6 +19,7 @@ AuditLogger serialises a file's chain within a process (give each process its ow
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import secrets
@@ -26,6 +29,7 @@ from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from typing import Any
 
+from agentsec.flow.check import ValueLabels
 from agentsec.sandbox import Session
 from agentsec.state import StateError, StateStore
 
@@ -84,6 +88,13 @@ class StoreSessions:
         self._local_guard = threading.Lock()
         # session id -> this instance's lease token (one thread per session holds it)
         self._held: dict[str, bytes] = {}
+        self._with_labels = False
+
+    def with_labels(self) -> StoreSessions:
+        """These sessions (same locks and leases), whose :meth:`load` also reads value labels."""
+        out = copy.copy(self)
+        out._with_labels = True
+        return out
 
     @contextmanager
     def locked(self, session_id: str) -> Iterator[None]:
@@ -182,13 +193,13 @@ class StoreSessions:
             flow["sources"] = _sources(flow["sources"])
         return record
 
-    def _write(self, session_id: str, record: dict[str, Any]) -> None:
+    def _write(self, session_id: str, record: dict[str, Any], kind: str = "session") -> None:
         # Fenced by the lease token: a check that outlived its lease (taken over since) must
         # not overwrite the new holder's taint or counts. It fails closed instead.
         token = self._held.get(session_id)
         data = json.dumps(record, sort_keys=True).encode()
         if token is None or not self._store.set_fenced(
-            f"session:{session_id}", data, f"lock:{session_id}", token
+            f"{kind}:{session_id}", data, f"lock:{session_id}", token
         ):
             raise SessionBusy("session lease lost (the check ran past it); not written")
 
@@ -211,7 +222,19 @@ class StoreSessions:
         session.sensitive_sources = list(flow.get("sources", []))
         session.sensitive_overflow = flow.get("overflow", False)
         session.sensitive_windows = flow.get("windows", 0)
+        if self._with_labels:
+            session.flow = self.load_labels(session_id)
         return session
+
+    def load_labels(self, session_id: str) -> ValueLabels:
+        """What the session's untrusted results held (``flow.value_labels``)."""
+        raw = self._store.get(f"labels:{session_id}")
+        return ValueLabels() if raw is None else ValueLabels.from_record(json.loads(raw))
+
+    def save_labels(self, session_id: str, labels: ValueLabels) -> None:
+        """Store what :meth:`load_labels` gave and more was recorded in (under :meth:`locked`)."""
+        record = labels.to_record()
+        self._write(session_id, {**record, "sources": _sources(record["sources"])}, "labels")
 
     def save_flow(self, session_id: str, session: Session) -> None:
         """Store ``session``'s write-back data-flow state (call under :meth:`locked`)."""
@@ -251,14 +274,16 @@ class StoreSessions:
             self._write(session_id, record)
 
     def clear(self, caller: str, session: str | None = None) -> bool:
-        """Drop ``caller``'s session record (taint and call counts); True if there was one.
+        """Drop ``caller``'s session (taint, call counts, data flow); True if there was one.
 
         An operator's deliberate reset: no client request can do this.
         """
         sid = session_key(caller, session)
         with self.locked(sid):
-            existed = self._store.get(f"session:{sid}") is not None
+            keys = (f"session:{sid}", f"labels:{sid}")
+            existed = any(self._store.get(key) is not None for key in keys)
             # shortcut: the delete is not fenced (no fenced delete in StateStore); an operator
             # reset that stalls past the 30 s lease could drop a newer check's taint.
-            self._store.delete(f"session:{sid}")
+            for key in keys:
+                self._store.delete(key)
         return existed

@@ -7,7 +7,7 @@ audit log stay on the PDP host, out of reach of the agent and of the developer's
 | Endpoint | Checks | Same as in-process |
 |---|---|---|
 | `POST /v1/check/input` | live credentials, prompt injection; `untrusted: true` taints the session | `AgentMiddleware.screen_input` |
-| `POST /v1/check/tool-call` | the tool policy: allowlist, arguments, DLP, limits, taint, data flow, DNS; not `flow.value_labels` ([Limits](#limits)) | `ToolGuard` / `agentsec hook` |
+| `POST /v1/check/tool-call` | the tool policy: allowlist, arguments, DLP, limits, taint, data flow, DNS | `ToolGuard` / `agentsec hook` |
 | `POST /v1/check/tool-result` | injection in a tool result; a hit taints the session and withholds the result | the hook's `PostToolUse` scan |
 | `POST /v1/check/output` | `OutputGuard.default()` under the caller's profile: secrets, PII, exfil links, active markup | `AgentMiddleware.screen_output` |
 | `/envoy/ext_authz/...` | MCP `tools/call` in a request Envoy forwards | — |
@@ -262,12 +262,14 @@ approval; `strict` blocks them.
 
 ## Limits
 
-* The PDP does not check `flow.value_labels` (on by default), the in-process rule that
-  untrusted data must not be copied into a `side_effects` or `public_sink` call. Session taint
-  covers every `side_effects` tool instead. What is left open is a `public_sink` tool that is not
-  `side_effects`, or any such tool with `taint` turned off: the PDP warns at startup when the
-  server's or a tenant's policy has one. Mark it `side_effects` too. Sensitive data
-  (`returns_sensitive`, DLP) is checked as in process.
+* `flow.value_labels` (on by default) stops data copied from an untrusted result, as in process,
+  if the client sends results to `/v1/check/tool-result`; text sent to `/v1/check/input` only
+  taints. Labels are kept for the tools session taint does not stop as firmly: a `public_sink`
+  tool that is not `side_effects`, any sink with `taint` off, and every sink with
+  `flow.action: deny` where taint only asks. They last as long as the session and stop at
+  200,000 fingerprints (from about 1 MB of text); after that every call to such a tool needs
+  approval, or is blocked under `strict`, until the session is cleared. Use per-session
+  credentials for agents that read a lot.
 * Without a shared state store, run one PDP process per `--state-dir`: with the default SQLite
   file, several replicas need sticky routing by caller. Point `AGENTSEC_STATE_URL` at Redis to
   run more than one.

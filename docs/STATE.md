@@ -44,7 +44,7 @@ never echo the URL.
 
 | Component | What it keeps | Default without `AGENTSEC_STATE_URL` |
 |---|---|---|
-| PDP (`agentsec pdp serve`) | session taint and call counts, per-caller quotas | SQLite in `--state-dir` (`pdp-state.db`) |
+| PDP (`agentsec pdp serve`) | session taint, call counts and data-flow fingerprints, per-caller quotas | SQLite in `--state-dir` (`pdp-state.db`) |
 | Gateway `/mcp` | each user's taint (data-flow records and call counts stay per process) | per process |
 | Gateway risk window (`risk:`) | flagged requests, seen messages, composition groups | per process |
 | PDP credentials (lane C) | the `jti` replay cache | see docs/PDP.md |
@@ -77,8 +77,8 @@ session stays tainted; only the names are dropped.
 
 ### Clearing a session
 
-Only an operator can clear a session; no request to the PDP can. Clearing drops the whole
-record (taint and call counts) of one caller, or one caller's bound session. Other callers are
+Only an operator can clear a session; no request to the PDP can. Clearing drops everything kept
+(taint, call counts, data-flow fingerprints) of one caller, or one caller's bound session. Other callers are
 untouched. This is safe while the PDP is running, from any host that can reach the store:
 
 ```bash

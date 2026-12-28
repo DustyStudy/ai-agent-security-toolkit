@@ -307,6 +307,13 @@ def test_other_foreach_commands_are_not_held_to_it(nested):
         "echo 'git commit -am x' | git submodule foreach bash",
         "git submodule foreach 'echo '\\''a'\\''; git commit -am x'",
         "git submodule foreach \"$(echo 'git commit -am x')\"",
+        "name='git commit -am x'; git submodule foreach \"$name\"",
+        "path='git commit -am x'; git submodule foreach \"${path}\"",
+        "sha''1='git commit -am x'; git submodule foreach $sha1",
+        "for name in 'git commit -am x'; do git submodule foreach \"$name\"; done",
+        "read -r path <<< 'git commit -am x'; git submodule foreach \"$path\"",
+        "export {na,x}me='git commit -am x'; git submodule foreach \"$name\"",
+        "name='git commit -am x'; bash -c \"git submodule foreach '$name'\"",
         "git submodule foreach git pull; git submodule foreach 'git commit -am x'",
     ):
         assert "k.txt" in commit_secrets(command, str(nested))[0], command
@@ -350,7 +357,8 @@ def test_for_each_repo_commit_is_denied(repo):  # noqa: F811
      "CDPATH=", "git submodule ", "git submodule foreach ", "for-each-repo ", "'a'", '"', "$(",
      "(", "echo 'a' | ", "echo 'a' $(", "a\\nE\\n", "$", "{a,b}= ", "export {a,b} ", "a=1 ",
      "git gi? {a,b} ", "!", "command -p ", "declare -n ", "ni Env: ", "git log | ",
-     "git submodule foreach $x ", "a='1 2' ", '\\"'],
+     "git submodule foreach $x ", "a='1 2' ", '\\"', "let ", "export a=( ", "++ ", "{GIT_DIR",
+     "$name name ", "ni $x | ", "}{"],
 )  # fmt: skip
 def test_long_commit_line_stays_fast(repo, tool, unit):  # noqa: F811
     command = "git commit -m x # pwsh ^ `u{41} $'\\x41' " + unit * (190_000 // len(unit))
@@ -363,7 +371,8 @@ def test_long_commit_line_stays_fast(repo, tool, unit):  # noqa: F811
     "unit",
     ["<a ", "&>x ", ">|x ", "2>&1 ", "a=1 <a ", "'a' > ", "1", "<", "command -p ", "time -a",
      "declare -n a=b ", "declare -", "printf -v", '\\"', "$(git log 'a') ", "git log 'a' | cat | ",
-     "git --no-pager ", "git -C a "],
+     "git --no-pager ", "git -C a ", "a[", "a[0", "a['x'", "[[ a ", "a=( ", ".git/a", "$0 ",
+     "ni @p |", "-- ", ".[", ".{a"],
 )  # fmt: skip
 def test_reading_a_long_line_is_linear(unit):
     text = "git commit -m 'x' ; " + unit * (190_000 // len(unit))
@@ -471,6 +480,28 @@ MOVED = [
     ("Bash", "set -a; declare -n r=GIT_INDEX_FILE; r=.git/alt; git commit -m x"),
     ("Bash", "set -a; a=1 typeset -gn q=x r=GIT_INDEX_FILE; r=.git/alt; git commit -m x"),
     ("Bash", "set -a; printf -vGIT_INDEX_FILE .git/alt; git commit -m x"),
+    ("Bash", "set -a; r=GIT_INDEX_FILE; declare -n r; r=.git/alt; git commit -m x"),
+    ("Bash", "set -a; declare -n r; r=GIT_INDEX_FILE; r=.git/alt; git commit -m x"),
+    ("Bash", "set -a; x=GIT_INDEX_FILE; declare -n r=$x; r=.git/alt; git commit -m x"),
+    ("Bash", "set -a; exec {GIT_INDEX_FILE}<base.txt; git commit -m x"),
+    ("Bash", "set -a; exec {GIT_INDEX_FILE}>>base.txt; git commit -m x"),
+    ("Bash", "set -a; let GIT_INDEX_FILE++; git commit -m x"),
+    ("Bash", "set -a; let 'x=1, GIT_INDEX_FILE += 1'; git commit -m x"),
+    ("Bash", "set -a; let x=1,GIT_INDEX_{FILE,X}++; git commit -m x"),
+    ("Bash", "set -a; ((++GIT_INDEX_FILE)); git commit -m x"),
+    ("Bash", "set -a; (( -- GIT_INDEX_FILE )); git commit -m x"),
+    ("Bash", "set -a; (( GIT_INDEX_FILE -- )); git commit -m x"),
+    ("Bash", "set -a; ((GIT_INDEX_FILE|=1)); git commit -m x"),
+    ("Bash", "set -a; ((GIT_INDEX_FILE <<= 1)); git commit -m x"),
+    ("Bash", "set -a; : $((GIT_INDEX_FILE^=1)); git commit -m x"),
+    ("Bash", "set -a; true & wait -p GIT_INDEX_FILE $!; git commit -m x"),
+    # Braces in a name, also where the text is cut at an =.
+    ("Bash", "export {GIT_{DIR,X}=a,Y=b}; git commit -m x"),
+    ("Bash", "export G{A,IT_{DIR,Y}=a}; git commit -m x"),
+    ("Bash", "export {X=a,{GIT,Y}_DIR}=b; git commit -m x"),
+    ("Bash", "declare -ax N=({1..5}) {GIT,X}_DIR; git commit -m x"),
+    ("Bash", "export {a,b,c,d,e,f,g,h,i,GIT_DIR}=x; git commit -m x"),
+    ("Bash", "export GIT_{D..D}IR=x; git commit -m x"),
     # A # inside a word, and a here-doc whose delimiter goes on after a $.
     ("Bash", ": $(true)#'\ngit commit -m '; export GIT_DIR=x; git commit -m x #' # '"),
     ("Bash", ": <(true)#'\ngit commit -m '; export GIT_DIR=x; git commit -m x #' # '"),
@@ -488,6 +519,24 @@ MOVED = [
     ("Bash", "set -a; if ! time -p <p read GIT_INDEX_FILE; then :; fi; git commit -m x"),
     ("Bash", "set -a; command -p builtin read GIT_INDEX_FILE <p; git commit -m x"),
     ("Bash", 'pwsh -c "ni Env: -Value a -Name GIT_INDEX_FILE; git commit -m x"'),
+    # What bash reads as one piece: a pattern in [[ ]] or of extglob, an array subscript.
+    *(
+        ("Bash", start + "git commit -m '" + rest + "; export GIT_DIR=x; git commit -m x #' # '")
+        for start, rest in (
+            ("[[ a == @(a|#'\n)\n", ") ]]"),
+            ("[[ a =~ (a|#'\n)\n", ") ]]"),
+            ("[[ a =~ a|#'\n", " ]]"),
+            ('[[ a == "a"]] || a =~ (a|#\'\n)\n', ") ]]"),
+            ("[[ -n $(true) && a != !(b|#'\n)\n", ") ]]"),
+            ("echo @(a|#'\n)\n", ")"),
+            ("a[0 #'\n", "']=1"),
+            ("a[b[0] #'\n", "']=1"),
+            ("a+=1 b[0 #'\n", "']+=1"),
+            ("declare -A a=([0 #'\n]=1)\n", "']=1)"),
+            ("declare -A a=(x [ 0 #'\n]=1)\n", "']=1)"),
+            ("a[1<<2]=1\n'\n2]=1\n", ""),
+        )
+    ),
     # Text git stores or writes out, which something in the line may run.
     *(
         ("Bash", command.replace("RUN", "GIT_INDEX_FILE=.git/alt git commit -m y"))
@@ -517,6 +566,20 @@ MOVED = [
             "git commit -m 'RUN'; git log -1 --format=%B > .git/f; .git/f",
             "git commit -m 'RUN'; ba''sh .git/COMMIT*",
             "git commit -m 'RUN'; .git/COMMIT_EDITMSG",
+            "git commit -m 'RUN'; $SHELL .git/COMMIT*",
+            "git commit -m 'RUN'; $SHELL < .git/COMMIT*",
+            "git commit -m 'RUN'; \"${SHELL}\" .git/COMMIT*",
+            "git commit -m 'RUN'; ${SHELL:-x} .git/C*",
+            "git commit -m 'RUN'; $0 .git/COMMIT*",
+            "cd .git; git commit -m 'RUN'; $0 C*",
+            "git commit -m 'RUN'; exec $0 .[g]it/C*",
+            "cd sub/.git && git commit -m 'RUN' && cp C* hooks/post-commit",
+            "git commit -m 'RUN'; cp .git/COMMIT_E* .git/hooks/post-commit; git commit -m z",
+            "git commit -m 'RUN'; cp .g''it/C* f; ./f",
+            "git commit -m 'RUN'; cp \"$PWD/.git/\"C* f; ./f",
+            "git commit -m 'RUN'; cp .git/logs/HEAD f; ./f",
+            "git commit -m 'RUN'; d=$(git rev-parse --git-dir); cp $d/C* $d/hooks/post-commit",
+            "git merge --no-commit -m 'RUN' b; cp .git/MERGE_MSG f; ./f; git commit",
             "git -c core.editor=bash commit -e -m 'RUN'",
             "git config core.editor bash; git commit -e -m 'RUN'",
             "EDITOR=bash git tag -a -e -m 'RUN' v1; git commit -m x",
@@ -537,6 +600,11 @@ MOVED = [
     ("PowerShell", "Rename-Item Env:MY GIT_INDEX_FILE; git commit -m x"),
     ("PowerShell", "rni -NewName GIT_INDEX_FILE -Path Env:/MY; git commit -m x"),
     ("PowerShell", "Set-Item Environment::GIT_INDEX_FILE .git/alt; git commit -m x"),
+    ("PowerShell", "$p=@{Path='Env:'; Name='GIT_INDEX_FILE'; Value='a'}; ni @p; git commit -m x"),
+    ("PowerShell", "'GIT_INDEX_FILE' | % { ni Env: -Name $_ -Value a }; git commit -m x"),
+    ("PowerShell", "$n = 'GIT_INDEX_FILE'; ni Env: -Name $n -Value a; git commit -m x"),
+    ("PowerShell", "$d = 'Env:'; ni $d -Name GIT_INDEX_FILE -Value a; git commit -m x"),
+    ("PowerShell", "[pscustomobject]@{Path='Env:';Name='GIT_DIR'} |\n ni -Value a; git commit"),
 ]
 
 
@@ -612,6 +680,26 @@ def heredoc(body: str, delimiter: str = "'EOF'") -> str:
         "2>/dev/null read -r line < f; git commit -am x",
         "declare -n r=GIT_X; declare -x ROOT=GIT_DIR; git commit -am x",
         "time -p git log --grep GIT_DIR; git commit -am x",
+        # Braces and ranges that name no git variable.
+        "declare -a N=({1..5}); git commit -am x",
+        "export RANGE={1..5}; git commit -am x",
+        "export FILES={a,b,c,d,e,f,g,h,i}.txt; git commit -am x",
+        "export F={a,b}{c,d}{e,f}{g,h}; declare -a A=({a,b}{c,d} {e,f}{g,h}{i,j}{k,l}); git commit",
+        "read -r a b < <(echo {a,b,c,d,e,f,g,h,i}); git commit -am x",
+        "awk '{print}{n=$1}' f > g && git add g && git commit -am x",
+        "awk '!seen[$0]++{print}{last=$0}' f > g; git commit -am x",
+        "python -c \"print(f'{a}{b=}')\"; git commit -am x",
+        # Uses and names of one that count nothing.
+        "grep -rn -- GIT_DIR src; git grep GIT_DIR -- src; git commit -am x",
+        "((n++)); let n+=1; exec {fd}<f; [ -n ${GIT_DIR}>/dev/null ]; git commit -am x",
+        "f() { local -n out=$1; }; git commit -am x",
+        # The message is read past these.
+        "[[ -f a && $x == b* ]] && git commit -am 'docs: GIT_DIR=x' # done",
+        "[[ \"$(git rev-parse HEAD)\" == a ]]; git commit -am 'docs: GIT_DIR=x'",
+        "x=(a b); x[1]=c; m[\"a b\"]=1; echo ${x[0]}; git commit -am 'docs: GIT_DIR=x'",
+        "declare -A m=([a]=1 ['b c']=2); (cd sub); git commit -am 'docs: GIT_DIR=x'",
+        "rm -f .git/index.lock; git add .gitignore .github/x.yml; git commit -am 'docs: GIT_DIR=x'",
+        "git commit -am 'docs: $SHELL .git/COMMIT* with GIT_DIR=x'",
     ],
 )
 def test_commits_that_move_nothing_still_pass(repo, command):  # noqa: F811
@@ -631,6 +719,9 @@ def test_commits_that_move_nothing_still_pass(repo, command):  # noqa: F811
         "cd sub; git commit -am 'docs: CDPATH=/x'",
         "New-Item a.txt; Get-ChildItem Env: ; 'GIT_DIR'; git commit -am x",
         "Rename-Item Env:GIT_X MY; git commit -am x",
+        "ni $env:TEMP/a -Value 'x'; gci Env:; git commit -am 'docs: GIT_DIR'",
+        "$p = 'a.txt'; ni $p; git commit -am 'env: say what GIT_DIR does'",
+        "ni Env: -Name FOO -Value 1; git commit -am 'docs: GIT_DIR'",
     ],
 )
 def test_powershell_commits_that_move_nothing_pass(repo, command):  # noqa: F811
@@ -654,6 +745,42 @@ def test_text_a_git_command_stores_or_prints_is_searched_where_it_may_run(repo):
         "git log --grep 'git commit' | head -3",
     ):
         assert commit_secrets(command, str(repo)) == [], command
+
+
+def test_code_after_a_pattern_or_a_subscript_is_no_message(repo):  # noqa: F811
+    (repo / "k.txt").write_text(TOKEN)
+    for start, rest in (
+        ("[[ a == @(a|#'\n)\n", ") ]]"),
+        ("declare -A a; a[0 #'\n", "']=1"),
+        ("a[1<<2]=1\n'\n2]=1\n", ""),
+    ):
+        command = f": # '\n{start}git log --grep '{rest}; git add -A; git commit -m x #'"
+        assert commit_secrets(command, str(repo)) != [], command
+    command = "git commit --allow-empty -m 'git add -A; git commit -m y'; $SHELL .git/COMMIT*"
+    assert "k.txt" in commit_secrets(command, str(repo))[0]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        'declare -a PORTS=({8001..8005}); echo "${PORTS[@]}"',
+        'declare -a N=({1..3}); for n in "${N[@]}"; do curl -s localhost:$n; done',
+        "local -a N=({1..5}); npm test",
+        "mapfile -t F < <(echo {1..3}); npm test",
+        "declare -a N=({1..5}); git status",
+        "ls {src,test,lib,app,bin,doc,etc,git,foo}",
+    ],
+)
+def test_braces_in_a_line_with_no_commit_pass(repo, tmp_path, command):  # noqa: F811
+    (repo / "k.txt").write_text(TOKEN)
+    if "git," not in command:
+        assert commit_secrets(command, str(repo)) == []
+    assert commit_secrets(command, str(tmp_path)) == []
+
+
+def test_a_hidden_commit_after_an_override_is_still_denied(repo):  # noqa: F811
+    for command in ("export GIT_DIR=x; g?t c?mmit -m x", "export GIT_{DIR,X}=x; {git,commit}"):
+        assert "GIT_*" in commit_secrets(command, str(repo))[0], command
 
 
 def test_a_message_is_still_checked_for_a_secret(repo):  # noqa: F811

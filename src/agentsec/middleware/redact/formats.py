@@ -6,7 +6,7 @@ import functools
 import re
 from collections.abc import Callable
 
-from agentsec.middleware.redact.fragments import _ESC_QUOTE, _NOT_LITERAL, _REDACTED
+from agentsec.middleware.redact.fragments import _NOT_LITERAL, _REDACTED
 from agentsec.middleware.redact.rule import _Rule
 from agentsec.middleware.redact.values import (
     _ESCAPE,
@@ -28,7 +28,7 @@ _DOUBLED_DQ = r"\"\"(?=[^\"\n]*+\")"
 _AFTER_QUOTE = r"[ \t]*+[,;)}\]]*+[ \t]*+(?:(?:#|//)[^\n]*+)?(?:\r?\n|\Z)"
 # Before a key that starts its line.
 _KEY_HEAD = re.compile(
-    r"(?m:^)[ \t]*+(?:-[ \t]+)?(?:export[ \t]+)?[\"']?[\w.-]{0,64}\Z",
+    r"(?m:^)[ \t]*+(?:-[ \t]+)?(?:export[ \t]+)?[\"']?(?:\$(?:\w{1,16}:)?|@)?[\w.-]{0,64}\Z",
 )
 
 
@@ -39,6 +39,46 @@ def _quoted_rest(quote: str, unit: str) -> Callable[[re.Match[str]], re.Pattern[
     one = re.compile(line)
     more = re.compile(line + r"(?:(?:\n" + line + "){1,16}+(?=" + quote + _AFTER_QUOTE + "))?")
     return lambda m: more if _KEY_HEAD.search(m.string, max(0, m.start() - 128), m.start()) else one
+
+
+def _multi_line_rules(kind: str, key: str) -> tuple[_Rule, ...]:
+    """A quoted value that starts on the line after its quote, for a key that starts its line: up
+    to 16 lines, if a quote at a line end closes it (see _quoted_rest)."""
+
+    def check(m: re.Match[str]) -> bool:
+        head = _KEY_HEAD.search(m.string, max(0, m.start() - 128), m.start())
+        whole = m.group(1).strip()
+        return head is not None and _not_a_closer(m) and not _REFERENCE.fullmatch(whole)
+
+    return tuple(
+        _Rule(
+            kind,
+            "secret",
+            re.compile(
+                key
+                + _LITERAL_PREFIX
+                + quote
+                + r"[ \t]*+(?:\r?\n[ \t]*+){1,16}+"
+                + _REDACTED
+                + "((?=[^\\s"
+                + quote
+                + "])(?:"
+                + unit
+                + r")*+(?:\n(?:"
+                + unit
+                + ")*+){0,15}+)(?="
+                + quote
+                + _AFTER_QUOTE
+                + ")"
+            ),
+            check=check,
+            group=1,
+        )
+        for quote, unit in (
+            ('"', r"[^\"\\\n]|" + _ESCAPE + "|" + _DOUBLED_DQ),
+            ("'", r"[^'\\\n]|" + _ESCAPE + "|" + _DOUBLED),
+        )
+    )
 
 
 def _assignment_rules(
@@ -207,6 +247,85 @@ def _split_password(m: re.Match[str]) -> bool:
     return listed is not None and _first_word_holds(m, 1) and _holds_value(m)
 
 
+def _split_run(stop: str, sep: str) -> str:
+    """A value (group 1) with a ``sep`` inside, in a format where it runs on to one of ``stop``. A
+    separator before the next field (name=) or before nothing ends it."""
+    unit = "[^" + stop + sep + "]"
+    return (
+        r"(?!\\{0,7}[\"'])"
+        + _REDACTED
+        + "("
+        + unit
+        + "{0,4096}+(?:["
+        + sep
+        + r"]++(?![\w.-]{1,64}[ \t]*[=:])"
+        + unit
+        + "++)++)"
+    )
+
+
+# The fields beside the password in a libpq string (host=h user=u password=a,b dbname=x) and in a
+# StackExchange.Redis one (h:6379,password=a;b,ssl=True).
+_DSN_FIELD = r"(?i:host(?:addr)?|port|user|dbname|sslmode|connect_timeout|application_name)="
+_REDIS_FIELD = (
+    r"(?i:ssl|user|name|abortConnect|allowAdmin|(?:connect|sync|async)Timeout|connectRetry"
+    r"|keepAlive|defaultDatabase|sslHost|sslProtocols|serviceName|channelPrefix)="
+)
+
+
+def _beside(before: str, after: str) -> Callable[[re.Match[str]], bool]:
+    """A check for a _split_run: ``before`` ends where the key starts or ``after`` follows."""
+    head, tail = re.compile("(?:" + before + r")\Z"), re.compile(after)
+
+    def ok(m: re.Match[str]) -> bool:
+        s, start = m.string, m.start()
+        near = head.search(s, max(0, start - 256), start) or tail.match(s, m.end(1), m.end(1) + 256)
+        return near is not None and _first_word_holds(m, 1) and _holds_value(m)
+
+    return ok
+
+
+# Where a value goes on past the "," ";" or "&" that ends it elsewhere: what comes before its key,
+# the value, and what must stand beside them.
+_SPLIT_RUNS: tuple[tuple[str, str, Callable[[re.Match[str]], bool]], ...] = (
+    # A URL's query or a form body: to the "&".
+    (
+        r"(?<![\w.-])[\w.-]{0,64}?",
+        _split_run(r"\s\"'`<>#&)\\", ",;"),
+        _beside(r"[?&](?:amp;)?", r"&(?:amp;)?[\w.-]{1,64}="),
+    ),
+    (
+        r"(?<![\w.-])",
+        _split_run(r"\s\"'`\\", ",;&"),
+        _beside(
+            r"(?<![\w-])" + _DSN_FIELD + r"[^\s\"']*[ \t]+",
+            r"[ \t]+(?:[\w.-]{1,64}=[^\s\"']*[ \t]+){0,4}?" + _DSN_FIELD,
+        ),
+    ),
+    (
+        r"(?<![\w.-])",
+        _split_run(r"\s\"'`\\,", ";&"),
+        _beside(
+            r"[\w.-]:\d{1,5},|(?<![\w-])" + _REDIS_FIELD + r"[^\s\"',;&]*,",
+            r",(?:[\w.-]{1,64}=[^\s\"',;&]*,){0,4}?" + _REDIS_FIELD,
+        ),
+    ),
+    # A shell word: -e NAME=a,b, -var name=a,b, --password=a,b, -Dname=a,b. Not --set and -o, which
+    # take a list, where only an escaped comma is the value's.
+    (
+        r"(?<![\w-])-{1,2}(?!(?:set|o|opt|options?)(?![A-Za-z]))"
+        r"(?:[A-Za-z][\w-]{0,32}(?:=|[ \t]+))?[\w.-]{0,64}?",
+        _split_run(r"\s\"'`<>&;|)", ","),
+        lambda m: _first_word_holds(m, 1) and _holds_value(m),
+    ),
+    (
+        r"(?<![\w-])--set(?:-[a-z]{1,16})?(?:=|[ \t]+)[^\s\"']{0,256}?",
+        _REDACTED + r"([^\s\"'`&;|,\\]{0,4096}+(?:\\[^\s\"'][^\s\"'`&;|,\\]*+)++)",
+        lambda m: _first_word_holds(m, 1),
+    ),
+)
+
+
 def _split_argument(m: re.Match[str]) -> bool:
     """A quoted NAME=value whose value holds a separator, and is not a list of fields."""
     value = m.group(2)
@@ -305,23 +424,31 @@ _YAML_BLOCK = _yaml_block(r"[|>][1-9+-]{0,2}")
 
 # A heredoc (HCL, Ruby, PHP, Perl, the shell's $(cat <<'EOF'): <<EOT, <<-EOT, <<~EOT.chomp,
 # <<<'EOT', then up to 256 lines (group 3) to the one that is the word alone. With no such line
-# (a text cut short) the value is the next 16.
-_HEREDOC_END = r"[ \t]*+\2[;,)\"\]]*+[ \t]*+(?:\r?\n|\Z)"
+# (a text cut short) the value is the next 16. PowerShell's here-string (@" to a line that starts
+# with "@) is read the same way. In each, group 2 is what ends it.
+_HEREDOC = (
+    r"<<<?[-~]?[ \t]*+\\?([\"']?)([A-Za-z_]\w{0,63}+)\1[^\r\n]*+",
+    r"[ \t]*+\2[;,)\"`\]]*+[ \t]*+(?:\r?\n|\Z)",
+)
+_HERE_STRING = (r"@()([\"'])[ \t]*+", r"[ \t]*+\2@")
+_HEREDOC_OP = (
+    r"[ \t]*+(?:[:?]?=>?|:)[ \t]*+(?:\\{0,7}[\"']?(?:\$\(|`)[ \t]*+cat[ \t]*+(?:-[ \t]++)?)?"
+)
 
 
-def _heredoc(name: str) -> re.Pattern[str]:
+def _heredoc(name: str, form: tuple[str, str]) -> re.Pattern[str]:
+    start, end = form
     return re.compile(
         name
-        + _ESC_QUOTE
-        + r"[ \t]*+(?:[:?]?=>?|:)[ \t]*+(?:\\{0,7}[\"']?\$\([ \t]*+cat[ \t]++)?"
-        + r"<<<?[-~]?([\"']?)([A-Za-z_]\w{0,63}+)\1[^\r\n]*+\r?\n(?:[ \t]*+\r?\n)*+[ \t]*+"
+        + start
+        + r"\r?\n(?:[ \t]*+\r?\n)*+[ \t]*+"
         + _REDACTED
         + "((?=\\S)(?!"
-        + _HEREDOC_END
+        + end
         + r")[^\r\n]*+(?:(?:\r?\n(?!"
-        + _HEREDOC_END
+        + end
         + r")[^\r\n]*+){0,255}+(?=\r?\n"
-        + _HEREDOC_END
+        + end
         + r")|(?:(?:\r?\n)++[^\r\n]++){0,15}+))"
     )
 

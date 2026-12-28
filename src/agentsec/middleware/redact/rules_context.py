@@ -9,6 +9,9 @@ from agentsec.middleware.redact.formats import (
     _CLOSE_TAGS,
     _CONN_PASSWORD,
     _EXPR_VALUE,
+    _HERE_STRING,
+    _HEREDOC,
+    _HEREDOC_OP,
     _KEY_PATH,
     _LINE_START,
     _LINE_VALUE,
@@ -22,6 +25,7 @@ from agentsec.middleware.redact.formats import (
     _NVU_VALUE_KEY,
     _OPEN_TAGS,
     _QUALIFIER,
+    _SPLIT_RUNS,
     _SPLIT_VALUE,
     _STR_PREFIX,
     _URL_QUOTE,
@@ -31,6 +35,7 @@ from agentsec.middleware.redact.formats import (
     _assignment_rules,
     _heredoc,
     _line_rest,
+    _multi_line_rules,
     _not_scheme_reference,
     _nvu_name,
     _split_argument,
@@ -86,13 +91,38 @@ from agentsec.middleware.redact.values import (
 
 # A <value> element, on one line or more, and its text (the group). Cut at the cap, the text
 # runs on to the next tag or line end.
-_XML_BREAK = r"(?:\s|\\{1,7}[nrt])*+"  # the line break also escaped: the file in a JSON string
-_XML_OPEN = r"(?i:<value(?:\s[^<>]{0,128})?>)" + _XML_BREAK
+# What may stand between two tags: blanks, a line break also escaped (the file in a JSON string),
+# comments.
+_XML_BREAK = r"(?:\s|\\{1,7}[nrt]|<!--(?:[^-]|-(?!->)){0,2048}+-->)*+"
+_XML_OPEN = r"(?i:<(?:param-)?value(?:\s[^<>]{0,128})?>)" + _XML_BREAK
 _CDATA = r"<!\[CDATA\[(?:[^\]]|\](?!\]>)){1,4096}+\]\]>"
 _XML_VALUE = (
     "(" + _CDATA + "|"
-    r"[^<\s](?:(?:[^<\n]{0,4094}[^<\s])?(?=\s*+(?i:</value>))|[^<\n]{4095}+(?=[^<\n])))"
+    r"[^<\s](?:(?:[^<\n]{0,4094}[^<\s])?(?=\s*+(?i:</(?:param-)?value>))|[^<\n]{4095}+(?=[^<\n])))"
 )
+# The same with no <value> around it: up to the end tag of the element that names it.
+_XML_TEXT = _XML_VALUE.replace("(?:param-)?value", "(?:property|prop|setting)")
+# One word with a digit, in the formats that hold a program's labels too (.resx and Java's
+# properties XML: <data name="Password"><value>Kennwort</value>; plist).
+_XML_WORD = (
+    r"((?:<!\[CDATA\[)?(?=[^\s<\]]{6})[^\s<\d]*+\d[^\s<]*+)"
+    r"(?=\s*+(?i:</(?:value|entry|data|string)>))"
+)
+
+
+def _xml_named(tags: str, name: str, value: str) -> re.Pattern[str]:
+    """An element whose name= or key= attribute names a credential, and its text (group 2)."""
+    return re.compile(
+        "(?i:<(?:"
+        + tags
+        + r"))\s(?:[^<>]{0,256}?\s)??(?i:name|key)=(\\{0,7}[\"'])[^\"'<>\s]{0,128}?"
+        + name
+        + r"\1[^<>]{0,256}(?<!/)>"
+        + _XML_BREAK
+        + value
+    )
+
+
 _NVU_UNIT = r"[^\s,;}\]\"']"  # one character of an unquoted name=value value
 
 
@@ -179,6 +209,16 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
     # strings). A lookbehind, not \b: "_" before PASSWORD is a word character.
     *_assignment_rules("password_assignment", _PW_KEY, _holds_value),
     *_assignment_rules("secret_assignment", _CREDENTIAL_FIELD, _holds_value),
+    *_multi_line_rules("password_assignment", _PW_KEY),
+    *_multi_line_rules("secret_assignment", _CREDENTIAL_FIELD),
+    *(
+        _Rule(kind, "secret", re.compile(before + name + "=" + value), check=check, group=1)
+        for kind, name in (
+            ("password_assignment", _PW_NAME),
+            ("secret_assignment", _CREDENTIAL_NAME),
+        )
+        for before, value, check in _SPLIT_RUNS
+    ),
     _Rule(
         "password_assignment",
         "secret",
@@ -216,7 +256,7 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
                 for start in (
                     r"(?<![\w-])--?[A-Za-z][\w-]{0,32}"
                     + _FLAG_GAP
-                    + r"(\\{0,7}[\"'])[\w.-]{0,64}?",
+                    + r"\$?(\\{0,7}[\"'])[\w.-]{0,64}?",
                     r"(?<![\w\\])(\\{0,7}[\"'])(?=[A-Z][A-Z0-9_]{0,64}=)[A-Z0-9_]{0,64}?",
                 )
             ),
@@ -441,9 +481,9 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
             (_yaml_value_first(name, _YAML_NV_BLOCK), 5, _LINE_REST),
             (  # Hadoop/Hive *-site.xml: <property><name>x.password</name><value>v</value>
                 re.compile(
-                    r"(?i:<name>)[ \t]*[^<\s]{0,128}?"
+                    r"(?i:<(?:param-)?name>)[ \t]*[^<\s]{0,128}?"
                     + name
-                    + r"[ \t]*(?i:</name>)"
+                    + r"[ \t]*(?i:</(?:param-)?name>)"
                     + _XML_BREAK
                     + r"(?:(?i:<description>)[^<]{0,1024}(?i:</description>)"
                     + _XML_BREAK
@@ -455,17 +495,33 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
                 1,
                 _TAG_REST,
             ),
-            (  # .NET applicationSettings: <setting name="Password" serializeAs="String"><value>
-                re.compile(
-                    r"(?i:<setting)\s[^<>]{0,256}?(?i:name)=(\\{0,7}[\"'])[^\"'<>\s]{0,128}?"
-                    + name
-                    + r"\1[^<>]{0,256}>"
-                    + _XML_BREAK
-                    + _XML_OPEN
-                    + _REDACTED
-                    + _XML_VALUE
-                ),
+            # .NET applicationSettings: <setting name="Password" serializeAs="String"><value>, and
+            # Spring's <property name="password"><value>.
+            (
+                _xml_named("setting|property|prop", name, _XML_OPEN + _REDACTED + _XML_VALUE),
                 2,
+                _TAG_REST,
+            ),
+            # Spring's <prop key="password"> and Hibernate's <property name="connection.password">.
+            (_xml_named("setting|property|prop", name, _REDACTED + _XML_TEXT), 2, _TAG_REST),
+            # Java's <entry key="password"> and .resx <data name="Password"><value>.
+            (
+                _xml_named("entry|data", name, f"(?:{_XML_OPEN})?" + _REDACTED + _XML_WORD),
+                2,
+                _TAG_REST,
+            ),
+            (  # Apple's plist: <key>password</key><string>x</string>
+                re.compile(
+                    r"(?i:<key>)\s*+[^<\s]{0,128}?"
+                    + name
+                    + r"\s*+(?i:</key>)"
+                    + _XML_BREAK
+                    + "(?i:<string>)"
+                    + _XML_BREAK
+                    + _REDACTED
+                    + _XML_WORD
+                ),
+                1,
                 _TAG_REST,
             ),
             (  # The same with the value first: <value>v</value><name>x.password</name>
@@ -476,13 +532,13 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
                     + _CDATA
                     + r"|[^<\s](?:[^<\n]{0,4094}[^<\s])?)(?="
                     + _XML_BREAK
-                    + "(?i:</value>)"
+                    + "(?i:</(?:param-)?value>)"
                     + _XML_BREAK
                     + r"(?:(?i:<description>)[^<]{0,1024}(?i:</description>)"
                     + _XML_BREAK
-                    + r")?(?i:<name>)[ \t]*[^<\s]{0,128}?"
+                    + r")?(?i:<(?:param-)?name>)[ \t]*[^<\s]{0,128}?"
                     + name
-                    + r"[ \t]*(?i:</name>))"
+                    + r"[ \t]*(?i:</(?:param-)?name>))"
                 ),
                 1,
                 _TAG_REST,
@@ -552,12 +608,25 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
         )
         for rule in (
             _Rule(kind, "secret", re.compile(name + _ESC_QUOTE + _YAML_BLOCK), group=2),
-            _Rule(
-                kind,
-                "secret",
-                _heredoc(name),
-                check=lambda m: not _REFERENCE.fullmatch(m.group(3).strip()),
-                group=3,
+            *(
+                _Rule(
+                    kind,
+                    "secret",
+                    _heredoc(before, form),
+                    check=lambda m: not _REFERENCE.fullmatch(m.group(3).strip()),
+                    group=3,
+                )
+                for before, form in (
+                    (name + _ESC_QUOTE + _HEREDOC_OP, _HEREDOC),
+                    (name + _ESC_QUOTE + r"[ \t]*+=[ \t]*+", _HERE_STRING),
+                    # The shell's read NAME <<EOF.
+                    (
+                        r"(?<![\w-])read[ \t](?:[^\n;|&<>]{0,128}?[^\w\n;|&<>])??\w{0,64}?"
+                        + name
+                        + r"[ \t]*+",
+                        _HEREDOC,
+                    ),
+                )
             ),
         )
     ),
@@ -589,7 +658,8 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
                 re.compile(
                     r"<([\w.:-]{0,64}?"
                     + name
-                    + r")(?:[ \t][^<>\n]{0,256})?>\s*+"
+                    + r")(?:[ \t][^<>\n]{0,256})?>"
+                    + _XML_BREAK
                     + _NOT_LITERAL
                     + _REDACTED
                     # A one-token value may have line breaks around it. Cut at the cap, a value

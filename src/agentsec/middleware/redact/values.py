@@ -333,9 +333,11 @@ def _not_a_reference(m: re.Match[str]) -> bool:
 
 # A literal's prefix before its quote: Python (password=b'x', rb"x", f'x', whose {x} code
 # _fstring_literal vets), Rust raw strings (r#"x"#, br##"x"##, up to 255 #), C# verbatim
-# (@"x"), C/C++ (L"x", u8"x") and Swift raw strings (#"x"#).
+# (@"x"), C/C++ (L"x", u8"x") and Swift raw strings (#"x"#). And the shell's $'x', if a quote closes
+# it: not a regex that ends in "$" (r'password=$', line), nor C#'s and the shell's $"{x}".
 _LITERAL_PREFIX = (
     r"(?>(?i:fr|rf|f)(?=[\"'])"
+    r"|\$(?='(?![\s,;:)\]}|&]|\.[a-z_]++\()(?:[^'\\\n]|\\.)++(?:'|\Z))"
     r"|(?i:b?r#{1,255}+|rb|br|u8|[rbul@]|#{1,255}+))?"
 )
 # An escape in a quoted value; a backslash line continuation keeps the value going.

@@ -36,6 +36,7 @@ from agentsec.middleware.redact.views import (
     _ESC,
     _HTML_REF,
     _b64_views,
+    _doubled_views,
     _esc_windows,
     _pct_windows,
     _spaced_views,
@@ -437,6 +438,8 @@ def find_sensitive(
             esc = _ESC if escapes else _HTML_REF
             passes.extend((*view, _SECRET_RULES) for view in _esc_windows(shown, starts, esc))
     if builtin:
+        for shown, starts, stops, _ in tuple(passes):
+            passes.extend((*view, _SECRET_RULES) for view in _doubled_views(shown, starts, stops))
         # A vendor token base64-encoded, or spelled out with a space after every character.
         # shortcut: one decoding round at the run's own alignment; hex, base32 and nested
         # encodings are not read (docs/DETECTION.md).

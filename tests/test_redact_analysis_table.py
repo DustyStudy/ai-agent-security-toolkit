@@ -28,6 +28,16 @@ def test_the_table_matches_the_rules():
     )
 
 
+def test_the_table_holds_every_rules_head():
+    heads, of = redact.computed_heads()
+    places = {redact.analysis_key(*k): at for k, at in of.items()}
+    again = "run `python scripts/gen_redact_analysis.py`"
+    assert _redact_analysis.HEAD_OF == places, again
+    # Another version's parser may write the same head in another way.
+    if sys.version_info[:2] == (3, 12):
+        assert _redact_analysis.HEADS == tuple(heads), again
+
+
 def test_the_runtime_analysis_reads_the_table():
     redact._builtin_analysis.cache_clear()
     try:

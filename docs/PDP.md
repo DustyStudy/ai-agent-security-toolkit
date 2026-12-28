@@ -8,7 +8,7 @@ audit log stay on the PDP host, out of reach of the agent and of the developer's
 |---|---|---|
 | `POST /v1/check/input` | live credentials, prompt injection; `untrusted: true` taints the session | `AgentMiddleware.screen_input` |
 | `POST /v1/check/tool-call` | the tool policy: allowlist, arguments, DLP, limits, taint, data flow, DNS | `ToolGuard` / `agentsec hook` |
-| `POST /v1/check/tool-result` | injection in a tool result; a hit taints the session and withholds the result | the hook's `PostToolUse` scan |
+| `POST /v1/check/tool-result` | injection in a tool result; a hit taints the session and withholds the result. A result of a `returns_untrusted` tool, or of one the policy does not know, taints it too | the hook's `PostToolUse` scan |
 | `POST /v1/check/output` | `OutputGuard.default()` under the caller's profile: secrets, PII, exfil links, active markup | `AgentMiddleware.screen_output` |
 | `/envoy/ext_authz/...` | MCP `tools/call` in a request Envoy forwards | — |
 
@@ -36,7 +36,7 @@ agentsec pdp serve --policy policy.yaml --state-dir /var/lib/agentsec-pdp \
 
 * **Auth**: `Authorization: Bearer <token>`; the caller name from the tokens file namespaces
   sessions (caller A cannot taint or reset caller B's session) and is the audit actor. Add
-  `--client-ca` for mTLS on top. A bearer token is one session for all of its caller's runs:
+  `--client-ca` for mTLS on top (it needs `--tls-cert`). A bearer token is one session for all of its caller's runs:
   once tainted, it stays tainted across restarts until an operator clears it
   ([STATE.md](STATE.md#clearing-a-session)). **For taint per agent run, use per-session
   credentials** (`--session-key`, `agentsec pdp mint-session`; see [KEYS.md](KEYS.md)).
@@ -53,6 +53,7 @@ agentsec pdp serve --policy policy.yaml --state-dir /var/lib/agentsec-pdp \
   `--requests-per-minute` (no limit unless set), and the per-tenant values set with `--tenants`
   (below), apply after authentication, per caller. Over a quota the PDP answers `429` with
   a `Retry-After` header; every agentsec client reads that as `block`. See [STATE.md](STATE.md).
+  On the Envoy path they count per identity ([below](#envoy-ext_authz)).
 * **Large checks**: checks run in one process, and one of 200,000 characters can take a second of
   CPU or more. A check with a body over 2 KiB (32 KiB for a scan that asks a classifier) therefore
   waits its turn: one at a time per caller, two in all, `429` after 30 s. While it waits for a
@@ -63,7 +64,9 @@ agentsec pdp serve --policy policy.yaml --state-dir /var/lib/agentsec-pdp \
   others that far: set `--requests-per-minute` if callers are not trusted to pace themselves.
 * **Clearing a session**: taint outlives restarts, and only an operator can lift it:
   `agentsec pdp clear-session --state-dir DIR --caller NAME [--session ID] [--audit FILE]`
-  (see [STATE.md](STATE.md#clearing-a-session)).
+  (see [STATE.md](STATE.md#clearing-a-session)). Give `--audit` a file of its own, never the
+  PDP's, and set another `AGENTSEC_REPLICA_ID` (or anchor folder or prefix) for the command: with
+  its anchors among the PDP's, the PDP's intact log fails `audit verify --checkpoint`.
 * **Profiles**: a `profile:` in the policy file wins, then `--profile strict|balanced|monitor`,
   then `$AGENTSEC_PROFILE`, else `balanced` (`agentsec.profiles`); the answers, the tool
   checks, the output check and the classifier use the same one, or the tenant's own.
@@ -74,7 +77,15 @@ agentsec pdp serve --policy policy.yaml --state-dir /var/lib/agentsec-pdp \
   `block`, and for output it would have redacted; it sends no `redacted` text, so deliver the
   text as it is.
 * **Audit**: `--audit audit.jsonl` appends each decision (`pdp_decision`, plus the tool guard's
-  own records) to a hash-chained log.
+  own records) to a hash-chained log. One process may write a log, or its chain forks: the PDP
+  holds a lock on `<file>.lock` while it runs (the folder must be writable), and a second
+  `pdp serve`, `pdp clear-session --audit` or `audit-rotate` on that file exits 2. With
+  Kubernetes, use a StatefulSet or `strategy: Recreate`: a rolling update would start the
+  second PDP first. The lock file is private to the log's owner (or to the account that made
+  it, if that was neither the owner nor root): run these commands as that account or as root.
+* **Empty values**: an option given an empty value (`--client-ca "$CA"` with `CA` unset) exits 2;
+  it does not count as left out. So does `--client-ca` without `--tls-cert`: plain HTTP asks for
+  no client certificate.
 
 ### Fail closed
 
@@ -147,12 +158,15 @@ http_filters:
 - name: envoy.filters.http.ext_authz
   typed_config:
     "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthz
-    failure_mode_allow: false            # PDP down = denied
+    failure_mode_allow: false            # PDP down = denied; keep it false
     with_request_body:
       max_request_bytes: 1048576
       allow_partial_message: false       # the PDP also refuses x-envoy-auth-partial-body: true
     allowed_headers:
-      patterns: [{exact: x-agentsec-identity}]   # set from the client's JWT claim or mTLS SAN
+      patterns:
+      - {exact: x-agentsec-identity}     # set from the client's JWT claim or mTLS SAN
+      - {exact: content-type}            # required: a body without it is 403
+      - {exact: content-encoding}        # so that the PDP can refuse it
     http_service:
       server_uri: {uri: "https://pdp.internal:8787", cluster: agentsec_pdp, timeout: 5s}
       path_prefix: /envoy/ext_authz
@@ -169,6 +183,16 @@ client's own). A body-less `GET`/`HEAD`/`DELETE`/`OPTIONS` is allowed (nothing t
 counts as a body); two copies of the token or identity header are refused, and so is an
 identity value with a comma (Envoy joins a client's copy and its own into `a,b`); any
 other request without a body, with a partial body or with a body that is not JSON-RPC is 403.
+
+The upstream decodes the body as the client's `Content-Type` and `Content-Encoding` say, so
+Envoy must forward both to the PDP (`allowed_headers`; Istio: `includeRequestHeadersInCheck`).
+A body needs exactly one JSON type (`application/json`, `application/*+json`,
+`application/json-rpc`, `application/jsonrequest`), with no parameter but `charset=utf-8`,
+and must be UTF-8 with no byte order mark. Anything else is 403, and so is a missing header:
+`charset=utf-7` can turn what reads as a `tools/list` into a `tools/call`. A
+`Content-Encoding` other than `identity` is 403 too. The PDP cannot tell one that Envoy did
+not forward from none, so also remove `content-encoding` in the header-mutation filter below.
+
 Every client behind one Envoy shares its token, so `--envoy-identity-header` names a header
 Envoy sets from the authenticated client (a `jwt_authn` claim via `claim_to_headers`, or the
 mTLS SAN), and a `tools/call` is 403 without it (`pdp.no_identity`, also when the PDP was
@@ -180,6 +204,20 @@ until the PDP's state directory is cleared. The header is only as good as Envoy'
 JWT (or client certificate) on the route, so no request reaches `ext_authz` without one, and
 remove any copy the client sent with a header-mutation filter placed before `jwt_authn` and
 `ext_authz` (a route's `request_headers_to_remove` runs too late).
+
+Quotas and turns for large checks count per identity as well: `--caller-concurrent`,
+`--requests-per-minute`, and a `--tenants` entry for Envoy's caller, are what each identity
+gets. A request counts as one check before its body is read as JSON, so one that is then
+refused counts too. A batch counts as many as it holds `tools/call`; one with more than the
+limit is 403. Nothing limits one Envoy's total but `--max-concurrent` and the two
+turns for large checks, and with a per-run claim a client that can get new runs gets new quotas:
+limit that where the claim is issued, or in Envoy.
+
+A fault of the PDP's own, a state store that is down included, and an HTTP method it does not
+know (`TRACE`, `PROPFIND`) are 403 here, because Envoy with
+`failure_mode_allow: true` forwards the request on a 5xx. Keep it `false` all the same: a PDP
+that is down, or drops the connection at `--max-concurrent` or `--io-timeout`, sends no answer.
+
 With a signing key, an allowed request holding one `tools/call` gets `x-agentsec-credential`,
 which Envoy passes upstream so the tool server can verify it.
 
@@ -216,7 +254,7 @@ approval; `strict` blocks them.
 * **State store.** Session taint, call counts and quotas live in a SQLite database,
   `pdp-state.db`, in `--state-dir` by default, so they survive a restart. Set
   `AGENTSEC_STATE_URL` (`sqlite:///path`, `redis://host:port/db`) to share them across replicas.
-  A store that cannot answer fails closed (503, read as `block`). Details: [STATE.md](STATE.md).
+  A store that cannot answer fails closed (503, read as `block`; 403 to Envoy). Details: [STATE.md](STATE.md).
 * **Tenants.** `agentsec pdp serve --tenants tenants.yaml` gives named callers their own
   policy, profile and quotas. The file is `version: 1` and is checked against
   `agentsec/schemas/tenants-v1.json`; a caller not listed gets the server's own settings, and a
@@ -224,6 +262,18 @@ approval; `strict` blocks them.
 
 ## Limits
 
+* `flow.value_labels` (on by default) stops data copied from an untrusted result, as in process,
+  if the client sends results to `/v1/check/tool-result`; text sent to `/v1/check/input` only
+  taints. A result of a `returns_untrusted` or unknown tool also taints the session, so after it
+  every `side_effects` call is refused or needs approval, not only one that copies data (stricter
+  than in process). Labels are kept for the tools session taint does not stop as firmly: a `public_sink`
+  tool that is not `side_effects`, any sink with `taint` off, and every sink with
+  `flow.action: deny` where taint only asks. They last as long as the session and stop at
+  200,000 fingerprints (from about 1 MB of text); after that every call to such a tool needs
+  approval, or is blocked under `strict`, until the session is cleared. Use per-session
+  credentials for agents that read a lot. A session's labels take up to about 3 MB in the store
+  (none once past the limit) and, as taint does, stay until `clear-session`. A call to a labeled
+  tool from a session that read much takes a turn among the large checks.
 * Without a shared state store, run one PDP process per `--state-dir`: with the default SQLite
   file, several replicas need sticky routing by caller. Point `AGENTSEC_STATE_URL` at Redis to
   run more than one.

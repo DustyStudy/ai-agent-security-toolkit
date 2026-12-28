@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from agentsec.gateway.app.common import _LOG, ANCHOR_AT_EXIT_S, HttpError, Receive, Scope, Send
-from agentsec.gateway.app.core import _check_origin_host, _GatewayCore
+from agentsec.gateway.app.core import _check_framing, _check_origin_host, _GatewayCore
 from agentsec.gateway.identity import peer as _peer
 from agentsec.middleware.anchor import Anchoring
 from agentsec.middleware.siem import BackgroundSink
@@ -116,6 +116,7 @@ class _Admin(_GatewayCore):
             return
         request_id = uuid.uuid4().hex
         try:
+            _check_framing(scope)
             _check_origin_host(scope, frozenset(), self._admin_hosts)
         except HttpError as e:
             self._log_rejection(e, request_id, None, _peer(scope))

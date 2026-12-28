@@ -5,12 +5,13 @@ the output guard finds nothing in the window around it (the released tail plus e
 not yet released). The window is checked once per step of ``max(64, hold // 4)`` visible
 characters (``hold`` if smaller), not per chunk, so a release can lag that much. Everything after an unclosed ``[``, ``![``, ``<`` or code fence is held,
 so a link or a fenced block is checked whole. A link closes at its own ``)``, as in cmark.
+With the python-markdown renderer, so is the rest of a line from a ``{`` that a ``=`` follows.
 A code span is released whole, and a backtick with no closer is held to the end of its
 paragraph (see _code_cut). A line with right-to-left letters is released whole (_bidi_cut).
 
 Markup a reading of the checks may drop is no context (see _markup). Once the window is not
-clean, is read in a way _markup does not model, holds a CSS fetch (``url(``, ``@import``, ``image-set(``) or
-a ``<style`` tag, or the held text grows past ``8 * hold``, nothing more is
+clean, is read in a way _markup does not model, holds a CSS fetch (``url(``, ``@import``, ``image-set(``),
+a ``<style`` tag or two URLs joined by a mark, or the held text grows past ``8 * hold``, nothing more is
 released: the rest goes out after the final check of the full text, as in buffer mode. A
 secret longer than the window, or a rule that needs the whole text, can still only be caught
 by that final check; the gateway then ends the stream with an error (see app.py).
@@ -28,29 +29,17 @@ from agentsec.middleware.redact import (
     CREDENTIAL_LABEL as _CREDENTIAL_LABEL,
 )
 from agentsec.middleware.redact import (
-    CSV_HEADER_CELL as _CSV_HEADER_CELL,
-)
-from agentsec.middleware.redact import (
-    DELIM_ROW as _DELIM_ROW,
-)
-from agentsec.middleware.redact import (
     HEADER_LABEL as _HEADER_LABEL,
-)
-from agentsec.middleware.redact import (
-    PSV_HEADER_CELL as _PSV_HEADER_CELL,
-)
-from agentsec.middleware.redact import (
-    RECORD_ROW as _RECORD_ROW,
 )
 from agentsec.middleware.redact import (
     box_ascii,
     fold,
 )
 from agentsec.middleware.redact import (
-    fold_char as _fold_char,
+    credential_header as _credential_header,
 )
 from agentsec.middleware.redact import (
-    table_cells as _table_cells,
+    fold_char as _fold_char,
 )
 from agentsec.middleware.redact.fold import SEQUENCE as _SEQUENCE
 from agentsec.middleware.validators import (
@@ -87,35 +76,10 @@ from agentsec.middleware.validators import (
     variants as _variants,
 )
 from agentsec.middleware.validators.bidi import _bidi_rtl
+from agentsec.middleware.validators.markdown import list_lines as _list_lines
 
 FENCE = "```"
 _SPACES = re.compile(r"\s+")
-
-
-def _credential_header(line: str, nxt: str) -> bool:
-    """Whether ``line`` heads a table with a credential column, read as redact's
-    _table_findings reads it (``nxt`` is the line after, for a Markdown delimiter row)."""
-    if _RECORD_ROW.fullmatch(line.strip()):  # psql expanded: any line below may name one
-        return True
-    bare = line.rstrip("\r")
-    if "|" in line:
-        if not (
-            _DELIM_ROW.fullmatch(nxt.strip())
-            or all(_PSV_HEADER_CELL.fullmatch(c) for c in bare.strip(" \t|").split("|"))
-        ):
-            return False
-        kind = "md"
-    elif "\t" in line or "," in line or ";" in line:
-        sep = "\t" if "\t" in line else "," if "," in line else ";"
-        parts = bare.split(sep)
-        if parts[-1].strip() == "" and len(parts) > 1:
-            parts.pop()
-        if len(parts) < 2 or not all(_CSV_HEADER_CELL.fullmatch(c) for c in parts):
-            return False
-        kind = "tsv" if sep == "\t" else sep
-    else:
-        return False
-    return any(_HEADER_LABEL.fullmatch(line, a, b) for a, b in _table_cells(line, kind))
 
 
 # Values a rule reads only once closed (or 4096 long), or near a marker that may come later:
@@ -134,6 +98,15 @@ _OPEN_VALUE = re.compile(
     + _CREDENTIAL_LABEL
     + r")\W{0,8}(?i:</t[dh]>\s*<td|</dt>\s*<dd)"
     r"(?:\s[^<>]{0,256})?>(?:\s|<[^<>]{0,256}>)*+[^\s<]*+\Z"
+    # The same in XML: <name>, <param-name> or a plist's <key>, then the element of the value.
+    r"|(?:(?i:pass\w*|pwd|secret\w*|token)|"
+    + _CREDENTIAL_LABEL
+    + r")\s*+(?i:</(?:(?:param-)?name|key)>)(?:\s|<!--[^<>]{0,256}-->)*+"
+    r"<(?i:(?:param-)?value|string)(?:\s[^<>]{0,128})?>[^<]*+\Z"
+    # A quoted value that starts on the line after its quote, the quote still open.
+    r"|(?:(?i:pass\w*|pwd|secret\w*|token)|"
+    + _CREDENTIAL_LABEL
+    + r")\\{0,7}[\"']?[ \t]*+[:=][ \t]*+(?P<q>[\"'])[ \t]*+\r?\n(?:(?!(?P=q))[^\\]|\\[\s\S])*+\Z"
     # A JWK private member (d p q dp dq qi k): its "kty" may come after the window.
     # (also escaped inside a JSON string: {\"d\": \"...\"}).
     r"|(?:\\{0,7}[\"'](?:d|p|q|dp|dq|qi|k)\\{0,7}[\"']"
@@ -151,6 +124,9 @@ _CRED_OPENER = re.compile(
     r"(?:[ \t][^<>\n]{0,256})?>"
 )
 _CLOSER = re.compile(r"</([\w.:-]+)\s*>")
+
+
+_QUOTE_RUN = re.compile(r"([\"'])\1+")
 
 
 def _open_element(text: str) -> bool:
@@ -237,7 +213,17 @@ def _context(text: str) -> str:
 # slashes can pad its URL out of the window, so one sends the rest to the final check.
 # So does any <style>: in <svg> or <math> its text is HTML-decoded, and "&#000...117;" (any
 # number of zeros) pads the opener itself ("url(") apart, past what one window can decode.
-_CSS_FETCH = re.compile(r"url\(|@import|image-set\(|<style", re.IGNORECASE)
+# Python-Markdown drops the backslash of "url\(" in an attribute list.
+_CSS_FETCH = re.compile(r"(?:url|image-set)\\*+\(|@import|<style", re.IGNORECASE)
+# A URL that runs into another behind a "|", a mark or a character reference: whether a client ends
+# the first there can hang on a table row, an opening mark or an open <a> any distance back
+# (validators.urls._end_marks). Behind any other text ("?u=https://x") the window tells.
+_JOINED_URL = re.compile(
+    r"""START(?:(?!START|END)[^\x00-\x20<>"')\]])*+END(?:(?!START)[^\x00-\x20<>"')\]])*+START""".replace(
+        "START", r"(?:https?://|www\.)"
+    ).replace("END", r"(?:[|*_~^$]|==|\+\+|&#?\w{1,31};)"),
+    re.IGNORECASE,
+)
 # A value-first name/value pair ("value": x, ..., "name": "DB_PASSWORD") is redacted only once
 # its name arrives, which can be far past the window: a value key sends the rest to the final check.
 _VALUE_KEY = re.compile(
@@ -763,6 +749,10 @@ class Holdback:
         self._overflow: list[str] = []  # once buffering: everything else, unjoined
         self._fence_open = False  # whether the released text ends inside a code fence
         self._line = ""  # released text after the last line read for a table header
+        self._lists = any(
+            getattr(v, "markdown_renderer", "") == "python-markdown" for v in guard.validators
+        )
+        self._brace = False  # whether the released part of the last line holds a "{"
         self.buffering = False
 
     def feed(self, piece: str) -> str:
@@ -803,6 +793,17 @@ class Holdback:
             unclosed(self._pending, self._fence_open),
             _bidi_cut(self._pending, mask[len(self._tail) :]),
         )
+        if self._lists:
+            # A Python-Markdown attribute list runs from a line's first "{" to its last "}", and
+            # sets something only with a "=": such a line is not split after the "{" (a line with
+            # no "=" yet is, or one-line JSON would never stream).
+            flat = _list_lines(self._pending)
+            if self._brace and "=" in flat.partition("\n")[0]:
+                self.buffering = True
+                return ""
+            brace = flat.find("{", flat.rfind("\n", 0, limit) + 1, limit)
+            if brace != -1 and ("\n" in flat[limit:] or "=" in flat[brace:]):
+                limit = brace
         while limit > 0 and self._pending[limit - 1] in "`\\":
             limit -= 1  # never split a fence, so fence parity stays countable, nor "\" and "`"
         limit = _code_cut(self._pending, limit)
@@ -818,9 +819,11 @@ class Holdback:
             or checked.violations
             or checked.text != window
             or _CSS_FETCH.search(css_decoded(window))
+            or _JOINED_URL.search(window)
             or _value_first(window)
             or _open_value(window)
             or _ref_padding(window)
+            or self._doubled_secret(window)
         ):
             self.buffering = True  # something to redact or block: the final check decides
             return ""
@@ -839,6 +842,9 @@ class Holdback:
             self.buffering = True
             return ""
         self._line = line[-8192:]
+        if self._lists:
+            _, newline, last = _list_lines(out).rpartition("\n")
+            self._brace = "{" in last or (self._brace and not newline)
         self._pending = self._pending[limit:]
         self._base += limit
         del self._seen[: bisect_left(self._seen, self._base)]
@@ -866,6 +872,12 @@ class Holdback:
             self.buffering = True
         self._fence_open ^= out.count(FENCE) % 2 == 1
         return out
+
+    def _doubled_secret(self, window: str) -> bool:
+        """Whether ``window`` holds something once its doubled quotes are read as one (JSON in a
+        CSV cell). The quote that opens the string may be long released, so all of them are."""
+        text = _QUOTE_RUN.sub(r"\1", window)
+        return text != window and self._guard.process(text).text != text
 
     @property
     def released(self) -> str:

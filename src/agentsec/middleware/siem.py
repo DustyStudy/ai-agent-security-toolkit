@@ -31,6 +31,7 @@ import urllib.request
 from collections import deque
 from collections.abc import Callable, Generator, Mapping
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import Any, BinaryIO
 from urllib.parse import urlsplit
@@ -79,6 +80,10 @@ class RecordRejected(OSError):
     """The collector refused this record itself (400, 413, 422); it is dropped, not retried."""
 
 
+class _Unrenderable(RecordRejected):
+    """The record has no form in the feed's format: that says nothing about the endpoint."""
+
+
 # Under the 1 MB request cap common to HTTP collectors (Azure Monitor Logs Ingestion, others).
 MAX_BODY_BYTES = 512 * 1024
 # Stub data keeps scalars that rank or explain the event, never caller text such as tool names.
@@ -102,6 +107,13 @@ def _seq(record: dict[str, Any]) -> str:
     return _token(record.get("seq"))
 
 
+def _short(value: Any) -> bool:
+    """A bool or number every JSON parser reads: no NaN, no 4000-digit int (it filled UDP)."""
+    if isinstance(value, float):
+        return math.isfinite(value)
+    return isinstance(value, int) and -(2**63) <= value < 2**63
+
+
 def _stub(record: dict[str, Any], size: int, *, text: bool = True) -> dict[str, Any]:
     """``record`` without its content: its chain fields, event and the scalars that set its
     severity, so a SIEM can find the whole record in the audit file by ``seq`` and ``hash``.
@@ -112,17 +124,15 @@ def _stub(record: dict[str, Any], size: int, *, text: bool = True) -> dict[str, 
         for k, v in (data.items() if isinstance(data, dict) else ())
         if isinstance(k, str)
         and len(k) <= 64
-        and (
-            isinstance(v, bool | float)
-            or (isinstance(v, int) and -(2**63) <= v < 2**63)  # a 4000-digit int filled UDP
-            or (isinstance(v, str) and k in _STUB_TEXT_KEYS)
-        )
+        and (_short(v) or (isinstance(v, str) and k in _STUB_TEXT_KEYS))
         and (text or (k.isascii() and k.isidentifier()))
     }
     stub = {
         k: (v[:256] if text else _BARE.sub("", v)[:128]) if isinstance(v, str) else v
         for k, v in record.items()
-        if k != "data" and (text or k in _STUB_BARE_KEYS)
+        if k != "data"
+        and (text or k in _STUB_BARE_KEYS)
+        and (v is None or isinstance(v, str) or _short(v))  # an edit can put a 1 MB list there
     }
     if not text and not REASON_CODE.match(str(stub.get("reason_code", "x.y"))):
         del stub["reason_code"]  # a plugin's free text, not a dotted code
@@ -140,12 +150,15 @@ def _render(record: dict[str, Any], fmt: str) -> str:
             return format_cef(record)
         if fmt == "ocsf":
             record = to_ocsf(record)
-        return json.dumps(record, sort_keys=True, separators=(",", ":"), default=str)
+        dumps = partial(json.dumps, sort_keys=True, separators=(",", ":"), default=str)
+        try:
+            return dumps(record, allow_nan=False)
+        except ValueError:  # NaN and Infinity are not JSON: they go as text
+            return dumps(json.loads(dumps(record), parse_constant=str))
     except Exception as e:  # noqa: BLE001 - it depends on the record alone
-        # Retrying cannot help (an int past the digit limit, reasons not a list, anything an
-        # edit of the audit file put there): dropped and counted, so it does not hold up every
-        # record behind it.
-        raise RecordRejected(f"record cannot be rendered ({type(e).__name__})") from None
+        # Retrying cannot help (an int past the digit limit, anything an edit of the audit
+        # file put there): dropped and counted, so it does not hold up every record behind it.
+        raise _Unrenderable(f"record cannot be rendered ({type(e).__name__})") from None
 
 
 def _token(value: Any, limit: int = 32) -> str:
@@ -568,7 +581,8 @@ class BackgroundSink:
     refuses as such (:class:`RecordRejected`) is dropped and counted in ``dropped`` (the audit
     file still has it), so it cannot hold the records behind it, unless more than
     ``MAX_CONSECUTIVE_REJECTS`` in a row are refused: then the endpoint is taken to be
-    misconfigured and the records are kept and retried like any other failure.
+    misconfigured and the records are kept and retried like any other failure. A record that
+    cannot be rendered in the feed's format is always dropped and counted.
 
     On its own the backlog is in memory: a restart loses it, and past *max_backlog* records
     (100,000) the oldest are dropped and counted. With *journal*, the audit file these records
@@ -852,8 +866,9 @@ class BackgroundSink:
             try:
                 self._sink.write(record)
             except RecordRejected as e:
-                self._rejected_in_a_row += 1
-                if self._rejected_in_a_row > MAX_CONSECUTIVE_REJECTS:
+                refused = not isinstance(e, _Unrenderable)
+                self._rejected_in_a_row += refused
+                if refused and self._rejected_in_a_row > MAX_CONSECUTIVE_REJECTS:
                     _LOG.error(
                         "SIEM delivery via %s: %d records in a row rejected (%s); keeping them "
                         "and retrying, check the endpoint",

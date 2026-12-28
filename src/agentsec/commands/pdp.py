@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -32,6 +33,19 @@ def hook_state_dir() -> Path:
 
 
 def cmd_pdp_serve(args: argparse.Namespace) -> int:
+    from agentsec.commands.audit_keys import only_writer
+
+    with contextlib.ExitStack() as held:
+        if args.audit is not None:
+            try:
+                held.enter_context(only_writer(args.audit))
+            except OSError as e:
+                print(f"agentsec pdp: {e}", file=sys.stderr)
+                return 2
+        return _serve(args)
+
+
+def _serve(args: argparse.Namespace) -> int:
     from agentsec import profiles
     from agentsec.pdp.auth import TokenFile
     from agentsec.pdp.credentials import load_private_key
@@ -42,6 +56,9 @@ def cmd_pdp_serve(args: argparse.Namespace) -> int:
 
     if bool(args.tls_cert) != bool(args.tls_key):
         print("agentsec pdp: --tls-cert and --tls-key go together", file=sys.stderr)
+        return 2
+    if args.client_ca and not args.tls_cert:
+        print("agentsec pdp: --client-ca needs --tls-cert and --tls-key", file=sys.stderr)
         return 2
     if not (args.tokens_file or args.session_key):
         print("agentsec pdp: give --tokens-file, --session-key, or both", file=sys.stderr)
@@ -189,6 +206,21 @@ def cmd_pdp_mint_session(args: argparse.Namespace) -> int:
 
 
 def cmd_pdp_clear_session(args: argparse.Namespace) -> int:
+    from agentsec.commands.audit_keys import only_writer
+
+    with contextlib.ExitStack() as held:
+        if args.audit is not None:
+            try:
+                if not args.audit.strip():
+                    raise ValueError("--audit is empty (an unset variable?)")
+                held.enter_context(only_writer(args.audit))
+            except (OSError, ValueError) as exc:
+                print(f"agentsec pdp clear-session: {exc}; nothing was cleared", file=sys.stderr)
+                return 2
+        return _clear_session(args)
+
+
+def _clear_session(args: argparse.Namespace) -> int:
     from agentsec.middleware.audit import AuditLogger, FileSink
     from agentsec.pdp.engine import state_url
     from agentsec.pdp.sessions import StoreSessions
@@ -197,8 +229,6 @@ def cmd_pdp_clear_session(args: argparse.Namespace) -> int:
     store = None
     try:
         # Before the reset: one that cannot be recorded must not happen.
-        if args.audit is not None and not args.audit.strip():
-            raise ValueError("--audit is empty (an unset variable?)")
         log = AuditLogger(FileSink(args.audit), actor="operator") if args.audit else None
         url = state_url(
             args.state_dir, url=args.state_url, allow_plaintext_redis=args.allow_plaintext_redis
@@ -313,14 +343,19 @@ def cmd_hook_remote(args: argparse.Namespace) -> int:
 
 
 def register(sub: argparse._SubParsersAction) -> None:
+    from agentsec.commands.hook import add_deadline, not_empty
+
     pdp = sub.add_parser("pdp", help="Out-of-process policy decision point (see docs/PDP.md).")
     pdp_sub = pdp.add_subparsers(dest="action", required=True)
 
     s = pdp_sub.add_parser("serve", help="Serve the PDP HTTP API.")
     s.add_argument("--policy", required=True, help="Tool policy (YAML).")
-    s.add_argument("--state-dir", required=True, help="Directory for per-session state.")
+    s.add_argument(
+        "--state-dir", required=True, type=not_empty, help="Directory for per-session state."
+    )
     s.add_argument(
         "--tokens-file",
+        type=not_empty,
         help=(
             "Caller tokens: one '<caller> <token> [expires=<ISO time>]' per line; re-read when "
             "it changes (and on SIGHUP), so tokens rotate without a restart."
@@ -328,33 +363,45 @@ def register(sub: argparse._SubParsersAction) -> None:
     )
     s.add_argument(
         "--session-key",
+        type=not_empty,
         help="Public key PEM (one or more keys) that verifies per-session credentials "
         "from 'agentsec pdp mint-session'.",
     )
     s.add_argument(
         "--token-poll", type=float, default=2.0, help="Seconds between token file checks."
     )
-    s.add_argument("--host", default="127.0.0.1")
+    s.add_argument("--host", type=not_empty, default="127.0.0.1")
     s.add_argument("--port", type=int, default=8787)
     s.add_argument(
         "--profile",
         choices=["strict", "balanced", "monitor"],
         help="Default: $AGENTSEC_PROFILE, else balanced (agentsec.profiles).",
     )
-    s.add_argument("--audit", help="Append decisions to this hash-chained audit log.")
+    s.add_argument(
+        "--audit",
+        type=not_empty,
+        help="Append decisions to this hash-chained audit log. No other process may write it.",
+    )
     from agentsec.profiles import add_allow_monitor
 
     add_allow_monitor(s)
     s.add_argument(
         "--signing-key",
+        type=not_empty,
         help="Ed25519 private key that signs scoped credentials: a PEM path (encrypted: "
         "AGENTSEC_KEY_PASSPHRASE_FILE) or kms:PATH / env:NAME (docs/KEYS.md).",
     )
     s.add_argument("--credential-ttl", type=int, default=120, help="Seconds, at most 300.")
-    s.add_argument("--audience", default="agentsec-tools", help="Credential 'aud' claim.")
-    s.add_argument("--tls-cert", help="Server certificate (PEM).")
-    s.add_argument("--tls-key", help="Server private key (PEM).")
-    s.add_argument("--client-ca", help="Require client certificates signed by this CA (mTLS).")
+    s.add_argument(
+        "--audience", type=not_empty, default="agentsec-tools", help="Credential 'aud' claim."
+    )
+    s.add_argument("--tls-cert", type=not_empty, help="Server certificate (PEM).")
+    s.add_argument("--tls-key", type=not_empty, help="Server private key (PEM).")
+    s.add_argument(
+        "--client-ca",
+        type=not_empty,
+        help="Require client certificates signed by this CA (mTLS). Needs --tls-cert.",
+    )
     s.add_argument(
         "--allow-plain-http",
         action="store_true",
@@ -373,6 +420,7 @@ def register(sub: argparse._SubParsersAction) -> None:
     s.add_argument("--requests-per-minute", type=int, help="Checks per caller per minute.")
     s.add_argument(
         "--tenants",
+        type=not_empty,
         help="Per-caller policy, profile and quotas (YAML 'version: 1', schema "
         "agentsec/schemas/tenants-v1.json). Session state goes to $AGENTSEC_STATE_URL, else a "
         "SQLite file in --state-dir.",
@@ -384,6 +432,7 @@ def register(sub: argparse._SubParsersAction) -> None:
     )
     s.add_argument(
         "--envoy-identity-header",
+        type=not_empty,
         help=(
             "Header Envoy sets from the authenticated client; Envoy session state is kept per "
             "value. Needed for Envoy tool calls."
@@ -406,6 +455,7 @@ def register(sub: argparse._SubParsersAction) -> None:
     )
     k.add_argument(
         "--kms-key-id",
+        type=not_empty,
         help="Write the key wrapped by this AWS KMS key (ARN or alias) instead of a PEM; "
         "load it as kms:PATH. Needs the aws-kms extra.",
     )
@@ -417,7 +467,9 @@ def register(sub: argparse._SubParsersAction) -> None:
     )
     m.add_argument("--key", required=True, help="Session signing key: PEM path, kms: or env:.")
     m.add_argument("--caller", required=True, help="Caller name the PDP will see.")
-    m.add_argument("--session", help="Session id the credential binds (recommended).")
+    m.add_argument(
+        "--session", type=not_empty, help="Session id the credential binds (recommended)."
+    )
     m.add_argument("--ttl", type=int, default=3600, help="Seconds, at most 86400.")
     m.set_defaults(func=cmd_pdp_mint_session)
 
@@ -426,11 +478,18 @@ def register(sub: argparse._SubParsersAction) -> None:
         help="Operator reset: drop a caller's session taint and call counts (exit 1 if none).",
     )
     where = c.add_mutually_exclusive_group(required=True)
-    where.add_argument("--state-dir", help="The PDP's --state-dir ($AGENTSEC_STATE_URL wins).")
-    where.add_argument("--state-url", help="State store URL (sqlite:///..., redis://...).")
+    where.add_argument(
+        "--state-dir", type=not_empty, help="The PDP's --state-dir ($AGENTSEC_STATE_URL wins)."
+    )
+    where.add_argument(
+        "--state-url", type=not_empty, help="State store URL (sqlite:///..., redis://...)."
+    )
     c.add_argument("--caller", required=True, help="Caller name, as in the tokens file.")
-    c.add_argument("--session", help="Session id a per-session credential bound.")
-    c.add_argument("--audit", help="Append the reset to this hash-chained audit log.")
+    c.add_argument("--session", type=not_empty, help="Session id a per-session credential bound.")
+    c.add_argument(
+        "--audit",
+        help="Append the reset to this hash-chained audit log: a file of its own, not the PDP's.",
+    )
     c.add_argument("--allow-plaintext-redis", action="store_true", help=PLAINTEXT_REDIS_HELP)
     c.set_defaults(func=cmd_pdp_clear_session)
 
@@ -440,20 +499,23 @@ def register(sub: argparse._SubParsersAction) -> None:
         add_help=False,  # as for 'hook': --help must not exit 0 and let a tool call through
     )
     hr.add_argument("--pdp-url", required=True, help="PDP base URL (https, or http to loopback).")
-    hr.add_argument("--token-file", help=f"File holding the caller token (else ${TOKEN_ENV}).")
+    hr.add_argument(
+        "--token-file",
+        type=not_empty,
+        help=f"File holding the caller token (else ${TOKEN_ENV}).",
+    )
     hr.add_argument("--timeout", type=float, default=5.0, help="Seconds; a timeout blocks.")
     hr.add_argument(
         "--block-approvals", action="store_true", help="Block a call that needs approval."
     )
     hr.add_argument(
         "--state-dir",
+        type=not_empty,
         default=None,
         help=(
             "Where a taint the PDP could not take is kept until it can (default "
             "~/.agentsec/hook-remote). Keep it where the agent cannot write."
         ),
     )
-    from agentsec.commands.hook import add_deadline
-
     add_deadline(hr)
     hr.set_defaults(func=cmd_hook_remote)

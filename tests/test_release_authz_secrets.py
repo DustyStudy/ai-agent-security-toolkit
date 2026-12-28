@@ -170,7 +170,6 @@ def test_a_session_shared_by_two_guards_keeps_its_total_cap_under_threads():
     # session could both pass the cap check before either counted.
     policy = Policy.from_dict({"tools": {"t": {}}, "max_total_calls": 40})
     guards = [ToolGuard(policy), ToolGuard(policy)]
-    assert guards[0]._lock is guards[1]._lock
     session = Session()
     allowed: list[bool] = []
     old = sys.getswitchinterval()

@@ -6,6 +6,7 @@ import functools
 import hashlib
 import json
 import re
+import tomllib
 from collections.abc import Mapping
 from typing import Any
 
@@ -130,6 +131,40 @@ def _load_jsonc(text: str) -> Any:
     return json.loads(text, object_pairs_hook=_no_duplicates)
 
 
+# tomllib keeps every prefix of a dotted key, and walks the table header again for each key: one
+# 20 KB key took 400 MB. So a key's parts are counted first, and the cost of all keys together.
+_TOML_KEY_PARTS = 32
+_TOML_KEY_BUDGET = 2_000_000
+_TOML_PART = r"""(?:[A-Za-z0-9_-]++|"(?:[^"\\\n]|\\[^\n])*+"?|'[^'\n]*+'?)"""
+# A comment or multi-line string (skipped), or a dotted name: a table header after "[", a key
+# before "=", else a value. An unclosed string runs on (tomllib refuses it), so each character
+# is read once. A multi-line string may end in two quotes of its own, and one right after "["
+# is an array's first item, not a header's empty name.
+_TOML_TOKEN = re.compile(
+    r"""\#[^\n]*+"""
+    r"""|"{3}(?:[^"\\]|\\[\s\S]|"(?!""))*+(?:"{3,5})?"""
+    r"""|'{3}(?:[^']|'(?!''))*+(?:'{3,5})?"""
+    rf"""|(\[[ \t]*+(?!"{{3}}|'{{3}}))?({_TOML_PART}(?:[ \t]*+\.[ \t]*+{_TOML_PART})*+)[ \t]*+(=)?"""
+)
+_TOML_PARTS = re.compile(_TOML_PART)
+
+
+def _load_toml(text: str) -> dict[str, Any]:
+    """``tomllib.loads``, with a ValueError for keys that would cost it quadratic memory."""
+    header = cost = 0
+    for token in _TOML_TOKEN.finditer(text):
+        table, name, equals = token.groups()
+        if not (table or equals):
+            continue
+        parts = len(_TOML_PARTS.findall(name))
+        cost += parts * (parts + header if equals else parts)
+        if parts > _TOML_KEY_PARTS or cost > _TOML_KEY_BUDGET:
+            raise ValueError("too many key parts")
+        if not equals:  # or an array in a value: the longest counts, so none can hide another
+            header = max(header, parts)
+    return tomllib.loads(text)
+
+
 def _skip(pattern: re.Pattern[str], text: str, pos: int) -> int:
     """Where ``pattern``, which always matches (it may match nothing), ends at ``pos``."""
     m = pattern.match(text, pos)
@@ -167,7 +202,7 @@ def _python_dotenv(text: str) -> list[tuple[str, str | None]]:
                     value = ""
                 else:
                     end = _skip(_PY_UNQUOTED, text, pos)
-                    value, pos = re.sub(r"\s+#.*", "", text[pos:end]).rstrip(), end
+                    value, pos = re.sub(r"(?<!\s)\s+#.*", "", text[pos:end]).rstrip(), end
         if ok:
             pos = _skip(_PY_COMMENT, text, pos)
             m = _PY_END.match(text, pos)

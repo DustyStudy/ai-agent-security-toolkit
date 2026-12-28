@@ -45,8 +45,11 @@ _NOT_PAGING = "".join(
 _MARKUP = r"(?:[*_`]{1,3}|</[A-Za-z][A-Za-z0-9]{0,9}>)"
 _ESC_QUOTE = r"(?:\\{0,7}[\"']\]?|" + _MARKUP + ")?"
 # Not our own placeholder (redaction stays idempotent), but only a whole one: the value
-# "[REDACTED:x]Sup3rS3cretPw" still holds the password after it.
-_REDACTED = r"(?!\[REDACTED:[a-z0-9_]+\][*_`]{0,3}(?:[\s\"'`&,;@)\]}\\|<>]|[.!?:]*(?:\s|$)))"
+# "[REDACTED:x]Sup3rS3cretPw" still holds the password after it. A label's rule may leave the
+# marks before the placeholder to the value.
+_REDACTED = (
+    r"(?![*_`]{0,3}\[REDACTED:[a-z0-9_]+\][*_`]{0,3}(?:[\s\"'`&,;@)\]}\\|<>]|[.!?:]*(?:\s|$)))"
+)
 # A type annotation before a string literal (password: str = "x", let pw: &'static str = "x",
 # TypeScript password?: string = `x`) belongs to the operator, so the value after "=" is the one
 # taken. Commas only inside brackets (Dict[str, str]), so def f(token: str, x="y") is not one.
@@ -230,8 +233,10 @@ def _mixed(chars: str) -> str:
 _ARGV_END = r"\\{0,7}[\"']\s*,"
 _ARGV_GAP = r"(?:[ \t]+|" + _ARGV_END + r"\s*\\{0,7}[\"'])"
 # The next flag: a dash word with no digits (-v, --verbose). Any other dash token (-Xq7v...)
-# is the value itself.
-_NEXT_FLAG = r"-{1,2}[A-Za-z][A-Za-z-]{0,23}(?![^\s\"',=])"
+# is the value itself. Markdown marks may stand around it (`-p`), and the end of a sentence after it.
+_FLAG_MARKS = r"[*_`]{0,3}+"
+_FLAG_TAIL = _FLAG_MARKS + r"[.:)]{0,3}+"
+_NEXT_FLAG = r"-{1,2}[A-Za-z][A-Za-z-]{0,23}" + _FLAG_TAIL + r"(?![^\s\"',=])"
 # A dash word that does not look like a flag is the value after all: at the end of the command
 # line, an uppercase letter or one dash and 4+ letters (--Hunter-two, -abcd, -Xyz); with more
 # words after it, one dash and 8+ letters or 6+ with a capital after a small letter (-abcdefgh
@@ -239,12 +244,16 @@ _NEXT_FLAG = r"-{1,2}[A-Za-z][A-Za-z-]{0,23}(?![^\s\"',=])"
 # 1-3 small letters (-v, -abc) or small letters then 1-3 capitals (-sBN, -vvvB, -X).
 _DASH_VALUE = (
     r"(?!-(?=[A-Za-z]{1,5}(?![A-Za-z-]))(?:[a-z]{1,3}|[a-z]{0,4}[A-Z]{1,3})(?![A-Za-z-]))"
-    r"(?:(?:-[A-Za-z]{4,24}|-{1,2}[A-Za-z-]{0,24}[A-Z][A-Za-z-]{0,24})[ \t]*(?:[\"'\r\n;|&]|\Z)"
-    r"|-(?:[A-Za-z]{8,24}|(?=[A-Za-z]{0,22}[a-z][A-Z])[A-Za-z]{6,24})(?![^\s\"',=]))"
+    r"(?:(?:-[A-Za-z]{4,24}|-{1,2}[A-Za-z-]{0,24}[A-Z][A-Za-z-]{0,24})"
+    + _FLAG_TAIL
+    + r"[ \t]*(?:[\"'\r\n;|&]|\Z)"
+    r"|-(?:[A-Za-z]{8,24}|(?=[A-Za-z]{0,22}[a-z][A-Z])[A-Za-z]{6,24})"
+    + _FLAG_TAIL
+    + r"(?![^\s\"',=]))"
 )
 # The next flag rather than the value: bare, or quoted alone ('-v'; "-abc def" is a value).
 _QUOTED_ALONE = r"(?:\\{0,7}[\"'](?=-{1,2}[A-Za-z][A-Za-z-]{0,23}\\{0,7}[\"'])|(?!\\{0,7}[\"']))"
-_FLAG_NOT_VALUE = _QUOTED_ALONE + "(?=" + _NEXT_FLAG + ")(?!" + _DASH_VALUE + ")"
+_FLAG_NOT_VALUE = _FLAG_MARKS + _QUOTED_ALONE + "(?=" + _NEXT_FLAG + ")(?!" + _DASH_VALUE + ")"
 _ARGV_SEP = _ARGV_END + r"\s*(?=\\{0,7}[\"'])(?!" + _FLAG_NOT_VALUE + ")"
 # A --flag's quoted value counts only as an array item: "]" or another quoted item follows it.
 # Code that names a flag has a parameter or env var name there: @click.option("--password",
@@ -255,10 +264,12 @@ _ARGV_ITEM = (
     r"(?=\\{0,7}[\"'](?:[^\"'\\\n]|\\(?!\\{0,6}[\"']))*+\\{0,7}[\"']"
     r"\s*(?:\]|,\s*\\{0,7}[\"']))"
 )
+# The blanks after a flag, and before them the marks that close Markdown around it: `--password` x.
+_FLAG_END = _FLAG_MARKS + r"[ \t]++"
 # -p then the value: a JSON item after it, or attached or after blanks (but not the item's end).
-_P_VALUE = r"-p(?:" + _ARGV_SEP + r"|[ \t]*+(?!" + _ARGV_END + r"))"
+_P_VALUE = r"-p(?:" + _ARGV_SEP + "|(?:" + _FLAG_END + ")?+(?!" + _ARGV_END + "))"
 # A blank, or "=" (--value=x), before a value.
-_FLAG_GAP = r"(?:=|[ \t]+|" + _ARGV_SEP + r")"
+_FLAG_GAP = "(?:=|" + _FLAG_END + "|" + _ARGV_SEP + ")"
 # A secret store's entry named like a credential, then its value, in either order: aws ssm
 # put-parameter --name /prod/db/password --value x, az keyvault secret set --name db-password.
 # The lookahead is implied by the rest (the first blank or quote comes within 128 + a name's
@@ -318,7 +329,9 @@ _CLI_FLAG = (
     r"(?:(?:(?<![\w-])--(?i:(?:[a-z0-9]+[-_])*(?:password|passwd|passphrase|pass|pw|token|secret"
     r"|secret[-_]string|(?:secret|access)[-_]key|api[-_]?key))"
     # A blank, an argv item, or a shell-quoted flag and value ('--password' 'x').
-    r"(?:[ \t]+|"
+    r"(?:"
+    + _FLAG_END
+    + r"|"
     + _ARGV_SEP
     + _ARGV_ITEM
     + r"|\\{0,7}[\"'][ \t]+(?=\\{0,7}[\"']))"
@@ -344,12 +357,16 @@ _CLI_FLAG = (
     # sqlcmd, bcp: -P is the password.
     + r"|"
     + _EDGE_START
-    + r"(?:sqlcmd|bcp|osql|isql)\b[^\n;&|]{0,200}?[\s\"']-P(?:[ \t]+|"
+    + r"(?:sqlcmd|bcp|osql|isql)\b[^\n;&|]{0,200}?[\s\"']-P(?:"
+    + _FLAG_END
+    + r"|"
     + _ARGV_SEP
     + r")"
     + r"|"
     + _EDGE_START
-    + r"ssh-keygen\b[^\n;&|]{0,200}?[\s\"']-[NP](?:[ \t]+|"
+    + r"ssh-keygen\b[^\n;&|]{0,200}?[\s\"']-[NP](?:"
+    + _FLAG_END
+    + r"|"
     + _ARGV_SEP
     + r")"
     + r"|"
@@ -370,15 +387,21 @@ _CLI_FLAG = (
     + _ARGV_GAP
     + r"registry)"
     + _ARGV_GAP
-    + r"login\b[^\n]{0,200}?[\s\"']-p(?:[ \t]+|"
+    + r"login\b[^\n]{0,200}?[\s\"']-p(?:"
+    + _FLAG_END
+    + r"|"
     + _ARGV_SEP
     + r")"
     # keytool -storepass/-keypass (and -srcstorepass, -destkeypass ...), redis-cli -a.
-    + r"|(?<![\w-])-(?:src|dest|new)?(?:store|key)pass(?:[ \t]+|"
+    + r"|(?<![\w-])-(?:src|dest|new)?(?:store|key)pass(?:"
+    + _FLAG_END
+    + r"|"
     + _ARGV_SEP
     + r")|"
     + _EDGE_START
-    + r"redis-cli\b[^\n]{0,200}?[\s\"']-a(?:[ \t]++|"
+    + r"redis-cli\b[^\n]{0,200}?[\s\"']-a(?:"
+    + _FLAG_END
+    + r"|"
     + _ARGV_SEP
     + r")"
     # Each tool's own password option: mongosh -p, ldapsearch -w, ipmitool -P, psexec -p,
@@ -387,13 +410,17 @@ _CLI_FLAG = (
     + _EDGE_START
     + r"(?:(?:mongosh|mongo|psexec(?:64)?)(?:\.exe)?\b[^\n]{0,200}?[\s\"']-p"
     r"|(?:un)?zip\b[^\n]{0,200}?[\s\"']-P"
-    r"|openssl\b[^\n]{0,200}?[\s\"']-k)(?:[ \t]++|"
+    r"|openssl\b[^\n]{0,200}?[\s\"']-k)(?:"
+    + _FLAG_END
+    + r"|"
     + _ARGV_SEP
     + r")|"
     # ldapsearch -w and ipmitool -P also take the value attached (-wX, -PX).
     + _EDGE_START
     + r"(?:ldap(?:search|modify|add|delete|whoami|passwd|compare|modrdn|exop)\b[^\n]{0,200}?[\s\"']-[A-Za-z]{0,8}?w"
-    r"|ipmitool\b[^\n]{0,200}?[\s\"']-P)(?:[ \t]++|"
+    r"|ipmitool\b[^\n]{0,200}?[\s\"']-P)(?:"
+    + _FLAG_END
+    + r"|"
     + _ARGV_SEP
     # Attached, also quoted: -wX, -xwX, -w"X", -P'X'.
     + r"|(?=[^\s\"']|\\{0,7}[\"'][^\s\"',]))|"
@@ -545,7 +572,10 @@ def _rman_context(m: re.Match[str]) -> bool:
 # PowerShell's (and Go flag's) single-dash parameters, any case: -Password x, -AccountPassword
 # (...), -NuGetApiKey x, -Token:x; and the plain text ConvertTo-SecureString turns into one.
 _PS_PARAM = (
-    r"(?<![\w-])-(?i:\w{0,32}?(?:password|passphrase|api[-_]?key|token|secret))(?::|[ \t]+)(?!"
+    r"(?<![\w-])-(?i:\w{0,32}?(?:password|passphrase|api[-_]?key|token|secret))(?::|"
+    + _FLAG_END
+    + ")(?!"
+    + _FLAG_MARKS
     + _NEXT_FLAG
     + ")"
 )
@@ -599,4 +629,4 @@ _AUTH_PARAMS = _AUTH_PARAM + r"(?:[ \t]*,[ \t]*" + _AUTH_PARAM + r")*"
 # A header name's separator and the value's opening quote, either plain or backslash-escaped
 # (\"Authorization\":\"Basic ...\" is JSON inside a JSON string), or Go's "[" before an unquoted
 # list (fmt.Println(http.Header) writes map[Authorization:[Basic ...]]).
-_HDR_SEP = _ESC_QUOTE + r"\s*[=:]\s*(?:\[(?!REDACTED:|[\\\"'])|\\{0,7}[\"'])?"
+_HDR_SEP = _ESC_QUOTE + r"\s*[=:][*_`]{0,3}+\s*[*`]{0,3}+(?:\[(?!REDACTED:|[\\\"'])|\\{0,7}[\"'])?"

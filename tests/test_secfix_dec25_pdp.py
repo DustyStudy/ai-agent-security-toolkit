@@ -446,7 +446,9 @@ def _large_call(srv, via: str) -> tuple[threading.Thread, list]:
         path, headers = "/v1/check/tool-call", CI
         body: dict = {"tool": "fetch", "session_id": "s", "arguments": args}
     else:
-        path, headers = "/envoy/ext_authz/mcp", {"x-agentsec-pdp-token": "t" * 40, "x-user": "ann"}
+        path = "/envoy/ext_authz/mcp"
+        headers = {"x-agentsec-pdp-token": "t" * 40, "x-user": "ann"}
+        headers["Content-Type"] = "application/json"
         params = {"name": "fetch", "arguments": args}
         body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}
     got: list = []

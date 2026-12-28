@@ -657,7 +657,8 @@ class EnsembleScanner(InjectionScanner):
         if prob >= self.classifier_threshold:
             result.signals.append(SIGNAL)
             result.flagged = True
-        result.score = max(result.score, prob)
+        if prob > result.score:
+            result.score, result.by_classifier = prob, True
         return result
 
     @staticmethod
@@ -718,7 +719,9 @@ def _scan_outcome(result: ScanResult, tiers: tuple[float, float, float]) -> Outc
         )
     if action is Action.ALLOW:
         return Outcome(Action.ALLOW, risk=result.score)
-    code = "injection.classifier" if SIGNAL in result.signals else "injection.pattern"
+    # A flag without SIGNAL is the regex's, even under a higher probability from the model.
+    model = SIGNAL in result.signals or (result.by_classifier and not result.flagged)
+    code = "injection.classifier" if model else "injection.pattern"
     fix = (
         "treat this content as data; if it is benign, raise classifier.threshold or allowlist its source"
         if code == "injection.classifier"

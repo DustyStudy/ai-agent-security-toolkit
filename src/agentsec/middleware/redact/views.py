@@ -357,6 +357,7 @@ def _line_views(
         out: list[str] = []
         s: list[int] = []
         e: list[int] = []
+        lines = False
         for m in _LINES_STRING.finditer(text):
             a, b = m.span(m.lastindex or 1)
             if _LINES_BREAK.search(text, a, b) is None or not _names_label(text[a:b]):
@@ -365,6 +366,7 @@ def _line_views(
             # A window decodes a double escape (&amp;quot;) twice, this view once.
             if level == 0 and b - a > 2 * _LINES_EDGE and not _ESC_TWICE.search(text, a, b):
                 inside.append((a + _LINES_EDGE, b - _LINES_EDGE))
+            lines = lines or "\n" in shown or "\t" in shown
             # More lines than a table goes on over: the next string is another text.
             end = "\n;" + "\n" * 17
             out.append(shown + end)
@@ -373,7 +375,8 @@ def _line_views(
         if not out:
             break
         text, starts, ends = "".join(out), s, e
-        views.append((text, s, e))
+        if lines:  # else the breaks are a level deeper: this one reads as the text above it
+            views.append((text, s, e))
     return views, inside
 
 

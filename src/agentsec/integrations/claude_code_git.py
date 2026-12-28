@@ -1279,6 +1279,8 @@ _MOVED_NAMES = (
 )
 _MOVED = rf"(?:{'|'.join(_MOVED_NAMES)})\b"
 _INDEXED = r"(?:\[[^\s\]]*\])?"
+# Before a commit, any GIT_ name but who and when, which move nothing.
+_OVERRIDE = re.compile(r"GIT_(?!(?:AUTHOR|COMMITTER)_(?:NAME|EMAIL|DATE)\Z)")
 # VAR=x, VAR[0]=x, export VAR=x, $env:VAR = x, Set-Item Env:VAR. Not SetEnvironmentVariable to
 # $null or "", which removes it.
 _MOVES_GIT = re.compile(
@@ -1678,11 +1680,12 @@ _HIDDEN = (
 
 
 def _check_folder(
-    here: str, beyond: bool, after: bool, messages: list[str], skip_lfs: bool
+    here: str, beyond: bool, after: bool, messages: list[tuple[str, str]], skip_lfs: bool
 ) -> list[str]:
     """Reasons a commit in ``here`` would record a live credential: the staged diff, the
     tracked changes when ``beyond`` or ``after``, untracked files when ``after``, and the
-    -m ``messages``. A step that fails is a reason too, after what the others found.
+    ``messages``, each with its place in the command. A step that fails is a reason too,
+    after what the others found.
 
     ``skip_lfs``: leave a Git LFS file out of the worktree diff, as the commit records a
     pointer to it and not its content."""
@@ -1720,8 +1723,8 @@ def _check_folder(
             step()
         except (GitError, OSError) as exc:
             failed.append(f"{_FAILED} ({exc})")
-    for i, message in enumerate(messages):
-        added[f"commit message -m #{i + 1}"] = [message]
+    for place, message in messages:
+        added.setdefault(place, []).append(message)
     for name in hits:
         added.setdefault(name, [])
     reasons = []
@@ -1874,26 +1877,32 @@ def _commit_secrets(command: str, cwd: str | None, tool: str) -> list[str]:
     # Its message is not known either.
     if unpaired and (kinds := sorted({kind for kind, _ in live_secrets(f"{both}\n{bare}")})):
         reasons.append(f"git commit would record a credential of its line ({', '.join(kinds)})")
-    primary: list[tuple[str, bool, bool, list[str]]] = []
+    primary: list[tuple[str, bool, bool, list[tuple[str, str]]]] = []
     seen_commits: set[tuple[str, bool, bool, tuple[str, ...]]] = set()
     for call in commits:
         if call.here is None:
             reasons.append(_UNFOLLOWED)
             continue
         # The check would read another repository or index than the commit does.
-        moved = [a.split("=")[0] for a in call.env if a.startswith("GIT_")] + [
+        moved = [n for n in (a.split("=")[0] for a in call.env) if _OVERRIDE.match(n)] + [
             o for o in call.options if o in _MOVING
         ]
         if moved:
             reasons.append(f"git commit with {', '.join(moved)} is not checked for secrets")
             continue
         beyond, messages = _commit_args(call.args[1:])
+        places = [f"commit message -m #{i + 1}" for i in range(len(messages))]
+        # Recorded in the commit, as its message is.
+        for name, _, value in (a.partition("=") for a in call.env if a.startswith("GIT_")):
+            places.append(name)
+            messages.append(value)
         # The message as written and with the escapes of $'..' decoded.
         plain = tuple(_ESCAPE.sub(_decoded, m) for m in messages)
         if (entry := (call.here, beyond, call.after, plain)) not in seen_commits:
             seen_commits.add(entry)
             both_ways = [m if m == p else f"{m}\n{p}" for m, p in zip(messages, plain, strict=True)]
-            primary.append((call.here, beyond, call.after, both_ways))
+            placed = list(zip(places, both_ways, strict=True))
+            primary.append((call.here, beyond, call.after, placed))
     if reasons:
         return list(dict.fromkeys(reasons))
     bases = [cwd, *(p[0] for p in primary)]
@@ -1945,7 +1954,7 @@ def _commit_secrets(command: str, cwd: str | None, tool: str) -> list[str]:
 
 
 def _check_visible(
-    primary: list[tuple[str, bool, bool, list[str]]], folders: list[str], skip_lfs: bool
+    primary: list[tuple[str, bool, bool, list[tuple[str, str]]]], folders: list[str], skip_lfs: bool
 ) -> list[str]:
     """Reasons for the commits the parser placed, in their own folder and in ``folders``."""
     reasons: list[str] = []

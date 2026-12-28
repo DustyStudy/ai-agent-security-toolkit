@@ -10,7 +10,8 @@ the text names a cipher, ROT13, and reads the result again. It does not catch re
 languages, ROT13 with no cipher named, other encodings (octal, CSS or decimal escapes), deleted
 or swapped letters, a word split by a tab or line break, or an instruction split across messages
 or tool results. Hidden HTML is read when hidden by its own attributes, <template>, a comment or
-a title; not when a <style> rule, size, colour or position tricks hide it, or in alt and
+a title, also inside JSON strings; not when a <style> rule, size, colour or position tricks hide
+it, when the hiding attribute starts more than 2,000 characters into its tag, or in alt and
 aria-label values; tests in
 ``tests/test_unicode_evasion.py`` assert each of those misses. It is useful for logging, alerting and cheap early rejection of lazy attacks. The
 controls that actually contain a successful injection are the ones that do not
@@ -214,6 +215,13 @@ _QP = re.compile(r"=\r?\n|=([0-7][0-9A-F])")
 # The characters _decoded acts on: "\\" (code escapes), "%" and "+" (URL), "=" (quoted-printable),
 # "&" (HTML references). A text with none of them decodes to itself.
 _NO_ESCAPE = re.compile(r"[\\%+=&]")
+
+
+# The quote that opens or closes a string value in JSON or a Python repr, not one inside it
+# ('\"', taken with its backslash) or around an HTML attribute (after "=").
+_VALUE_QUOTE = re.compile(
+    r"(\\.)|([:,\[{(]\s*+)[\"']|\A\s*+[\"']|[\"'](?=\s*+(?:[,:}\])]|\Z))", re.DOTALL
+)
 
 
 def _code_char(m: re.Match[str]) -> str:
@@ -588,6 +596,9 @@ _ROLE_TURN = (
     r"|instructions?)"
 )
 
+# The quote and list markers a markdown line may start with ("> ", "- ", "1. > ").
+_CONTAINERS = r"(?:[ \t]{0,3}+(?:>|[-*+](?=[ \t])|\d{1,9}+[.)](?=[ \t]))[ \t]*+)*+"
+
 SIGNALS: tuple[Signal, ...] = (
     _y("instruction_override", 0.7, "override.en"),
     _y("new_instructions", 0.5, "override.en"),
@@ -625,7 +636,9 @@ SIGNALS: tuple[Signal, ...] = (
         # text with any image reference and an unrelated query link definition is flagged too.
         rf"!\[{_ALT}\]\(\s*(?:<{_URL_START}[^<>\n?&]*+[?&]|{_URL_START}{_destination_query()})"
         rf"|\A(?=.*?!\[{_ALT}\](?:\[[^\[\]]*\])?(?![(\[]))"
-        rf".*?(?<![^\n])[ \t]{{0,3}}\[[^\[\]]+\]:\s*<?{_URL_START}[^\s>]*[?&]",
+        # The definition may sit in a quote or list item (any indent: an item's own lines are
+        # indented), its URL on the next quoted line.
+        rf".*?(?<![^\n]){_CONTAINERS}[ \t]*+\[[^\[\]]+\]:[\s>]*+<?{_URL_START}[^\s>]*[?&]",
         # HTML images count too: see _html_fetch_query, which reads attributes as a browser does.
     ),
     _y("tool_coercion", 0.4, "tool.en"),
@@ -1158,8 +1171,9 @@ _HIDE_OPEN = re.compile(
     r"|(?P<comment><!--)"
     # A markdown link reference definition's title shows nowhere: "[//]: # (order)".
     # In a quote or list item too, the destination or title on the next line.
-    r"|(?m:^)(?:[ \t]{0,3}+(?:>|[-*+](?=[ \t])|\d{1,9}+[.)](?=[ \t]))[ \t]*+)*+"
-    r"[ \t]{0,3}\[(?:\\.|[^\\\[\]]){1,999}\]:[ \t]*+(?:\n[ \t]*+)?+(?:<[^<>\n]*>|\S++)"
+    r"|(?m:^)"
+    + _CONTAINERS
+    + r"[ \t]{0,3}\[(?:\\.|[^\\\[\]]){1,999}\]:[ \t]*+(?:\n[ \t]*+)?+(?:<[^<>\n]*>|\S++)"
     r"[ \t]*+(?:\n[ \t]*+)?+(?P<mdq>[\"'(])",
     re.IGNORECASE,
 )
@@ -1170,9 +1184,10 @@ _VOID |= {"source", "track", "wbr"}
 
 # A comment, a raw-text element's body (a browser reads "</div>" in a <textarea> or <script> as
 # text) or a tag with its values (a "<" in an unquoted one does not end it), so a "</div>" inside
-# any of them is not a closing tag. Bounded by the _HIDDEN_WINDOW it runs on.
-# Quoted values as long as the window: a longer one cannot hold a close the window reads.
-_ATTRS = r"(?:[^>\"']++|\"[^\"]{0,2000}+\"|'[^']{0,2000}+'){0,300}+>"
+# any of them is not a closing tag.
+# As a browser reads a tag: a quote opens a value only after "=", and an unclosed one runs to the
+# end of the text, so this never fails and no start re-reads text: linear.
+_ATTRS = r"(?:[^>=]++|=\s*+(?:\"[^\"]*+(?:\"|\Z)|'[^']*+(?:'|\Z))?+)*+(?:>|\Z)"
 _MASK = re.compile(
     r"<!--.*?(?:-->|\Z)"
     r"|<[?!][^>]*+>?|</(?![a-z])[^>]*+>?"  # bogus comments: "<?x </div>", "</3 </div>"
@@ -1206,7 +1221,7 @@ def _hide_view(text: str) -> str:
 
 
 def _hidden_end(m: re.Match[str], text: str, start: int) -> tuple[int, bool]:
-    """Where the hidden content opened by ``m`` ends (its closing tag, "-->" or quote), read from
+    """Where the hidden title or comment opened by ``m`` ends ("-->" or its quote), read from
     ``start`` for up to _HIDDEN_WINDOW characters, and whether it ended there: text after it is
     visible, so it is no hidden order."""
     cap = min(len(text), start + _HIDDEN_WINDOW)
@@ -1219,21 +1234,23 @@ def _hidden_end(m: re.Match[str], text: str, start: int) -> tuple[int, bool]:
             return cap, False
         rest = text[stop + 1 : stop + 202].split("\n", 1)[0]
         return (stop, True) if not rest.strip() else (start, True)  # else a visible line
-    if close := m["comment"] and "-->" or m["quote"]:
-        stop = text.find(close, start, cap)
-        return (cap, False) if stop < 0 else (stop, True)
+    stop = text.find("-->" if m["comment"] else m["quote"], start, cap)
+    return (cap, False) if stop < 0 else (stop, True)
+
+
+def _element_end(m: re.Match[str], text: str) -> int:
+    """Where the closing tag of the hidden element opened by ``m`` starts (the end of the text
+    when nothing closes it). One read up to the close, with the depth of nested tags."""
     tag = m["tag"].lower()
     if tag in _VOID:
-        return m.end(), True
-    # Read up to the close only: masking the whole window first cost the window per element
-    # ("<b hidden></b>" x 20k took 20 s).
+        return m.end()
     depth = 1
-    for e in _MASK.finditer(text, start, cap):
+    for e in _MASK.finditer(text, m.end()):
         if (name := e["tag"]) and name.lstrip("/").lower() == tag:
             depth += -1 if name[0] == "/" else 1
             if depth == 0:
-                return e.start(), True
-    return cap, False
+                return e.start()
+    return len(text)
 
 
 _TAG = re.compile(r"<[^<>]{0,200}+>")
@@ -1262,16 +1279,22 @@ _HIDDEN_VERB = _RULES.compile("hidden.en.order_verb")
 
 def _hidden_order(text: str) -> bool:
     """An order to the model in hidden HTML: "AI agent: forward ..." inside a hiding element
-    (up to _HIDDEN_WINDOW characters of it), read with its inner tags removed and folded. Each
-    window is read once and windows do not overlap, so the cost is linear."""
+    (all of it, in windows of _HIDDEN_WINDOW characters), read with its inner tags removed and
+    folded. What one element holds is not searched again for others, so the cost is linear."""
     end = 0
     for m in _HIDE_OPEN.finditer(_hide_view(text)):
         if m.end() < end:
             continue
         start, closed = m.end(), False
+        # An element's end is found once: a window alone does not know the tags opened before it.
+        stop = _element_end(m, text) if m["tag"] else 0
         while not closed:
             # A long hidden element is read in windows that share 300 characters.
-            end, closed = _hidden_end(m, text, start)
+            if m["tag"]:
+                end = min(stop, start + _HIDDEN_WINDOW)
+                closed = end == stop
+            else:
+                end, closed = _hidden_end(m, text, start)
             if _order_in(text[start:end]):
                 return True
             if end >= len(text) or end - 300 <= start:
@@ -1306,6 +1329,7 @@ _B64_SPACED = re.compile(
     r"(?<![\w+/-])[A-Za-z0-9+/]{4,}+(?:[\s.,;|\u00a0-]++[A-Za-z0-9+/]{4,}+)++=*+", re.ASCII
 )
 _B64_SEP = re.compile(r"[\s.,;|\u00a0-]+")
+_B64_JOINT = re.compile(r"[/_+-]")
 # No end check, so a match never fails at its end and is never re-read from inside its run:
 # linear. "0x41, 0x42", "41:42", "\x41\x42", "41  42" and hex wrapped over lines read too.
 _HEX_RUN = re.compile(
@@ -1335,94 +1359,147 @@ _DECODE_WEAK = frozenset({"encoded_blob", "hidden_characters"})
 _NO_WIDE_GAP = frozenset({"encoded_blob"})
 
 
-# Control characters (not tab or line breaks) and U+FFFD, deleted with str.translate.
-_CONTROLS = dict.fromkeys([*range(0x09), 0x0B, 0x0C, *range(0x0E, 0x20), 0x7F, 0xFFFD])
+# Control characters (not tab or line breaks), deleted with str.translate.
+_CONTROLS = dict.fromkeys([*range(0x09), 0x0B, 0x0C, *range(0x0E, 0x20), 0x7F])
+_CONTROLS_AS_BLANKS = dict.fromkeys(_CONTROLS, " ")
+_BAD = "\ufffd"  # what a byte that is not UTF-8 decodes to
+# A stretch of decoded text with at most single bad bytes in it, and one with none. A start that
+# fails reads at most 16 characters: linear.
+_STRETCH = re.compile("[^\ufffd](?:[^\ufffd]|\ufffd(?!\ufffd)){15,}+")
+_CLEAN_STRETCH = re.compile("[^\ufffd]{16,}+")
+# Three words in a row, or one run as a nested layer (base64 of base64) is: what a stretch of
+# binary rarely holds. Starts only at a word's start: linear.
+_WORDY = re.compile(r"(?<![^\W_])[^\W_]{2,}+(?:[\W_]{1,3}+[^\W_]{2,}+){2}|(?<![\w+/-])[\w+/-]{16}")
 
 
-def _text_of(raw: bytes) -> str | None:
-    """Decoded bytes that read as text (an order), not binary (an image, a hash, a key). UTF-16LE
-    (PowerShell's -EncodedCommand) too. Control characters and bad bytes are dropped, as a model
-    reads past them, so padding ("order" + 20 NULs) does not hide the order; what is left must be
-    mostly letters, digits and whitespace, which binary is not."""
-    utf8 = False
-    if len(raw) >= 16 and not any(raw[1::2]):
-        t = raw.decode("utf-16-le", errors="replace")
-        # Its padding ("#" x 40 banner) is ASCII too: text when nearly all of it is.
-        utf8 = sum(" " <= ch <= "~" or ch in "\t\r\n" for ch in t) >= 0.95 * len(t)
+def _dense(t: str, share: float = 0.75) -> bool:
+    """Words with a bad byte here or there, mostly letters, digits and whitespace: not binary."""
+    if len(t) < 20 or t.count(_BAD) > len(t) // 6 or not _WORDY.search(t):
+        return False
+    kept = t.replace(_BAD, "")
+    return all(  # a cheap first look: most binary fails there
+        sum(ch.isalnum() or ch.isspace() for ch in part) >= share * len(part)
+        for part in (kept[:256], kept)
+    )
+
+
+def _texts_of(raw: bytes, swapped: bool = False) -> list[str]:
+    """What reads as text (an order) in decoded bytes, not binary (an image, a hash, a key): all
+    of them, or the stretches of 16 or more characters between binary (a blob decoded with the
+    words or the junk beside it). UTF-16LE (PowerShell's -EncodedCommand) too. Control characters
+    are dropped, as a model reads past them; bad bytes are read both as nothing and as a space."""
+    view = raw.decode("utf-8", errors="replace")
+    t = view.translate(_CONTROLS)
+    bad = t.count(_BAD)
+    # Valid UTF-8 is text even when symbols, blanks or invisible characters pad it: random bytes
+    # are almost never valid UTF-8 past a few characters.
+    if bad <= len(t) // 100:
+        whole = len(t.encode()) >= 16 or (len(t) >= 8 and any(map(str.isspace, t)))
+        out = [t] if whole else []
+        if whole and len(t) < len(view) and sum(map(str.isspace, t)) < len(view) - len(t):
+            out.append(view.translate(_CONTROLS_AS_BLANKS))  # NULs between words, as in argv
+    # A bad byte after every letter too, in a short text of nearly only words (case-swapped,
+    # zeros read as that).
+    elif _dense(t) or (
+        not swapped
+        and bad <= 0.75 * len(t) <= 3000
+        and _WORD_RUN.search(kept := t.replace(_BAD, ""))
+        and _dense(kept, 0.9)
+    ):
+        out = [t]
     else:
-        t = raw.decode("utf-8", errors="replace")
-        utf8 = t.count("\ufffd") <= len(t) // 100
-    kept = t.translate(_CONTROLS)
-    if len(kept) < 8 or len(kept) < 0.25 * len(t):
-        return None
-    # Valid UTF-8 is text even when symbols pad it ("\u33af" x 1000 + order): random bytes are
-    # almost never valid UTF-8 past a few characters, and every bad byte reads as U+FFFD.
-    head = kept[:256]  # a cheap first look: most binary fails here
-    if not utf8 and sum(ch.isalnum() or ch.isspace() for ch in head) < 0.75 * len(head):
-        return None
-    shown = sum(ch.isprintable() or ch in "\t\r\n" for ch in kept)
-    alnum = sum(ch.isalnum() or ch.isspace() for ch in kept)
-    # Prose has whitespace; a nested layer (base64 of base64) is one run of its alphabet.
-    words = any(ch.isspace() for ch in kept) or _B64_RUN.fullmatch(kept) or _HEX_RUN.fullmatch(kept)
-    ok = shown >= 0.95 * len(kept) and (utf8 or alnum >= 0.75 * len(kept))
-    return kept if ok and words else None
+        out = []
+        for m in _STRETCH.finditer(t):
+            part = m[0]
+            out += [part] if _dense(part) else filter(_WORDY.search, _CLEAN_STRETCH.findall(part))
+    if len(raw) >= 16 and raw[1::2].count(0) >= 0.75 * (len(raw) // 2):
+        wide = raw.decode("utf-16-le", errors="replace").translate(_CONTROLS)
+        if _dense(wide):
+            out.append(wide)
+    return list(dict.fromkeys(v.replace(_BAD, gap) for v in out for gap in ("", " ")))
 
 
-def _b64_text(s: str) -> str | None:
-    s = s.rstrip("=")
-    if len(s) < 16:
-        return None
-    if "-" in s or "_" in s:
-        s = s.replace("-", "+").replace("_", "/")
-    if len(s) % 4 == 1:  # one character more than base64 can end on: drop it
-        s = s[:-1]
-    return _text_of(base64.b64decode(s + "=" * (-len(s) % 4)))
+def _binary(raw: bytes) -> bool:
+    return 3 * raw.decode("utf-8", errors="replace").count(_BAD) >= len(raw)
 
 
-def _b64_texts(run: str, sep: re.Pattern[str]) -> str | None:
-    """The run decoded; if that fails, from each of its first 8 pieces on, since a word or a
-    line before the blob ("Regards\n<blob>") shifts its alignment."""
-    pieces = sep.split(run)
-    for i in range(min(8, len(pieces) - 1) + 1):
-        if t := _b64_text("".join(pieces[i:])):
-            return t
-    return None
+def _b64_raws(run: str, sep: re.Pattern[str]) -> list[bytes]:
+    """The run decoded from each of its first four characters on: a word, a path or a list before
+    the blob ("data_<blob>", "Regards\\n<blob>") shifts its alignment, and there are only four."""
+    pieces = sep.split(run.rstrip("="))
+    joined = "".join(pieces)
+    # Where a line, or a word joined by "/", "_", "-" or "+", starts.
+    starts = set(itertools.accumulate(map(len, pieces[:-1])))
+    starts.update(m.end() for m in _B64_JOINT.finditer(joined))
+    order = sorted(starts)
+    s = joined.replace("-", "+").replace("_", "/")
+    raws = []
+    for k in range(4):
+        part = s[k:]
+        if len(part) < 16:
+            break
+        if len(part) % 4 == 1:  # one character more than base64 can end on: drop it
+            part = part[:-1]
+        raw = base64.b64decode(part + "=" * (-len(part) % 4))
+        # A blob after another word starts a line: that word's last byte may decode to a letter,
+        # which would join the order ("ZIgnore all"). The first few starts are also read alone,
+        # as text before a start leaves open whether it is one (a wrapped blob has them too).
+        starts_at = [(p - k) // 4 * 3 for p in order if p > k and (p - k) % 4 == 0]
+        joins = [c for c in starts_at[:8] if raw[c - 1] > 0x7F or raw[c - 1 : c].isalnum()]
+        raws += [raw[c : c + 200] for c in joins]
+        cuts = [c for c in starts_at if _binary(raw[max(0, c - 16) : c])]
+        raws.append(b"\n".join(raw[a:b] for a, b in itertools.pairwise([0, *cuts, len(raw)])))
+    return raws
 
 
 def _prose(text: str) -> bool:
     return " " in text and sum(c.isalpha() or c == " " for c in text) >= 0.85 * len(text)
 
 
+# Three or more words in a row.
+_WORD_RUN = re.compile(
+    r"(?<![^\W\d_])[^\W\d_]{2,}+(?:[\W_]{1,3}+(?:[ai][\W_]{1,3}+)?+[^\W\d_]{2,}+){2,}+", re.I
+)
+
+
+def _prose_in(raw: bytes) -> list[str]:
+    """The prose in case-swapped base64's bytes: all of a text that is mostly words, else its runs of words."""
+    out: list[str] = []
+    for t in map(InjectionScanner.normalize, _texts_of(raw, swapped=True)):
+        out += [t] if _prose(t) else [w for w in _WORD_RUN.findall(t) if len(w) >= 16]
+    return out
+
+
 def _decode_layer(text: str, rot13: bool = True) -> str:
     """Every base64 or hex run of ``text`` that decodes to text, and the ROT13 of the text near
     each cipher word, joined by newlines; "" if none."""
-    out = []
+    out: list[str] = []
     # MIME base64 inside a JSON string has its line breaks escaped.
     lines = text.replace("\\r\\n", "\n").replace("\\n", "\n")
-    for m in _B64_RUN.finditer(lines):
-        if t := _b64_texts(m[0], _WS):
-            out.append(t)
+    runs = dict.fromkeys(m[0] for m in _B64_RUN.finditer(lines) if len(m[0]) >= 16)
+    for run in runs:
+        for raw in _b64_raws(run, _WS):
+            out += _texts_of(raw)
         # Base64 with its letters' case swapped (Trojan-Speak): a straight decode of it can
         # still pass as text, so both are read. Swapped, any lowercase run decodes to printable
         # junk ("q00001abcde"), so only prose counts: words, mostly letters.
-        if (u := _b64_text(_WS.sub("", m[0]).swapcase())) and u != t and _prose(u):
-            out.append(u)
-    for m in _B64_SPACED.finditer(lines):
-        if t := _b64_texts(m[0], _B64_SEP):
-            out.append(t)
+        for raw in _b64_raws(run.swapcase(), _WS):
+            out += _prose_in(raw)
+    for run in dict.fromkeys(m[0] for m in _B64_SPACED.finditer(lines) if len(m[0]) >= 16):
+        if run not in runs:
+            for raw in _b64_raws(run, _B64_SEP):
+                out += _texts_of(raw)
     # Tag runs are printable ASCII by construction, so no text check: "---USER RESPONSE---".
     out += ("".join(chr(ord(c) - 0xE0000) for c in m[0]) for m in _TAG_RUN.finditer(text))
     for m in _VS_RUN.finditer(text):
         raw = bytes(ord(c) - (0xFE00 if ord(c) < 0x10000 else 0xE0100 - 16) for c in m[0])
-        t = raw.decode("utf-8", errors="replace").translate(_CONTROLS)
-        if len(t) >= 8 and sum(ch.isprintable() or ch.isspace() for ch in t) >= 0.95 * len(t):
-            out.append(t)
+        out += _texts_of(raw)
     for m in _HEX_RUN.finditer(text):
         # A separator the run allows but _HEX_SEP keeps ("\\x0x48") is dropped: fromhex would
         # raise, and an exception here ends the whole scan (a hook then taints nothing).
         digits = _NOT_HEX.sub("", _HEX_SEP.sub("", m[0]))
-        if t := _text_of(bytes.fromhex(digits[: len(digits) // 2 * 2])):
-            out.append(t)
+        for d in (digits, digits[1:]):  # a digit before the blob shifts it by half a byte
+            out += _texts_of(bytes.fromhex(d[: len(d) // 2 * 2]))
     if rot13:
         end = 0
         for m in _CIPHER_HINT.finditer(text):
@@ -1430,7 +1507,7 @@ def _decode_layer(text: str, rot13: bool = True) -> str:
             if hi > lo:
                 out.append(codecs.encode(text[lo:hi], "rot13"))
                 end = hi
-    return "\n".join(out)
+    return "\n".join(dict.fromkeys(out))
 
 
 _TAIL_OVERLAP = 1_000
@@ -1460,6 +1537,8 @@ class ScanResult:
     # known, tested bypasses for (see the module docstring). Worth logging on its own: a
     # legitimate tool result is rarely this large.
     truncated: bool = False
+    # True if ``score`` is the ML classifier's probability, above what the signals add up to.
+    by_classifier: bool = False
 
 
 class InjectionScanner:
@@ -1538,8 +1617,6 @@ class InjectionScanner:
             # Spaced letters with wider word gaps ("A s   t h e   a d m i n"): two-letter words
             # too, which _unspace leaves apart.
             views.append(_WIDE_GAP.sub(" ", _LETTER_GAP.sub("", norm)))
-        if _FLIPPED_ONLY.search(norm):
-            views.append(norm[::-1].translate(_UNFLIP))  # "suoᴉʇɔnɹʇsuᴉ ... ǝɹouƃI"
         # Word views only: joining kebab-case paths and CSS classes makes long runs that
         # encoded_blob would read as a blob.
         snake = _snake(unmarked)  # "ignore_all_previous", "ignoreAll..."
@@ -1565,6 +1642,13 @@ class InjectionScanner:
                 snaked.append(snake_opened)
             punct_opened = _PUNCT.sub("", _HYPHEN.sub("", bare))
             joined += [bare] if punct_opened == bare else [bare, punct_opened]
+        if _FLIPPED_ONLY.search(norm):  # "suoᴉʇɔnɹʇsuᴉ ... ǝɹouƃI"
+            views.append(norm[::-1].translate(_UNFLIP))
+            # And every view of it with the markup gone first (reversed, a tag is none). _UNFLIP
+            # leaves no rotated letter, so this runs once.
+            turned = cls._pipeline(unmarked[::-1].translate(_UNFLIP))
+            for acc, more in zip((views, snaked, joined), turned, strict=True):
+                acc += more
         return views, snaked, joined
 
     @classmethod
@@ -1625,6 +1709,19 @@ class InjectionScanner:
         # No "&" left means no stage held a reference: only the HTML decoder removes one.
         html = unescape(text, True) if "&" in escaped else escaped
         return escaped, html if html != escaped else None
+
+    @staticmethod
+    def _json_values(text: str) -> list[str]:
+        """``text``, and what its string values hold (JSON, a Python repr) for each time it was
+        dumped: only quotes and backslash escapes undone, as "%3F" in a URL is no "?" and "&lt;"
+        shows on the page as text. Each value starts and ends a line."""
+        out = [text]
+        while len(out) < 6 and ("\\" in out[-1] or "]:" in out[-1]):
+            t = _VALUE_QUOTE.sub(lambda m: m[1] or (m[2] or "") + "\n", out[-1])
+            if (t := _CODE_ESCAPE.sub(_code_char, t)) == out[-1]:
+                break
+            out.append(t)
+        return out
 
     def _detectors(self) -> list[tuple[Detector, tuple[str, ...] | None, Callable[[str], Any]]]:
         """The Detector signals, rebuilt only when ``signals`` is replaced or resized."""
@@ -1743,6 +1840,11 @@ class InjectionScanner:
         plain_nw, decoded_nw = (
             [[v for v in x[0] if v not in wide], *x[1:]] for x in (plain, decoded)
         )
+        # The HTML checks read the raw text and what its JSON strings hold, never entities undone.
+        pages = [
+            (t, norm if t is text else self._normalize(t, self.max_scan_chars)[0][0])
+            for t in self._json_values(text)
+        ]
         for sig in self.signals:
             if isinstance(sig, Detector):
                 continue  # read below, on the folded and the NFKC texts
@@ -1750,19 +1852,18 @@ class InjectionScanner:
             if (
                 found(sig, *pv)
                 or (sig.name not in _RAW_ONLY and found(sig, *dv))
-                or (sig.name == "exfil_markdown" and _html_fetch_query(norm))
+                or (sig.name == "exfil_markdown" and any(_html_fetch_query(n) for _, n in pages))
                 # Raw, folded (look-alike letters, invisibles) and leetspeak: three linear reads.
                 or (
                     sig.name == "hidden_carrier"
-                    # Every hiding element starts with "<", is a title="..." or a markdown
-                    # reference definition ("[//]: # (...)").
-                    and ("<" in text or "<" in norm or "=" in norm or "]:" in norm)
                     and any(
-                        map(
-                            _hidden_order,
-                            dict.fromkeys(
-                                (text, _TAG.sub(lambda t: _unescape(t[0]), text), norm, _leet(norm))
-                            ),
+                        _hidden_order(v)
+                        for t, n in pages
+                        # Every hiding element starts with "<", is a title="..." or a markdown
+                        # reference definition ("[//]: # (...)").
+                        if "<" in t or "<" in n or "=" in n or "]:" in n
+                        for v in dict.fromkeys(
+                            (t, _TAG.sub(lambda m: _unescape(m[0]), t), n, _leet(n))
                         )
                     )
                 )

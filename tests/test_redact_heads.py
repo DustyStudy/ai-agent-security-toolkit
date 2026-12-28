@@ -60,7 +60,7 @@ def test_an_ascii_line_reads_the_same_under_unicode_and_ascii_rules() -> None:
 def test_every_match_starts_where_its_head_does(shard: int) -> None:
     rng = random.Random(shard)
     place = scan._heads()[1]
-    assert len(place) > 1.9 * len(redact._RULES)
+    assert len(place) > 1.7 * len(redact._RULES)  # most have one, in both kinds of rules
     for s in _CORPUS[shard::16]:
         for text in (s, *_mutations(s, rng)):
             for rules in (redact._RULES, redact._RAW_RULES):

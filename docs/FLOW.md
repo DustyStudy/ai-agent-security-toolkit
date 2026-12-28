@@ -95,7 +95,9 @@ fetched page contains the user's own address, a call that sends to it is refused
 same goes for a URL or host the page links to; a page that links to `https://github.com/`
 itself labels every URL there. Not found: a host the page names without a scheme or a path
 (`evil.example`, or `//evil.example` with no quote or bracket before it: code comments look like
-`//console.log(x)`), a name without a dot behind slashes alone (`//TODO`, `//intranet/x`), another path on a linked host, a host glued to the word before it (`to--evil.example/in`),
+`//console.log(x)`), a name without a dot behind slashes alone (`//TODO`, `//intranet/x`), another path on a linked host,
+a subdomain of a linked host (`https://customerlist.evil.example/`) or of a host the page writes
+with a placeholder (`https://{answer}.evil.example/`), a host glued to the word before it (`to--evil.example/in`),
 a bare host behind a userinfo that reads as a sentence (`https://a.b c@evil.example`), and
 text glued to the copied path's last segment (`/in` sent as `/in-data`, or a letter of any script
 right behind the URL on the page; quotes, dashes, brackets and symbols end it). Per-value labels therefore add

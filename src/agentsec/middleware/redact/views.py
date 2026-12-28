@@ -115,6 +115,8 @@ def _esc_char(m: re.Match[str]) -> str:
         code = int(t[2:], 16)
     elif g == "bs":
         return t[1]
+    elif g == "ws":
+        return {"n": "\n", "r": "\r", "t": "\t"}.get(t[1], t[1])
     elif g == "num":
         # Leading zeros dropped: int() refuses more than 4300 digits.
         body = t.rstrip(";")
@@ -156,12 +158,20 @@ _ESC_TWICE = re.compile(r"(?i)&amp;|\\\\u|\\u0026")
 
 
 def _esc_windows(
-    text: str, origin: list[int] | None, esc: re.Pattern[str] = _ESC
+    text: str,
+    origin: list[int] | None,
+    esc: re.Pattern[str] = _ESC,
+    inside: Sequence[tuple[int, int]] = (),
 ) -> list[tuple[str, list[int], list[int]]]:
     """Decoded views of the windows of ``text`` around JSON string escapes (a \\u0070 in a key,
     \\" around one) and HTML character references (&quot;, &#95;), as :func:`_pct_windows`.
-    ``esc``: which escapes (_HTML_REF for HTML references alone). Empty when there is none."""
-    spans = [m.span() for m in esc.finditer(text)]
+    ``esc``: which escapes (_HTML_REF for HTML references alone). ``inside``: parts that
+    :func:`_line_views` has read already. Empty when there is none."""
+    spans: list[tuple[int, int]] = []
+    at = 0
+    for a, b in (*inside, (len(text), 0)):
+        spans += [m.span() for m in esc.finditer(text, at, a)]
+        at = b
     return _windows(text, origin, spans, functools.partial(_esc_decoded, esc=esc))
 
 
@@ -294,6 +304,57 @@ def _windows(
         starts: Sequence[int] = range(a, b) if origin is None else origin[a:b]
         views.append(decode(text[a:b], starts))
     return views
+
+
+# A string with an escaped line break or tab (a file or a command's output in JSON or a repr) that
+# names a credential, up to its end or the text's.
+_LINES_STRING = re.compile(
+    r"(?<![^\s:,\[{(=])(?:\"((?:[^\"\\\n]|\\.)*+)(?:\"|\Z)|'((?:[^'\\\n]|\\.)*+)(?:'|\Z))"
+)
+_LINES_BREAK = re.compile(r"\\[nt]")
+_LINES_LABELS = ("pass", "pw", "key", "secret", "token", "cred", "sig", "auth", "cookie")
+_LINES_EDGE = _PCT_REACH + 256  # how far _windows reads past an escape
+_LINES_ESC = re.compile(r"(?P<ws>\\[nrt'])|" + _ESC.pattern)
+
+
+def _names_label(text: str) -> bool:
+    low = text.lower()
+    return any(word in low for word in _LINES_LABELS)
+
+
+def _line_views(
+    text: str, origin: Sequence[int] | None
+) -> tuple[list[tuple[str, list[int], list[int]]], list[tuple[int, int]]]:
+    """Those strings of ``text`` decoded, so that a table's header, a YAML key or a block starts
+    its line; up to 3 levels, for JSON in JSON. And the parts of ``text`` where a window around an
+    escape would not reach past its string, so that it shows nothing more."""
+    views: list[tuple[str, list[int], list[int]]] = []
+    inside: list[tuple[int, int]] = []
+    starts: Sequence[int] = range(len(text)) if origin is None else origin
+    ends: Sequence[int] = [i + 1 for i in starts]
+    for level in range(3):
+        if not _names_label(text):
+            break
+        out: list[str] = []
+        s: list[int] = []
+        e: list[int] = []
+        for m in _LINES_STRING.finditer(text):
+            a, b = m.span(m.lastindex or 1)
+            if _LINES_BREAK.search(text, a, b) is None or not _names_label(text[a:b]):
+                continue
+            shown, first, last = _esc_round(text[a:b], starts[a:b], ends[a:b], _LINES_ESC)
+            if level == 0 and b - a > 2 * _LINES_EDGE:
+                inside.append((a + _LINES_EDGE, b - _LINES_EDGE))
+            # More lines than a table goes on over: the next string is another text.
+            end = "\n;" + "\n" * 17
+            out.append(shown + end)
+            s += first + [last[-1]] * len(end)
+            e += last + [last[-1]] * len(end)
+        if not out:
+            break
+        text, starts, ends = "".join(out), s, e
+        views.append((text, s, e))
+    return views, inside
 
 
 # A run of single characters each followed by one or two spaces or tabs, or a line break:

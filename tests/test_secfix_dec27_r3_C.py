@@ -74,3 +74,41 @@ def test_a_doubled_quote_still_opens_a_value(lead: str) -> None:
 def test_a_value_after_an_empty_one_is_hidden() -> None:
     _hidden(json.dumps({"o": f'x={{{PW}:"",{PW}2:"{S}"}}'}))
     _hidden(json.dumps({"o": f'{PW} = ""; api_key = "{S}"; go()'}))
+
+
+# --- A file or a command's output in a JSON string ------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"id,user,{PW}\n0,al,{S}\n1,bo,{T}\n",
+        f'"id","user","{PW}"\n"0","al","{S}"\n"1","bo","{T}"\n',
+        f"id\tuser\t{PW}\n0\tal\t{S}\n1\tbo\t{T}\n",
+        f"| user | {PW} |\n|---|---|\n| al | {S} |\n| bo | {T} |\n",
+        f" id | {PW} \n----+------\n 0 | {S}\n 1 | {T}\n(2 rows)\n",
+        f"{PW}: |\n  {S}\n  {T}\nuser: al\n",
+        f"{SECRET} = <<EOT\n{S}\n{T}\nEOT\n",
+        f"host: db1\n{PW}: {S}\napi_key: {T}\n",
+        f"machine db.example.com\nlogin al\n{PW} {S}\n",
+        f"host=db1\ttoken={S}\tport=5",
+    ],
+)
+def test_a_text_in_a_json_string_reads_as_the_text(text: str) -> None:
+    _hidden(json.dumps({"stdout": text}))
+    _hidden(json.dumps({"o": json.dumps({"stdout": text, "code": 0})}))
+    _hidden(repr({"stdout": text}))
+
+
+def test_a_string_with_lines_keeps_what_is_beside_a_secret() -> None:
+    text = json.dumps({"stdout": f"id,user,{PW}\n0,al,{S}\n", "next": "row,one,two\n1,bo,three\n"})
+    assert redact_text(text)[0] == text.replace(S, f"[REDACTED:{PW}_assignment]")
+    _kept(json.dumps({"stdout": f"Your {PW} was changed.\nSign in again.\n", "a": "x\ty"}))
+    _kept(json.dumps({"path": "C:\\new\\tokens\\readme.txt", "log": "a\tb\n"}))
+
+
+def test_many_strings_with_lines_are_read_in_linear_time() -> None:
+    unit = f'{{"m": "{PW}\\n"}}, '
+    with cpu_budget(3):
+        redact_text(unit * (150_000 // len(unit)))
+        redact_text(f'"\\n{PW}' * 13_000)

@@ -100,6 +100,17 @@ def test_steering_files_scan_config_pins_are_refused(tools, path):
         "sudo -u root install a .devcontainer/x",
         "pip install -r r.txt && install a .agents/x",
         "pip install --target .agents/lib x",
+        "pip install ./x.whl --prefix .vscode",
+        "pip install --root=.claude x",
+        "npm install --prefix '.claude' x",
+        "pip install x --log AGENTS.md",
+        "pip install x --log .github/workflows/x.yml",
+        "pip install x --report ./.mcp.json",
+        "/usr/bin/install a .agents/x",
+        "env -i A=1 nice -n 5 install a .agents/x",
+        "if true; then install a .agents/x; fi",
+        "find . -name a -exec install {} .agents/x ;",
+        "bash -c 'install a .agents/x'",
     ],
 )
 def test_a_copy_into_a_steering_folder_is_refused(tools, command):
@@ -128,6 +139,14 @@ def test_ordinary_files_still_pass(tools, path):
         "pip3 install -r .devcontainer/requirements.txt",
         "npm install ./.agents/plugin",
         "sudo apt-get install ./.devcontainer/tool.deb",
+        "sudo apt-get -y install ./.devcontainer/tool.deb",
+        "sudo -H pip --no-cache-dir install -r .devcontainer/requirements.txt",
+        "pip3.12 install -r .devcontainer/requirements.txt",
+        "uv tool install ./.agents/tool",
+        "yarn install --cwd .devcontainer/tool",
+        "npm --prefix ../ install ./.agents/plugin",
+        "pip install x --log /tmp/pip.log --prefix build",
+        "install -m 644 .agents/x /tmp/x",
     ],
 )
 def test_reading_and_staging_steering_files_still_pass(tools, command):

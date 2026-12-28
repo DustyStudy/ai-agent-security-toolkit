@@ -172,12 +172,13 @@ def is_fetch_target(tool: str, arg: str, declared_type: str | None) -> bool:
     return is_host_arg(arg, declared_type) or bool(_FETCH_TOOL.search(_snake(tool)))
 
 
-def _remote(arg: str, value: str) -> str | None:
-    """``git@host:`` when ``value`` is an scp-form remote in an argument named as a target."""
-    name = _snake(arg)
-    if not _TARGET_ARG.search(name):
+def _remote(arg: str, value: str, under: str) -> str | None:
+    """``git@host:`` when ``value`` is an scp-form remote in an argument named as a target, or
+    right below a mapping in one, ``under`` (``remotes={"upstream": ...}``)."""
+    names = [_snake(arg), _snake(under)]
+    if not any(map(_TARGET_ARG.search, names)):
         return None
-    m = (_GIT_SCP if _GIT_ARG.search(name) else _SCP).match(_url_text(value))
+    m = (_GIT_SCP if any(map(_GIT_ARG.search, names)) else _SCP).match(_url_text(value))
     return m and m[0]
 
 
@@ -201,7 +202,9 @@ def _entries(arg: str, value: dict[Any, Any], listed: bool) -> Iterator[tuple[st
         yield key, v, arg if named else ""
 
 
-def holds_target(arg: str, value: Any, depth: int = 0) -> bool:
+def holds_target(
+    arg: str, value: Any, depth: int = 0, *, under: str = "", listed: bool = False
+) -> bool:
     """Whether an argument's value is a fetch target whatever the names say: a string that is
     a whole URL or an scp-form remote (outside an argument named as content, such as
     ``body``), or a mapping with a target-named key (``options={"url": ...}``). A URL inside longer text is not a target."""
@@ -211,16 +214,15 @@ def holds_target(arg: str, value: Any, depth: int = 0) -> bool:
         if is_content_arg(arg):
             return False
         if (held := _json(value)) is not None:
-            return holds_target(arg, held, depth + 1)
-        return bool(_remote(arg, value)) or bool(_URL_VALUE.fullmatch(_url_text(value)))
+            return holds_target(arg, held, depth + 1, under=under, listed=listed)
+        return bool(_remote(arg, value, under)) or bool(_URL_VALUE.fullmatch(_url_text(value)))
     if isinstance(value, dict):
         return any(
-            isinstance(k, str)
-            and (bool(_TARGET_ARG.search(_snake(k))) or holds_target(k, v, depth + 1))
-            for k, v in value.items()
+            bool(_TARGET_ARG.search(_snake(k))) or holds_target(k, v, depth + 1, under=below)
+            for k, v, below in _entries(arg, value, listed)
         )
     if isinstance(value, list | tuple):
-        return any(holds_target(arg, v, depth + 1) for v in value)
+        return any(holds_target(arg, v, depth + 1, under=under, listed=True) for v in value)
     return False
 
 
@@ -283,6 +285,7 @@ def host_texts(
     *,
     budget: list[int],
     placed: bool = False,
+    under: str = "",
     listed: bool = False,
 ) -> Iterator[tuple[str, bool]]:
     """The strings of an argument that name a host by their place, so a value without a scheme
@@ -292,8 +295,9 @@ def host_texts(
     values right below a mapping in a plural one (``hosts={"primary": ...}``: ``placed``), where
     a deeper mapping is a record of its own, as one under a singular name is
     (``server={"command": ...}``) and one in a list may be (:func:`_entries`), and for an
-    scp-form remote (``clone(repository="git@host:x")``). A number is read as text, unless the policy
-    declares the argument as one (``read_memory(address: integer)``). A mapping in an
+    scp-form remote (``clone(repository="git@host:x")``, :func:`_remote`). A number is read as
+    text, unless the policy declares the argument as one (``read_memory(address: integer)``). A
+    mapping in an
     argument named as content (``data={"server": ...}``) is data, as its JSON string is. A list in
     a string is read as a whole and host by host, which ``budget`` pays (see HOST_BUDGET)."""
     if depth > _MAX_DEPTH:
@@ -317,10 +321,11 @@ def host_texts(
                 depth + 1,
                 budget=budget,
                 placed=placed,
+                under=under,
                 listed=listed,
             )
             return
-        if remote := _remote(arg, value):
+        if remote := _remote(arg, value, under):
             yield remote, True
         if not place and not placed:
             return
@@ -345,13 +350,23 @@ def host_texts(
     elif isinstance(value, dict):
         if is_content_arg(arg):
             return
-        for k, v, under in _entries(arg, value, listed):
-            below = place and under != ""
-            yield from host_texts(tool, k, v, None, depth + 1, budget=budget, placed=below)
+        for k, v, below in _entries(arg, value, listed):
+            here = place and below != ""
+            yield from host_texts(
+                tool, k, v, None, depth + 1, budget=budget, placed=here, under=below
+            )
     elif isinstance(value, list | tuple | set | frozenset):
         for v in value:
             yield from host_texts(
-                tool, arg, v, declared_type, depth + 1, budget=budget, placed=placed, listed=True
+                tool,
+                arg,
+                v,
+                declared_type,
+                depth + 1,
+                budget=budget,
+                placed=placed,
+                under=under,
+                listed=True,
             )
 
 

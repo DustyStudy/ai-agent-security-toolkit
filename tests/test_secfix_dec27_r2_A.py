@@ -229,6 +229,18 @@ def test_the_remotes_of_a_list_are_judged(arg):
     assert _passes("mirror", arg, ["git@github.com:org/x", "kubernetes/website"])
 
 
+@pytest.mark.parametrize("arg", ["repos", "repositories", "remotes"])
+def test_the_remotes_of_a_mapping_are_judged(arg):
+    assert _refused("mirror", arg, {"upstream": f"git@{INTERNAL}:org/x"})
+    assert _refused("mirror", arg, {"app": ["git@10.0.0.5: org/x"]})
+    assert _refused("mirror", "config", json.dumps({arg: {"app": f"{INTERNAL}:org/x"}}))
+    assert _refused("mirror", arg, [{"upstream": f"git@{INTERNAL}:org/x"}])
+    public = {"app": "kubernetes/website", "x": "git@github.com:org/x", "y": "10.4"}
+    assert _passes("mirror", arg, public)
+    assert _passes("mirror", arg, [{"name": "x", "entry": "app.internal:main"}])
+    assert _passes("mirror", arg, {"app": {"entry": "app.internal:main"}})
+
+
 def test_a_remote_with_a_user_is_judged_under_any_target_name():
     assert _refused("clone", "src", f"git@{INTERNAL}:org/x")
     assert _refused("clone", "target", "git@10.0.0.5:org/x")

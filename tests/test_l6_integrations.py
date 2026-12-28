@@ -160,6 +160,46 @@ def test_langgraph_awrap_taint_blocks_side_effects():
     assert [n for n, _ in RAN] == ["search"]
 
 
+@pytest.mark.parametrize("run", ["wrap", "awrap"])
+@pytest.mark.parametrize("shape", ["message", "command", "list", "tuple update", "goto"])
+def test_langgraph_records_a_result_that_is_a_command(run, shape):
+    """A returns_sensitive tool may answer with a Command, or a list of them: its data must not
+    reach a public sink either."""
+    pytest.importorskip("langgraph.types")
+    from langchain_core.messages import ToolMessage
+    from langgraph.types import Command, Send
+
+    row = "Ada is AC-4471-9920-Z"
+    msg = ToolMessage(content=row, tool_call_id="t1")
+    command = Command(update={"messages": [msg], "customer": "x"})
+    answer = {
+        "message": msg,
+        "command": command,
+        "list": [command, msg],
+        "tuple update": Command(update=[("messages", [msg])]),
+        "goto": Command(goto=[Send("next", {"messages": [msg]})]),
+    }[shape]
+    policy = {
+        "crm": {"returns_sensitive": True},
+        "post": {"public_sink": True, "args": {"text": {"type": "string"}}},
+    }
+    hooks = langgraph.GuardedToolCalls(ToolGuard(Policy.from_dict({"tools": policy})), Session())
+
+    def call(req: FakeRequest, result: Any) -> Any:
+        if run == "wrap":
+            return hooks.wrap(req, lambda _req: result)
+
+        async def execute(_req: FakeRequest) -> Any:
+            return result
+
+        return asyncio.run(hooks.awrap(req, execute))
+
+    assert call(_req("crm"), answer) is answer  # ToolNode gets the tool's own answer
+    posted = types.SimpleNamespace(content="posted")
+    assert call(_req("post", text="hello there"), posted) is posted
+    assert call(_req("post", text=row), posted).status == "error"
+
+
 def test_langgraph_real_toolnode():
     pytest.importorskip("langgraph.prebuilt")
     from langchain_core.messages import AIMessage

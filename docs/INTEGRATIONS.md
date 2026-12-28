@@ -40,6 +40,8 @@ tools_node = ToolNode([search, send_email], wrap_tool_call=hooks.wrap, awrap_too
 
 Policy names are the tool names. The hook covers every tool the node runs, including tools with injected arguments (`InjectedState`, `InjectedToolCallId`). `ToolNode` adds those after the hook runs, so the policy only has to list what the model sends. A refused call comes back as a `ToolMessage` with `status="error"`. It needs langgraph-prebuilt 1.0 or later. On older versions, use `agentsec.integrations.langchain.guard_tools`.
 
+A tool may answer with a `Command`, or a list of them. For a `returns_sensitive` or `returns_untrusted` tool the whole `Command` is recorded, other state in its `update` included, so let such a tool put only its own result there.
+
 ## OpenAI Agents SDK
 
 ```python

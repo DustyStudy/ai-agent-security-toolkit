@@ -32,9 +32,8 @@ __all__ = ["GuardedToolCalls"]
 
 
 def _result(msg: Any) -> Any:
-    # shortcut: a Command result is not recorded for the write-back check; record its
-    # messages if a returns_sensitive tool ever answers with a Command.
-    return getattr(msg, "content", None)
+    # A Command, or a list of them, has no content: it is recorded whole.
+    return getattr(msg, "content", msg)
 
 
 class GuardedToolCalls:

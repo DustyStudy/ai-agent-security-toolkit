@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from agentsec.middleware.redact.fold import DEFAULT_MAX_SCAN_CHARS as DEFAULT_MAX_SCAN_CHARS
 from agentsec.middleware.redact.fold import MAX_FOLD_CHARS as MAX_FOLD_CHARS
+from agentsec.middleware.redact.fold import _LOWER as _LOWER
 from agentsec.middleware.redact.fold import _fold_char as _fold_char
 from agentsec.middleware.redact.fold import _folded as _folded
 from agentsec.middleware.redact.fold import _strip_char as _strip_char
@@ -26,7 +27,6 @@ from agentsec.middleware.redact.rules_vendor import EMAIL as EMAIL
 from agentsec.middleware.redact.rules_vendor import RULES as RULES
 from agentsec.middleware.redact.scan import _AFTER as _AFTER
 from agentsec.middleware.redact.scan import _AT_0 as _AT_0
-from agentsec.middleware.redact.scan import _LOWER as _LOWER
 from agentsec.middleware.redact.scan import _PREFILTER_MIN as _PREFILTER_MIN
 from agentsec.middleware.redact.scan import _PREFILTER_ON as _PREFILTER_ON
 from agentsec.middleware.redact.scan import _analyze as _analyze

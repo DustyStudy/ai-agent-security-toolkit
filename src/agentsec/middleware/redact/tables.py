@@ -677,7 +677,9 @@ def _line_tables(
                 gap = None
             rows = [(base, row, cells)]
             if j > first:  # as may one inside its quoted cell
-                yield from _line_tables(text, lines, starts, first + 1, j + 1, named, heads, join=False)
+                yield from _line_tables(
+                    text, lines, starts, first + 1, j + 1, named, heads, join=False
+                )
                 # Or the quote was a stray one (a ditto mark) and each line is a row.
                 each = ((starts[k], lines[k]) for k in range(first + 1, j + 1))
                 rows += [

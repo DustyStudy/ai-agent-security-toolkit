@@ -9,8 +9,8 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable
-from re import _constants as _c  # type: ignore[attr-defined]
-from re import _parser  # type: ignore[attr-defined]
+from re import _constants as _c
+from re import _parser
 from typing import Any
 
 _NL = 10
@@ -35,7 +35,9 @@ class _Stop(Exception):
 
 
 def _char(code: int) -> str:
-    return re.escape(chr(code)) if 32 < code < 127 else f"\\x{code:02x}" if code < 256 else chr(code)
+    return (
+        re.escape(chr(code)) if 32 < code < 127 else f"\\x{code:02x}" if code < 256 else chr(code)
+    )
 
 
 def _set(av: Iterable[tuple[Any, Any]]) -> tuple[str, bool]:
@@ -183,10 +185,11 @@ def _group(items: Any, flags: int, ahead: bool) -> tuple[str, bool, bool]:
 
 
 def head_of(source: str, flags: int) -> str:
-    """The head of the pattern ``source``; empty if it has none that must read a character."""
+    """The head of the pattern ``source``; empty if it has none worth a search."""
     tree = _parser.parse(source, flags)
     flags = tree.state.flags
     head, _ = _head(tree, flags)
     marks = "".join(c for f, c in _FLAGS if flags & f)
     head = f"(?{marks}){head}" if marks else head
-    return head if _parser.parse(head).getwidth()[0] else ""
+    # One that takes a single character (a comma) is found everywhere: no use.
+    return head if _parser.parse(head).getwidth()[0] > 1 else ""

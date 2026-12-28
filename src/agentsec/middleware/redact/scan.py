@@ -19,7 +19,6 @@ from agentsec.middleware.redact.fold import (
     _FOLD_RUN,
     _JOIN_RUN,
     _JOIN_RUNS_C1,
-    _LOWER,
     ANY_CONTROL,
     C1,
     DEFAULT_MAX_SCAN_CHARS,
@@ -785,6 +784,8 @@ def redact_text(
 
 
 def warm() -> None:
-    """Load the built-in rules' analysis now (read from the generated table: milliseconds,
-    once per process). A long-lived host (the gateway, LiteLLM) calls this at startup."""
+    """Load the built-in rules' analysis and compile their heads now (0.2 s, once per process).
+    A long-lived host (the gateway, LiteLLM) calls this at startup."""
     _builtin_analysis()
+    _head_patterns(False)
+    _head_patterns(True)

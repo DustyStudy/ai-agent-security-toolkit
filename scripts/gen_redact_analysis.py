@@ -40,7 +40,9 @@ def render() -> str:
         lines.append(f"    {key!r}: ({_lits(need)}, {_lits(starts)}),")
     lines.append("}")
     heads, of = redact.computed_heads()
-    lines.append("# Each rule's head (redact/heads.py) with its analysis, and each rule's place there.")
+    lines.append(
+        "# Each rule's head (redact/heads.py) with its analysis, and each rule's place there."
+    )
     lines.append("HEADS: tuple[tuple[str, frozenset[str] | None, frozenset[str] | None], ...] = (")
     lines += [f"    ({head!r}, {_lits(need)}, {_lits(starts)})," for head, need, starts in heads]
     lines.append(")")

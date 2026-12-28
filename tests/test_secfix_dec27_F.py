@@ -65,7 +65,6 @@ def exchange(port, raw):
     [
         b"Transfer-Encoding: chunked",
         b"tRANSFER-eNCODING: ChunkeD",
-        b"Transfer-Encoding:\r\n chunked",  # a folded value
         b"Transfer-Encoding:\tchunked",
     ],
 )

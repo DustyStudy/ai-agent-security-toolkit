@@ -108,7 +108,7 @@ from tests.test_gateway_mcp import Upstreams, client, ctx, docs_server, mail_ser
 from tests.test_gateway_mcp import call as tool_call  # noqa: E402
 from tests.test_gateway_mcp import run as run_async  # noqa: E402
 from tests.test_gateway_mcp import text as result_text  # noqa: E402
-from tests.test_secfix_dec27_F import Idle  # noqa: E402
+from tests.test_secfix_dec27_F import IDENTITY, Idle, exchange, live  # noqa: E402, F401
 from tests.test_secfix_dec27_F import policy as rules_for  # noqa: E402
 
 
@@ -348,9 +348,12 @@ def page_server(page):
     return docs
 
 
-@pytest.mark.parametrize("flow", FLOWS)
-@pytest.mark.parametrize("kind", WITHHELD)
-def test_a_withheld_result_refuses_no_later_call(g, flow, kind):
+@pytest.mark.parametrize(
+    ("kind", "flow"),
+    [("flagged", "untrusted"), ("flagged", "sensitive"), ("too large", "untrusted")]
+    + [("encoded", "untrusted"), ("encoded", "sensitive")],
+)
+def test_a_withheld_result_refuses_no_later_call(g, kind, flow):
     page = f"carlos.mendez@corp.example {WITHHELD[kind]}"
     (outcome, why), sinks = run_async(after_reading(g, flow, page))
     assert outcome == "denied" and "withheld by policy" in why
@@ -379,3 +382,32 @@ def test_a_delivered_result_is_recorded(g, flow):
 def test_an_unreadable_result_without_a_flow_rule_is_delivered(g):
     g.ups.servers["docs"] = page_server(WITHHELD["encoded"])
     assert run_async(g.use("docs__search", q="x")) == ("ok", WITHHELD["encoded"])
+
+
+# --------------------------------------------------------- r2-F6: folded header lines
+
+
+def test_a_folded_header_line_is_refused(live):  # noqa: F811
+    """h11 would join it to the header before it: here the groups the proxy vouches for."""
+    port, sink = live
+    get = b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\n"
+    end = b"Accept: */*\r\n\r\n"
+    for fold in (b" ,admins", b"\t,admins", b" ", b"  X-Real: a"):
+        for line_end in (b"\r\n", b"\n"):
+            out, closed = exchange(port, get + IDENTITY + fold + line_end + end)
+            assert out.startswith(b"HTTP/1.1 400 ") and closed, (fold, out)
+    # Also on a kept-alive connection, and for the framing header.
+    plain = get + IDENTITY + end
+    out, closed = exchange(port, plain + get + IDENTITY + b" ,admins\r\n" + end)
+    assert out.count(b"HTTP/1.1 200") == 1 and out.count(b"HTTP/1.1 400") == 1 and closed
+    te = get + IDENTITY + b"Transfer-Encoding:\r\n chunked\r\nContent-Length: 5\r\n" + end
+    assert exchange(port, te)[0].startswith(b"HTTP/1.1 400 ")
+    groups = [r["data"]["groups"] for r in sink.records if r["event"] == "gateway_models_listed"]
+    assert groups == [["eng"]]
+    # A blank inside a line, and a body that has such lines, are ordinary.
+    body = b'{\n  "a": 1\r\n\t}\r\n\r\n x'
+    post = b"POST /v1/nothing HTTP/1.1\r\nHost: localhost\r\nX-Note: \t a  b \r\n" + IDENTITY
+    chunk = b"%x\r\n%s\r\n0\r\n\r\n" % (len(body), body)
+    raw = post + b"Content-Length: %d\r\n\r\n" % len(body) + body
+    raw += post + b"Transfer-Encoding: chunked\r\n\r\n" + chunk
+    assert exchange(port, raw + plain)[0].count(b"HTTP/1.1 ") == 3

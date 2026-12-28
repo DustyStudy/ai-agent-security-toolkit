@@ -272,7 +272,7 @@ A path argument without its own `roots` gets the folder rules. One with its own 
 | Setting | strict | balanced |
 |---|---|---|
 | `arg_checks` (traversal, ssrf, sql, shell) | all `deny` | all `approve` (ask a human) |
-| where they look | every string argument | `ssrf` only fetch targets (`type: url`, arguments named url/uri/endpoint/host/base_url/href/webhook, every argument of a fetch-like tool); `shell` not on shell or command tools, `sql` not on SQL or query tools |
+| where they look | every string argument | `ssrf` only fetch targets (`type: url`, arguments named url/uri/endpoint/host/hostname/server/address/ip/base_url/href/webhook or their plurals, every argument of a fetch-like tool, a mapping with such a key, any argument not named as content whose whole value is a URL, also with blanks after its host or around its port, so a title that starts `http://localhost:3000/ is down` asks); `shell` not on shell or command tools, `sql` not on SQL or query tools |
 | `dataflow.dlp_results` | on | on |
 | `max_total_calls` per session | 200 | 1000 |
 | `rate_limit` per session | 30 calls / 60 s | 120 calls / 60 s |
@@ -329,4 +329,4 @@ policy = CapabilityManifest.from_yaml("support-bot.yaml").apply(Policy.from_yaml
 
 `agentsec policy-learn audit.jsonl -o proposed.yaml` proposes an allowlist from the calls in an audit log that ran: each tool, each argument's type, a length bound, URL hosts and path roots it saw. It learns only from allowed calls, and from `monitor` calls flagged only because the policy did not know them yet (an undeclared tool or argument, a limit), never from calls flagged as attacks. Review it before use.
 
-`agentsec policy-replay policy.yaml audit.jsonl [--json report.json] [--fail-on-block]` runs a policy over past requests and counts what it would allow, ask about or block, by reason code. URL arguments are logged as hashes and secrets redacted, so URL rules are skipped and DLP sees the redaction; rate limits are not replayed.
+`agentsec policy-replay policy.yaml audit.jsonl [--json report.json] [--fail-on-block]` runs a policy over past requests and counts what it would allow, ask about or block, by reason code. URL arguments are logged as hashes and secrets redacted, so every rule of a `type: url` argument is skipped and DLP sees the redaction; rate limits are not replayed.

@@ -29,7 +29,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from agentsec.sandbox.guard import Decision, Session, ToolGuard, Verdict, reason_code
-from agentsec.sandbox.policy import Policy, looks_state_changing
+from agentsec.sandbox.policy import ArgRule, Policy, looks_state_changing
 from agentsec.types import ToolCall
 
 # monitor-mode reasons that mean "the policy does not know this yet", not "this looks bad".
@@ -258,9 +258,9 @@ def replay(
     test.profile = None  # report what would block, even for a monitor policy
     test.rate_limit = None  # shortcut: log timing is not replayed; replay ts if limits matter
     for rule in test.tools.values():
-        for arg in rule.args.values():
+        for name, arg in rule.args.items():
             if arg.type == "url":  # logged as a hash: nothing to check
-                arg.type, arg.required = "any", False
+                rule.args[name] = ArgRule(type="any")
     guard = ToolGuard(test)
     sessions: dict[str, Session] = {}
     actions: Counter[str] = Counter()

@@ -700,6 +700,7 @@ class ToolGuard:
         # Policy-wide checks scoped to fetch targets; the tool's own entry is not scoped.
         scoped = set(self.policy.arg_checks_targets_only) - set(rule.arg_checks)
         out: list[tuple[str, str]] = []
+        budget = [argchecks.HOST_BUDGET]  # for the whole call
         for arg_name, value in call.arguments.items():
             declared = rule.args.get(arg_name)
             kind = declared.type if declared is not None else "any"
@@ -712,8 +713,6 @@ class ToolGuard:
                 active = {c: a for c, a in active.items() if c not in scoped}
             if not active:
                 continue
-            # The argument is a host by name: a value without a scheme is a host too.
-            bare = isinstance(value, str) and argchecks.is_host_arg(str(arg_name), declared_type)
             # A url rule that blocks private hosts has checked the argument's own URL.
             own_url_checked = kind == "url" and declared is not None and declared.block_private
             hit: dict[str, str] = {}
@@ -730,7 +729,8 @@ class ToolGuard:
                             why = argchecks.ssrf_reasons(
                                 text,
                                 skip_start=own_url_checked and not is_key,
-                                bare_host=bare and not is_key,
+                                prose=argchecks.is_content_arg(str(arg_name)),
+                                budget=budget,
                             )
                             if why:
                                 hit[check] = "; ".join(why[:3])
@@ -738,6 +738,16 @@ class ToolGuard:
                             continue  # resolved and checked against its roots
                         elif argchecks.payload_hits(text, check):
                             hit[check] = check
+                if "ssrf" in active and "ssrf" not in hit and not own_url_checked:
+                    # A host by its argument's name: a value without a scheme is one too.
+                    for text, names_only in argchecks.host_texts(
+                        str(call.name), str(arg_name), value, declared_type, budget=budget
+                    ):
+                        if why := argchecks.bare_host_reasons(
+                            text, names_only=names_only, budget=budget
+                        ):
+                            hit["ssrf"] = "; ".join(why[:3])
+                            break
             except argchecks.Unreadable as exc:
                 hit = dict.fromkeys(active, str(exc))
             for check, detail in hit.items():

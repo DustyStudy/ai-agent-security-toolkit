@@ -330,7 +330,7 @@ _LINES_STRING = re.compile(
 _LINES_BREAK = re.compile(r"\\[nt]")
 _LINES_LABELS = (
     *("pass", "pw", "key", "secret", "token", "cred", "sig", "auth", "cookie"),
-    "securestring",
+    *("securestring", "psk", "pin"),
 )
 _LINES_EDGE = _PCT_REACH + 256  # how far _windows reads past an escape
 _LINES_ESC = re.compile(r"(?P<ws>\\[nrt'])|" + _ESC.pattern)
@@ -377,6 +377,8 @@ def _line_views(
         text, starts, ends = "".join(out), s, e
         if lines:  # else the breaks are a level deeper: this one reads as the text above it
             views.append((text, s, e))
+        elif level == 0:
+            inside.clear()  # no view reads them
     return views, inside
 
 

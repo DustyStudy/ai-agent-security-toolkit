@@ -201,6 +201,7 @@ _VARIABLES = rf"(?:{_VARIABLE}|{_BRACED}:?[-=+](?:{_VARIABLE})?\}}|[ \t:;,/@|-](
 _NOT_VARIABLES = (
     rf"(?!\\{{0,7}}\"{_VARIABLES}(?:\\{{0,7}}\"|\Z)|{_VARIABLES}(?:[\s)]|\\{{1,7}}[nr]|\Z))"
 )
+_NOT_DONE = r"(?!\[REDACTED:[a-z0-9_]+\][\"'])"  # a string that is our own placeholder, whole
 _NVU_UNIT = r"[^\s,;}\]\"']"  # one character of an unquoted name=value value
 
 
@@ -674,8 +675,8 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
         # Opening quote, one character, closing quote. The first 4096 characters are the group;
         # the lookahead reads the rest to the closer (one parse each, so linear).
         for start, unit, close, check in (
-            (_STR_PREFIX + '"', r"[^\"\\\n]|\\.", '"', _not_scheme_reference(1)),
-            (_STR_PREFIX + "'", r"[^'\\\n]|\\.", "'", _not_scheme_reference(1)),
+            (_STR_PREFIX + '"' + _NOT_DONE, r"[^\"\\\n]|\\.", '"', _not_scheme_reference(1)),
+            (_STR_PREFIX + "'" + _NOT_DONE, r"[^'\\\n]|\\.", "'", _not_scheme_reference(1)),
             # Not JSX's value={pw}.
             (
                 r"(?!" + _STR_PREFIX + r"[\"']|\{[A-Za-z_.]{1,64}\}[\s/>])",

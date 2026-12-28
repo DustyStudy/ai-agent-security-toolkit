@@ -861,11 +861,12 @@ def test_a_connect_stuck_before_it_yields_is_cancelled():
 def test_capacity_eviction_never_resets_taint(tmp_path, monkeypatch):
     gw, cfg = direct(tmp_path, Upstreams())
     monkeypatch.setattr(gwmcp, "MAX_STATES", 1)
-    for user in ("alice", "bob", "carol"):
-        gw._caller(ctx(cfg, OPEN, user=user))
+    for n, user in enumerate(("alice", "bob", "carol")):
+        gw._caller(ctx(cfg, OPEN, user=user))[1].last_used += n
     gw._states["alice"].session.mark_untrusted("mcp:docs__search")
     gw._sweep()
-    assert set(gw._states) == {"alice"}  # the clean ones go; the tainted one stays
+    # The least recent clean one goes; the tainted one stays and takes no clean user's room.
+    assert set(gw._states) == {"alice", "carol"}
     assert gw._states["alice"].session.tainted
 
 

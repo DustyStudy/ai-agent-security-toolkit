@@ -70,7 +70,7 @@ if TYPE_CHECKING:
 _LOG = logging.getLogger("agentsec.gateway.mcp")
 
 SCOPE_KEY = "agentsec.mcp"  # where the gateway puts the caller's identity in the ASGI scope
-MAX_STATES = 1000  # users with MCP state kept; the least recently used go first
+MAX_STATES = 1000  # users whose MCP state may be evicted; the least recently used go first
 MAX_SESSIONS = 10000  # open MCP sessions, across all users
 MAX_USER_SESSIONS = 32  # open MCP sessions one user may hold, so no one fills MAX_SESSIONS
 MAX_TOOLS = 1000  # tools one upstream may list, across pages
@@ -464,8 +464,9 @@ class McpGateway:
             (u for u, st in states.items() if u not in stale and not keep(st)),
             key=lambda u: self._states[u].last_used,
         )
-        excess = len(self._states) - len(stale) - MAX_STATES
-        stale += clean[: max(excess, 0)]
+        # Kept states do not count: MAX_STATES of them would leave the other users no room, so
+        # each would lose their listing before the call that needs it.
+        stale += clean[: max(len(clean) - MAX_STATES, 0)]
         for user in stale:
             self._states.pop(user).close()
         # The SDK ends a session after ``idle`` without traffic; keep its owner a while longer.

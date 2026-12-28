@@ -225,6 +225,35 @@ def test_stored_taint_without_records_is_still_evicted(tmp_path):
     assert "alice" not in g.gw._states
 
 
+@pytest.mark.parametrize(
+    ("stored", "rules"),
+    [(True, SENSITIVE), (True, UNTRUSTED_VALUES), (False, SENSITIVE), (False, policy({}))],
+    ids=["store-sensitive", "store-labels", "sensitive", "taint-only"],
+)
+def test_kept_states_do_not_lock_out_the_other_users(tmp_path, monkeypatch, stored, rules):
+    """handle() sweeps before each request: a listing must last until the call after it."""
+    g = Idle(tmp_path, stored, rules)
+    monkeypatch.setattr(gwmcp, "MAX_STATES", 3)
+    kept = {f"user{i}" for i in range(5)}
+
+    async def request(user, handler, params):
+        g.now += 1
+        g.gw._sweep()
+        return await handler(ctx(g.cfg, rules, user=user), params)
+
+    async def main():
+        for user in sorted(kept):
+            assert (await g.use("docs__search", user, q=ASK))[0] == "ok"
+        for user in ("bob", "carol", "dave"):  # as many clean users as there is room for
+            await request(user, g.gw._list_tools, None)
+        for user in ("bob", "carol", "dave"):
+            sent = await request(user, g.gw._call_tool, tool_call("mail__send", to="hello"))
+            assert not sent.is_error, result_text(sent)
+
+    run_async(main())
+    assert kept <= set(g.gw._states)
+
+
 def test_a_state_with_a_call_in_flight_is_not_evicted(tmp_path, monkeypatch):
     """What the call returns is recorded on that state: evicted, the record would be lost."""
     g = Idle(tmp_path, True, SENSITIVE)

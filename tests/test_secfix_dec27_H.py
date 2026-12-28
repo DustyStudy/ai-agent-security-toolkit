@@ -111,6 +111,7 @@ def pdp(tmp_path, monkeypatch):
 def _other_key(tmp_path, monkeypatch, name):
     key = tmp_path / name
     key.write_text(os.urandom(32).hex())
+    key.chmod(0o600)
     monkeypatch.setenv("AGENTSEC_AUDIT_KEY", f"file:{key}")
     return bytes.fromhex(key.read_text())
 
@@ -217,6 +218,7 @@ def cut_log(tmp_path, monkeypatch):
     """A log with its tail cut, its real anchors, and a forged unsigned checkpoint of the rest."""
     key = tmp_path / "chain.key"
     key.write_text("ab" * 32)
+    key.chmod(0o600)
     monkeypatch.setenv("AGENTSEC_AUDIT_KEY", f"file:{key}")
     path, private_public = tmp_path / "a.jsonl", generate_signing_key()
     worm = tmp_path / "worm"

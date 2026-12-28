@@ -568,10 +568,11 @@ def test_only_the_logs_owner_can_open_its_lock_file(tmp_path, monkeypatch):
     real = os.stat
     log = tmp_path / "b.jsonl"
     log.touch()
+    target = str(log.resolve())  # not in stat(): resolve() calls it on Python 3.12
 
     def stat(path, *args, **kw):
         found = real(path, *args, **kw)
-        if str(path) != str(log.resolve()):
+        if str(path) != target:
             return found
         return types.SimpleNamespace(st_uid=4711, st_gid=4712, st_mode=found.st_mode)
 

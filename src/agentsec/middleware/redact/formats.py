@@ -5,6 +5,7 @@ from __future__ import annotations
 import functools
 import re
 from collections.abc import Callable
+from typing import Any
 
 from agentsec.middleware.redact.fragments import _ESC_QUOTE, _NOT_LITERAL, _REDACTED
 from agentsec.middleware.redact.rule import _Rule
@@ -26,6 +27,7 @@ _DOUBLED = r"'(?:\\'|\"'\")?'(?=[^'\n]*+')"
 _DOUBLED_DQ = r"\"\"(?=[^\"\n]*+\")"
 # What may follow the quote that closes a value of more than one line.
 _AFTER_QUOTE = r"[ \t]*+[,;)}\]]*+[ \t]*+(?:(?:#|//)[^\n]*+)?(?:\r?\n|\Z)"
+_PLACEHOLDER = re.compile(r"\[REDACTED:[a-z0-9_]+\]\s*+")
 # Before a key that starts its line.
 _KEY_HEAD = re.compile(
     r"(?m:^)[ \t]*+(?:-[ \t]+)?(?:export[ \t]+)?[\"']?[\w.-]{0,64}\Z",
@@ -39,6 +41,19 @@ def _quoted_rest(quote: str, unit: str) -> Callable[[re.Match[str]], re.Pattern[
     one = re.compile(line)
     more = re.compile(line + r"(?:(?:\n" + line + "){1,16}+(?=" + quote + _AFTER_QUOTE + "))?")
     return lambda m: more if _KEY_HEAD.search(m.string, max(0, m.start() - 128), m.start()) else one
+
+
+def _quoted_value(quote: str, unit: str) -> dict[str, Any]:
+    """The check and rest of a quoted value. An unclosed one's redaction leaves no quote after the
+    placeholder (print('password:'[REDACTED:x]), so a value that is only that is ours, unless
+    it goes on over the next lines."""
+    rest = _quoted_rest(quote, unit)
+
+    def check(m: re.Match[str]) -> bool:
+        ours = _PLACEHOLDER.fullmatch(m[1]) and rest(m).match(m.string, m.end(1)).end() == m.end(1)  # type: ignore[union-attr]
+        return not ours and _not_a_closer(m)
+
+    return {"check": check, "rest": rest}
 
 
 def _assignment_rules(
@@ -78,9 +93,8 @@ def _assignment_rules(
                 + _DOUBLED_DQ
                 + r"){1,4096})\"?"
             ),
-            check=_not_a_closer,
             group=1,
-            rest=_quoted_rest('"', r"[^\"\\\n]|" + _ESCAPE + "|" + _DOUBLED_DQ),
+            **_quoted_value('"', r"[^\"\\\n]|" + _ESCAPE + "|" + _DOUBLED_DQ),
         ),
         _Rule(
             kind,
@@ -95,9 +109,8 @@ def _assignment_rules(
                 + _DOUBLED
                 + r"){1,4096})'?"
             ),
-            check=_not_a_closer,
             group=1,
-            rest=_quoted_rest("'", r"[^'\\\n]|" + _ESCAPE + "|" + _DOUBLED),
+            **_quoted_value("'", r"[^'\\\n]|" + _ESCAPE + "|" + _DOUBLED),
         ),
         # Python triple quotes ("""x""", '''x'''), which may span lines.
         *(

@@ -83,15 +83,16 @@ _CONTENT_ARG = re.compile(
 )
 # A whole value that is a URL (a scheme, or "//host"), or an scp-style git remote
 # (git@host:org/repo), with nothing else around it. Blanks count as part of it once the host has
-# ended ("http://host/a b"), around the port ("http://host:80 /a") and in the userinfo before an
-# "@", since clients encode or drop them; so text that starts with a URL and its path
-# ("http://host/ is down") is read as a target too, but not "http://host:80 is down".
+# ended ("http://host/a b"), around the port ("http://host:80 /a"; urllib reads it with int(), so
+# "+8_0" too) and in the userinfo before an "@", since clients encode or drop them; so text that
+# starts with a URL and its path ("http://host/ is down") is read as a target too, but not
+# "http://host:80 is down".
 _URL_START = r"(?:[a-z][a-z0-9+.\-]*:[/\\]{2}|//|(?:https?|wss?|ftps?):)"
 _USERINFO = r"(?:[^/?#@]*+@)"
 _URL_VALUE = re.compile(
     # "//host" only with forward slashes: a bare "\\server\share" is a Windows file path.
     _URL_START + r"(?:\S++|[/\\]*+" + _USERINFO + r"*+[^\s/?#\\@]++"
-    r"(?:\s*+:)?+(?:(?<=:)\s*+\d++)?+(?:\s*+[/?#\\].*+)?)"
+    r"(?:\s*+:)?+(?:(?<=:)\s*+\+?+\d[\d_]*+)?+(?:\s*+[/?#\\].*+)?)"
     r"|[\w.\-]+@[\w.\-\[\]:][\w.\-\[\]]*+:(?:\S.*+)?",
     re.I | re.S,
 )
@@ -151,6 +152,11 @@ def is_host_arg(arg: str, declared_type: str | None) -> bool:
     return declared_type == "url" or bool(_HOST_ARG.search(_snake(arg)))
 
 
+def is_content_arg(arg: str) -> bool:
+    """Whether the argument is text the tool writes or sends, by its name (``body``)."""
+    return bool(_CONTENT_ARG.search(_snake(arg)))
+
+
 def is_fetch_target(tool: str, arg: str, declared_type: str | None) -> bool:
     """Whether ``tool``'s argument ``arg`` names something the tool fetches or connects to."""
     return is_host_arg(arg, declared_type) or bool(_FETCH_TOOL.search(_snake(tool)))
@@ -163,7 +169,7 @@ def holds_target(arg: str, value: Any, depth: int = 0) -> bool:
     if depth > _MAX_DEPTH:
         return True  # strings() refuses it too
     if isinstance(value, str):
-        if _CONTENT_ARG.search(_snake(arg)):
+        if is_content_arg(arg):
             return False
         if (held := _json(value)) is not None:
             return holds_target(arg, held, depth + 1)
@@ -195,7 +201,7 @@ def host_texts(
     if depth > _MAX_DEPTH:
         raise Unreadable("nested too deeply to check")
     if isinstance(value, str):
-        if not _CONTENT_ARG.search(_snake(arg)) and (held := _json(value)) is not None:
+        if not is_content_arg(arg) and (held := _json(value)) is not None:
             yield from host_texts(tool, arg, held, declared_type, depth + 1)
         elif is_host_arg(arg, declared_type):
             if not (
@@ -203,9 +209,11 @@ def host_texts(
             ):
                 yield value, False
         elif _SOURCE_ARG.search(_snake(arg)) and _FETCH_TOOL.search(_snake(tool)):
-            yield value, True
+            # "request_access(target='a@corp.local')" is no fetch; "u:p@host" is.
+            if not ("@" in value and ":" not in value and _MAILBOX.fullmatch(value)):
+                yield value, True
     elif isinstance(value, dict):
-        if _CONTENT_ARG.search(_snake(arg)):
+        if is_content_arg(arg):
             return
         for k, v in value.items():
             yield from host_texts(tool, str(k), v, None, depth + 1)
@@ -591,9 +599,18 @@ def _internal_name(host: str) -> bool:
 # dot, port, path or bracket, or is a numeric IPv4 form or an internal single-label name. Blanks
 # may stand around its port and in its path, as in _URL_VALUE.
 _BARE_HOST = re.compile(r"[\w.\-\[\]:%]++(?:\s*+:)?+(?:(?<=:)\s*+\d++)?+(?:\s*+[/?#\\].*+)?", re.S)
-# What curl expands in a host: "{a,b}", "[a-z]", "[1-9:2]".
+# What curl expands anywhere in a URL: "{a,b}" (a backslash escapes), "[a-z]", "[1-9:2]".
 _CURL_GLOB = re.compile(
-    r"""\{[^{},\s"']*+,[^{}\s"']*+\}|\[[0-9a-z]++-[0-9a-z]++(?::\d++)?\]""", re.I
+    r"\{((?:\\.|[^{}\\])*+)\}|\[(?:([a-z])-([a-z])|(\d++)-(\d++))(?::\d++)?\]", re.I | re.S
+)
+_CURL_ITEM = re.compile(r"(?:^|,)((?:\\.|[^,\\])*+)", re.S)
+_CURL_MAX = 256  # expansions read; more are refused
+# A URL up to the end of its host and port.
+_AUTHORITY = re.compile(r"(?:[a-z][a-z0-9+.\-]*+:/++)?+[^/?#]*+[/?#]", re.I)
+# A host whose meaning a number inside it changes: an address, one written in wildcard DNS, or
+# an escape ("loc%6[0-9]lhost").
+_NUMBER_HOST = re.compile(
+    r"%|(?:^|\.)[\d\[][^.]*+\.?+$|(?:" + "|".join(map(re.escape, _IP_DOMAINS)) + r")\.?+$", re.I
 )
 # "mailto:ops@corp.local" names a mailbox; any other "a:b@host" may be a user and password.
 _ADDRESS_SCHEME = re.compile(r"(?:mailto|sips?|xmpp|acct|im|mid|cid):", re.I)
@@ -606,6 +623,8 @@ _CONN_HOST = re.compile(
 )
 
 
+# An "@", or what readings() may decode to one: without it there is no userinfo to read.
+_MAY_HOLD_AT = re.compile(r"[@%&\\\uff20\ufe6b]")
 # A URL's start up to the last "@" before its host.
 _URL_USERINFO = re.compile(_URL_START + r"[/\\]*+" + _USERINFO + r"++", re.I)
 # Text, not a URL: a "//" comment, or a word that ends in ":".
@@ -617,9 +636,10 @@ _AT_HOST = re.compile(_AT + r"\s*+(?::\s*+\d*+\s*+)?+(?:[/?#\\]|$)")
 _AT_ADDRESSED = re.compile(_AT + r"(?:[/\\]|[?#]\S|:\s*+\d++\s*+(?:[/?#\\]|$))")
 
 
-def _mentions(text: str) -> bool:
+def _mentions(text: str, prose: bool = False) -> bool:
     """Whether ``text`` starts like a URL but is a comment or a sentence with an "@" further on
-    (``// needs npm@10.2.0``, ``https://docs.example.com or mail ops@corp.local for help``)."""
+    (``// needs npm@10.2.0``, ``https://docs.example.com or mail ops@corp.local for help``).
+    ``prose``: it is content, where ``https://wiki or mail ops@corp.local`` is a sentence too."""
     line = re.sub(r"[\r\n]", " ", text.strip(_AROUND)).replace("\t", "")
     if not (m := _URL_USERINFO.match(line)):
         return False
@@ -627,7 +647,7 @@ def _mentions(text: str) -> bool:
         return True
     first = re.split(r"\s", line[: m.end()], maxsplit=1)[0]
     # A comment, or a first word that is a whole host: only a port or path makes it a URL.
-    whole = line.startswith("//") or ("." in first and "@" not in first)
+    whole = prose or line.startswith("//") or ("." in first and "@" not in first)
     return whole and not _AT_ADDRESSED.match(line, m.end())
 
 
@@ -637,6 +657,30 @@ def _userinfo_reasons(text: str) -> list[str]:
     if not (m := _URL_USERINFO.match(whole := _url_text(text))):
         return []
     return bare_host_reasons(re.split(r"[/?#\\\s]", whole[m.end() :], maxsplit=1)[0])
+
+
+# In a URL's text after its host: a URL right behind a separator (after a "=" also behind
+# blanks, which clients strip) or at the start ("https://a.example//b"), up to its next "/", "?"
+# or "#". A run of slashes is tried from its first one only.
+_NESTED_URL = re.compile(
+    r"(?:(?<=[=/?&#;,|])|\A)(?:(?<==)[\x00-\x20]++)?+(?:[a-z][a-z0-9+.\-]{0,30}+:[/\\]{2,}+"
+    r"|(?<![/\\])[/\\]{2,}+|(?:https?|wss?|ftps?):[/\\]?+)([^/?#]++[/?#]?+)",
+    re.I,
+)
+
+
+def _nested_userinfo_reasons(t: str, prose: bool) -> list[str]:
+    """:func:`_userinfo_reasons` of the URLs in the path or query of the URL ``t``."""
+    t = _url_text(t)
+    if not (m := re.match(_URL_START + r"[/\\]*+[^/?#\\]*+", t, re.I)) or _COMMENT.match(t):
+        return []
+    out: list[str] = []
+    t = t[m.end() :]
+    for n in _NESTED_URL.finditer(t):
+        # With the character after its host's end: "?" ends a sentence, "?x" a URL.
+        if "@" in n[1] and not _mentions(url := "http://" + n[1] + t[n.end() : n.end() + 1], prose):
+            out += _userinfo_reasons(url)
+    return out
 
 
 def _bare_host(v: str) -> str | None:
@@ -667,29 +711,92 @@ def _bare_host(v: str) -> str | None:
     return None
 
 
+def _curl_urls(v: str) -> list[str] | None:
+    """The URLs curl makes of ``v``, each up to its host when there are several, or None when
+    they cannot all be judged. A number range is read by its first number, which decides for a
+    host name but not for an address."""
+
+    def items(m: re.Match[str]) -> list[str]:
+        if m[1] is not None:
+            return [re.sub(r"\\(.)", r"\1", i, flags=re.S) for i in _CURL_ITEM.findall(m[1])]
+        if m[2]:
+            lo, hi = sorted((ord(m[2]), ord(m[3])))
+            return [chr(c) for c in range(lo, hi + 1)]
+        return [m[4]]
+
+    # "{x}" is "x": inlined first, so a long run of them costs one pass.
+    v = _CURL_GLOB.sub(lambda m: i[0] if len(i := items(m)) == 1 and m[4] == m[5] else m[0], v)
+    first = _CURL_GLOB.search(v)
+    if first is None or _AUTHORITY.match(v, 0, first.start()):
+        return [v]
+    done: list[str] = []
+    urls, pos, total, numbers = [""], 0, 1, False
+    for m in [*_CURL_GLOB.finditer(v), None]:
+        found = items(m) if m else [""]
+        total *= max(len(found), 2) if m else 1  # a number range too: this ends the loop
+        if total > _CURL_MAX:
+            return None
+        lit = v[pos : m.start() if m else len(v)]
+        grown = [u + lit + i for u in urls for i in found]
+        urls = [u for u in grown if not _AUTHORITY.match(u)]
+        done += [a[0] for u in grown if (a := _AUTHORITY.match(u))]
+        if not urls:
+            break
+        if sum(map(len, urls)) > _MAX_TEXT:
+            return None
+        if m:
+            # Not in a port ("example.com:[80-90]").
+            numbers = numbers or bool(m[4] and not lit.endswith(":"))
+            pos = m.end()
+    done += urls
+    if numbers:
+        for u in done:
+            host = re.split(r"[/?#]", re.sub(r"^[a-z][\w+.\-]*+:/++", "", u, flags=re.I))[0]
+            if _NUMBER_HOST.search(re.sub(r":[^:\]]*+$", "", host.rpartition("@")[2])):
+                return None
+    return list(dict.fromkeys(done))
+
+
+def _decoded_host(v: str) -> str:
+    """``v`` with its host as a client reads it after splitting the URL: percent-decoded."""
+    m = re.match(r"((?:[^/?#\\@]*+@)*+)([^/?#\\]*+)", v)
+    if m is None or "%" not in m[2]:
+        return v
+    host = _chain(m[2], _BASE)[-1].translate(_IGNORABLE).translate(_IDNA_DOTS)
+    return m[1] + host + v[m.end() :]
+
+
 def bare_host_reasons(text: str, *, names_only: bool = False) -> list[str]:
     """Why a string that is a whole fetch target reaches a non-public address when read without
     a scheme (``metadata.google.internal/...``, ``2130706433``), or as the host of a connection
     string (``Server=10.0.0.5;Database=x``) or behind a URL's userinfo. ``names_only``: only for
-    an internal name with a dot, port or path, or ``localhost``, since the string may also be a
-    version (``10.1``) or a word (``metadata``)."""
+    an internal name with a dot or a port, or ``localhost``, since the string may also be a
+    version (``10.1``), a word or a repository (``metadata``, ``kubernetes/website``)."""
     out = _userinfo_reasons(text)
     # As a client reads it: compatibility forms folded, invisible characters, tabs and line ends
     # dropped. Brackets and braces stay: "[::1]", "{a,b}".
     v = _nfkc(text).translate(_IGNORABLE).translate(_IDNA_DOTS)
     v = re.sub(r"[\t\r\n]", "", v.strip(_AROUND.translate(dict.fromkeys(map(ord, "[]{}")))))
     head = re.split(r"[/?#\\]", v, maxsplit=1)[0]
-    if re.fullmatch(r"(?:[^@]*+@)*+[\w.\-\[\]:%{},]++", head) and _CURL_GLOB.search(head):
-        return [*out, "a host pattern that curl expands"]
-    v = re.sub(r"\{([^{}]*+)\}", r"\1", head) + v[len(head) :]  # curl reads "{x}" as "x"
-    conn = _CONN_HOST.search(v)
+    flat = re.sub(r"\{([^{}]*+)\}", r"\1", head) + v[len(head) :]  # "Driver={x};Server=..."
+    conn = _CONN_HOST.search(flat)
     hosts = [conn.group(1)] if conn else []
-    if not (conn and re.match(r"[^/?#\\@:=]*+=", v)):
-        hosts.append(v)
+    if names_only and not re.search(r"[a-z%]", v, re.I):
+        return out  # "[1-3]", "10.1": no name
+    if not (conn and re.match(r"[^/?#\\@:=]*+=", flat)):
+        if (urls := _curl_urls(v)) is None:
+            return [*out, "a host pattern that curl expands"]
+        hosts += urls
     # Only an internal address: a path or version is not a bad hostname.
     want = r"internal name|loopback name" if names_only else r"non-public|loopback|internal"
-    for url in filter(None, map(_bare_host, hosts)):
-        if names_only and not re.search(r"[.:/\\]|^localhost$", url[7:], re.I):
+    for h in dict.fromkeys(s for host in hosts for s in (host, _decoded_host(host))):
+        if url := _bare_host(h):
+            name = re.split(r"[/?#\\]", url[7:], maxsplit=1)[0].strip().lower()
+            if names_only and name != "localhost" and not re.search(r"[.:]", name):
+                continue
+        elif h != v and re.match(_URL_START, h, re.I):
+            url = h  # a scheme that a glob completes: "http{:/}/host"
+        else:
             continue
         # Clients differ on "\\" (a path separator, or part of the userinfo): both are read.
         for u in dict.fromkeys((url, url.replace("\\", "/"))):
@@ -697,22 +804,33 @@ def bare_host_reasons(text: str, *, names_only: bool = False) -> list[str]:
     return list(dict.fromkeys(out))
 
 
-def ssrf_reasons(text: str, *, skip_start: bool = False, _depth: int = 0) -> list[str]:
+def ssrf_reasons(
+    text: str, *, skip_start: bool = False, prose: bool = False, _depth: int = 0
+) -> list[str]:
     """Why a string reaches a non-public address. ``skip_start``: the string is itself a
     ``url`` argument whose own URL its rule already checked, so read only what is nested in it
-    (an open redirect's target)."""
+    (an open redirect's target). ``prose``: the string is content (see :func:`_mentions`)."""
     from agentsec.sandbox.policy import ArgRule
     from agentsec.sandbox.validators import check_url, shown_host
 
     if _depth > 8:
         return ["URLs nested too deeply to check"]
     out: list[str] = []
-    if _depth == 0 and not skip_start and not _mentions(text):
-        out += _userinfo_reasons(text)
     try:
         texts = readings(text[:_MAX_TEXT]) if _depth == 0 else [text]
     except Unreadable as exc:
         return [str(exc)]
+    # The scan below stops at a blank: userinfo with one is read here, also in a JSON string.
+    todo = [text] if _depth == 0 and _MAY_HOLD_AT.search(text) else []
+    while todo:
+        if (held := _json(one := todo.pop())) is not None:
+            todo += [v for v, _key in strings(held) if _MAY_HOLD_AT.search(v)]
+            continue
+        if not (skip_start and one is text) and not _mentions(one, prose):
+            out += _userinfo_reasons(one)
+        if re.match(_URL_START, _url_text(one), re.I):
+            for t in texts if one is text else readings(one):
+                out += _nested_userinfo_reasons(t, prose)
     for t in texts:
         if _HOST_LINE.search(t):
             out.append("a Host header line")
@@ -1056,6 +1174,7 @@ def _joined_runs(text: str) -> Iterator[str]:
         run = []
 
 
+_QUOTES = ('"', "'", "`", "(", "[", "<", "=")
 # A URL in _plain() text, with or without its scheme ("//evil.example/in", "evil.example/in"),
 # or a dotted name that may be a host. Userinfo, port, query and fragment are left out; a path
 # ends at the punctuation prose and markdown put around it, the same way on both sides.
@@ -1079,7 +1198,7 @@ def _url_keys(t: str, out: set[str], *, record: bool) -> None:
     checked text that is a whole URL is also read past blanks and "\\" in its userinfo."""
     t = t.translate(_IDNA_DOTS)
     if not record and not _mentions(t) and (u := _URL_USERINFO.match(whole := _url_text(t))):
-        t += "\n//" + whole[u.end() :]
+        t += "\nhttp://" + whole[u.end() :]
     for m in _LABEL_URL.finditer(t):
         lead, host, path = m["lead"], m["host"].strip("_-"), m["path"]
         if (
@@ -1089,6 +1208,14 @@ def _url_keys(t: str, out: set[str], *, record: bool) -> None:
                 # Recorded, "README.md" or "Node.js" would label every later mention of it.
                 or (path is None and (record or t[m.start() - 1 : m.start()] == "@"))
             )
+        ):
+            continue
+        # "//TODO", "//go:build", "//console.log(x)" and "\\\\hline" are no URLs: a name behind
+        # slashes alone needs a dot to be recorded, and a path or a quote before it.
+        if lead[:1] in ("/", "\\") and (
+            (record and path is None and t[m.start() - 1 : m.start()] not in _QUOTES)
+            if "." in host or host[0] == "["
+            else (record or path is None)
         ):
             continue
         segments: list[str] = []

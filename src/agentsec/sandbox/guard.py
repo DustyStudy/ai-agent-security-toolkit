@@ -726,7 +726,9 @@ class ToolGuard:
                             continue
                         if check == "ssrf":
                             why = argchecks.ssrf_reasons(
-                                text, skip_start=own_url_checked and not is_key
+                                text,
+                                skip_start=own_url_checked and not is_key,
+                                prose=argchecks.is_content_arg(str(arg_name)),
                             )
                             if why:
                                 hit[check] = "; ".join(why[:3])

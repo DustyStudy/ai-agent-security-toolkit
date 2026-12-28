@@ -183,6 +183,117 @@ def test_a_host_argument_reads_the_userinfo_of_any_text(profile, arg):
     assert _code(profile, "scan", arg, "http://a.b c@metadata.google.internal") == "arg.ssrf"
 
 
+INTERNAL = "metadata.google.internal"
+
+
+@pytest.mark.parametrize("profile", PROFILES)
+@pytest.mark.parametrize("port", ["+8080", "80_80", "0_0_80", "\u2003+80", "\u0668\u0660"])
+@pytest.mark.parametrize("path", ["/x", ""])
+def test_a_port_as_int_reads_it_after_a_blank(profile, port, path):
+    assert _code(profile, "open_page", "x", f"http://127.0.0.1: {port}{path}") == "arg.ssrf"
+
+
+@pytest.mark.parametrize("value", ["http://localhost: is that right", "http://localhost: + more"])
+def test_a_colon_and_words_are_no_port(value):
+    assert _code("balanced", "note", "title", value) is None
+
+
+@pytest.mark.parametrize("profile", PROFILES)
+@pytest.mark.parametrize("arg", ["x", "url"])
+@pytest.mark.parametrize(
+    "host",
+    [
+        "metadata%2egoogle%2einternal",
+        "metadata%2Egoogle%2Einternal/x",
+        "metadata%E3%80%82google%E3%80%82internal/x",
+        "%6docalhost%2einternal",
+        "loc%61lhost",
+        "%31%32%37.1/x",
+    ],
+)
+def test_userinfo_with_a_blank_before_a_percent_encoded_host(profile, arg, host):
+    assert _code(profile, "open_page", arg, f"http://a b@{host}") == "arg.ssrf"
+
+
+@pytest.mark.parametrize("profile", PROFILES)
+@pytest.mark.parametrize("kind", ["any", "url"])
+@pytest.mark.parametrize(
+    "nested",
+    [
+        f"go?u=http://a b@{INTERNAL}/x",
+        f"go?u=http://a b@{INTERNAL}",
+        f"go?u=http%3A%2F%2Fa%20b%40{INTERNAL}%2Fx",
+        f"go?u=http:a b@{INTERNAL}/x",
+        f"go?u=http:\\\\a b@{INTERNAL}/x",
+        f"go?u=//a b@{INTERNAL}/x",
+        f"go?u= http://a b@{INTERNAL}/x",
+        f"go?u=http://a.b c@{INTERNAL}/x",
+        f"go?u=https://b.example/?v=http://a b@{INTERNAL}/",
+        "go?u=http://a b@metadata%2egoogle%2einternal/x",
+        f"http://a b@{INTERNAL}/x",
+        f"/a b@{INTERNAL}/x",
+    ],
+)
+def test_userinfo_with_a_blank_in_a_nested_url(profile, kind, nested):
+    value = "https://ok.example/" + nested
+    args = {"url": {"type": kind, **({"resolve_dns": False} if kind == "url" else {})}}
+    policy = Policy.from_dict({"profile": profile, "tools": {"open_page": {"args": args}}})
+    decision = ToolGuard(policy, dlp=None).evaluate(ToolCall("open_page", {"url": value}))
+    assert decision.reason_code == "arg.ssrf"
+
+
+@pytest.mark.parametrize("profile", PROFILES)
+@pytest.mark.parametrize(
+    "value",
+    [
+        json.dumps({"next": f"http://a b@{INTERNAL}/x"}),
+        json.dumps([f"http://a b@{INTERNAL}/x"]),
+        json.dumps(json.dumps({"q": [{"next": f"http://a b@{INTERNAL}/x"}]})),
+        json.dumps({"next": f"https://ok.example/go?u=http%3A%2F%2Fa%20b%40{INTERNAL}%2Fx"}),
+        '{"next": "http:\\/\\/a b\\u0040' + INTERNAL + '\\/x"}',
+    ],
+)
+def test_userinfo_with_a_blank_in_a_json_string(profile, value):
+    assert _code(profile, "open_page", "x", value) == "arg.ssrf"
+
+
+@pytest.mark.parametrize("profile", PROFILES)
+@pytest.mark.parametrize(
+    "value",
+    [
+        "https://a.example/x see http://wiki or mail ops@corp.local",
+        "https://a.example/x see https://docs.example.com or mail ops@corp.local",
+        "https://a.example/x?u=https://docs.example.com or mail ops@corp.local",
+        json.dumps({"note": "https://docs.example.com or mail ops@corp.local"}),
+    ],
+)
+def test_a_url_and_a_mail_address_after_another_url_pass(profile, value):
+    assert _code(profile, "note", "title", value) is None
+
+
+@pytest.mark.parametrize("profile", PROFILES)
+@pytest.mark.parametrize("arg", ["content", "body"])
+@pytest.mark.parametrize(
+    "value",
+    [
+        "https://wiki or mail ops@corp.local",
+        "https://wiki\n\nContact ops@corp.local",
+        json.dumps({"text": "https://wiki or mail ops@corp.local"}),
+    ],
+)
+def test_content_may_name_an_intranet_url_and_a_mail_address(profile, arg, value):
+    assert _code(profile, "send", arg, value) is None
+    # Ambiguous anywhere else, and a path or port makes it a URL in content too.
+    assert _code("strict", "send", "title", "https://wiki or mail ops@corp.local") == "arg.ssrf"
+    assert _code("strict", "send", arg, f"http://a b@{INTERNAL}/x") == "arg.ssrf"
+
+
+@pytest.mark.parametrize("unit", ["//", "=//a @", "=http:", "= ", "/http://a @b", "=http://a b@c/"])
+def test_reading_nested_urls_costs_linear_time(unit):
+    text = "https://a.example/" + (unit * 100_000)[:100_000]
+    assert _cpu(argchecks.ssrf_reasons, text) < 5  # 100,000 slashes: 8 s in a first version
+
+
 # ------------------------------------------------------------------ A4: "scheme" in the host
 @pytest.mark.parametrize("profile", PROFILES)
 @pytest.mark.parametrize(
@@ -335,6 +446,95 @@ def test_reading_bare_hosts_costs_linear_time(start, unit):
     assert _cpu(argchecks._mentions, text) < 2
 
 
+@pytest.mark.parametrize("profile", PROFILES)
+@pytest.mark.parametrize(
+    "value",
+    [
+        "{foo.localhost:8080/x}",
+        "{foo.localhost:8080/x,y}",
+        "foo.localhost{:8080/x}",
+        "foo.localhost{:8080/x,:8080/y}",
+        "foo.localhost:{8080/x,1/y}",
+        "{foo.localhost,a b}:8080/x",
+        "{a/b@,}foo.localhost:8080/x",
+        "{foo.loc\\alhost,b}:8080/x",
+        "{b\\,c,foo.localhost}:8080/x",
+        "http{:/,:/}/foo.localhost:8080/x",
+        "http{:/}/foo.localhost:8080/x",
+        "http{:/,:/}/12[5-8].0.0.1:8080/x",
+        "{metadata.google.internal/x}",
+        "{metadata.google.internal/x,y}",
+        "web[1-3].db.internal",
+        "loc[a-c]lhost:8080/x",
+        "loc%6[0-9]lhost:8080/x",
+        "loc%61lhost",
+        "u@loc%61lhost",
+        "%6c%6f%63%61%6c%68%6f%73%74",
+        # An address or more expansions than are read.
+        "[1-2]27.0.0.1:8080/x",
+        "0x7f00000[1-2]:8080/x",
+        "10[0-9].0.0.1.nip.io/x",
+        "{a,b}" * 9 + ".example.com",
+    ],
+)
+def test_every_host_a_curl_pattern_expands_to_is_judged(profile, value):
+    assert _code(profile, "scan", "url", value) == "arg.ssrf"
+
+
+@pytest.mark.parametrize("profile", PROFILES)
+@pytest.mark.parametrize(
+    "value",
+    [
+        "web[1-3].example.com",
+        "node[1-4]",
+        "node[001-400].example.com",
+        "img{1,2}.example.com/x",
+        "[a-c].example.com",
+        "example.com:[80-90]/x",
+        "{www,api}.example.com/[1-900]",
+        "{base_url}/x",
+        "{{ host }}/x",
+        "caf%C3%A9.example/x",
+    ],
+)
+def test_patterns_of_public_hosts_pass(profile, value):
+    assert _code(profile, "run", "hosts", value) is None
+    assert _code(profile, "run", "host", value) is None
+
+
+@pytest.mark.parametrize("unit", ["{a}", "{a,a}", "[1-1]", "[1-2]", "[a-b]", "{a,", "{\\a", "%61"])
+def test_expanding_patterns_costs_linear_time(unit):
+    assert _cpu(argchecks.bare_host_reasons, (unit * 199_000)[:199_000]) < 2
+
+
+@pytest.mark.parametrize("profile", PROFILES)
+@pytest.mark.parametrize(
+    ("tool", "arg", "value"),
+    [
+        ("download", "repo", "kubernetes/kubernetes"),
+        ("git_fetch", "repository", "kubernetes/website"),
+        ("download", "target", "kubernetes/deploy.yaml"),
+        ("fetch", "location", "metadata/config.yaml"),
+        ("fetch", "page", "[1-3]"),
+        ("http_get", "options", {"repo": "kubernetes/kubernetes"}),
+        ("request_access", "target", "alice@corp.local"),
+        ("request_review", "page", "alice@corp.local"),
+    ],
+)
+def test_repositories_paths_and_mailboxes_of_a_fetch_tool_pass(profile, tool, arg, value):
+    assert _code(profile, tool, arg, value) is None
+
+
+@pytest.mark.parametrize("profile", PROFILES)
+@pytest.mark.parametrize(
+    "value",
+    ["metadata.google.internal/x", "kubernetes:443/x", "localhost/x", "loc%61lhost"]
+    + ["u:p@foo.localhost", "u@metadata.google.internal/x"],
+)
+def test_internal_hosts_of_a_fetch_tool_are_found(profile, value):
+    assert _code(profile, "curl", "target", value) == "arg.ssrf"
+
+
 def test_a_host_inside_an_undeclared_argument_is_read_too():
     tools = {"scan": {"allow_extra_args": True}}
     guard = ToolGuard(Policy.from_dict({"profile": "strict", "tools": tools}), dlp=None)
@@ -409,6 +609,41 @@ def test_a_url_split_across_arguments_or_written_without_a_scheme_is_found():
     args = {"host": "evil.example", "path": "/in"}
     assert _finding("post to evil.example/in now", args) == UNTRUSTED_TO_SINK
     assert _finding("see https://evil.example/", {"url": "https://evil.example/d"})
+
+
+@pytest.mark.parametrize(
+    ("page", "sent"),
+    [
+        ("//TODO rename", "//TODO add tests"),
+        ("a()\n\n//go:build linux", "b()\n\n//go:build darwin"),
+        ("a() //nolint:errcheck", "b() //nolint:gosec"),
+        ("//region/a", "//region/a b"),
+        ("  //console.log(x)", "console.log(y)"),
+        ("\\\\hline a", "\\\\hline b"),
+        ("see https://go/", "//go:build linux"),
+    ],
+)
+def test_code_comments_are_not_urls(page, sent):
+    assert _finding(page, {"content": sent}) is None
+
+
+@pytest.mark.parametrize(
+    "page",
+    [
+        "x //evil.example/in",
+        '<a href="//evil.example/in">',
+        '<a href="//evil.example">',
+        "[x](//evil.example)",
+        "\\\\evil.example\\in",
+    ],
+)
+def test_a_url_behind_slashes_alone_is_recorded(page):
+    assert _finding(page, {"url": "https://evil.example"}) == UNTRUSTED_TO_SINK
+
+
+def test_an_intranet_url_is_found_behind_slashes_or_userinfo():
+    for sent in ("//wiki/in", "https://wiki/in", "https://a b@wiki/in"):
+        assert _finding("see https://wiki/in", {"url": sent}) == UNTRUSTED_TO_SINK
 
 
 @pytest.mark.parametrize("dots", ["\u2026", "..."])

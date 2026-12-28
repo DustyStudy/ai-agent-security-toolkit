@@ -155,8 +155,8 @@ def _other_readings(policy: Policy, name: str, raw: str, joined: str) -> list[st
       whole text, with comments skipped, and line by line, so an apostrophe in a comment or a
       here-doc cannot make the lines after it look quoted. Where all three can be wrong (a
       here-doc, a quote that is open at a line's end) also with only the quote characters and
-      backslashes dropped, which no quote state changes. So is a command with ``eval``,
-      which runs its quoted text. And one with an escaped blank read as a blank, since
+      backslashes dropped, which no quote state changes. So is a command with ``eval``
+      or ``watch``, which run their quoted text. And one with an escaped blank read as a blank, since
       ``env -S git\\ push`` splits it.
     * Each of those also without its redirections (``>x git push``): ``deny_patterns``.
     """
@@ -188,7 +188,7 @@ def _other_readings(policy: Policy, name: str, raw: str, joined: str) -> list[st
             for t in texts
             for dropped in [re.sub(r"\$(?=['\"])|['\"\\]", "", t)]
             if "<<" in t
-            or re.search(r"\beval\b", dropped)
+            or re.search(r"\b(?:eval|watch)\b", dropped)
             or any(x.count("'") % 2 or x.count('"') % 2 for x in t.split("\n"))
         )
         plain |= loose

@@ -294,7 +294,8 @@ def _segments(command: str) -> list[tuple[str, list[_Word]]]:
         elif out[-1][1]:
             out.append((word, []))
         else:
-            out[-1] = (out[-1][0] + word, [])
+            # The blank stays: "& >f" is not "&>f".
+            out[-1] = (f"{out[-1][0]} {word}".lstrip(" "), [])
     return [s for s in out if s[1]]
 
 
@@ -359,6 +360,15 @@ def _folder_change(words: Sequence[str]) -> tuple[bool, bool, str | None]:
         return True, keyword, None
     if name not in _CHDIR:
         return False, keyword, None
+    targets = _change_targets(words)
+    # No folder (home), ~, - (the last one), a variable, an option or several: not followed.
+    if len(targets) != 1 or not targets[0] or targets[0][0] in "~-" or "$" in targets[0]:
+        return True, keyword, None
+    return True, keyword, targets[0]
+
+
+def _change_targets(words: Sequence[str]) -> list[str]:
+    """The words of a folder change, its name first, that are not its known options."""
     targets, i = [], 1
     while i < len(words):
         word = words[i].lower()
@@ -374,43 +384,61 @@ def _folder_change(words: Sequence[str]) -> tuple[bool, bool, str | None]:
         i += 1
     if len(targets) == 2 and targets[0].lower() == "/d":
         targets = targets[1:]  # cmd's cd /d dir
-    # No folder (home), ~, - (the last one), a variable, an option or several: not followed.
-    if len(targets) != 1 or not targets[0] or targets[0][0] in "~-" or "$" in targets[0]:
-        return True, keyword, None
-    return True, keyword, targets[0]
+    return targets
 
 
 # A folder-change word anywhere in the text (also in a comment, a here-doc, a function
-# body, a script block, a quoted eval), and the words after it up to an operator.
+# body, a script block, a quoted eval; also \cd, "cd" and Module\Set-Location), and the
+# words after it up to an operator.
 _CHDIR_WORD = re.compile(
-    r"(?i)(?<![^\s;&|(){}'\"`])(?:(cd|chdir|pushd|set-location|sl|push-location)"
-    r"(?=[\s.\\/]|$)|(popd|pop-location)(?![\w-]))"
+    r"(?i)(?<![^\s;&|(){}'\"`\\])(?:(['\"]?)(cd|chdir|pushd|set-location|sl|push-location)\1"
+    r"(?=[\s.\\/;&|]|$)|(popd|pop-location)(?![\w-]))"
 )
 _CHDIR_ARG = re.compile(r"""([;&|(){}<>\n`])|"([^"\n]*)"|'([^'\n]*)'|([^\s;&|(){}<>`'"]+)""")
+# A quote in a string in the same quotes: bash -c "cd \"a b\"", bash -c 'cd '\''a b'\'''.
+_NESTED_QUOTE = re.compile(r"""\\(")|'(?:\\'|"'")(')""")
 MAX_FOLDERS = 8  # folders a commit check reads; a command that names more is denied
 _MAX_TARGETS = 64
 
 
-def _chdir_targets(text: str) -> tuple[set[str], int, bool]:
+def _chdir_targets(text: str, tool: str = "Bash") -> tuple[set[str], int, bool, set[str]]:
     """(the literal folders named after any folder-change word in ``text``, ``~`` for
     none; how many such words; whether one names a folder that cannot be known: ``-``, a
-    variable, a subexpression, ``popd``)."""
+    variable, a subexpression, ``popd``; the folders of the changes that stand where a
+    command can start and name just one, as a shell takes no more: "cd to the app" is prose;
+    "" for one that stands there and names none, or none before a redirection)."""
+    if tool == "PowerShell":
+        text = text.replace('`"', '"')
+    text = _NESTED_QUOTE.sub(r"\1\2", text)
+    # An escaped blank is part of its word.
+    text = text.replace("` " if tool == "PowerShell" else "\\ ", "\0")
     targets: set[str] = set()
+    entered: set[str] = set()
     count, unknown = 0, False
     for m in _CHDIR_WORD.finditer(text):
         count += 1
-        if m[2] or count > _MAX_TARGETS * 4:  # past that many: not read, so not followed
+        if m[3] or count > _MAX_TARGETS * 4:  # past that many: not read, so not followed
             unknown = True
             continue
         found = 0
+        words, end = [m[2]], -1  # words: those of the command, quoted parts joined
         for i, arg in enumerate(_CHDIR_ARG.finditer(text, m.end())):
             if arg[1] is not None or i == 16:  # bounded: the scan stays linear
                 unknown |= arg[1] in ("(", "`") and not found  # Set-Location (Join-Path ..)
                 # cd a`echo b`: not the ` that ends `cd a`, which nothing is joined to.
                 joined = text[arg.start() - 1 : arg.end() + 1]
                 unknown |= arg[1] == "`" and re.fullmatch(r"\S`[\w./$~-]", joined) is not None
+                if arg[1] in ("<", ">") and arg.start() == end and words[-1].isdigit():
+                    words.pop()  # the 2 of 2>/dev/null
                 break
-            word = next(g for g in arg.groups()[1:] if g is not None)
+            word = next(g for g in arg.groups()[1:] if g is not None).replace("\0", " ")
+            if words[-1][:1] != "#":  # else a comment
+                # bash -c 'cd x' && echo 'y': the ' after x ends a string.
+                if arg.start() == end and (arg[4] or not re.match(r"[\s;&|)]", word)):
+                    words[-1] += word
+                else:
+                    words.append(word)
+            end = arg.end()
             if word.lower().startswith(("-path:", "-literalpath:")):
                 word = word.partition(":")[2]
             if word == "-" or word[:1] in ("$", "%"):
@@ -420,7 +448,12 @@ def _chdir_targets(text: str) -> tuple[set[str], int, bool]:
                 found += 1
         if not found:
             targets.add("~")  # cd alone: home
-    return targets, count, unknown
+        if words[-1][:1] == "#":
+            words.pop()
+        to = _change_targets(words) or [""]
+        if len(to) == 1 and _starts(text[max(0, m.start() - _REACH_BACK) : m.start()])[0]:
+            entered.add(to[0])
+    return targets | entered, count, unknown, entered
 
 
 def _scan_folders(bases: list[str], targets: set[str], steps: int) -> list[str] | None:
@@ -482,8 +515,10 @@ def _git_calls(command: str, cwd: str) -> Iterator[_Call]:
     tick = chain = False  # chain: here_ holds only while the commands are joined by &&
     segments = _segments(command)
     for n, (ops, words) in enumerate(segments):
+        if n and _REDIRECT.fullmatch(ops):
+            continue  # read with the command before it
         fresh, sep = n == 0, ""
-        for op in re.findall(r"&>|>&|&&|\|\||[^&|]|[&|]", ops):
+        for op in re.findall(r"&>|>&|&&|\|\||[^&| ]|[&|]", ops):
             if op == "(" or (op == "`" and not tick):
                 stack.append((here_, chain))
                 fresh, chain = True, False  # first in a subshell
@@ -495,20 +530,20 @@ def _git_calls(command: str, cwd: str) -> Iterator[_Call]:
                     here_, chain = None, False
             tick ^= op == "`"
         fresh |= sep in (";", "\n", "&")
+        j = n + 1
+        while j < len(segments) and _REDIRECT.fullmatch(segments[j][0]):
+            if words[-1:] and words[-1].isdigit():
+                words.pop()  # the 2 of 2>/dev/null is a stream, not an argument
+            words += segments[j][1][1:]  # the first word is the redirect's file
+            j += 1
         env = []
         while words and _ASSIGN.match(words[0]):
             env.append(words.pop(0))
         if not words:
             continue
-        j = n + 1
-        while j < len(segments) and _REDIRECT.fullmatch(segments[j][0]):
-            if words[-1:] and words[-1].isdigit():
-                words = words[:-1]  # the 2 of 2>/dev/null is a stream, not an argument
-            words = words + segments[j][1][1:]  # the first word is the redirect's file
-            j += 1
         moves, keyword, target = _folder_change(words)
         if moves:
-            after = re.sub(r"[()`]", "", segments[j][0]) if j < len(segments) else ""
+            after = re.sub(r"[()` ]", "", segments[j][0]) if j < len(segments) else ""
             piped = after[:1] in ("&", "|") and after[:2] not in ("&&", "||")  # runs apart
             if keyword or piped or target is None or not (fresh or sep == "&&"):
                 here_, chain = None, False
@@ -596,7 +631,20 @@ _REACH = 2000  # how much is read after a git word; options that go on past it c
 _REACH_BACK = 400
 _MAX_GIT_WORDS = 500  # past it the rest is not read, which counts as a commit
 _Q = r"""["'\\]*"""  # quotes and escapes inside a word: g''it, c\ommit
-_GIT_WORD = re.compile(rf"(?<![\w.-])(?i:g{_Q}i{_Q}t(?:{_Q}\.exe)?){_Q}(?=[ \t<>&-])")
+# Also $(which git 2>/dev/null | head -1), `which git` and PowerShell's
+# (gcm git -ErrorAction Stop)[0].Source, up to their end.
+_FINDER = r"(?:[ \t]+(?:\d?>&?[ \t]*[^\s;&|()<>`]+|-\w+(?:[ \t]+(?!commit\b)\w+)?)){0,4}"
+_GIT_WORD = re.compile(
+    rf"(?<![\w.-])(?i:g{_Q}i{_Q}t(?:{_Q}\.exe)?){_Q}"
+    rf"(?:{_FINDER}[ \t]*(?:\|[^\n;&|()`]*+){{0,4}}[)`](?:\[\d+\])?(?:\.\w+)?{_Q}){{0,4}}"
+    r"(?=[ \t<>&-])"
+)
+# git "$@", git -c a=b "$@", and a git with no word after it, whose arguments xargs may give.
+_GIT_ARGS = re.compile(
+    r"(?i)(?<![\w.-])git(?:\.exe)?[ \t]+"
+    r"(?:-\S+[ \t]+(?:(?!\$\{?[@*])[^\s-]\S*[ \t]+)?){0,8}\$\{?[@*]"
+)
+_GIT_LAST = re.compile(r"(?i)(?<![\w.-])git(?:\.exe)?[ \t]*(?:\d*[<>]|#|$)")
 # A redirection, or a word: quotes, substitutions and escapes are taken whole. The parts
 # exclude each other, so a text that does not close them is not tried in many ways.
 _PIECE = (
@@ -611,6 +659,12 @@ _PS_GROUP = re.compile(_PS_BLANKS + r"\(", re.DOTALL)
 _SIMPLE_SUBSTITUTION = re.compile(r"""\$\([^()"'`\n]*\)""")
 _SUBSTITUTION = re.compile(r"\$\([^()]*\)|`[^`]*`")
 _QUOTED = re.compile(r"\"[^\"]*\"|'[^']*'")
+# git -c user.name=$'O\'Neil; CI' commit, in a line whose quotes do not pair up: the ; may be
+# in a string. Up to the next git, which is looked at by itself.
+_SPLIT_COMMIT = re.compile(
+    r"""(?i)git(?:\.exe)?["']?[ \t]+-(?:(?!git[ \t])[^\n;&|"'])*+["'](?:(?!git[ \t])[^\n;&|])*+"""
+    r"""[;&|](?:(?!git[ \t])[^\n])*[ \t]commit(?![\w-])"""
+)
 _OPTION_TEXT = r"(?:[ \t]+-|[ \t]*(?:\d*[<>]|&>))(?:[^\n;&|]|>&|&>)*"
 _LOOSE = re.compile(rf"(?:{_OPTION_TEXT}?)?[ \t]+commit(?![\w-])|-commit(?:\.exe)?(?![\w.-])")
 _LOOSE_OPEN = re.compile(rf"{_OPTION_TEXT}\Z")
@@ -757,16 +811,16 @@ def _starts(before: str) -> tuple[bool | None, bool]:
     words = piece.split()
     if words and not piece[-1].isspace() and words.pop()[-1] not in "\\/":
         return False, False
+    starts = True
     for word in words:
         name = re.split(r"[\\/]", word)[-1].lower().removesuffix(".exe")
         if name in _WRAPPERS:
-            return True, _wrapper_moves(words)
-        if word.startswith("#"):
+            return starts, _wrapper_moves(words)
+        if starts and word.startswith("#"):
             return None, False
         known = name in _CHDIR_PREFIX or name in _CHDIR_IF or "<" in word or ">" in word
-        if not known and not _ASSIGN.match(word):
-            return False, False
-    return True, False
+        starts &= known or _ASSIGN.match(word) is not None
+    return starts, False
 
 
 # What foreach runs may not be in its own words: a variable (not one of those git sets for it,
@@ -1152,8 +1206,8 @@ def _whole_file_hits(cwd: str, diff: str, staged: bool) -> Iterator[tuple[str, s
 
 def _worktree_path(top: str, name: str) -> Path:
     path = os.path.join(top, name)
-    if os.name == "nt" and len(path) >= 248:  # longer ones may need the prefix to be found
-        path = os.path.abspath(path)
+    if os.name == "nt":  # the prefix keeps a long name, and one that ends in a dot or a blank
+        path = os.path.normpath(path)
         if path.startswith("\\\\"):  # \\server\share is \\?\UNC\server\share
             path = path if path.startswith("\\\\?\\") else "\\\\?\\UNC" + path[1:]
         else:
@@ -1611,8 +1665,8 @@ def _commit_args(args: Sequence[str]) -> tuple[bool, list[str]]:
 
 _UNFOLLOWED = (
     "git commit after a folder change the hook does not follow (in a condition, a pipe or "
-    "the background, with CDPATH, or to ~, -, a variable or popd), or in repositories that git "
-    "for-each-repo or submodule foreach names: not checked"
+    "the background, with CDPATH, or to ~, -, a variable, popd or a folder it cannot find), or in "
+    "repositories that git for-each-repo or submodule foreach names: not checked"
 )
 
 
@@ -1759,8 +1813,9 @@ def _commit_secrets(command: str, cwd: str | None, tool: str) -> list[str]:
     views = comment_views(command, tool)
     if views is None:
         return unread if spelled or "git" in bare.lower() else []
-    sure = tool in _UNSURE and not _UNSURE[tool].search(command)
-    sure &= joins or literals is not None
+    unsure = _UNSURE[tool].search(command) is not None if tool in _UNSURE else True
+    sure = not unsure and (joins or literals is not None)
+    unpaired = False
     commits: list[_Call] = []
     hidden: list[_Hidden] = []
     for reading in dict.fromkeys(_shell_text(v, tool) for v in (command, *views)):
@@ -1769,9 +1824,11 @@ def _commit_secrets(command: str, cwd: str | None, tool: str) -> list[str]:
             # No word commit in the line: there is none to place, only one to expand to.
             calls = list(_git_calls(parsed, cwd or "")) if spelled else []
         except ValueError:
-            # Unbalanced quotes (a heredoc with an apostrophe): unreadable, so a commit in it
-            # cannot be ruled out.
-            return unread
+            if not unsure or _SPLIT_COMMIT.search(reading):
+                return unread  # a quote that is not closed, or a commit that may be split
+            # An apostrophe in a comment, a here-doc or a here-string: nothing is placed, so
+            # every commit the text spells is over-scanned.
+            calls, unpaired = [], True
         commits += [c for c in calls if c.args[:1] == ["commit"]]
         # Of the same length, or what the parser placed is elsewhere in it.
         same = not joins and len(parsed) == len(no_messages)
@@ -1782,19 +1839,28 @@ def _commit_secrets(command: str, cwd: str | None, tool: str) -> list[str]:
         hidden += spelt
         for way, as_tool in _loosened(rest, tool):
             hidden += _hidden_commits(way, as_tool)
+    if spelled and (
+        _GIT_ARGS.search(bare)
+        or any("xargs" in part and _GIT_LAST.search(part) for part in re.split(r"[\n;&|)]", bare))
+    ):
+        hidden.append(_Hidden(False, [], False, (0, 0)))
     if not commits and not hidden:
         return []
     if moves:
         return moved_git
     # Whether a check that cannot be made denies: not for text that only talks about git
     # commit (grep "git commit").
+    if unpaired:  # nor is it known which of them runs
+        hidden = [h._replace(starts=True) for h in hidden]
     starts = any(h.starts for h in hidden)
     strict = bool(commits) or starts
     if cwd is None:
         return ["git commit: the hook input has no cwd to check it in"] if strict else []
     # The joined text and the raw one: a continuation the shell does not join cannot hide
     # a folder change.
-    targets, steps, unknown = _chdir_targets(text + "\n" + command.replace("\r", "\n"))
+    targets, steps, unknown, entered = _chdir_targets(
+        text + "\n" + command.replace("\r", "\n"), tool
+    )
     if any(not _NO_CDPATH.match(t) for t in targets):
         unknown |= _sets(code, _CDPATH_NAME, ("CDPATH",), tool)
         unknown |= (tool == "Bash" or _SHELL.search(code) is not None) and bool(
@@ -1802,8 +1868,12 @@ def _commit_secrets(command: str, cwd: str | None, tool: str) -> list[str]:
         )
     if starts:
         unknown |= any(h.unknown for h in hidden if h.starts)
-        unknown |= any(_VAGUE.search(t) for t in targets)
+        # A cd with no folder may get it from a pipe, or after a redirection.
+        unknown |= "" in entered or any(_VAGUE.search(t) for t in targets)
     reasons = [_UNFOLLOWED] if unknown and strict else []
+    # Its message is not known either.
+    if unpaired and (kinds := sorted({kind for kind, _ in live_secrets(f"{both}\n{bare}")})):
+        reasons.append(f"git commit would record a credential of its line ({', '.join(kinds)})")
     primary: list[tuple[str, bool, bool, list[str]]] = []
     seen_commits: set[tuple[str, bool, bool, tuple[str, ...]]] = set()
     for call in commits:
@@ -1840,10 +1910,13 @@ def _commit_secrets(command: str, cwd: str | None, tool: str) -> list[str]:
         if found is None and starts:
             return [too_many]
         wide = found or folders
-    for ways in (w for h in hidden if h.starts for w in h.folders):
+    # Of each -C, and each folder change if a hidden commit runs: it may be the commit's.
+    needed = [w for h in hidden if h.starts for w in h.folders]
+    needed += [{t} for t in entered if starts]
+    for ways in needed:
         paths = (os.path.join(f, os.path.expanduser(w)) for f in wide for w in ways)
         if not any(map(os.path.isdir, paths)):
-            return [_UNFOLLOWED]  # misread, or made by the command itself
+            return [_UNFOLLOWED]  # misread, made by the command itself, or Git Bash's /c/x
     _FOLDERS.set((cwd, *wide))
     skip_lfs = not _SETS_FILTER.search(bare)
     if commits:

@@ -206,6 +206,9 @@ def test_apostrophe_denies_a_folder_not_known_behind_any_program(repos, tool, li
         ("Bash", "$( which git ) commit -am x"),
         ("Bash", '"$(command -v git)" -C . commit -am x'),
         ("Bash", "`which git` commit -am x"),
+        ("Bash", "$(which git 2>/dev/null | head -1) commit -am x"),
+        ("Bash", '"$(which -a git 2> /dev/null | head -n1)" -C . commit -am x'),
+        ("Bash", "(git -p commit -am x | cat) 2>&1"),
         ("Bash", "bash -c 'git \"$@\"' _ commit -am x"),
         ("Bash", "set -- commit -am x; git ${@}"),
         ("Bash", "echo commit -am x | xargs git"),
@@ -221,6 +224,7 @@ def test_apostrophe_denies_a_folder_not_known_behind_any_program(repos, tool, li
         ("PowerShell", "& (gcm git | Select-Object -First 1).Source commit -am x"),
         ("PowerShell", '& "$((Get-Command git).Source)" commit -am x'),
         ("PowerShell", "& (gcm git.exe).Source commit -am x"),
+        ("PowerShell", "& (gcm git -ea stop | select -First 1).Source commit -am x"),
     ],
 )
 def test_git_or_its_words_from_the_shell_are_seen(repos, tool, command):
@@ -242,7 +246,9 @@ def test_other_git_from_the_shell_is_no_commit(repos, command):
     assert reasons(command, repos[1]) == ""
 
 
-@pytest.mark.parametrize("unit", ["git -a b ", "git |", "git)", "git | ", ")", " ", "-a "])
+@pytest.mark.parametrize(
+    "unit", ["git -a b ", "git |", "git)", "git | ", ")", " ", "-a ", "git >", "git >x)"]
+)
 def test_git_from_the_shell_is_looked_for_in_linear_time(unit):
     text = "git | " + unit * (200_000 // len(unit))
     start = time.perf_counter()

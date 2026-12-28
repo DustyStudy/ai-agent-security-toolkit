@@ -624,10 +624,13 @@ _REACH = 2000  # how much is read after a git word; options that go on past it c
 _REACH_BACK = 400
 _MAX_GIT_WORDS = 500  # past it the rest is not read, which counts as a commit
 _Q = r"""["'\\]*"""  # quotes and escapes inside a word: g''it, c\ommit
-# Also $(which git | head -1), `which git` and PowerShell's (gcm git)[0].Source, up to their end.
+# Also $(which git 2>/dev/null | head -1), `which git` and PowerShell's
+# (gcm git -ErrorAction Stop)[0].Source, up to their end.
+_FINDER = r"(?:[ \t]+(?:\d?>&?[ \t]*[^\s;&|()<>`]+|-\w+(?:[ \t]+(?!commit\b)\w+)?)){0,4}"
 _GIT_WORD = re.compile(
     rf"(?<![\w.-])(?i:g{_Q}i{_Q}t(?:{_Q}\.exe)?){_Q}"
-    rf"(?:[ \t]*(?:\|[^\n;&|()`]*+){{0,4}}[)`](?:\[\d+\])?(?:\.\w+)?{_Q})*(?=[ \t<>&-])"
+    rf"(?:{_FINDER}[ \t]*(?:\|[^\n;&|()`]*+){{0,4}}[)`](?:\[\d+\])?(?:\.\w+)?{_Q}){{0,4}}"
+    r"(?=[ \t<>&-])"
 )
 # git "$@", git -c a=b "$@", and a git with no word after it, whose arguments xargs may give.
 _GIT_ARGS = re.compile(

@@ -338,6 +338,71 @@ def test_the_pages_of_a_listing_share_one_time_limit(g, monkeypatch):
     run_async(main())
 
 
+def test_a_listing_never_cuts_off_a_running_call(g, monkeypatch):
+    """An upstream whose tool blocks it answers no listing, and no new client, meanwhile."""
+    monkeypatch.setattr(gwmcp, "LISTING_S", 0.2)
+    g.gw._clock = time.monotonic
+    connect, free = g.ups.connect, asyncio.Event()
+
+    @contextlib.asynccontextmanager
+    async def blocked(upstream, *args):
+        await free.wait()
+        async with connect(upstream, *args) as inner:
+            yield inner
+
+    async def list_tools(self, **kwargs):
+        await free.wait()
+        return await self.inner.list_tools(**kwargs)
+
+    async def call_tool(self, *args, **kwargs):
+        free.clear()
+        try:
+            await asyncio.sleep(2.5)  # over 100 steps of the wait, at 16 ms a timer tick
+            return await self.inner.call_tool(*args, **kwargs)
+        finally:
+            free.set()
+
+    monkeypatch.setattr(Watched, "list_tools", list_tools)
+    monkeypatch.setattr(Watched, "call_tool", call_tool)
+    g.gw._connector = blocked
+
+    async def names(user):
+        listed = await g.gw._list_tools(ctx(g.cfg, g.rules, user=user), None)
+        return [t.name for t in listed.tools]
+
+    async def main():
+        free.set()
+        both = ["docs__search", "mail__send"]
+        assert await names("alice") == both
+        slow = asyncio.create_task(call_only(g, "docs__search", q="a"))
+        await asyncio.sleep(0.05)
+        alice, bob = await asyncio.gather(names("alice"), names("bob"))
+        assert await slow == "results for a"
+        assert alice == bob == both and not g.gw._hung
+        assert not any(g.gw._calling.values())
+
+    run_async(main())
+
+
+def test_a_listing_that_gives_up_leaves_another_call_its_client(g, monkeypatch):
+    g.gw._config = dataclasses.replace(g.gw._config, upstream_timeout_s=0.2)
+
+    async def never(self, **kwargs):
+        await asyncio.sleep(60)
+
+    async def main():
+        await g.use("docs__search", q="a")
+        monkeypatch.setattr(Watched, "list_tools", never)
+        state = g.gw._states["alice"]
+        key = next(k for k in state.clients if k[1] == "docs")
+        running = state.clients[key]
+        g.gw._calling["docs"].append(running)
+        await g.gw._list_tools(ctx(g.cfg, g.rules), None)
+        assert state.clients[key] is running and set(g.gw._hung) == {"mail"}
+
+    run_async(main())
+
+
 def test_the_sdk_asks_only_the_called_upstream(tmp_path):
     """Over HTTP: the headers the gateway reads are the ones the SDK's client sends."""
     from agentsec.gateway import Gateway

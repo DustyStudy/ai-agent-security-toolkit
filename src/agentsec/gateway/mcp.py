@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import bisect
+import collections
 import contextlib
 import dataclasses
 import functools
@@ -328,6 +329,8 @@ class McpGateway:
         self._states: dict[str, _State] = {}  # by owner_key(user)
         self._next_sweep = float("-inf")
         self._hung: dict[str, float] = {}  # upstream -> when to connect to it again
+        # upstream -> the clients whose calls to it are being served
+        self._calling: dict[str, list[GuardedMCPClient]] = collections.defaultdict(list)
         self._first_seen: dict[str, ToolPins] = {}  # per upstream without reviewed pins
         # MCP session id -> (the user who opened it, last seen). Kept until the SDK would have
         # expired the session too, so an id never becomes usable by someone else while alive.
@@ -545,25 +548,29 @@ class McpGateway:
         if not again and key in state.listed:
             return state.clients[key], []
         client: GuardedMCPClient | None = None
-        limit = min(self._config.upstream_timeout_s, LISTING_S)
-        waited = 0.0
+        longest = self._config.upstream_timeout_s
+        limit = min(longest, LISTING_S)
+        waited = idle = 0.0  # in all, and while no call to this upstream was being served
 
         async def wire(answer: Awaitable[Any]) -> Any:
             """Wait for the upstream, ``limit`` seconds in all. Its answers are checked outside
             this, and the time is counted in steps of the event loop, not by the clock: a
-            gateway that is busy itself must not take an upstream for one that hangs."""
-            nonlocal waited
+            gateway that is busy itself must not take an upstream for one that hangs. Nor is
+            one that runs a tool: many servers answer nothing else meanwhile, so that time
+            counts only toward ``upstream_timeout_s``."""
+            nonlocal waited, idle
             task, step = asyncio.ensure_future(answer), limit / 100
             try:
                 while not (await asyncio.wait({task}, timeout=step))[0]:
                     waited += step
-                    if waited >= limit:
+                    idle += 0 if self._calling[name] else step
+                    if idle >= limit or waited >= longest:
                         raise TimeoutError
                 return task.result()
             except Exception:
-                if waited >= limit / 2:
+                if idle >= limit / 2:
                     # Hanging, not merely down: no user waits for it again for as long as it took.
-                    self._hung[name] = self._clock() + waited
+                    self._hung[name] = self._clock() + idle
                 raise
             finally:
                 task.cancel()
@@ -594,7 +601,8 @@ class McpGateway:
                     return client, []
             return client, await pages(client)
         except Exception:
-            state.failed(key, client)
+            if client not in self._calling[name]:  # closing it would cut off the running call
+                state.failed(key, client)
             raise
 
     async def _connect(
@@ -800,10 +808,14 @@ class McpGateway:
                 record = functools.partial(guard.record_result, name, raw, state.session)
                 return self._screen(raw, caller.gp, name, log, record)
 
-            result = await asyncio.wait_for(
-                client.call_tool(name, arguments, refuse=refuse, deliver=deliver),
-                self._config.upstream_timeout_s,
-            )
+            self._calling[upstream].append(client)
+            try:
+                result = await asyncio.wait_for(
+                    client.call_tool(name, arguments, refuse=refuse, deliver=deliver),
+                    self._config.upstream_timeout_s,
+                )
+            finally:
+                self._calling[upstream].remove(client)
         except ToolDenied as e:
             state.audit.log(
                 "gateway_mcp_call",

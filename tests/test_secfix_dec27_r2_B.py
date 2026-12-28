@@ -44,6 +44,7 @@ def repos(tmp_path_factory):
         init_repo(repo)
         (repo / "f.txt").write_text("a\n")
         (repo / "sub").mkdir()
+        (repo / "my dir").mkdir()
         git(repo, "add", "-A")
         git(repo, "commit", "-qm", "base")
         pair.append(repo)
@@ -123,6 +124,51 @@ def test_apostrophe_outside_a_string_is_over_scanned_not_refused(repos, tool, co
 )
 def test_apostrophe_does_not_open_what_cannot_be_checked(repos, line, reason):
     assert reason in reasons(line, repos[0])
+
+
+@pytest.mark.parametrize(
+    "tool, line",
+    [
+        (
+            "Bash",
+            "cd /c/none && git add -A && git commit -qF - <<'EOF'\nFix the parser's error\nEOF",
+        ),
+        ("Bash", "# don't\n(cd /c/none 2>/dev/null; git commit -am x)"),
+        ("Bash", "# don't\npushd /c/none # it is there\ngit commit -am x"),
+        ("Bash", "# don't\ncd sub/'no dir' && git commit -am x"),
+        ("Bash", "# don't\ncd ~/no-such-dir-here && git commit -am x"),
+        ("Bash", "bash -c 'cd /c/none && git commit -am x' && echo 'ok'"),
+        ("Bash", "# don't\nretry env -C sub git commit -am x"),
+        ("PowerShell", "# don't\nSet-Location none -ErrorAction Stop; git commit -am x"),
+    ],
+)
+def test_hidden_commit_after_a_change_to_a_folder_not_found_denies(repos, tool, line):
+    assert "folder it cannot find" in reasons(line, repos[0], tool)
+
+
+@pytest.mark.parametrize(
+    "tool, change",
+    [
+        ("Bash", "cd ../leaky/my\\ dir"),
+        ("Bash", "cd ../leaky/'my dir'"),
+        ("PowerShell", "cd ../leaky/my` dir"),
+    ],
+)
+def test_folder_with_a_blank_is_read(repos, tool, change):
+    assert "credential in f.txt" in reasons(f"# don't\n{change}; git commit -am x", repos[0], tool)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "git commit -F - <<'EOF'\nIt's done.\n\ncd to the app first, don't cd there\nEOF",
+        "# don't\ncd sub 2>/dev/null; git commit -m x",
+        "# don't\ncd sub # not none\ngit commit -m x",
+        "bash -c 'cd sub' && echo 'cd none'; bash -c 'git commit -m x'",
+    ],
+)
+def test_prose_and_a_folder_that_is_there_pass(repos, line):
+    assert reasons(line, repos[0]) == ""
 
 
 @pytest.mark.parametrize(

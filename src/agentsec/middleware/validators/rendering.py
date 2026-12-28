@@ -77,6 +77,15 @@ def _img_alt(tag: str) -> str:
     return ""
 
 
+# A line break in code. After a line that ends in the placeholder of an unclosed quoted value,
+# right after the quote that closed its label (print('password:'[REDACTED:x]), it is kept: the
+# redaction took the rest of that line, and joined, the next line reads as the value's.
+_CODE_BREAK = re.compile(
+    r"""(?:(?m:^)((?:(?!\[REDACTED:)[^"'\r\n]|"(?:\\.|[^"\\\r\n])*+"|'(?:\\.|[^'\\\r\n])*+')*+"""
+    r"""(?<=["'])\[REDACTED:[a-z0-9_]++\]))?+(?:\r\n|\r|\n)"""
+)
+
+
 def _rendered(text: str, breaks: re.Pattern[str], hide: int = 0) -> str:
     """``text`` as a CommonMark client lays it out inline, escapes and character references
     left for _MD_UNESCAPE: HTML comments, processing instructions, CDATA, declarations and
@@ -121,7 +130,11 @@ def _rendered(text: str, breaks: re.Pattern[str], hide: int = 0) -> str:
             starts = runs.get(k, [])
             b = bisect.bisect_right(starts, i)
             if b < len(starts) and one_paragraph(i, starts[b]):
-                code = re.sub(r"\r\n|\r|\n", " ", text[i + k : starts[b]])
+                code = text[i + k : starts[b]]
+                if "[REDACTED:" in code:
+                    code = _CODE_BREAK.sub(lambda m: m[1] + "\n" if m[1] else " ", code)
+                else:
+                    code = re.sub(r"\r\n|\r|\n", " ", code)
                 keep = code[1:-1] if code[:1] == code[-1:] == " " and code.strip(" ") else code
                 end = starts[b] + k
             else:
@@ -194,7 +207,8 @@ def _fostered(text: str) -> str:
     text follows on its own line, and a table ends in a break (_TABLE_BREAK), so text after it
     does not join text before it. A table's fostered text is also read joined to its first
     cell's text, on a line of its own ("<table><td>6789</td>123-45-</table>"). Table tags are
-    removed, so a second call changes nothing. Linear: one pass over the tags, each piece of
+    removed; what is left can form a new one ("<<td>td>"), which a browser shows as text, so do
+    not call this on its own output. Linear: one pass over the tags, each piece of
     text appended at most twice."""
     root: list[str] = []
     cells: list[str] = []  # each closed cell's text, read on its own line

@@ -237,7 +237,8 @@ def _context(text: str) -> str:
 # slashes can pad its URL out of the window, so one sends the rest to the final check.
 # So does any <style>: in <svg> or <math> its text is HTML-decoded, and "&#000...117;" (any
 # number of zeros) pads the opener itself ("url(") apart, past what one window can decode.
-_CSS_FETCH = re.compile(r"url\(|@import|image-set\(|<style", re.IGNORECASE)
+# Python-Markdown drops the backslash of "url\(" in an attribute list.
+_CSS_FETCH = re.compile(r"(?:url|image-set)\\*+\(|@import|<style", re.IGNORECASE)
 # A value-first name/value pair ("value": x, ..., "name": "DB_PASSWORD") is redacted only once
 # its name arrives, which can be far past the window: a value key sends the rest to the final check.
 _VALUE_KEY = re.compile(

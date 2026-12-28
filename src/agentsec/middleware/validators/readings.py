@@ -26,11 +26,13 @@ from agentsec.middleware.validators.markdown import (
 from agentsec.middleware.validators.rendering import _drop_underscores, _fostered, _rendered
 
 
-def _readings(text: str) -> list[str]:
-    """The decoded and rendered readings of ``text`` (see _also_decoded)."""
+def _readings(text: str, foster: bool = True) -> list[str]:
+    """The decoded and rendered readings of ``text`` (see _also_decoded). ``foster``: also of its
+    fostered layout, read once: a table tag that removing another one builds is text."""
     decoded: list[str] = []
-    if "<" in text and (fostered := _fostered(text)) != text:
-        decoded += [fostered, *_readings(fostered)]  # "123-45-<table><td>x</td>6789</table>"
+    if foster and "<" in text and (fostered := _fostered(text)) != text:
+        # "123-45-<table><td>x</td>6789</table>"
+        decoded += [fostered, *_readings(fostered, foster=False)]
     if "&" in text:
         decoded.append(_unescape(text))
     if "\\" in text:

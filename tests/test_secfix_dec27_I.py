@@ -8,10 +8,13 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
+import socket
 import subprocess
 import sys
 import threading
 import time
+import types
 from pathlib import Path
 
 import pytest
@@ -279,6 +282,27 @@ def test_a_store_outage_is_a_403_to_envoy_and_a_503_to_clients(serve, monkeypatc
         assert (got, json.loads(raw)["reason_code"]) == (status, "pdp.unavailable")
 
 
+def _raw(srv: PdpServer, method: str, path: str, body: bytes, headers: dict[str, str]) -> bytes:
+    lines = [f"{method} {path} HTTP/1.1", "Host: x", f"Content-Length: {len(body)}"]
+    lines += [f"{k}: {v}" for k, v in headers.items()]
+    out = b""
+    with socket.create_connection(("127.0.0.1", srv.server_port), timeout=10) as sock:
+        sock.sendall("\r\n".join([*lines, "", ""]).encode() + body)
+        while chunk := sock.recv(65536):
+            out += chunk
+    return out
+
+
+@pytest.mark.parametrize("method", ["TRACE", "PROPFIND", "QUERY", "LINK", "post", "X-Y"])
+def test_an_unknown_method_is_a_403_to_envoy(serve, method):
+    srv = serve(max_body=1000)
+    # The second body is over the limit: left unread, the close would reset the answer away.
+    for body in (json.dumps(rpc("rm_rf")).encode(), b"x" * 300_000):
+        answer = _raw(srv, method, MCP, body, ENVOY)
+        assert answer.startswith(b"HTTP/1.1 403 ") and b"pdp.bad_request" in answer
+    assert _raw(srv, method, "/v1/check/tool-call", b"", AUTH).startswith(b"HTTP/1.1 501 ")
+
+
 # -- I6 ----------------------------------------------------------------------------------------
 SERVE = ["pdp", "serve", "--policy", "p", "--state-dir", "s", "--tokens-file", "t"]
 CLEAR = ["pdp", "clear-session", "--state-dir", "s", "--caller", "ci"]
@@ -310,6 +334,8 @@ HOOK = ["hook", "--policy", "p", "--state-dir", "s"]
         (HOOK, "--audit"),
         (HOOK, "--state-dir"),
         (["hook-remote", "--pdp-url", "http://127.0.0.1:1"], "--state-dir"),
+        (["hook-remote", "--pdp-url", "http://127.0.0.1:1"], "--token-file"),
+        (["pdp", "keygen", "--out", "unused.key"], "--kms-key-id"),
     ],
 )
 def test_an_empty_flag_value_is_refused(argv, flag, empty, capsys):
@@ -419,6 +445,24 @@ def held():
         proc.communicate()
 
 
+def _crash(pdp: subprocess.Popen[str], log: Path) -> None:
+    """Kill it and wait until its lock is gone: a Windows venv's python.exe is only a launcher, and
+    the interpreter it started, which holds the lock, ends a moment later."""
+    from agentsec.commands.audit_keys import only_writer
+
+    pdp.kill()
+    pdp.wait()
+    deadline = time.monotonic() + 30
+    while True:
+        try:
+            with only_writer(log):
+                return
+        except OSError:
+            if time.monotonic() > deadline:
+                raise
+            time.sleep(0.05)
+
+
 def _tainted(state: Path) -> None:
     state.mkdir(exist_ok=True)
     store = open_store(f"sqlite:///{(state / 'pdp-state.db').as_posix()}", "pdp")
@@ -445,8 +489,7 @@ def test_clear_session_does_not_write_a_running_pdps_audit_file(
     for code in (0, 1):  # its own file works while the PDP runs, again and again
         assert main([*clear, str(own)]) == code
     _tainted(state)
-    pdp.kill()  # a crashed PDP leaves the file behind, not the lock
-    pdp.wait()
+    _crash(pdp, log)  # leaves the file behind, not the lock
     assert Path(f"{log}.lock").exists()
     assert main([*clear, str(log)]) == 0
     assert "seq" in log.read_text() and len(log.read_text().splitlines()) == 3
@@ -467,8 +510,7 @@ def test_a_second_serve_or_a_rotation_does_not_write_a_live_log(
         assert main(argv) == 2
         assert "another process" in capsys.readouterr().err
     assert log.read_bytes() == before
-    pdp.kill()
-    pdp.wait()
+    _crash(pdp, log)
     assert main([*rotate, "--no-anchor"]) == 0
     assert verify_file(log, keys=[bytes.fromhex("11" * 32), bytes.fromhex("22" * 32)]).ok
 
@@ -494,3 +536,38 @@ def test_a_mistyped_log_leaves_no_lock_file(tmp_path):
     argv = ["audit-rotate", str(tmp_path / "typo.jsonl"), "--key", "none", "--new-key", "none"]
     assert main(argv) == 2
     assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX modes and owners")
+def test_only_the_logs_owner_can_open_its_lock_file(tmp_path, monkeypatch):
+    """Any account that can open it could hold the lock, and keep the PDP down."""
+    from agentsec.commands.audit_keys import only_writer
+
+    given: list[tuple[int, int]] = []
+    monkeypatch.setattr(os, "fchown", lambda _fd, uid, gid: given.append((uid, gid)))
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+    old = os.umask(0)
+    try:
+        with only_writer(tmp_path / "a.jsonl"):
+            pass
+    finally:
+        os.umask(old)
+    assert (tmp_path / "a.jsonl.lock").stat().st_mode & 0o777 == 0o600
+    assert given == []
+    # Root's goes to the log's owner, or the service could not lock its own log.
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    real = os.stat
+    log = tmp_path / "b.jsonl"
+    log.touch()
+
+    def stat(path, *args, **kw):
+        found = real(path, *args, **kw)
+        if str(path) != str(log.resolve()):
+            return found
+        return types.SimpleNamespace(st_uid=4711, st_gid=4712, st_mode=found.st_mode)
+
+    monkeypatch.setattr(os, "stat", stat)
+    for _ in range(2):  # the second finds the file there: never chowned, it may be a hard link
+        with only_writer(log):
+            pass
+    assert given == [(4711, 4712)]

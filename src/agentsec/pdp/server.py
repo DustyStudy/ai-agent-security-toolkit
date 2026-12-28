@@ -399,6 +399,13 @@ class _Handler(DeadlineHandler):
             except OSError:
                 pass
 
+    def send_error(self, code: int, message: str | None = None, explain: str | None = None) -> None:
+        # http.server's own 501, to a method with no do_* below: see _fault.
+        if code == 501 and self._fault(code) != code:
+            self._fail(403, "pdp.bad_request", "HTTP method not supported")
+        else:
+            super().send_error(code, message, explain)
+
     def _fault(self, status: int) -> int:
         """The answer to a fault of the PDP's own: ``status`` (a 5xx), but 403 on the Envoy path.
         Envoy with failure_mode_allow lets a request through on a 5xx, not on a 403."""

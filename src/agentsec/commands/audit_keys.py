@@ -46,13 +46,20 @@ def only_writer(path: str | Path) -> Iterator[None]:
         yield  # /dev/stdout, a pipe: no chain to resume
         return
     _files.make_dirs(log.parent, 0o750)
-    # Opened to read, and readable by all (it is empty): a lock file that root made must not
-    # stop a service that runs as another user.
-    flags = os.O_RDONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(f"{log}.lock", flags, _files.PUBLIC)
+    # Private: any account that can open the file can hold its lock, and keep the PDP down.
+    flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
     try:
-        if sys.platform != "win32" and os.fstat(fd).st_uid == os.geteuid():
-            os.fchmod(fd, _files.PUBLIC)  # whatever the umask
+        fd = os.open(f"{log}.lock", flags | os.O_CREAT | os.O_EXCL, _files.PRIVATE)
+        made = True
+    except FileExistsError:
+        fd = os.open(f"{log}.lock", flags)
+        made = False
+    try:
+        # One that root makes goes to the log's owner, or it would stop a service that runs as
+        # another user. Only a new one: a file found there may be a hard link to another.
+        if made and sys.platform != "win32" and os.geteuid() == 0:
+            owner = os.stat(log if log.exists() else log.parent)
+            os.fchown(fd, owner.st_uid, owner.st_gid)
         if not _try_lock(fd):
             raise OSError(f"another process writes the audit log {log}: give each its own file")
         yield

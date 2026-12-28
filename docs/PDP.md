@@ -80,7 +80,8 @@ agentsec pdp serve --policy policy.yaml --state-dir /var/lib/agentsec-pdp \
   holds a lock on `<file>.lock` while it runs (the folder must be writable), and a second
   `pdp serve`, `pdp clear-session --audit` or `audit-rotate` on that file exits 2. With
   Kubernetes, use a StatefulSet or `strategy: Recreate`: a rolling update would start the
-  second PDP first.
+  second PDP first. The lock file is private to the log's owner (or to the account that made
+  it, if that was neither the owner nor root): run these commands as that account or as root.
 * **Empty values**: a path option given an empty value (`--client-ca "$CA"` with `CA` unset)
   exits 2; it does not count as left out.
 
@@ -209,7 +210,8 @@ more than the limit is 403. Nothing limits one Envoy's total but `--max-concurre
 turns for large checks, and with a per-run claim a client that can get new runs gets new quotas:
 limit that where the claim is issued, or in Envoy.
 
-A fault of the PDP's own, a state store that is down included, is 403 here, because Envoy with
+A fault of the PDP's own, a state store that is down included, and an HTTP method it does not
+know (`TRACE`, `PROPFIND`) are 403 here, because Envoy with
 `failure_mode_allow: true` forwards the request on a 5xx. Keep it `false` all the same: a PDP
 that is down, or drops the connection at `--max-concurrent` or `--io-timeout`, sends no answer.
 

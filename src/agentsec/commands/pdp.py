@@ -452,6 +452,7 @@ def register(sub: argparse._SubParsersAction) -> None:
     )
     k.add_argument(
         "--kms-key-id",
+        type=not_empty,
         help="Write the key wrapped by this AWS KMS key (ARN or alias) instead of a PEM; "
         "load it as kms:PATH. Needs the aws-kms extra.",
     )
@@ -495,7 +496,11 @@ def register(sub: argparse._SubParsersAction) -> None:
         add_help=False,  # as for 'hook': --help must not exit 0 and let a tool call through
     )
     hr.add_argument("--pdp-url", required=True, help="PDP base URL (https, or http to loopback).")
-    hr.add_argument("--token-file", help=f"File holding the caller token (else ${TOKEN_ENV}).")
+    hr.add_argument(
+        "--token-file",
+        type=not_empty,
+        help=f"File holding the caller token (else ${TOKEN_ENV}).",
+    )
     hr.add_argument("--timeout", type=float, default=5.0, help="Seconds; a timeout blocks.")
     hr.add_argument(
         "--block-approvals", action="store_true", help="Block a call that needs approval."

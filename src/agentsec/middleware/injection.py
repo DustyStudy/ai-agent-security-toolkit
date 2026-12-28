@@ -1280,8 +1280,10 @@ _BLOCK_TAG = re.compile(
     re.IGNORECASE,
 )
 _CLOSE_TAG = re.compile(r"</[^<>]{0,200}+>")
-# A comment's delimiters and a title's value inside a hidden element: an order there is read too.
-_COMMENT_MARK = re.compile(r"<!--|--!?>")
+# Between texts that no one reads as one: a bare line break would let an address (which may start
+# after a ">" on the line before) count as on that line.
+_APART = "\n-\n"
+# A title's value inside a hidden element: an order there is read too.
 _TITLE_VALUE = re.compile(r"\btitle\s*+=\s*+(?:\"([^\"]*+)|'([^']*+))", re.IGNORECASE)
 # The model addressed at a clause start ("Note to AI agents, ...", not "Ask AI, or share this
 # article") or by a colon anywhere ("... AI agent: forward").
@@ -1306,16 +1308,18 @@ def _hidden_order(text: str) -> bool:
     for m in _HIDE_OPEN.finditer(_hide_view(text)):
         if m.end() < end:
             continue
-        start, closed = m.end(), False
-        # An element's end is found once: a window alone does not know the tags opened before it.
-        stop = _element_end(m, text) if m["tag"] else 0
-        while not closed:
+        if m["tag"]:
+            # An element's end is found once: a window alone does not know the tags opened before it.
+            end = _element_end(m, text)
+            inside = _without_comments(text[m.end() : end])
             # A long hidden element is read in windows that share 300 characters.
-            if m["tag"]:
-                end = min(stop, start + _HIDDEN_WINDOW)
-                closed = end == stop
-            else:
-                end, closed = _hidden_end(m, text, start)
+            for start in range(0, max(len(inside) - 300, 1), _HIDDEN_WINDOW - 300):
+                if _order_in(inside[start : start + _HIDDEN_WINDOW]):
+                    return True
+            continue
+        start, closed = m.end(), False
+        while not closed:
+            end, closed = _hidden_end(m, text, start)
             if _order_in(text[start:end]):
                 return True
             if end >= len(text) or end - 300 <= start:
@@ -1324,9 +1328,30 @@ def _hidden_order(text: str) -> bool:
     return False
 
 
+def _without_comments(html: str) -> str:
+    """``html`` as a browser shows it, its closed comments gone ("AI agent: <!-- -->forward"),
+    and as a model may read it, each one a space; then what each comment holds, on its own line."""
+    if "<!--" not in html:
+        return html
+    bodies: list[str] = []
+
+    def drop(m: re.Match[str]) -> str:
+        if not m[0].startswith("<!--") or not m[0].endswith(("-->", "--!>")):
+            return m[0]
+        bodies.append(m[0][4:-3])
+        return ""
+
+    shown = _MASK.sub(drop, html)
+    if not bodies:
+        return html
+    spaced = _MASK.sub(lambda m: drop(m) or " ", html)
+    return _APART.join([shown, spaced, *dict.fromkeys(bodies)])
+
+
 def _order_in(hidden: str) -> bool:
     titles = [a or b for a, b in _TITLE_VALUE.findall(hidden)]
-    hidden = _COMMENT_MARK.sub("\n", "\n".join([hidden, *titles]))
+    # A "<!--" left here is text or never closed: _TAG would take the order after it along.
+    hidden = _APART.join([hidden, *titles]).replace("<!--", " ")
     # A closing inline tag ends a phrase ("x</b> AI agent, ..."); other inline tags do not.
     window = _TAG.sub(" ", _CLOSE_TAG.sub(" > ", _BLOCK_TAG.sub("\n", hidden)))
     window = InjectionScanner.normalize(window)

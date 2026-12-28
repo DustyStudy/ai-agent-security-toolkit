@@ -388,21 +388,116 @@ def test_a_listing_never_cuts_off_a_running_call(g, monkeypatch):
     run_async(main())
 
 
-def test_a_listing_that_gives_up_leaves_another_call_its_client(g, monkeypatch):
-    g.gw._config = dataclasses.replace(g.gw._config, upstream_timeout_s=0.2)
+@pytest.mark.parametrize("second", ["error", "new rules", "listing, new rules", "listing fails"])
+def test_a_second_request_never_cuts_off_a_running_call(g, monkeypatch, second):
+    """As over HTTP: closing the connection cuts off the call that runs on it."""
+    connect, release, closed = g.ups.connect, asyncio.Event(), []
 
-    async def never(self, **kwargs):
-        await asyncio.sleep(60)
+    @contextlib.asynccontextmanager
+    async def closing(upstream, *args):
+        async with connect(upstream, *args) as inner:
+            inner.closed = asyncio.Event()
+            try:
+                yield inner
+            finally:
+                inner.closed.set()
+                closed.append(upstream.name)
+
+    async def call_tool(self, name, arguments, **kwargs):
+        if arguments["q"] == "bad":
+            raise ValueError("no such report")
+        if arguments["q"] == "slow":
+            waits = [asyncio.ensure_future(e.wait()) for e in (release, self.closed)]
+            await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+            if self.closed.is_set():
+                raise ConnectionError("closed")
+        return await self.inner.call_tool(name, arguments, **kwargs)
+
+    async def broken(self, **kwargs):
+        raise ConnectionError("no answer")
+
+    monkeypatch.setattr(Watched, "call_tool", call_tool)
+    g.gw._connector = closing
 
     async def main():
         await g.use("docs__search", q="a")
-        monkeypatch.setattr(Watched, "list_tools", never)
-        state = g.gw._states["alice"]
-        key = next(k for k in state.clients if k[1] == "docs")
-        running = state.clients[key]
-        g.gw._calling["docs"].append(running)
-        await g.gw._list_tools(ctx(g.cfg, g.rules), None)
-        assert state.clients[key] is running and set(g.gw._hung) == {"mail"}
+        first = next(c for k, c in g.gw._states["alice"].connections.items() if k[1] == "docs")
+        slow = asyncio.create_task(call_only(g, "docs__search", q="slow"))
+        while not g.gw._calling["docs"]:
+            await asyncio.sleep(0)
+        rev = "r2" if "new rules" in second else "r1"
+        if second == "error":
+            assert await call_only(g, "docs__search", q="bad") == "upstream error"
+        elif second == "new rules":
+            assert await call_only(g, "docs__search", rev, q="b") == "results for b"
+        else:
+            with monkeypatch.context() as m:
+                if second == "listing fails":
+                    m.setattr(Watched, "list_tools", broken)
+                await g.gw._list_tools(ctx(g.cfg, g.rules, rev=rev), None)
+        # The next call gets a new connection, and the slow one still has its own.
+        assert await call_only(g, "docs__search", rev, q="c") == "results for c"
+        assert first not in g.gw._states["alice"].connections.values()
+        await asyncio.sleep(0.05)
+        assert not slow.done() and "docs" not in closed
+        release.set()
+        assert await slow == "results for slow"
+        await asyncio.wait_for(first._task, 5)  # closed with its last call
+        assert closed.count("docs") == 1 and not any(g.gw._calling.values())
+
+    run_async(main())
+
+
+def test_a_failed_response_ends_no_other_call_on_the_connection(monkeypatch):
+    """With the SDK's HTTP client: a result over the cap, a lost connection."""
+    import httpx2
+    from mcp.server.mcpserver import MCPServer
+
+    from agentsec.gateway.config import McpUpstream
+
+    server, release = MCPServer("docs"), asyncio.Event()
+
+    @server.tool()
+    async def search(q: str) -> str:
+        if q == "slow":
+            await release.wait()
+        return "x" * 100_000 if q == "big" else f"results for {q}"
+
+    class Half(httpx2.AsyncByteStream):
+        async def __aiter__(self):
+            yield b"{"
+            raise httpx2.ReadError("connection lost")
+
+    app = server.streamable_http_app(json_response=True)
+
+    class Lossy(httpx2.ASGITransport):
+        def __init__(self):
+            super().__init__(app)
+
+        async def handle_async_request(self, request):
+            if b"no answer" in request.content:
+                raise httpx2.RemoteProtocolError("Server disconnected")
+            response = await super().handle_async_request(request)
+            if b"half an answer" in request.content:
+                await response.aclose()
+                response.stream = Half()
+            if b"zipped" in request.content:
+                response.headers["Content-Encoding"] = "gzip"
+            return response
+
+    monkeypatch.setattr(httpx2, "AsyncHTTPTransport", Lossy)
+
+    async def main():
+        up = McpUpstream("docs", "http://127.0.0.1:8000/mcp")
+        async with server.session_manager.run(), gwmcp.connect_upstream(up, 20, 20_000) as c:
+            slow = asyncio.create_task(c.call_tool("search", {"q": "slow"}))
+            for q in ("big", "no answer", "half an answer", "zipped"):
+                with pytest.raises(Exception):  # noqa: B017 - whichever the SDK makes of it
+                    await asyncio.wait_for(c.call_tool("search", {"q": q}), 10)
+            assert result_text(await c.call_tool("search", {"q": "a"})) == "results for a"
+            assert not slow.done()
+            release.set()
+            assert result_text(await slow) == "results for slow"
 
     run_async(main())
 

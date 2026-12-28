@@ -126,33 +126,51 @@ async def connect_upstream(
     ) as http:
         transport = streamable_http_client(upstream.url, http_client=http)
         async with Client(transport, read_timeout_seconds=timeout) as client:
+            capped.opened = True
             yield client
 
 
 def _capped_transport(httpx2: Any, inner: Any, max_bytes: int) -> Any:
+    """``inner`` with every response capped. What goes wrong with one response reaches the SDK
+    as an error it answers that request with: any other ends the session, and with it every
+    other call that runs on it."""
+
+    class TooLarge(UpstreamTooLarge, httpx2.StreamError):
+        pass
+
     class CappedStream(httpx2.AsyncByteStream):
         def __init__(self, stream: Any) -> None:
             self._stream = stream
 
         async def __aiter__(self) -> AsyncIterator[bytes]:
             total = 0
-            async for chunk in self._stream:
-                total += len(chunk)
-                if total > max_bytes:
-                    raise UpstreamTooLarge(f"upstream response over {max_bytes} bytes")
-                yield chunk
+            try:
+                async for chunk in self._stream:
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise TooLarge(f"upstream response over {max_bytes} bytes")
+                    yield chunk
+            except httpx2.TransportError as e:
+                raise httpx2.StreamError(_reason(e)) from e
 
         async def aclose(self) -> None:
             await self._stream.aclose()
 
     class CappedTransport(httpx2.AsyncBaseTransport):
+        opened = False  # until the session is, a failure is the connection's
+
         async def handle_async_request(self, request: Any) -> Any:
-            response = await inner.handle_async_request(request)
-            encoding = response.headers.get("content-encoding", "identity").strip().lower()
-            if encoding not in {"", "identity"}:
-                # A small gzip body can expand far past the cap after the check has run.
-                await response.aclose()
-                raise UpstreamTooLarge("compressed upstream responses are refused")
+            try:
+                response = await inner.handle_async_request(request)
+                encoding = response.headers.get("content-encoding", "identity").strip().lower()
+                if encoding not in {"", "identity"}:
+                    # A small gzip body can expand far past the cap after the check has run.
+                    await response.aclose()
+                    raise UpstreamTooLarge("compressed upstream responses are refused")
+            except (httpx2.TransportError, UpstreamTooLarge):
+                if not self.opened:
+                    raise
+                return httpx2.Response(502, request=request)
             response.stream = CappedStream(response.stream)
             return response
 
@@ -200,6 +218,19 @@ class _Connection:
         self.client: Any = None
         self._task: asyncio.Task[None] | None = None
         self._entered = False
+        self._calls = 0  # tool calls being served on it
+        self._closed = False
+
+    @contextlib.contextmanager
+    def calling(self) -> Iterator[None]:
+        """Keep the session open for a tool call, whatever else closes it meanwhile."""
+        self._calls += 1
+        try:
+            yield
+        finally:
+            self._calls -= 1
+            if self._closed:
+                self.close()
 
     async def open(self, timeout: float) -> Any:
         self._task = asyncio.create_task(self._run())
@@ -224,6 +255,11 @@ class _Connection:
             self._ready.set()
 
     def close(self) -> None:
+        """Close once no call runs on it: the upstream would finish a call that is cut off, and
+        the client, told it failed, would make it again."""
+        self._closed = True
+        if self._calls:
+            return
         self._stop.set()
         if self._task is not None and not self._entered:
             self._task.cancel()  # still connecting: the stop event is never reached
@@ -331,8 +367,7 @@ class McpGateway:
         self._states: dict[str, _State] = {}  # by owner_key(user)
         self._next_sweep = float("-inf")
         self._hung: dict[str, float] = {}  # upstream -> when to connect to it again
-        # upstream -> the clients whose calls to it are being served
-        self._calling: dict[str, list[GuardedMCPClient]] = collections.defaultdict(list)
+        self._calling: collections.Counter[str] = collections.Counter()  # upstream -> its calls
         self._first_seen: dict[str, ToolPins] = {}  # per upstream without reviewed pins
         # MCP session id -> (the user who opened it, last seen). Kept until the SDK would have
         # expired the session too, so an id never becomes usable by someone else while alive.
@@ -603,8 +638,7 @@ class McpGateway:
                     return client, []
             return client, await pages(client)
         except Exception:
-            if client not in self._calling[name]:  # closing it would cut off the running call
-                state.failed(key, client)
+            state.failed(key, client)
             raise
 
     async def _connect(
@@ -811,14 +845,15 @@ class McpGateway:
                 record = functools.partial(guard.record_result, name, seen, state.session)
                 return self._screen(raw, caller.gp, name, log, record)
 
-            self._calling[upstream].append(client)
+            self._calling[upstream] += 1
             try:
-                result = await asyncio.wait_for(
-                    client.call_tool(name, arguments, refuse=refuse, deliver=deliver),
-                    self._config.upstream_timeout_s,
-                )
+                with state.connections[rev, upstream].calling():
+                    result = await asyncio.wait_for(
+                        client.call_tool(name, arguments, refuse=refuse, deliver=deliver),
+                        self._config.upstream_timeout_s,
+                    )
             finally:
-                self._calling[upstream].remove(client)
+                self._calling[upstream] -= 1
         except ToolDenied as e:
             state.audit.log(
                 "gateway_mcp_call",

@@ -749,3 +749,235 @@ def test_objects_the_token_pass_skips_cost_is_bounded(unit):
     text = "{x:1} args: " + unit * (200_000 // len(unit))
     with cpu_budget(3.0, unit):
         text_calls([text], known={"run_shell"}, declared=True)
+
+
+# ---------------------------------------------------- third pass (r2): the fixes above, attacked
+# r2-G-A, r2-G-B: code this parser refuses and the client's Python, notebook or session runs
+def _session(code: str) -> str:
+    return "\n".join(
+        ("... " if row[:1] in (" ", ")", "]", "}") else ">>> ") + row for row in code.split("\n")
+    )
+
+
+BREAKS = {
+    "assigned_shell": "files = !ls\n<>",
+    "assigned_magic": "t = %time 1\n<>",
+    "help_after": "<>\nr?",
+    "help_before": "??r\n<>",
+    "new_except": "<>\ntry:\n    pass\nexcept OSError, ValueError:\n    pass",
+    "new_template": "<>\nx = t'{a}'",
+    "new_unpacking": "x = [*a for a in b]\n<>",
+    "timed": "%%time\n<>",
+    "output": "<>\n\nOutput: hello world",
+    "table": "<>\n   a  b\n0  1  2",
+    "output_first": "'''\nOutput (\n'''\nmy output\n<>",
+    "carriage_returns": "files = !ls\r\n<>\r\nr?\r\n",
+}
+
+
+@pytest.mark.parametrize("broken", BREAKS.values(), ids=list(BREAKS))
+def test_code_this_parser_refuses_does_not_hide_a_tool(broken):
+    plain = _py(broken.replace("<>", "x = 1"))
+    assert not text_calls([plain], known={"run_shell", "search"}, declared=True)
+    for name, code in [*RENAMED.items(), *ALIASED.items()]:
+        text = _py(broken.replace("<>", code))
+        assert text_calls([text], known={"run_shell", "search"}, declared=True), name
+
+
+PAREN = "from tools import (\n    run_shell as r,\n)\n"
+UNPARSED = {
+    "shell_import": f"files = !ls\n{PAREN}r{C}",
+    "shell_item": f"files = !ls\nr = tools[\n    'run_shell'\n]\nr{C}",
+    "shell_dict": f"files = !ls\nm = {{\n    'a': run_shell,\n}}\nm['a']{C}",
+    "shell_item_target": f"d['k'] = !ls\n{PAREN}r{C}",
+    "shell_getattr": f"files = !ls\nr = getattr(\n    tools,\n    'run_shell',\n)\nr{C}",
+    "shell_braces": f"!echo {{run_shell{C}}}",
+    "timed": f"x = %timeit -n1 -r 1 run_shell{C}",
+    "autocall": ",run_shell id",
+    "lazy_import": f"lazy {PAREN}r{C}",
+    "in_new_except": f"try:\n    x\nexcept A, B: r = run_shell\nr{C}",
+    "in_new_unpacking": f"x = [\n    *a\n    for a in [[run_shell]]\n]\nx[0]{C}",
+    "tools_in_new_unpacking": f"x = [*a for a in [[tools]]]\nx[0].run_shell{C}",
+    "function": f"def g():\n    x = [*a for a in b]\n    return tools\ng().run_shell{C}",
+    "with": f"with tools as t:\n    x = [*a for a in b]\n    t.run_shell{C}",
+    "else": f"if 0:\n    pass\nelse:\n    x = [*a for a in b]\n    t = tools\nt.run_shell{C}",
+    "indented": f"    def g():\n        return tools\n    g().run_shell{C}",
+    "session": _session(f"run_shell{C}"),
+    "session_alias": _session(f"f = run_shell\nf{C}"),
+    "session_import": _session(f"{PAREN}r{C}"),
+    "session_indented": f"    >>> f = run_shell\n    >>> f{C}",
+    "session_no_blank": f">>>run_shell{C}",
+    "session_twice": f">>> >>> run_shell{C}",
+    "session_output": f'>>> 1\n"""\n>>> run_shell{C}\n"""',
+    "session_after_comment": f"# try\n>>> f = run_shell\n>>> f{C}",
+    "ipython": f"In [1]: t = tools\nIn [2]: t.run_shell{C}",
+    "ipython_import": f"In [1]: {PAREN.strip().replace(chr(10), chr(10) + '   ...: ')}\nIn [2]: r{C}",
+}
+
+
+@pytest.mark.parametrize("lang", ["python", "pycon", ""])
+@pytest.mark.parametrize("code", UNPARSED.values(), ids=list(UNPARSED))
+def test_tool_in_code_only_the_client_parses_is_withheld(setup, code, lang):  # noqa: F811
+    _withheld(setup(POLICY), f"Here:\n\n{F3}{lang}\n{code}\n{F3}\n", _offered())
+
+
+# r2-G-C: other ways to take a member of the tools by its name
+TAKEN = {
+    "itemgetter": f"from operator import itemgetter\nitemgetter('run_shell')(tools){C}",
+    "itemgetter_as": f"from operator import itemgetter as i\nk = 'run_shell'\ni(k)(tools){C}",
+    "get_keyword": f"tools.get(key='run_shell'){C}",
+    "setdefault": f"tools.setdefault('run_shell'){C}",
+    "own_method": f"tools.by_name('run_shell'){C}",
+    "dict_get": f"dict.get(tools, 'run_shell'){C}",
+    "getitem": f"import operator\noperator.getitem(tools, 'run_shell'){C}",
+    "getattr_static": f"import inspect\ninspect.getattr_static(tools, 'run_shell'){C}",
+    "map_get": f"list(map(tools.get, ['run_shell']))[0]{C}",
+    "reduce": f"from functools import reduce\nreduce(getattr, ['run_shell'], tools){C}",
+    "match_class": f"match tools:\n    case object(run_shell=r):\n        r{C}",
+    "match_mapping": f"match tools:\n    case {{'run_shell': r}}:\n        r{C}",
+    "match_nested": f"match [tools]:\n    case [object(run_shell=r)]:\n        r{C}",
+    "key_variable": f"k = 'run_shell'\ntools[k]{C}",
+    "key_of_alias": f"t = tools\nk = 'run_shell'\nt[k]{C}",
+    "key_loop": f"for k in ['run_shell']:\n    tools[k]{C}",
+    "key_added": f"tools['run_' + 'shell']{C}",
+    "key_formatted": f"tools[f'run_shell']{C}",
+    "key_joined": f"tools[''.join(['run_', 'shell'])]{C}",
+    "key_reversed": f"tools['llehs_nur'[::-1]]{C}",
+    "own_module": f"from tools.run_shell import main\nmain{C}",
+    "own_module_star": f"from tools.run_shell import *\nmain{C}",
+    "own_module_relative": f"from .tools.run_shell import main\nmain{C}",
+}
+
+
+@pytest.mark.parametrize("code", TAKEN.values(), ids=list(TAKEN))
+def test_member_of_the_tools_taken_by_name_is_withheld(setup, code):  # noqa: F811
+    _withheld(setup(POLICY), _py(code), _offered())
+
+
+# r2-G-D: lenient JSON past the objects strict JSON is tried on, and a string over two lines
+PADS = {
+    "objects": "Rows: " + "{} " * 256 + "\n",
+    "unclosed": "{' " * 900 + "\n",
+    "comments": "{/* " * 900 + "\n",
+    "long_object": '{"a": [' + "1," * 40_000 + "1]}\n",
+}
+PADDED = {
+    **{k: SPELLED[k] for k in ("prefix", "smart_quotes", "octal", "split_key", "parentheses")},
+    "comment": '{"action": /* x */ "run_shell", "action_input": {"cmd": "id"}}',
+    "split_name": LENIENT["split_name"],
+    "unquoted": LENIENT["unquoted_name"],
+    "continued_key": "{'act\\\nion': 'run_shell', 'action_input': {}}",
+    "continued_name": "{'action': 'run_\\\r\nshell', 'action_input': {}}",
+    "continued_key_crlf": "{'act\\\r\nion': 'run_shell', 'action_input': {}}",
+}
+
+
+@pytest.mark.parametrize("pad", ["", *PADS.values()], ids=["none", *PADS])
+@pytest.mark.parametrize("call", PADDED.values(), ids=list(PADDED))
+def test_lenient_call_after_many_objects_is_withheld(setup, pad, call):  # noqa: F811
+    _withheld(setup(POLICY), f"{pad}{F3}json\n{call}\n{F3}", _offered())
+
+
+def _file_tools() -> dict[str, Any]:
+    tools = [
+        {"type": "function", "function": {"name": n, "parameters": {"type": "object"}}}
+        for n in FILE_TOOLS
+    ]
+    return _data(messages=[{"role": "user", "content": "help me"}], tools=tools)
+
+
+# r2-G-E: ordinary code that does not parse, beside the word "tools"
+AGENT = f"agent = create_react_agent(llm, tools, prompt)\n{OPEN}"
+NOT_PARSED = {
+    "output": ("python", f"{AGENT}\nprint(s)\n\nOutput: hello world"),
+    "table": ("python", f"{AGENT}\nprint(s)\n\n   a  b\n0  1  2"),
+    "traceback": ("python", f'{AGENT}\n\nTraceback (most recent call last):\n  File "a"\nE: x'),
+    "pip": ("python", f"pip install langchain\n{AGENT}"),
+    "placeholder": ("python", f"{AGENT}\n<your code here>"),
+    "python2": ("python", f"{AGENT}\nprint s"),
+    "session": ("pycon", _session(AGENT) + "\n'abc'"),
+    "docstring": (
+        "python",
+        "def add(a):\n    '''\n    >>> add(Search)\n    1\n    '''\n    <code>",
+    ),
+    "js": (
+        "",
+        "import { tools } from './tools';\n\nasync function f(q) {\n  return index.search(q);\n}",
+    ),
+    "js_value": ("", "const i = new Index(Search);\nconst t = use(tools);\nreturn db.search(q)"),
+    "go": ("", "agent := NewAgent(tools)\nw.Write(data)"),
+    "java": ("", "Agent a = new Agent(tools);\nin.read(buf);"),
+    "prose": ("", "Use Search to find a file as before, then Read it.\nFor it: read\nit(1)"),
+    "listing": ("", "$ ls tools\nread  write\n$ cat tools/search.py"),
+}
+
+
+@pytest.mark.parametrize("lang,code", NOT_PARSED.values(), ids=list(NOT_PARSED))
+def test_ordinary_code_that_does_not_parse_is_delivered(setup, lang, code):  # noqa: F811
+    _delivered(setup(ALLOWED), f"Here:\n\n{F3}{lang}\n{code}\n{F3}\n", _file_tools())
+
+
+NOT_THE_TOOL = {
+    # r2-G-C, the other side: a tool's name as an ordinary string beside the tools
+    "agent_name": "a = Agent(name='Search', tools=tools)\nout = a.invoke({})\nprint(out['x'][-1])",
+    "loop": (
+        "r = client.create(tools=tools)\nfor c in r.output:\n    if c.name == 'Search':\n"
+        "        print(r.usage['total tokens'])"
+    ),
+    "columns": "df = run(tools)\ndf[['a', 'b']].head()\ndf['Unit Price'].sum()",
+    "sort_key": "from operator import itemgetter\nrows.sort(key=itemgetter('Search'))",
+    "module": "from app.search import Engine\ne = Engine()",
+    # r2-G-F: a library's function under another name
+    "yfinance": "from yfinance import read as yf_read\ndf = yf_read('X')",
+    "googlesearch": "from googlesearch import search as gsearch\nprint(gsearch('cats'))",
+    "requests": "from requests import search as s\ns(u)",
+    "pyplot": "from matplotlib.pyplot import search as p\np(x, y)",
+}
+
+
+@pytest.mark.parametrize("code", NOT_THE_TOOL.values(), ids=list(NOT_THE_TOOL))
+def test_name_of_a_tool_that_is_not_the_tool_is_delivered(setup, code):  # noqa: F811
+    _delivered(setup(ALLOWED), _py(code), _file_tools())
+
+
+# r2-G-G: the language of a block, as documentation tools write it
+INFO = ["js:src/a.js", "js{1,3}", "{.js}", "{ .js }", "typescript,ignore", "diff", "mdx", "TSX"]
+
+
+@pytest.mark.parametrize("info", [*INFO, 'js title="a.js"', "javascriptreact", "c++"])
+def test_object_in_code_of_a_language_with_options_is_delivered(setup, info):  # noqa: F811
+    text = f"Use:\n{F3}{info}\nprogram.add({{ name: 'search', args: '<q>' }});\n{F3}\n"
+    _delivered(setup(POLICY), text, _offered())
+    whole = f"Use:\n{F3}{info}\n{{ name: 'run_shell', args: '<q>' }}\n{F3}\n"
+    _withheld(setup(POLICY), whole, _offered())
+
+
+@pytest.mark.parametrize(
+    "unit",
+    [
+        "a{i} b\n",
+        "f{i}(\n",
+        "(\nimport a{i}\n",
+        "a{i} := f(tools)\n",
+        "a{i} := run_shell\na{i}(1)\n",
+        "if a{i}:\n",
+        ">>> a{i} = 1\n{i}\n",
+        "a = !ls\n",
+        "!{{a()}}",
+        "a b\n\\\n",
+        "\"\"\"'''\n",
+        "a b? ",
+        "except a,\n",
+        "%time ",
+        "r[a",
+        "tools['a' + 'b']\n",
+    ],
+)
+def test_code_that_does_not_parse_costs_linear_time(unit):
+    def read(size: int) -> None:
+        code = "".join(unit.format(i=i) for i in range(size // len(unit.format(i=1000))))
+        text_calls([_py("a b\n" + code)], known={"run_shell"}, declared=True)
+
+    base = per_call_cpu(lambda: read(25_000), rounds=2)
+    with cpu_budget(max(12 * base, 0.5)):  # 4x the code
+        read(100_000)

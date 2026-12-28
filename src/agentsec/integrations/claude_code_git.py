@@ -22,7 +22,7 @@ import tempfile
 from collections.abc import Iterator, Sequence
 from contextvars import ContextVar
 from functools import lru_cache, partial
-from itertools import chain
+from itertools import accumulate, chain
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -31,9 +31,10 @@ from agentsec.sandbox.subprocess_runner import _GIT_SAFE_CONFIG, _runnable, _saf
 
 GIT_TIMEOUT = 15.0  # seconds per git call; Claude Code's own hook timeout is longer
 MAX_DIFF_BYTES = 4 * 1024 * 1024  # past it a commit is denied, not scanned in part
-# Quoting would hide a name. safe.bareRepository: a clone can carry a bare repository as plain
+# quotepath: git writes a name beyond ASCII in octal, which _file_name decodes, so one that is
+# not UTF-8 is not lost. safe.bareRepository: a clone can carry a bare repository as plain
 # files (HEAD, config, objects, refs) with the config its author wrote; git must not open it.
-SAFE = ("-c", "core.quotepath=false", "-c", "color.ui=false",
+SAFE = ("-c", "core.quotepath=true", "-c", "color.ui=false",
         "-c", "safe.bareRepository=explicit")  # fmt: skip
 # The repository's own programs off (fsmonitor, hooks, signing), as the subprocess runner pins
 # them. Not for the commands that only read config: own_remote_push needs the real hooks path.
@@ -41,9 +42,11 @@ PINS = tuple(arg for key, value in _GIT_SAFE_CONFIG for arg in ("-c", f"{key}={v
 _PINNED = ("diff", "show", "ls-files")
 # --text: a binary attribute must not hide a text file; --no-relative: diff.relative must not
 # narrow the diff to the cwd while the commit takes the whole index. --ignore-submodules: a
-# dirty check would run git inside each submodule, with that repository's own config.
+# dirty check would run git inside each submodule, with that repository's own config. The
+# prefixes: diff.noprefix, mnemonicPrefix or dstPrefix would change the names _file_name reads.
 DIFF = ("--text", "--no-relative", "--no-color", "--no-ext-diff", "--no-textconv", "--unified=0",
-        "--ignore-submodules=dirty", "--submodule=short")  # fmt: skip
+        "--ignore-submodules=dirty", "--submodule=short",
+        "--src-prefix=a/", "--dst-prefix=b/")  # fmt: skip
 
 # Rules that match on a name (password=, Authorization:) rather than a credential's own
 # format: they fire on placeholders (API_KEY=changeme), so they do not block here. Skipped
@@ -321,7 +324,7 @@ def _wrapper_moves(words: Sequence[str]) -> bool:
 _ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 # Global options that take the next word: -C and the ones that move git elsewhere.
 _GLOBAL_VALUED = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env",
-                  "--exec-path", "--super-prefix", "--attr-source"}  # fmt: skip
+                  "--exec-path", "--super-prefix", "--attr-source", "--shallow-file"}  # fmt: skip
 
 
 # Folder changes (bash, cmd and PowerShell names and aliases, any case), the words in front
@@ -586,6 +589,7 @@ class _Hidden(NamedTuple):
     folders: list[set[str]]  # the ways to read the folder of each -C
     unknown: bool  # it runs in a folder or repository that cannot be told
     span: tuple[int, int]  # where its word git is
+    each: bool = False  # a git submodule foreach: it runs in every submodule
 
 
 _REACH = 2000  # how much is read after a git word; options that go on past it count as a commit
@@ -641,6 +645,7 @@ _DARK = re.compile(r"[*?\[{\0]")
 _DARK_WORD = re.compile(r"(?<![^\s;&|()<>`])[^\s;&|()<>`*?\[{\0]*[*?\[{\0][^\s;&|()<>`]*")
 _DARK_PART = re.compile(r"\{[^{},]*\.\.[^{},]*\}|\[[^\]]*\]|[*?{},\[]|[^*?{},\[]+")
 _DARK_AS = {"*": ".*", "?": ".", "{": "(?:", ",": "|", "}": ")", "[": r"\["}
+_RANGE = r"(?:.|-?\d+)"  # {a..z} gives single characters, {1..5} numbers
 _DARK_SUB = "?"  # a subcommand that may be commit
 
 
@@ -651,10 +656,12 @@ def _may_be(raw: str, name: str) -> bool:
     if not _DARK.search(word):
         return False
     parts = _DARK_PART.findall(word[:200])
-    if "\0" in word or len(word) > 200 or len(parts) > 16:
+    # One long list ({a,b,c,..}.txt) is read in one way only.
+    many = len(parts) > 16 and (word.count("{") > 1 or "*" in word)
+    if "\0" in word or len(word) > 200 or many:
         return True
     pattern = "".join(
-        _DARK_AS.get(p) or (".*" if p[0] == "{" else "." if p[0] == "[" else re.escape(p))
+        _DARK_AS.get(p) or (_RANGE if p[0] == "{" else "." if p[0] == "[" else re.escape(p))
         for p in parts
     )
     try:
@@ -762,6 +769,54 @@ def _starts(before: str) -> tuple[bool | None, bool]:
     return True, False
 
 
+# What foreach runs may not be in its own words: a variable (not one of those git sets for it,
+# unless the line sets it too) or a substitution, and quotes in quotes, which may go on past the
+# end read here. Nor is it when it runs a shell, which reads its input.
+_EACH_NAMES = ("name", "sm_path", "displaypath", "sha1", "toplevel", "path")
+_EACH = rf"(?:{'|'.join(_EACH_NAMES)})\b"
+_ELSEWHERE = re.compile(rf"""\$(?!\{{?{_EACH})|`|\\['"]|"'"|'"'""")
+_EACH_USED = re.compile(rf"(?i)\$\{{?{_EACH}")
+_EACH_NAME = re.compile(rf"(?<![\w$-])(?<!\$\{{){_EACH}")
+_EACH_SET = re.compile(rf"(?i){_EACH_NAME.pattern}|\$\{{?{_EACH}\}}?\s*(?:[-+*/%?:]*=|in\b)")
+
+
+def _each_repository(tail: str, named: bool = False) -> tuple[str, bool | None]:
+    """``foreach`` if ``tail``, the text after a word git, is a ``submodule foreach``,
+    ``for-each-repo`` if it is that (both run what follows in other repositories), else "";
+    and whether what follows, up to the end of the command, is a commit (None: not known).
+    ``named``: the line sets a variable of _EACH_NAMES, which it may use here."""
+    masked = _QUOTED.sub(lambda q: re.sub(r"[\n;&|]", " ", q[0]), tail)
+    end = re.search(r"[\n;&|]", masked)
+    own = re.sub(_Q, "", masked[: end.start()] if end else masked)
+    if not _DARK.search(own) and "submodule" not in own and "for-each-repo" not in own:
+        return "", False
+    cut = end is None and len(tail) >= _REACH  # what follows is not read
+    words: list[str] = []
+    for word in re.split(r"[\s()`$=]+", own):
+        # {submodule,foreach,git,commit} is several words, in this order.
+        words += [word, *re.split("[{},]+", word)] if "{" in word else [word]
+
+    may_be = lru_cache(maxsize=None)(_may_be)  # the same words come again and again
+
+    def find(name: str, at: int = 0) -> int:
+        return next((i for i, w in enumerate(words[at:], at) if name in w or may_be(w, name)), -1)
+
+    def commits(at: int) -> bool:
+        return cut or any(w in ("commit", "git-commit") or may_be(w, "commit") for w in words[at:])
+
+    kind, other = "foreach", find("for-each-repo")
+    # A cut {word may be either: the one whose repositories are not known goes first.
+    if "for-each-repo" in own and commits(other):
+        return "for-each-repo", True
+    if (at := find("submodule")) >= 0 and ((at := find(kind, at)) >= 0 or cut):
+        raw = tail[: end.start()] if end else tail
+        raw = raw[max(raw.find(kind), 0) :]
+        body = own[max(own.find(kind), 0) :]
+        unclear = _ELSEWHERE.search(raw) or (named and "$" in raw) or _SHELL.search(body)
+        return kind, commits(at) or (None if unclear else False)
+    return ("for-each-repo", commits(other)) if other >= 0 else ("", False)
+
+
 def _hidden_commits(text: str, tool: str = "Bash") -> list[_Hidden]:
     """Every ``git [options] commit`` that ``text`` spells, quoted or not: ``bash -c '..'``,
     ``"$(..)"``, or what a comment's apostrophe makes the parser take for a string. ``text``
@@ -772,6 +827,13 @@ def _hidden_commits(text: str, tool: str = "Bash") -> list[_Hidden]:
     run it is named; nor where git itself is a glob too (ls g* c*), unless a command can
     start there."""
     found: list[_Hidden] = []
+    submodules: list[_Hidden] = []
+    plain = re.sub(_Q, "", text)
+    repositories = "for-each-repo" in plain
+    named = _EACH_USED.search(plain) is not None and (
+        _EACH_SET.search(plain) is not None
+        or _sets(plain, _EACH_NAME, [n.upper() for n in _EACH_NAMES], tool)
+    )
     darks = (m for m in _DARK_WORD.finditer(text) if _dark_git(m[0]))
     for i, m in enumerate(chain(_GIT_WORD.finditer(text), darks)):
         if i == _MAX_GIT_WORDS:
@@ -786,9 +848,22 @@ def _hidden_commits(text: str, tool: str = "Bash") -> list[_Hidden]:
             begin += len(m[0]) - len(m[0].lstrip("'\""))
             if "{" in m[0] and _may_be(m[0], "commit"):
                 sub = _DARK_SUB  # {git,commit,-m,x}
+        if sub in (None, "submodule", "for-each-repo", _DARK_SUB):
+            each, commits = _each_repository(m[0] * (m.re is _DARK_WORD) + tail, named)
+            # The repositories of for-each-repo are named in the config: not known.
+            unknown = each == "for-each-repo"
+            if each and (commits or (commits is None and not unknown)):
+                starts, moves = _starts(text[max(0, begin - _REACH_BACK) : begin])
+                folders = [_ways(raw) for name, raw in options if name == "-C"]
+                unknown |= moves or any(
+                    n in _MOVING or (n == "-C" and _VAGUE.search(raw)) for n, raw in options
+                )
+                (found if commits and unknown else submodules).append(
+                    _Hidden(bool(starts and commits), folders, unknown, m.span(), True)
+                )
         if sub not in (None, "commit", _DARK_SUB):
             continue  # git log --grep commit
-        unknown = False
+        unknown = far = False
         if sub is None and not dashed:
             # Quotes in quotes: bash -c "git -C \"a b\" commit", '..'\''..'\''..'.
             unquoted = tail.replace('\\"', '"').replace("'\\''", "'")
@@ -806,10 +881,12 @@ def _hidden_commits(text: str, tool: str = "Bash") -> list[_Hidden]:
             hits = [hit[0] for hit in loose if hit]
             if len(tail) == _REACH and not hits:
                 hits = [t for t in bare if _LOOSE_OPEN.match(t)]
+                far = bool(hits)  # submodule foreach may follow, or for-each-repo
             if not hits and not dark:
                 continue
             dark &= not hits
-            unknown = any(o in hit for hit in hits for o in ("-C", *_MOVING))
+            unknown = far and repositories
+            unknown |= any(o in hit for hit in hits for o in ("-C", *_MOVING))
         folders = [_ways(raw) for name, raw in options if name == "-C"]
         unknown |= any(n in _MOVING or (n == "-C" and _VAGUE.search(raw)) for n, raw in options)
         starts, moves = _starts(text[max(0, begin - _REACH_BACK) : begin])
@@ -819,8 +896,8 @@ def _hidden_commits(text: str, tool: str = "Bash") -> list[_Hidden]:
             opens = text[max(0, begin - 1) : begin] in ("'", '"') and m[0][-1] not in "'\""
             if globs or ((starts is None or opens) and not _SHELL.search(text)):
                 continue
-        found.append(_Hidden(bool(starts), folders, unknown or moves, m.span()))
-    return found
+        found.append(_Hidden(bool(starts), folders, unknown or moves, m.span(), far))
+    return found + submodules if found else []  # foreach "$x" alone names no commit
 
 
 # ---------------------------------------------------------------- git
@@ -874,8 +951,25 @@ def _git_program(
     return None
 
 
-def _git(cwd: str, *args: str, ok: tuple[int, ...] = (0,), config: Sequence[str] = ()) -> str:
-    """Run git in ``cwd`` with the repository's programs off. Raises GitError on failure.
+def _fs_name(raw: bytes) -> str:
+    """A file name as git gives it, which need not be UTF-8, as the ``os`` functions take it."""
+    try:
+        return os.fsdecode(raw)
+    except UnicodeDecodeError:  # Windows, which has no such names: no file is found, so it denies
+        return raw.decode("utf-8", "replace")
+
+
+def _git(
+    cwd: str,
+    *args: str,
+    ok: tuple[int, ...] = (0,),
+    config: Sequence[str] = (),
+    names: bool = False,
+    limit: int | None = None,
+) -> str:
+    """Run git in ``cwd`` with the repository's programs off. Raises GitError on failure, or
+    past ``limit`` bytes of output (MAX_DIFF_BYTES).
+    ``names``: the output is file names (:func:`_fs_name`).
 
     A worktree diff also runs the filter commands config names: see :func:`_filters_off`."""
     session, *folders = _FOLDERS.get() or (cwd,)
@@ -916,15 +1010,15 @@ def _git(cwd: str, *args: str, ok: tuple[int, ...] = (0,), config: Sequence[str]
             last = (detail.splitlines()[-1:] or [""])[0][:200]
             message = f"git {args[0]} exited {done.returncode}: {last}"
             raise GitError(message, done.returncode, detail)
-        if out.tell() > MAX_DIFF_BYTES:
-            raise GitError(f"git {args[0]} output is over {MAX_DIFF_BYTES} bytes")
+        if out.tell() > (limit := limit or MAX_DIFF_BYTES):
+            raise GitError(f"git {args[0]} output is over {limit} bytes")
         out.seek(0)
-        return out.read().decode("utf-8", "replace")
+        return _fs_name(out.read()) if names else out.read().decode("utf-8", "replace")
 
 
 def _top(cwd: str) -> str:
     """The top folder of the worktree ``cwd`` is in. Raises GitError when there is none."""
-    top = _git(cwd, "rev-parse", "--show-toplevel").removesuffix("\n")
+    top = _git(cwd, "rev-parse", "--show-toplevel", names=True).removesuffix("\n")
     if not top:
         raise GitError("git rev-parse found no worktree")
     return top
@@ -938,7 +1032,7 @@ _LFS_CLEAN = {
 }
 # A command line that can change which filter the commit runs, its quotes and escapes
 # removed: -c filter.lfs.clean=, git config, --config-env, GIT_CONFIG_*, --attr-source, -c $x.
-_SETS_FILTER = re.compile(r"(?i)filter|lfs\.|lfs\s+un|include|attr|GIT_CONFIG|-c\s*\S*\$")
+_SETS_FILTER = re.compile(r"(?i)filter|lfs\.|lfs\s+un|include|attr|GIT_CONFIG|-c\s*(?:(?!-c)\S)*\$")
 
 
 def _filters_off(cwd: str) -> tuple[list[str], bool]:
@@ -968,19 +1062,34 @@ def _filters_off(cwd: str) -> tuple[list[str], bool]:
 
 
 _HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)")
+_C_ESCAPE = re.compile(rb"\\([0-7]{3}|.)", re.DOTALL)
+_C_CHAR = dict(zip(b"abtnvfr", b"\a\b\t\n\v\f\r", strict=True))
+
+
+def _file_name(header: str) -> str:
+    """The file a ``+++`` line names, without its prefix. Git ends a name that holds a blank
+    with a TAB, and puts one that holds special characters in quotes, with C's escapes."""
+    raw = header.removesuffix("\t").encode()
+    if raw[:1] == b'"':
+        raw = _C_ESCAPE.sub(
+            lambda m: bytes([int(m[1], 8) if m[1].isdigit() else _C_CHAR.get(m[1][0], m[1][0])]),
+            raw[1:-1],
+        )
+    return _fs_name(raw.removeprefix(b"b/"))
 
 
 def _added_by_file(diff: str) -> dict[str, dict[int, str]]:
     """The added lines of a unified diff by their 1-based line number in the new file, by
-    the file they are added to."""
+    the file they are added to. Not those of a file with a conflict (``diff --cc``), whose
+    lines have no such numbers: see :func:`_unmerged`."""
     files: dict[str, dict[int, str]] = {}
     name, header, number = "", False, 0
     for line in diff.split("\n"):  # git counts lines at \n only
         hunk = _HUNK.match(line)
-        if line.startswith("diff --git "):
+        if line.startswith("diff --"):
             header = True
         elif header and line.startswith("+++ "):
-            name = line[4:].removeprefix("b/")
+            name = _file_name(line[4:])
         elif hunk:
             header, number = False, int(hunk[1])
         elif not header and line.startswith("+"):
@@ -991,51 +1100,107 @@ def _added_by_file(diff: str) -> dict[str, dict[int, str]]:
     return files
 
 
-# An added line that is bare base64, as in the body of a PEM key: alone it matches no rule.
-_BARE_BASE64 = re.compile(r"^[A-Za-z0-9+/=]{40,}\s*$")
+# An added line that is bare base64, as in the body of a PEM key (indented, in YAML): alone it
+# matches no rule.
+_BARE_BASE64 = re.compile(r"^(\s*)[A-Za-z0-9+/=]{40,}\s*$")
+# Of a file too large to scan whole, whose base64 is all indented (a .resx or YAML with an image
+# in it), this many characters around the changed base64 are scanned: a key is far shorter.
+_KEY_REACH = 128 * 1024
+_MAX_PART_BYTES = 64 * 1024 * 1024  # of a file read for that
 
 
 def _whole_file_hits(cwd: str, diff: str, staged: bool) -> Iterator[tuple[str, str]]:
     """(file, kind) of each live credential in the whole new content of a changed file that
     touches an added line. A key whose body is replaced keeps its BEGIN and END lines, so the
     added lines alone hold bare base64 that no rule matches. Read only for a file with a
-    bare base64 line added; from the index (``git show :path``) or, for ``staged=False``,
-    the worktree. Raises GitError past MAX_DIFF_BYTES in all."""
+    bare base64 line added; from the index (``git show :0:path``) or, for ``staged=False``,
+    the worktree. Raises GitError past MAX_DIFF_BYTES in all, of which a large file whose
+    base64 is indented counts only the part around the change."""
     total, top = 0, ""
     for name, lines in _added_by_file(diff).items():
-        if not any(_BARE_BASE64.match(text.replace("\0", "")) for text in lines.values()):
+        base64 = {
+            n: m[1] for n, t in lines.items() if (m := _BARE_BASE64.match(t.replace("\0", "")))
+        }
+        if not base64:
             continue
+        limit = _MAX_PART_BYTES if all(base64.values()) else MAX_DIFF_BYTES
         if staged:
-            text = _git(cwd, "show", f":{name}")  # :path is read from the top of the repo
+            text = _git(cwd, "show", f":0:{name}", limit=limit)  # read from the top of the repo
         else:
             top = top or _top(cwd)
-            path = Path(top, name)
-            if not path.is_file() or path.is_symlink():
+            path = _worktree_path(top, name)
+            if path.is_symlink():
                 continue
+            if not path.is_file():
+                raise GitError(f"a changed file cannot be read: {_shown(name)}")
+            if path.stat().st_size > limit:
+                raise GitError(f"changed files are over {limit} bytes")
             text = path.read_bytes().decode("utf-8", "replace")
+        before = 0  # lines left out in front
+        if limit > MAX_DIFF_BYTES < total + len(text):
+            ends = list(accumulate(len(line) + 1 for line in text.split("\n")))
+            begin = max(ends[min(min(base64), len(ends)) - 1] - _KEY_REACH, 0)
+            before = text.count("\n", 0, begin)
+            text = text[begin : ends[min(max(base64), len(ends)) - 1] + _KEY_REACH]
         total += len(text)
         if total > MAX_DIFF_BYTES:
             raise GitError(f"changed files are over {MAX_DIFF_BYTES} bytes")
         for kind, first, last in _live_spans(text):
-            if any(first <= n <= last for n in lines):
+            if any(first <= n - before <= last for n in lines):
                 yield name, kind
 
 
+def _worktree_path(top: str, name: str) -> Path:
+    path = os.path.join(top, name)
+    if os.name == "nt" and len(path) >= 248:  # longer ones may need the prefix to be found
+        path = os.path.abspath(path)
+        if path.startswith("\\\\"):  # \\server\share is \\?\UNC\server\share
+            path = path if path.startswith("\\\\?\\") else "\\\\?\\UNC" + path[1:]
+        else:
+            path = "\\\\?\\" + path
+    return Path(path)
+
+
+def _shown(name: str) -> str:
+    """``name`` for a message, any bytes that are not UTF-8 escaped, so that it can be printed."""
+    return name.encode("utf-8", "backslashreplace").decode()
+
+
 def _untracked(cwd: str) -> Iterator[tuple[str, list[str]]]:
-    """The repository's untracked, not ignored files, whole, within the same MAX_DIFF_BYTES
-    budget. From the top folder: ls-files lists only below the one it runs in, but ``git add
-    -A`` in a subfolder stages them all. One that cannot be read or does not fit raises at the
-    end, after the others."""
-    total, top = 0, _top(cwd)
+    """The repository's untracked, not ignored files, whole. From the top folder: ls-files
+    lists only below the one it runs in, but ``git add -A`` in a subfolder stages them all."""
+    top = _top(cwd)
+    names = _git(top, "ls-files", "--others", "--exclude-standard", "-z", names=True)
+    return _whole_files(top, names)
+
+
+# What git diff prints for a file with a conflict, in place of a plain diff.
+_CONFLICT = re.compile(r"^(?:diff --cc |\* Unmerged path )", re.MULTILINE)
+
+
+def _unmerged(cwd: str, config: list[str], paths: Sequence[str]) -> Iterator[tuple[str, list[str]]]:
+    """The files with a conflict, whole: git shows no plain diff of them, and nothing of one
+    that a side deleted."""
+    args = ("diff", *DIFF, "--name-only", "--diff-filter=U", "-z", *paths)
+    return _whole_files(_top(cwd), _git(cwd, *args, config=config, names=True), deleted=True)
+
+
+def _whole_files(top: str, names: str, deleted: bool = False) -> Iterator[tuple[str, list[str]]]:
+    """The lines of each file in the NUL-separated ``names``, within the same MAX_DIFF_BYTES
+    budget. One that cannot be read or does not fit raises at the end, after the others; so
+    does one that is not there, unless it may be ``deleted``."""
+    total = 0
     failed: Exception | None = None
-    for name in _git(top, "ls-files", "--others", "--exclude-standard", "-z").split("\0"):
-        path = Path(top, name)
+    for name in names.split("\0"):
+        path = _worktree_path(top, name)
         try:
             if not name or not path.is_file() or path.is_symlink():
+                if not os.path.lexists(path) and (not deleted or "\ufffd" in name):
+                    failed = GitError(f"a listed file cannot be found: {_shown(name)}")
                 continue
             size = path.stat().st_size
             if total + size > MAX_DIFF_BYTES:
-                failed = GitError(f"untracked files are over {MAX_DIFF_BYTES} bytes")
+                failed = GitError(f"files to read whole are over {MAX_DIFF_BYTES} bytes")
                 continue
             total += size
             lines = path.read_bytes().decode("utf-8", "replace").splitlines()
@@ -1048,12 +1213,358 @@ def _untracked(cwd: str) -> Iterator[tuple[str, list[str]]]:
 
 
 # Variables that move git to another repository or index, set anywhere in the line.
-_MOVED = (
-    r"GIT_(?:DIR|WORK_TREE|INDEX_FILE|COMMON_DIR|OBJECT_DIRECTORY|NAMESPACE"
-    r"|CEILING_DIRECTORIES|ALTERNATE_OBJECT_DIRECTORIES)\b"
+_MOVED_NAMES = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_NAMESPACE",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
 )
-# VAR=x, export VAR=x, $env:VAR = x, Set-Item Env:VAR.
-_MOVES_GIT = re.compile(rf"\b{_MOVED}\s*\+?=|Env:\\?{_MOVED}", re.IGNORECASE)
+_MOVED = rf"(?:{'|'.join(_MOVED_NAMES)})\b"
+_INDEXED = r"(?:\[[^\s\]]*\])?"
+# VAR=x, VAR[0]=x, export VAR=x, $env:VAR = x, Set-Item Env:VAR. Not SetEnvironmentVariable to
+# $null or "", which removes it.
+_MOVES_GIT = re.compile(
+    rf"\b{_MOVED}{_INDEXED}\s*[+:]?=|Env(?:ironment:)?:[\\/]?(?:\s+(?:-\w+\s+){{0,3}})?{_MOVED}"
+    rf"|SetEnvironmentVariable\W{{1,9}}{_MOVED}(?!['\"]?\s*,\s*(?:\$null|''|\"\"|)\s*[,)])",
+    re.IGNORECASE,
+)
+_ENV_KEPT = re.compile(
+    r"\b(?:Remove-Item|ri|rm|del|Test-Path)\s+(?:-\w+\s+){0,3}['\"]?Env:[\\/]?\w+", re.IGNORECASE
+)
+# PowerShell commands that take the name of an Env: item in another word, in any order.
+_NEW_ITEM = re.compile(r"(?i)(?<![\w-])(?:New-Item|ni|Rename-Item|rni|ren)(?![\w-])")
+_ENV_DRIVE = re.compile(r"(?i)(?<![$\w])(?<!\$\{)Env(?:ironment:)?:")  # not $env:X
+_MOVED_WORD = re.compile(rf"(?i)(?<![\w-]){_MOVED}")
+# A quoted string, escaped characters taken along: a blank or ; in it separates nothing.
+_ONE_WORD = re.compile(r"""\\.|'[^']*'|"(?:\\.|[^"\\])*["]""", re.DOTALL)
+# What sets a variable with no = after its name (read X, printf -v X), or exports one. Only where
+# a command can start. Not export -n X or declare -p X, and of a for only its own variable.
+_SETTER = re.compile(
+    r"(?:^|[\n;&|(){}`]|-\w*c[ \t]|![ \t]"
+    r"|\b(?:then|do|else|if|elif|while|until|eval|(?:builtin|command|time)(?:[ \t]+-[\w-]*)*+)"
+    r"[ \t])[ \t]*"
+    r"(?:(?:[A-Za-z_]\w*(?:\[[^\s\]]*\])?\+?=[^\s;&|(){}`]*"
+    r"|\d*(?:<<<|<<-?|<>|[<>]&|>>|>\||[<>])[ \t]*[^\s;&|(){}`]+)[ \t]+)*+"
+    r"(?:(?:for|select)[ \t]+[^\s;&|]+"
+    r"|(?:export(?![ \t]+-[A-Za-z]*[np])"
+    r"|(?:declare|typeset|local|readonly)(?![ \t]+-[A-Za-z]*p)"
+    r"|read|getopts|mapfile|readarray|let)[ \t][^\n;&|]*|(?:printf[ \t]+-v|wait[ \t]+-)[^\n;&|]*)"
+)
+# declare -n r=X, after which r=.. sets X.
+_NAMEREF = re.compile(r"\b(?:declare|typeset|local)(?=[ \t])([^=]*)")
+# ((++X)), ((X|=1)), and exec {X}<f, which gives X the number of a file descriptor. Not
+# grep -- X, nor grep X -- f.
+_COUNTS_GIT = re.compile(
+    rf"(?<![\w$])(?<!\$\{{)(?:(?:\+\+\s*|--|[(,]\s*--\s*){_MOVED}"
+    rf"|{_MOVED}{_INDEXED}(?:\s*\+\+|--|\s*--\s*[),]|\s*(?:[-*/%&^|]|<<|>>)=))"
+    rf"|(?<!\$)\{{{_MOVED}{_INDEXED}\}}[<>]"
+)
+_MOVED_NAME = re.compile(rf"(?<![\w$=])(?<!\$\{{){_MOVED}")
+# With CDPATH, cd sub may go to another folder's sub. CDPATH= and CDPATH=. turn that off.
+_CDPATH = re.compile(rf"\bCDPATH{_INDEXED}[+:]?=(?!\.?(?:[\s;&|)]|$))")
+_CDPATH_NAME = re.compile(r"(?<![\w$=])(?<!\$\{)CDPATH\b(?!=)")
+# A folder the shell does not look for in CDPATH.
+_NO_CDPATH = re.compile(r"/|\.\.?(?:/|$)" + (r"|[A-Za-z]:[\\/]" if os.name == "nt" else ""))
+# A name put together with braces, and the = after it: {GIT,X}_DIR=, G{IT_DIR,X}=.
+_BRACED = re.compile(r"(?<![\w{},.\[\]$-])([\w,.\[\]-]*\{[\w{},.\[\]-]*)(\+?=)?")
+# The value in export X=.., declare -a X=(..), which names no variable.
+_VALUE = re.compile(r"(?<!\S)([A-Za-z_]\w*\+?=)(?:\([^()]*\)|\S*)")
+_MAX_BRACED = 64  # past it one of them may be any name
+
+
+def _sets(bare: str, name: re.Pattern[str], names: Sequence[str], tool: str) -> bool:
+    """Whether bash code in ``bare`` (no quotes) sets one of ``names``, which ``name`` finds,
+    with no ``=`` right after it or with braces in it."""
+    if tool == "PowerShell" and not _SHELL.search(bare):
+        return False
+    setters = []
+    pointed = False  # a nameref whose variable is named elsewhere: r=X; declare -n r; r=..
+    for m in _SETTER.finditer(bare):
+        setter = re.sub(r"(printf[ \t]+-v)", r"\1 ", m[0])  # also printf -vX
+        ref = _NAMEREF.search(setter)
+        named = ref is not None and re.search(r"-\w*n", ref[1])
+        setters.append(setter.replace("=", " ") if named else setter)
+        if ref is not None and named:
+            words = setter[ref.start(1) :].split()
+            pointed |= any(w[0] != "-" and not re.search(r"=\w", w) for w in words)
+    if any(name.search(s) for s in setters):
+        return True
+    if pointed and re.search(rf"(?<![\w$])(?<!\$\{{)(?:{'|'.join(names)})\b", bare):
+        return True
+    braced = {m[1] for m in _BRACED.finditer(bare) if m[2]}
+    # let X=1,Y takes more names after a value.
+    setters = [s if re.search(r"\blet\b", s) else _VALUE.sub(r"\1", s) for s in setters]
+    braced |= {m[1] for s in setters for m in _BRACED.finditer(s)}
+    spelled = {_balanced(word).upper() for word in braced}
+    return len(spelled) > _MAX_BRACED or any(_may_be(w, n) for w in spelled for n in names)
+
+
+def _balanced(word: str) -> str:
+    """``word`` with the braces it lacks, as it was cut at an =: {GIT_{DIR,X}=a,Y=b}."""
+    missing = depth = 0
+    for brace in re.findall("[{}]", word):
+        depth += 1 if brace == "{" else -1
+        if depth < 0:
+            missing, depth = missing + 1, 0
+    return "{" * missing + word + "}" * depth
+
+
+def _one_word(text: str) -> str:
+    """``text`` with the blanks and separators in its quoted strings made ``_``."""
+    return _ONE_WORD.sub(
+        lambda m: re.sub(r"[\s;&|(){}`]", "_", m[0]) if m[0][0] != "\\" else m[0], text
+    )
+
+
+def _names_env_item(text: str) -> bool:
+    """Whether a PowerShell command in ``text`` makes or renames an Env: item to a name of
+    _MOVED_NAMES: ni Env: -Value x -Name GIT_DIR, Rename-Item Env:X GIT_DIR. Also where a
+    variable, a splat or a pipe gives it the name or the drive that the line spells elsewhere."""
+    text = "\n" + _bare(f"{text}\n{_one_word(text)}")
+    if not _ENV_DRIVE.search(text) or not _MOVED_WORD.search(text):
+        return False
+    pieces = re.split(r"(\|\s*|[\n;])", text)
+    for before, piece in zip(pieces[1::2], pieces[2::2], strict=True):
+        if (item := _NEW_ITEM.search(piece)) is None:
+            continue
+        drive, name = _ENV_DRIVE.search(piece), _MOVED_WORD.search(piece)
+        piped = before[0] == "|" and not piece[: item.start()].strip()
+        if (drive and name) or piped or re.search(r"(?<!\S)@\w", piece):
+            return True
+        if (drive or name) and re.search(r"[$(]", piece):
+            return True
+    return False
+
+
+# ---------------------------------------------------------------- text a line only quotes
+# One token of a bash line outside double quotes, and one inside them. What neither reads (a
+# backtick, >(cmd), f(), $((1)), a blank bash does not split at) ends the reading.
+_LEX = re.compile(
+    r"(?P<lit>'[^']*'|\$'(?:\\.|[^'\\])*+')|(?P<quote>\$?\")"
+    r"|(?P<word>\\.|\$\{[^\s{}'\"\\`$()]*\}|\$(?![({\['\"])|[^\s;&|()<>`'\"\\$#]+"
+    r"|(?<=[^\s;&|()<>`])\#)|(?P<note>\#[^\n]*)"
+    r"|<<(?P<tabs>-?)(?!<)[ \t]*(?P<delim>(?:'[^'\n]*'|\"[^\"\\$`\n]*\"|\\.|[^\s;&|()<>`'\"\\$])++)"
+    r"(?=[ \t\n;&|()<>]|\Z)"
+    r"|(?P<open>[$<]?\()(?!\(|[ \t]*\))|(?P<close>\))"
+    r"|(?P<other>[ \t]+|<<<|&>>?|[<>]&|>>|>\||<>|[<>](?![<(]))|(?P<end>\|[|&]?|&&?|;|\n)",
+    re.DOTALL,
+)
+_LEX_QUOTED = re.compile(
+    r"(?P<lit>(?:[^\"\\$`]|\\.)++)|(?P<word>\$\{[^\s{}'\"\\`$()]*\}|\$(?![({\[]))"
+    r"|(?P<open>\$\()(?!\()|(?P<quote>\")",
+    re.DOTALL,
+)
+# An array subscript (a[..]=, or [..]= in a=(..)) with more in it than plain characters and
+# quoted text: bash reads it as one piece, in which # and << mean nothing.
+_SUBSCRIPT = re.compile(
+    r"([A-Za-z_]\w*)?\["
+    r"(?!(?:[^\s;&|()<>`'\"\\#\[\]]|'[^'\n]*'|\"[^\"\\$`\n]*\")*+\])"
+)
+# Commands whose arguments and input run nothing: git ones, whose text goes into git, and ones
+# that print or send it. Only plain options: {a,b} or $x may be several words.
+_QUOTES_ONLY = re.compile(
+    r"[ \t]*(?:(?:[!{]|if|then|elif|else|do|while|until|time)[ \t]+|[A-Za-z_]\w*=\S*[ \t]+)*"
+    r"(?:(?P<git>(?:[\w./:~+-]*/)?git(?:\.exe)?"
+    r"(?:[ \t]+(?:-[cC][ \t]+[\w./:=,~+@%-]+|--no-pager|--[\w-]+=[\w./:=,~+@%-]*))*"
+    rf"[ \t]+(?:{'|'.join(sorted(_INERT))}))"
+    r"|(?P<text>echo|cat|grep|head|tail|wc|printf(?![ \t]+-)|gh[ \t]+(?:pr|issue|release))|(?P<group>\())"
+    r"(?=[ \t]|$)"
+)
+_COMPOUND_END = re.compile(r"[ \t]*(?:\}|fi|done|esac|exec)(?![\w-])")
+# A redirection of output that writes no file.
+_NO_FILE = re.compile(
+    r"(?:>&[ \t]*(?:\d+|-)|(?:&>>?|>&|>>|>\||>)[ \t]*/dev/(?:null|stdout|stderr|tty))"
+    r"(?=[ \t\n;&|()<>]|\Z)"
+)
+# A git command that may print what an earlier one stored (git log, git tag -l, git cat-file).
+_PRINTS = re.compile(
+    r"(?<![\w.-])git(?:\.exe)?(?![\w.])"
+    r"(?!(?:[ \t]+(?:-[cC][ \t]+\S+|--no-pager|--[\w-]+=\S*))*[ \t]+(?:add|branch[ \t]+--show-current"
+    r"|diff|fetch|ls-files|merge-base|mv|pull|push|restore|rev-parse|rm|status|symbolic-ref)"
+    r"(?:[ \t]|$))"
+)
+# What can run quoted text later, or give git, echo or another command a new meaning.
+_REBINDS = re.compile(
+    r"(?<![\w./-])(?:alias|case|coproc|enable|eval|fc|function|hash|history|shopt|source|trap)"
+    r"(?![\w./=-])|(?:^|[\n;&|({]|\b(?:then|do|else|if|while|until)[ \t])[ \t]*\.[ \t]"
+    r"|\$\{?_(?!\w)|BASH_COMMAND"
+)
+# What can run a message from the file git keeps it in: a shell, an editor git starts, or a hook
+# it is copied to. So also a way to that file: .git, but not a plain other name in it
+# (.git/index.lock). And the option that writes git's output to a file (also shortened).
+_RUNS_KEPT = re.compile(
+    r"(?i)(?<![\w.-])(?:(?:ba|da|z|k|a)?sh|pwsh|powershell|cmd|wsl|iex|invoke-expression|xargs)"
+    r"(?:\.exe)?(?![\w./=-])|(?:core|sequence)\.editor|(?:editor|visual)\+?="
+    r"|(?:EDIT|MERGE_|SQUASH_)MSG|COMMIT_?E?[*?\[{]|--(?:absolute-)?git-(?:common-)?(?:dir|path)"
+    r"|\$\{?SHELL(?!\w)|(?:^|[\n;&|(])[ \t]*\$(?:0|\{0\})(?=[ \t<])"
+    r"|(?<![\w*}\])-])\.g?i?t?[*?\[{][^\s;&|]{0,99}/"  # .g*/COMMIT_EDITM*
+    r"|(?<![\w-])\.git(?![\w.-])"
+    r"(?![\\/]+(?!hooks|logs|COMMIT)[\w.-]+(?:[\\/][\w.-]+)*(?:[\s;&|)]|\Z))"
+)
+_OUTPUT_FILE = re.compile(r"(?<![\w-])--ou")
+
+
+class _Simple:
+    """A simple command as :func:`_literals` reads it."""
+
+    __slots__ = ("file", "head", "into", "kind", "parent")
+
+    def __init__(self, parent: _Simple | None) -> None:
+        self.head = ""  # its start, quoted text and "$x" as _
+        self.kind = ""  # the group of _QUOTES_ONLY that head matches
+        self.parent = parent  # whose $(..), <(..) or (..) it is in
+        self.into: _Simple | None = None  # what its output is piped into
+        self.file = False  # whether its output goes to a file
+
+    def add(self, text: str) -> None:
+        if len(self.head) < _REACH:
+            self.head += text
+            if not self.kind and text[-1] in " \t(" and (found := _QUOTES_ONLY.match(self.head)):
+                self.kind = found.lastgroup or ""
+
+
+_RUNS = _Simple(None)  # stands for any command that may run what it is given
+
+
+def _literals(text: str) -> tuple[str, str] | None:
+    """Bash ``text`` with the quoted text and here-doc bodies that nothing runs made ``_``:
+    first those that end up in a git command (a commit message), then also those that echo,
+    cat or gh take. None unless it can be read to its end with no doubt, and nothing in it may
+    run what git has stored or written to a file."""
+    stack: list[tuple[_Simple, bool, bool, bool]] = []
+    commands = [here := _Simple(None)]
+    spans: list[tuple[int, int, _Simple]] = []
+    docs: list[tuple[str, bool, bool, _Simple]] = []  # delimiter, <<-, quoted, its command
+    pos, quoted, last = 0, False, None
+    test = array = False  # in [[ ]], whose patterns bash reads as one piece; in a=( )
+    while pos < len(text):
+        m = (_LEX_QUOTED if quoted else _LEX).match(text, pos)
+        if m is None:
+            return None
+        previous, last = last, m.lastgroup
+        kind, pos = last, m.end()
+        if kind == "note" and previous in ("word", "open", "close"):
+            return None  # \\ #, $(x)#: no comment, but part of a word
+        if docs and (kind in ("open", "close") or (kind == "lit" and "\n" in m[0])):
+            return None  # where the here-doc starts depends on the shell's version
+        if test and (kind in ("note", "delim") or m[0] == "("):
+            return None  # [[ a =~ (b|#c) ]]
+        if kind == "word" and not quoted:
+            if (part := _SUBSCRIPT.match(text, m.start())) and (array or part[1]):
+                return None
+            if m[0] == "[[" or (m[0] == "]]" and previous in ("other", "end")):
+                test = m[0] == "[["
+        if kind == "lit":
+            if here.kind:
+                spans.append((m.start(), pos, here))
+            here.add("_")
+        elif kind == "quote":
+            quoted = not quoted
+            here.add("_")
+        elif kind in ("word", "other"):
+            here.add("_" if quoted else m[0])
+            if kind == "other" and ">" in m[0] and not _NO_FILE.match(text, m.start()):
+                if _COMPOUND_END.match(here.head):
+                    return None  # { git log; } > f
+                here.file = True
+        elif kind == "delim":
+            name = re.sub(r"['\"]", "", m["delim"])
+            if "\\" in name:
+                return None
+            docs.append((name, bool(m["tabs"]), name != m["delim"], here if here.kind else _RUNS))
+            here.add(" ")
+        elif kind == "open":
+            before_it = text[max(m.start() - 1, 0)]
+            if m[0] == "(" and before_it not in "= \t\n;&|(":
+                return None  # a pattern of extglob: @(a|#b)
+            here.add("_" if quoted or m[0] == "<(" else m[0])
+            stack.append((here, quoted, test, array))
+            test, array = False, m[0] == "(" and before_it == "="
+            # Text in a command that may run it is not quoted text for good.
+            commands.append(here := _Simple(here if here.kind else _RUNS))
+            quoted = False
+        elif kind == "close":
+            if not stack:
+                return None
+            here, quoted, test, array = stack.pop()
+            here.add("_")
+        elif kind == "end":
+            before, here = here, _Simple(here.parent)
+            commands.append(here)
+            if m[0] in ("|", "|&"):
+                if _COMPOUND_END.match(before.head):
+                    return None  # { echo x; } | sh
+                before.into = here
+            if m[0] != "\n":
+                continue
+            for name, tabs, plain, command in docs:
+                start = pos
+                while True:
+                    end = text.find("\n", pos)
+                    line = text[pos : end if end >= 0 else len(text)]
+                    if (line.lstrip("\t") if tabs else line) == name:
+                        break
+                    if end < 0:
+                        return None
+                    pos = end + 1
+                if command.kind and (plain or not re.search(r"[$`\\]", text[start:pos])):
+                    spans.append((start, pos, command))
+                pos = end + 1 if end >= 0 else len(text)
+            docs = []
+    if stack or quoted or docs:
+        return None
+    # Whether the output of each command goes only to commands that print it, and to no file.
+    shown: dict[_Simple | None, bool] = {None: True, _RUNS: False}
+    for c in reversed(commands):  # what a command is piped into comes after it
+        c.add(" ")  # it may end right after its name: | cat
+        if c.into is not None and c.into.kind in ("", "group"):
+            c.into = _RUNS
+        shown[c] = shown[c.into] and not c.file
+    for c in commands:  # what it is in, before it
+        shown[c] = shown[c] and shown[c.parent]
+        if not shown[c] and (_PRINTS.search(c.head) or len(c.head) >= _REACH):
+            return None
+    # Where the text of each command ends up: "git", "text" or "" (in what may run it).
+    ends: dict[_Simple | None, str] = {None: "text", _RUNS: ""}
+    for c in reversed(commands):  # what a command is piped into comes after it
+        ends[c] = c.kind and _joined(c.kind, ends[c.into])
+    for c in commands:  # what it is in, before it
+        ends[c] = ends[c] and _joined(ends[c], ends[c.parent])
+    git, both = (
+        _blanked(
+            text,
+            [(b, e) for b, e, c in spans if ends[c] in wanted and (shown[c] or ends[c] == "text")],
+        )
+        for wanted in (("git",), ("git", "text"))
+    )
+    code = _bare(_all_ways(both, "Bash"))
+    return None if _REBINDS.search(code) or _RUNS_KEPT.search(code) else (git, both)
+
+
+def _joined(one: str, other: str) -> str:
+    return other and ("git" if "git" in (one, other) else "text")
+
+
+def _blanked(text: str, spans: list[tuple[int, int]]) -> str:
+    out, at = [], 0
+    for begin, end in spans:
+        out += [text[at:begin], "_" * (end - begin)]
+        at = end
+    return "".join([*out, text[at:]])
+
+
+def _all_ways(text: str, tool: str) -> str:
+    return "\n".join([text, *(way for way, _ in _loosened(text, tool))])
+
+
+def _bare(ways: str) -> str:
+    """``ways`` without quotes and escapes: c\\ommit, co''mmit, co$'mmit'."""
+    return re.sub(r"[\\'\"]|\$(?=['\"])", "", ways)
+
 
 _COMMIT_VALUED = {"--message", "--file", "--reuse-message", "--reedit-message", "--fixup",
                   "--squash", "--author", "--date", "--template", "--cleanup", "--trailer",
@@ -1100,7 +1611,8 @@ def _commit_args(args: Sequence[str]) -> tuple[bool, list[str]]:
 
 _UNFOLLOWED = (
     "git commit after a folder change the hook does not follow (in a condition, a pipe or "
-    "the background, or to ~, -, a variable or popd): not checked"
+    "the background, with CDPATH, or to ~, -, a variable or popd), or in repositories that git "
+    "for-each-repo or submodule foreach names: not checked"
 )
 
 
@@ -1132,6 +1644,9 @@ def _check_folder(
             added.setdefault(name, []).extend(numbered.values())
         for name, kind in _whole_file_hits(here, text, staged):
             hits.setdefault(name, set()).add(kind)
+        if not staged and _CONFLICT.search(text):
+            for name, lines in _unmerged(here, config, paths):
+                added.setdefault(name, []).extend(lines)
 
     def untracked() -> None:
         # A command before the commit (git add f, echo > f) can stage what the index does not
@@ -1159,18 +1674,34 @@ def _check_folder(
     for name, lines in added.items():
         kinds = sorted({kind for kind, _ in live_secrets("\n".join(lines))} | hits.get(name, set()))
         if kinds:
-            reasons.append(f"git commit would record a credential in {name} ({', '.join(kinds)})")
+            reasons.append(
+                f"git commit would record a credential in {_shown(name)} ({', '.join(kinds)})"
+            )
     return reasons + failed
 
 
 def _toplevel(folder: str) -> str:
     """The repository's top folder, or "" when ``folder`` is not in one."""
     try:
-        return _git(folder, "rev-parse", "--show-toplevel").removesuffix("\n")
+        return _git(folder, "rev-parse", "--show-toplevel", names=True).removesuffix("\n")
     except GitError as exc:
         if exc.code != 128 or ("bare repository" in exc.detail and _checkouts(folder)):
             raise  # a bare repository among a checkout's files: SAFE keeps git out of it
         return ""
+
+
+def _submodules(top: str) -> list[str]:
+    """The folders of the submodules .gitmodules names. Git takes that file from the worktree,
+    else from the index or HEAD, and foreach stops at a submodule it does not name."""
+    listing = ("-z", "--get-regexp", r"^submodule\..*\.path$")
+    if os.path.lexists(file := os.path.join(top, ".gitmodules")):
+        found = _git(top, "config", "-f", file, *listing, ok=(0, 1), names=True)
+    else:
+        found = "".join(
+            _git(top, "config", f"--blob={rev}:.gitmodules", *listing, ok=(0, 1, 128), names=True)
+            for rev in ("", "HEAD")
+        )
+    return [os.path.join(top, e.partition("\n")[2]) for e in found.split("\0") if e]
 
 
 def commit_secrets(command: str, cwd: str | None, tool: str = "Bash") -> list[str]:
@@ -1198,22 +1729,38 @@ def commit_secrets(command: str, cwd: str | None, tool: str = "Bash") -> list[st
 
 def _commit_secrets(command: str, cwd: str | None, tool: str) -> list[str]:
     text = _shell_text(command, tool)
-    both = "\n".join([text, *(way for way, _ in _loosened(text, tool))])
-    # c\ommit, co''mmit, co$'mmit', com\<newline>mit
-    bare = re.sub(r"[\\'\"]|\$(?=['\"])", "", both)
+    both = _all_ways(text, tool)
+    bare = _bare(both)  # also com\<newline>mit
     spelled = "commit" in bare.replace("$", "")
     if not spelled and not _DARK.search(both) and not re.search(r"[(`]", both):
         return []  # most commands: no parsing, no git
     # Set anywhere in the line (export, $env:, a prefix): the check would read another
     # repository or index than the commit does.
     moved_git = ["git commit: a GIT_* repository or index override is not checked for secrets"]
-    if spelled and _MOVES_GIT.search(both):
+    # Not in a commit message. With a line continuation it is not sure where a string ends.
+    joins = tool != "Bash" or "\\\n" in command or "\r" in command
+    literals = None if joins or _OUTPUT_FILE.search(bare) else _literals(text)
+    no_messages, no_literals = literals or (text, text)
+    said = both if no_messages == text else _all_ways(no_messages, tool)
+    run = both if no_literals == text else _all_ways(no_literals, tool)
+    code = f"{_bare(run)}\n{_bare(_one_word(run))}"  # also a='1 2' read X
+    moves = (
+        _MOVES_GIT.search(
+            _ENV_KEPT.sub("", f"{said}\n{_bare(said)}")  # also GIT_INDEX''_FILE=x
+        )
+        is not None
+        or _names_env_item(said)
+        or _COUNTS_GIT.search(code) is not None
+        or _sets(code, _MOVED_NAME, _MOVED_NAMES, tool)
+    )
+    if spelled and moves:
         return moved_git
     unread = ["git commit: the command line could not be read to check it for secrets"]
     views = comment_views(command, tool)
     if views is None:
         return unread if spelled or "git" in bare.lower() else []
     sure = tool in _UNSURE and not _UNSURE[tool].search(command)
+    sure &= joins or literals is not None
     commits: list[_Call] = []
     hidden: list[_Hidden] = []
     for reading in dict.fromkeys(_shell_text(v, tool) for v in (command, *views)):
@@ -1226,7 +1773,9 @@ def _commit_secrets(command: str, cwd: str | None, tool: str) -> list[str]:
             # cannot be ruled out.
             return unread
         commits += [c for c in calls if c.args[:1] == ["commit"]]
-        rest = _unplaced(parsed, calls, sure)
+        # Of the same length, or what the parser placed is elsewhere in it.
+        same = not joins and len(parsed) == len(no_messages)
+        rest = _unplaced(no_messages if same else parsed, calls, sure)
         spelt = _hidden_commits(rest, tool)
         for begin, end in (h.span for h in spelt):  # found: not looked for again below
             rest = rest[:begin] + ";" * (end - begin) + rest[end:]
@@ -1235,7 +1784,7 @@ def _commit_secrets(command: str, cwd: str | None, tool: str) -> list[str]:
             hidden += _hidden_commits(way, as_tool)
     if not commits and not hidden:
         return []
-    if _MOVES_GIT.search(both):
+    if moves:
         return moved_git
     # Whether a check that cannot be made denies: not for text that only talks about git
     # commit (grep "git commit").
@@ -1246,6 +1795,11 @@ def _commit_secrets(command: str, cwd: str | None, tool: str) -> list[str]:
     # The joined text and the raw one: a continuation the shell does not join cannot hide
     # a folder change.
     targets, steps, unknown = _chdir_targets(text + "\n" + command.replace("\r", "\n"))
+    if any(not _NO_CDPATH.match(t) for t in targets):
+        unknown |= _sets(code, _CDPATH_NAME, ("CDPATH",), tool)
+        unknown |= (tool == "Bash" or _SHELL.search(code) is not None) and bool(
+            _CDPATH.search(code)
+        )
     if starts:
         unknown |= any(h.unknown for h in hidden if h.starts)
         unknown |= any(_VAGUE.search(t) for t in targets)
@@ -1294,16 +1848,21 @@ def _commit_secrets(command: str, cwd: str | None, tool: str) -> list[str]:
     skip_lfs = not _SETS_FILTER.search(bare)
     if commits:
         reasons += _check_visible(primary, folders, skip_lfs)
+    each = any(h.each for h in hidden)
     seen = {""}
-    for folder in wide if hidden else ():
+    queue = list(wide) if hidden else []
+    for folder in queue:
+        more_reasons = []
         try:
             top = _toplevel(folder)
             if top in seen:
-                continue
+                continue  # also a submodule that is not checked out
             seen.add(top)
             more_reasons = _check_folder(folder, True, True, [], skip_lfs)
+            if each:
+                queue += _submodules(top)  # read in turn, so theirs too
         except (GitError, OSError) as exc:
-            more_reasons = [f"{_FAILED} ({exc})"]
+            more_reasons.append(f"{_FAILED} ({exc})")
         reasons += [
             f"{r} {_HIDDEN}"
             for r in more_reasons

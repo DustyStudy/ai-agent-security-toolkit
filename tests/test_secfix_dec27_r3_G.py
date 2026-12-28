@@ -148,6 +148,27 @@ def test_requests_under_two_sets_of_rules_do_not_cut_each_other_off(held):
     run_async(main())
 
 
+def test_a_connection_in_use_when_a_new_bundle_connects_closes_when_the_user_idles(held):
+    """The limit docs/GATEWAY.md names under Failure."""
+
+    async def main():
+        state, key = await open_docs(held)
+        docs_only(state)
+        held.answer.set()
+        old = state.connections[key]
+        with old.calling():  # as a running call or listing
+            assert await call_only(held, "docs__search", "r2", q="a") == "results for a"
+        assert await call_only(held, "docs__search", "r2", q="b") == "results for b"
+        assert state.connections[key] is old and not old._closed
+        now = held.gw._clock() + held.cfg.mcp_session_idle_s + 1
+        held.gw._clock = lambda: now
+        held.gw._sweep()
+        await asyncio.sleep(0.05)
+        assert not state.connections and held.ups.opened == len(held.closed)
+
+    run_async(main())
+
+
 def test_a_waiting_request_and_a_later_one_share_one_connection(held):
     """Other rules closed the idle client while a request waited for its turn: that request and
     the next one both connected, and nothing could close the connection that lost."""

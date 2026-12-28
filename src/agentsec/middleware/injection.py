@@ -1416,10 +1416,10 @@ _B64_SPACED = re.compile(
 )
 _B64_SEP = re.compile(r"[\s.,;|\u00a0-]+")
 _B64_JOINT = re.compile(r"[/_+-]")
-# Only short words, with digits at most at their end ("src/page_2"), or hex.
+# Only short words, with a capital at most at their start and digits at their end ("src/Page_2"),
+# or hex.
 _PLAIN_WORDS = re.compile(
-    r"(?:(?<![^\W_])(?:[a-z]{0,20}+\d{0,20}+|[0-9a-f]++)(?![^\W_])[\W_]*+)++",
-    re.ASCII | re.IGNORECASE,
+    r"(?:(?<![^\W_])(?:[A-Za-z]?[a-z]{0,20}+\d{0,20}+|[0-9a-f]++)(?![^\W_])[\W_]*+)++", re.ASCII
 )
 # No end check, so a match never fails at its end and is never re-read from inside its run:
 # linear. "0x41, 0x42", "41:42", "\x41\x42", "41  42" and hex wrapped over lines read too.
@@ -1699,7 +1699,10 @@ def _b64_texts(run: str, sep: re.Pattern[str], swapped: bool = False) -> list[st
     out: list[str] = []
     clean = False
     # Base64 of words mixes cases: a path, a slug or a list of words is read from its start only.
-    plain = (run.islower() or run.isupper()) and _PLAIN_WORDS.fullmatch(run)
+    # Capitals that only start words of four letters or more spell no order in base64 either.
+    plain = _PLAIN_WORDS.fullmatch(
+        run.lower() if run.isupper() or run.islower() else run.swapcase() if swapped else run
+    )
     for k in range(1 if plain else 4):
         part = s[k:]
         if len(part) < 16:

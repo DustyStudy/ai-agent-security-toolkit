@@ -81,7 +81,8 @@ def test_redaction_placeholder_is_not_read_as_a_link(text):
 @pytest.mark.parametrize("text", SPLIT_TOKENS)
 def test_token_split_by_markup_is_withheld(text):
     r = OutputGuard.default().process("Here: " + text)
-    assert not r.allowed
+    # Across inline HTML tags alone the token is cut whole, tags too, so the rest can go out.
+    assert not r.allowed or r.text == "Here: [REDACTED:github_token]"
     assert TOKEN not in r.text
     assert any(v.validator == "secret_leak" for v in r.violations)
 

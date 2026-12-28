@@ -31,8 +31,8 @@ DELIM_ROW = _DELIM_ROW
 # A header column holds credentials only under an unambiguous name: a bare token, secret,
 # key or sig column is often a word list (| Token | ID |, CSV "token,count"). A credential
 # column (group 2) is one too, so it holds only what looks like a secret (_SECRET_SHAPED).
-_HEADER_LABEL = re.compile(
-    r"[^|,\t]{0,64}?(?:("
+_HEADER_NAME = (
+    "(?:("
     + _KEY_START
     + r"(?i:(?:pg|ssh|mysql_?)?(?:password|pass[ \t]?phrase|passwd|pwd)"
     + _NUM
@@ -43,7 +43,9 @@ _HEADER_LABEL = re.compile(
     r"|(?:private|secret|signing|encryption|account|shared[_ -]?access|secret[_ -]?access)"
     r"[_ -]?key)" + _NUM + ")|(" + _KEY_START + "(?i:credentials?)" + _NUM + "))" + _QUALIFIER
 )
-HEADER_LABEL = _HEADER_LABEL
+_HEADER_LABEL = re.compile(r"[^|,\t]{0,64}?" + _HEADER_NAME)
+# To search a text for one: with what may stand before the name, that costs 64 times as much.
+HEADER_LABEL = re.compile(_HEADER_NAME)
 # In a credential column: 6 or more characters in a row with a digit, not "GitHub" or "see vault".
 _SECRET_SHAPED = re.compile(r"(?<!\S)(?=\S{6})[^\s\d]*\d")
 # psql's unicode borders and other box drawings (rich, tabulate) read as their ASCII forms,

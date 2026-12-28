@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import threading
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
@@ -60,7 +61,8 @@ def _names(label: Label) -> str:
 class ValueLabels:
     """Per-value labels for a model-driven loop, where the model retypes values instead of
     passing them by reference. :meth:`record` fingerprints what an untrusted or sensitive
-    source returned (data-like tokens, digit runs and five-word runs, never the text itself);
+    source returned (data-like tokens, digit runs and five-word runs, never the text itself),
+    and the URLs an untrusted source returned (host and path, whatever is added after them);
     :meth:`labels` finds those fingerprints again in a call's arguments, decoded and inside
     longer tokens as the write-back check does.
 
@@ -91,22 +93,28 @@ class ValueLabels:
         if not (untrusted or sensitive):
             return
         windows: set[bytes] = set()
+        # URLs only as untrusted: a public post may name a public page a ticket names too.
+        urls: set[bytes] | None = set() if untrusted else None
+        url_label = Label(label.sources, untrusted=True)
         try:
-            found = argchecks.value_fingerprints(value, windows=windows)
+            found = argchecks.value_fingerprints(value, windows=windows, urls=urls)
         except argchecks.Unreadable:
             found = None
         with self._lock:
             kept = len(self._fps) - self._windows
-            if found is None or kept + len(found - self._fps.keys()) > self._max:
+            new_fps = () if found is None else (found | (urls or set())) - self._fps.keys()
+            if found is None or kept + len(new_fps) > self._max:
                 self._overflow = self._overflow | label
                 return
             added = len(windows - self._fps.keys() - found)
             if self._windows + added <= argchecks.MAX_WINDOWS:
                 found |= windows
                 self._windows += added
-            for fp in found:
+            for fp, own in itertools.chain(
+                ((fp, label) for fp in found), ((fp, url_label) for fp in urls or ())
+            ):
                 old = self._fps.get(fp)
-                new = label if old is None else old | label
+                new = own if old is None else old | own
                 if new != old:
                     self._fps[fp] = new
                     self._version += 1
@@ -130,10 +138,11 @@ class ValueLabels:
             recorded = self._fps
             try:
                 # Inner only tests membership, which a dict answers.
-                found = argchecks.value_fingerprints(value, argchecks.Inner(recorded))  # type: ignore[arg-type]
+                urls: set[bytes] = set()
+                found = argchecks.value_fingerprints(value, argchecks.Inner(recorded), urls=urls)  # type: ignore[arg-type]
             except argchecks.Unreadable:
                 return out | UNREADABLE
-            for fp in found:
+            for fp in found | urls:
                 hit = recorded.get(fp)
                 if hit is not None:
                     out = out | hit

@@ -218,12 +218,12 @@ class _Connection:
         self.client: Any = None
         self._task: asyncio.Task[None] | None = None
         self._entered = False
-        self._calls = 0  # tool calls being served on it
+        self._calls = 0  # tool calls and listings being served on it
         self._closed = False
 
     @contextlib.contextmanager
     def calling(self) -> Iterator[None]:
-        """Keep the session open for a tool call, whatever else closes it meanwhile."""
+        """Keep the session open for a call or a listing, whatever else closes it meanwhile."""
         self._calls += 1
         try:
             yield
@@ -615,12 +615,15 @@ class McpGateway:
         async def pages(client: GuardedMCPClient) -> list[Any]:
             tools: list[Any] = []
             cursor = None
-            for _ in range(MAX_PAGES):
-                page = await client.list_tools(wire=wire, **({"cursor": cursor} if cursor else {}))
-                tools.extend(page.tools)
-                cursor = page.next_cursor
-                if not cursor:
-                    break
+            with state.connections[key].calling():
+                for _ in range(MAX_PAGES):
+                    page = await client.list_tools(
+                        wire=wire, **({"cursor": cursor} if cursor else {})
+                    )
+                    tools.extend(page.tools)
+                    cursor = page.next_cursor
+                    if not cursor:
+                        break
             if state.clients.get(key) is client:
                 state.listed.add(key)
             return tools
@@ -632,9 +635,13 @@ class McpGateway:
                 client = state.clients.get(key)
                 if client is None:
                     client = await self._connect(caller, state, rev, name, wire)
+                while not again and key not in state.listed:
+                    await pages(client)
+                    # Another request's failure may have dropped it meanwhile: list the next one.
+                    client = state.clients.get(key) or await self._connect(
+                        caller, state, rev, name, wire
+                    )
                 if not again:
-                    if key not in state.listed:
-                        await pages(client)
                     return client, []
             return client, await pages(client)
         except Exception:

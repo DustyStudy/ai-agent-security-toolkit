@@ -115,6 +115,19 @@ def test_steering_files_scan_config_pins_are_refused(tools, path):
         "find . -name a -exec install {} .agents/x ;",
         "bash -c 'install a .agents/x'",
         'echo x > "$PWD/.agents/x"',
+        "flock /tmp/l install -m 755 a .git/hooks/pre-commit",
+        "sudo -nu root install a .claude/settings.json",
+        "sudo -u git install a .git/hooks/pre-commit",
+        "timeout -s KILL 5 install a .claude/settings.json",
+        "strace -f install a .claude/settings.json",
+        "exec -a x install a .claude/settings.json",
+        "xargs -a l install -m 600 a .claude/settings.json",
+        "2>/dev/null install a .claude/settings.json",
+        "bash -c -- 'install a .claude/settings.json'",
+        "pip list $(install a .claude/settings.json)",
+        "A=npm install a .claude/settings.json",
+        "install a .claude/bin/cp",
+        "cp a .claude/install ",
     ],
 )
 def test_a_copy_into_a_steering_folder_is_refused(tools, command):
@@ -156,6 +169,11 @@ def test_ordinary_files_still_pass(tools, path):
         "rm -r src/Contoso.Agents/bin",
         "echo x | tee src/Contoso.Agents/a.txt",
         "dd if=a of=src/Contoso.Agents/a.bin",
+        "apt-get -y install ./.devcontainer/x.deb",
+        "npm install --install-links ./.agents/plugin",
+        "bash scripts/install.sh .devcontainer/x",
+        "grep -rn install .agents/",
+        "git commit -m 'Install the skills in .agents/'",
     ],
 )
 def test_reading_and_staging_steering_files_still_pass(tools, command):

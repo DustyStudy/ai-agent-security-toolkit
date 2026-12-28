@@ -75,6 +75,8 @@ agentsec pdp serve --policy policy.yaml --state-dir /var/lib/agentsec-pdp \
   text as it is.
 * **Audit**: `--audit audit.jsonl` appends each decision (`pdp_decision`, plus the tool guard's
   own records) to a hash-chained log.
+* **Empty options**: `pdp serve` does not start (exit 2) with an option that is given but empty, such
+  as `--audit ""` or `--client-ca ""` from an unset variable. Leave the option out instead.
 
 ### Fail closed
 

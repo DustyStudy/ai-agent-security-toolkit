@@ -40,6 +40,13 @@ def cmd_pdp_serve(args: argparse.Namespace) -> int:
     from agentsec.policy import load_policy
     from agentsec.sandbox.policy import Policy, load_yaml_strict
 
+    # A blank --audit, --client-ca, --tenants or --session-key would turn that control off
+    # without a word.
+    for name, value in vars(args).items():
+        if isinstance(value, str) and not value.strip():
+            option = name.replace("_", "-")
+            print(f"agentsec pdp: --{option} is empty (an unset variable?)", file=sys.stderr)
+            return 2
     if bool(args.tls_cert) != bool(args.tls_key):
         print("agentsec pdp: --tls-cert and --tls-key go together", file=sys.stderr)
         return 2

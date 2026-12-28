@@ -151,6 +151,12 @@ def _verify(
     """Verify ``args.file`` under ``--key``, ``--checkpoint``, ``--pubkey``, ``--require-keyed``:
     the result, or an exit code (1 bad signature, 2 usage error), and the checkpoints."""
     checkpoints: list[dict[str, Any]] = []
+    for name in ("checkpoint", "pubkey"):
+        value = getattr(args, name, None)
+        if value is not None and not str(value).strip():
+            # Read as left out, it would let a cut log or a forged checkpoint pass.
+            print(f"error: --{name} is empty (an unset variable?)", file=sys.stderr)
+            return 2, checkpoints
     try:
         if getattr(args, "checkpoint", None):
             loaded = _load_checkpoints(args.checkpoint)

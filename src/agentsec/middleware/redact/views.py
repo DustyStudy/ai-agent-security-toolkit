@@ -6,7 +6,7 @@ import base64
 import functools
 import re
 import string
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 
 from agentsec.middleware.redact.fragments import _AUTH_SEP
 
@@ -347,6 +347,15 @@ def _names_label(text: str) -> bool:
     return any(word in low for word in _LINES_LABELS) or _LINES_PIN.search(low) is not None
 
 
+def _line_strings(text: str) -> Iterator[tuple[int, int]]:
+    """The spans in those strings' quotes, and in a '...' (curl -d '{"a": "x\\n"}') also the "..."."""
+    for m in _LINES_STRING.finditer(text):
+        a, b = m.span(m.lastindex or 1)
+        yield a, b
+        if m.lastindex == 2:
+            yield from (n.span(1) for n in _LINES_STRING.finditer(text, a, b) if n.lastindex == 1)
+
+
 def _line_views(
     text: str, origin: Sequence[int] | None
 ) -> tuple[list[tuple[str, list[int], list[int]]], list[tuple[int, int]]]:
@@ -364,13 +373,13 @@ def _line_views(
         s: list[int] = []
         e: list[int] = []
         lines = False
-        for m in _LINES_STRING.finditer(text):
-            a, b = m.span(m.lastindex or 1)
+        for a, b in _line_strings(text):
             if _LINES_BREAK.search(text, a, b) is None or not _names_label(text[a:b]):
                 continue
             shown, first, last = _esc_round(text[a:b], starts[a:b], ends[a:b], _LINES_ESC)
             # A window decodes a double escape (&amp;quot;) twice, this view once.
-            if level == 0 and b - a > 2 * _LINES_EDGE and not _ESC_TWICE.search(text, a, b):
+            new = level == 0 and (not inside or a > inside[-1][1])
+            if new and b - a > 2 * _LINES_EDGE and not _ESC_TWICE.search(text, a, b):
                 inside.append((a + _LINES_EDGE, b - _LINES_EDGE))
             lines = lines or "\n" in shown or "\t" in shown
             # More lines than a table goes on over: the next string is another text.

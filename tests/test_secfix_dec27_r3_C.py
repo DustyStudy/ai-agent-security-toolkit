@@ -519,3 +519,24 @@ def test_an_empty_string_before_another_in_code_is_kept() -> None:
     ):
         _kept(code)
         _kept(json.dumps({"o": code}))
+
+
+@pytest.mark.parametrize(
+    "table",
+    [
+        f"id,user,{PW}\n0,al,{S}\n1,bo,{T}\n",
+        f"id\tuser\t{PW}\n0\tal\t{S}\n1\tbo\t{T}\n",
+        f"| user | {PW} |\n|---|---|\n| al | {S} |\n| bo | {T} |\n",
+    ],
+)
+def test_a_table_in_json_in_single_quotes_is_hidden(table: str) -> None:
+    said = json.dumps({"stdout": table, "code": 0})
+    for text in (
+        f"curl -d '{said}' http://x/y\n",
+        f"INSERT INTO runs VALUES (1, '{said}');\n",
+        f"  result.json: '{said}'\n",
+    ):
+        _hidden(text)
+        _hidden(json.dumps({"o": text}))
+    more = json.dumps({"a": "one\ntwo\n", "b": "your token\n"})
+    _kept(f"curl -d '{more}' db1\\n")

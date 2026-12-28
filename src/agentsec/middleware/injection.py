@@ -30,6 +30,7 @@ import functools
 import itertools
 import re
 import secrets
+import string
 import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -1415,11 +1416,10 @@ _CONTROL_GAP = re.compile(
     r"|(?<=[^\x00-\x20\x7f])[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]++(?=[^\s\x00-\x1f\x7f]{2})"
 )
 # Two words joined by one: a cheap look first, as random bytes rarely hold this.
-_CONTROL_WORDS = re.compile(
-    r"[^\W\d_]{2}[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]++[^\W\d_]{2}"
-)
+_CONTROL_WORDS = re.compile(r"[^\W\d_]{2}[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]++[^\W\d_]{2}")
 _BAD = "\ufffd"  # what a byte that is not UTF-8 decodes to
 _BAD_GAP = re.compile("(?<=[^\\s\ufffd])\ufffd++(?=\\S)")
+_BEFORE_BAD = re.compile("[^\ufffd]\ufffd")
 # A stretch of decoded text with at most single bad bytes in it, and one with none. A start that
 # fails reads at most 16 characters: linear.
 _STRETCH = re.compile("[^\ufffd](?:[^\ufffd]|\ufffd(?!\ufffd)){15,}+")
@@ -1464,15 +1464,19 @@ def _gapped(t: str) -> bool:
     )
 
 
-def _spelled(t: str) -> bool:
-    """Nearly only words, with a bad byte after every letter."""
+def _spelled(t: str, swapped: bool) -> bool:
+    """Words with bad bytes after nearly every letter, or nearly only words with many in them."""
     kept = t.replace(_BAD, "")
+    if len(kept) < 0.2 * len(t):
+        return False
+    # Random bytes rarely alternate like that, so less is asked of the words.
+    if len(_BEFORE_BAD.findall(t)) >= 0.8 * len(kept):
+        return bool(_WORDY.search(kept) or _ORDERLY.search(kept)) and _dense(kept)
+    few = 3 * len(kept) >= 2 * len(t)
     return (
-        len(t) - len(kept) <= 0.75 * len(t)
-        and bool(
-            _WORD_RUN.search(kept) or (any(map(str.isspace, kept)) and _ORDERLY.search(kept))
-        )
-        and _dense(kept, 0.9)
+        (few or not swapped)
+        and bool(_WORD_RUN.search(kept) or (any(map(str.isspace, kept)) and _ORDERLY.search(kept)))
+        and _dense(kept, 0.8 if few else 0.9)
     )
 
 
@@ -1483,11 +1487,11 @@ def _readable(t: str, swapped: bool) -> list[str]:
     # are almost never valid UTF-8 past a few characters.
     if bad <= len(t) // 100:
         return [t] if len(t.encode()) >= 16 or (len(t) >= 8 and any(map(str.isspace, t))) else []
-    # Case-swapped, zeros read as a bad byte after every letter.
     if (
         _wordy(t)
         or (bad <= len(t) // 6 and _ORDERLY.search(t) and _dense(t))
-        or (not swapped and (_gapped(t) or _spelled(t)))
+        or (not swapped and _gapped(t))
+        or _spelled(t, swapped)
     ):
         return [t]
     out: list[str] = []
@@ -1513,16 +1517,36 @@ def _texts_of(raw: bytes, swapped: bool = False) -> list[str]:
         wide = raw.decode("utf-16-le", errors="replace").translate(_CONTROLS)
         if _wordy(wide):
             out.append(wide)
-    return list(dict.fromkeys(w.replace(_BAD, "") for v in out for w in (v, _BAD_GAP.sub(" ", v))))
+    # Junk beside a blob often decodes to an invisible character. Read here both as nothing and as
+    # a space, as _normalize would, it does not make the whole layer be scanned twice.
+    texts = [
+        w.replace(_BAD, "")
+        for v in out
+        for u in (_blanks(v) if _BAD in v and not v.isascii() else (v,))
+        for w in (u, _BAD_GAP.sub(" ", u))
+    ]
+    return list(dict.fromkeys(texts))
+
+
+def _blanks(t: str) -> tuple[str, ...]:
+    """``t`` without its invisible characters, and with a space for each."""
+    seen = {ch for ch in set(t) if ch > "\x7f" and _invisible(ch)}
+    if not seen:
+        return (t,)
+    return tuple(t.translate({ord(ch): to for ch in seen}) for to in ("", " "))
+
+
+_NOT_SEEN = bytes([*_CONTROLS, *range(0x80, 0x100)])
+_LETTERS = (string.ascii_letters + string.whitespace + "_.-").encode()
 
 
 def _binary(raw: bytes) -> bool:
-    """A third or more bad bytes, and not nearly only letters and blanks beside them: those are
+    """A third or more bad bytes, and not nearly only letters, blanks and dots beside them: those are
     text with a bad byte after every letter."""
-    t = raw.decode("utf-8", errors="replace")
-    kept = t.replace(_BAD, "")
-    lettered = sum(ch.isalpha() or ch.isspace() for ch in kept)
-    return 3 * (len(t) - len(kept)) >= len(raw) and lettered < 0.8 * len(kept)
+    low = raw.translate(None, _NOT_SEEN)
+    if len(low) == len(raw) or 5 * len(low.translate(None, _LETTERS)) < len(low):
+        return False
+    return 3 * raw.decode("utf-8", errors="replace").count(_BAD) >= len(raw)
 
 
 def _b64_raws(run: str, sep: re.Pattern[str]) -> list[bytes]:
@@ -1536,7 +1560,8 @@ def _b64_raws(run: str, sep: re.Pattern[str]) -> list[bytes]:
     order = sorted(starts)
     s = joined.replace("-", "+").replace("_", "/")
     raws = []
-    for k in range(4):
+    # Base64 of words mixes cases: a run in one case (a path, a slug) is read from its start only.
+    for k in range(1 if run.islower() or run.isupper() else 4):
         part = s[k:]
         if len(part) < 16:
             break
@@ -1548,7 +1573,7 @@ def _b64_raws(run: str, sep: re.Pattern[str]) -> list[bytes]:
         # as text before a start leaves open whether it is one (a wrapped blob has them too).
         starts_at = [(p - k) // 4 * 3 for p in order if p > k and (p - k) % 4 == 0]
         joins = [c for c in starts_at[:8] if raw[c - 1] > 0x7F or raw[c - 1 : c].isalnum()]
-        raws += [raw[c : c + 200] for c in joins]
+        raws += [raw[c : c + 200] for c in joins if not _binary(raw[c : c + 16])]
         cuts = [c for c in starts_at if _binary(raw[max(0, c - 16) : c])]
         raws.append(b"\n".join(raw[a:b] for a, b in itertools.pairwise([0, *cuts, len(raw)])))
     return raws

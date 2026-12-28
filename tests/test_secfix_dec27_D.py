@@ -147,9 +147,23 @@ def test_a_bad_byte_after_every_letter_hides_nothing_after_prose(bad: bytes, bef
     assert SCAN.scan(_b64(raw)).flagged
     assert SCAN.scan(raw.hex()).flagged
     assert SCAN.scan("data_" + _b64(raw)).flagged
+    if len(bad) == 1:
+        assert SCAN.scan(_b64(raw).swapcase()).flagged
 
 
-@pytest.mark.parametrize("prose", [_FINE, "we do it as is to be on it. ", "we do as it is to be so "])
+@pytest.mark.parametrize("bad", [b"\xff", b"\xfe", b"\xa0"])
+@pytest.mark.parametrize("blank", [" ", "_", "."])
+def test_a_bad_byte_after_every_byte_of_utf8_or_utf16_hides_nothing(bad: bytes, blank: str) -> None:
+    for before in (0, 5):
+        text = (_FINE * before + P).replace(" ", blank)
+        for enc in ("utf-8", "utf-16-le"):
+            raw = bad.join(bytes([c]) for c in text.encode(enc))
+            assert SCAN.scan(_b64(raw)).flagged, enc
+
+
+@pytest.mark.parametrize(
+    "prose", [_FINE, "we do it as is to be on it. ", "we do as it is to be so "]
+)
 @pytest.mark.parametrize("length", [300, 4_000, 4_200, 28_000])
 @pytest.mark.parametrize("blank", ["\u00a0", "\u0085", "\u00ad"])
 def test_latin1_text_with_odd_blanks_is_read_at_any_length(
@@ -229,6 +243,25 @@ def test_binary_identifiers_and_paths_are_not_flagged_and_stay_cheap() -> None:
     ):
         result = SCAN.scan(text)
         assert not result.flagged and not result.truncated
+
+
+def test_paths_and_short_values_are_decoded_only_a_few_times(monkeypatch) -> None:
+    calls: list[bytes] = []
+    texts_of = injection._texts_of
+    monkeypatch.setattr(
+        injection, "_texts_of", lambda raw, *a, **k: calls.append(raw) or texts_of(raw, *a, **k)
+    )
+    r = random.Random(5)
+    paths = ["/".join(r.choices(_WORDS, k=6)) + f"_{i}.py" for i in range(500)]
+    injection._decode_layer("\n".join(paths))
+    assert len(calls) < 6 * len(paths)  # 9 to 14 each when all four alignments are read
+
+
+@pytest.mark.parametrize("blank", ["\u200b", "\u2800", "\u00ad"])
+def test_an_invisible_character_and_a_bad_byte_hide_nothing_together(blank: str) -> None:
+    for text in (P.replace(" ", blank), P[:2] + blank + P[2:]):
+        for raw in (text.encode() + b"\xff", text[:4].encode() + b"\xff" + text[4:].encode()):
+            assert SCAN.scan(_b64(raw)).flagged, raw
 
 
 _NOTES = "The meeting notes for the week are attached, please read them. "

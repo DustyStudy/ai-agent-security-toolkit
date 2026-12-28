@@ -420,6 +420,27 @@ def test_a_date_template_or_pattern_after_a_label_stays(text: str) -> None:
 @pytest.mark.parametrize(
     "text",
     [
+        f'{{"customfield_10020":"Enter your {PW}:","customfield_10021":"Backup date"}}',
+        f'{{\n  "field_10234": "{PW}:",\n  "field_10235" : "Email:"\n}}',
+        '{"error":"Invalid token:","request_id_00123":"x"}',
+        '{"example":"token=","x-order-10001":1}',
+        f'{{"a":"{PW}:","6f0c8f3e-1111-4a2b-9c3d-aa11bb22cc34":"Email:"}}',
+        f"['field_10234' => '{PW}:', 'field_10235' => 'Email:']",
+    ],
+)
+def test_the_key_after_a_value_that_ends_in_a_label_stays(text: str) -> None:
+    _hidden_nothing(text)
+    assert OutputGuard.default().process(text).text == text
+
+
+def test_a_string_before_a_colon_that_is_no_key_is_cut() -> None:
+    _hidden(f'x = debug ? "{PW}=" + user + "{S}" : ""')
+    _hidden(f'[{{"a": "{PW}:", "field_10235": "x"}}, "{PW}:", "{S}"]')
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
         f'const s={{email:"",{PW}:"",{PW}2:"",address1:""}};',
         f"var d={{user:'',{PW}:'',address1:'',address2:''}};",
         'var s={token:"",oauth2_url:"",x:1};',

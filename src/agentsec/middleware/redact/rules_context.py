@@ -155,10 +155,15 @@ _NOT_A_SECRET_WORD = re.compile(
 # {{user1.pw}}, ${user1.pw}, {0}: what is left of the string without them may still be a secret.
 _TEMPLATE_FIELD = re.compile(r"\{\{[^{}]*+\}\}|\$\{[\w.]*+\}|\{\d*+\}")
 
+# "a": "password:", "customfield_10021": "x": after a comma, a string before a ":" is the next key.
+_KEY_END = re.compile(_CODE_GAP + "(?::|=>)")
+
 
 def _secret_word(m: re.Match[str]) -> bool:
     """The string after a label's looks like a secret: it has a letter and a digit, and is none
-    of _NOT_A_SECRET_WORD."""
+    of _NOT_A_SECRET_WORD, nor an object's next key."""
+    if "," in m.string[m.end(1) : m.start(2)] and _KEY_END.match(m.string, m.end(3) + len(m[2])):
+        return False
     value = _TEMPLATE_FIELD.sub("", m[3])
     return (
         re.search(r"\d", value) is not None

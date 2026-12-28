@@ -176,17 +176,24 @@ def _secret_word(m: re.Match[str]) -> bool:
 # The shell's read, up to the name of the variable it sets.
 _READ = r"(?<![\w-])(?:read|mapfile|readarray)[ \t](?:[^\n;|&<>]{0,128}?[^\w\n;|&<>])??\w{0,64}?"
 _READ_MORE = r"(?:[ \t]++[A-Za-z_]\w{0,63}+){0,8}+"  # the names after it
-# Not a here-string of variables only, in small letters too: "$x", "$user:$pw", "${line#*=}",
-# "${creds[0]}", `pass show db`, "${x:-$y}". ${x:-y} and `echo y` hold a literal.
-_VARIABLE = (
-    r"\$\w++|\$\{\w++\}|`(?![^`\n]{0,256}?(?:\b(?:echo|printf)\b|<<<))[^`\n]{1,256}`"
-    r"|\$\((?![^()\n]{0,256}?(?:\b(?:echo|printf)\b|<<<))[^()\n]{1,256}\)"
+# Not a here-string of variables only, in small letters too: "$x", "$@", "$user:$pw",
+# "${line#*=}", "${creds[0]}", `pass show db`, "$(echo "$x" | base64 -d)", "${x:-$y}". ${x:-y},
+# `echo y` and $(cat <<< y) hold a literal.
+_BRACED = r"\$\{!?\w++(?:\[[^\]\n]{0,64}\])?"
+_PARAMETER = (
+    r"(?:\$(?:\w++|[@*])|" + _BRACED + r"(?:(?::[\d?]|[#%/^,])[^}\n]{0,64})?\})"
 )
-_VARIABLES = (
-    r"(?:" + _VARIABLE + r"|\$\{!?\w++(?:\[[^\]\n]{0,64}\])?"
-    r"(?::?[-=+](?:" + _VARIABLE + r")?|(?::[\d?]|[#%/^,])[^}\n]{0,64})?\}"
-    r"|[ \t:;,/@|-](?=[$`]))++"
+# What echo, printf or <<< passes on, to the end of its command: options, a format, parameters.
+_NO_LITERAL = (
+    r"(?:" + _PARAMETER + r"|(?<=[ \t])-[neE]{1,3}(?=[ \t])|%[-\d.]*+[sbqd]|\\{1,8}[nrt0]"
+    r"|\\{0,7}(?:\"|'(?!\$))|[ \t:,/@-])*+(?:2?>|[|;&)`<\n]|\Z)"
 )
+_COMMAND_CHAR = r"(?!(?:\b(?:echo|printf)\b|<<)(?!" + _NO_LITERAL + "))[^()]"
+_COMMAND = f"(?:{_COMMAND_CHAR}){{0,1024}}+"
+for _ in range(2):  # parentheses in it: awk '{print($1)}', jq 'map(select(.a))'
+    _COMMAND = rf"(?:{_COMMAND_CHAR}|\({_COMMAND}\)){{0,1024}}+"
+_VARIABLE = rf"(?:{_PARAMETER}|`(?:(?!`){_COMMAND_CHAR}){{1,256}}+`|\$\({_COMMAND}\))"
+_VARIABLES = rf"(?:{_VARIABLE}|{_BRACED}:?[-=+](?:{_VARIABLE})?\}}|[ \t:;,/@|-](?=[$`]))++"
 _NOT_VARIABLES = (
     rf"(?!\\{{0,7}}\"{_VARIABLES}(?:\\{{0,7}}\"|\Z)|{_VARIABLES}(?:[\s)]|\\{{1,7}}[nr]|\Z))"
 )

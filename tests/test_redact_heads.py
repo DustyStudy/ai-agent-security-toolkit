@@ -49,6 +49,13 @@ def test_a_head_reads_one_line(source: str, head: str) -> None:
         ]
 
 
+def test_an_ascii_line_reads_the_same_under_unicode_and_ascii_rules() -> None:
+    # scan._Lines shares ASCII lines between them. Only these characters match an ASCII letter
+    # under IGNORECASE and Unicode rules alone, so no rule may be written with one.
+    for rule in (*redact._RULES, redact._EMAIL):
+        assert not set(map(chr, redact._LOWER)) & set(rule.pattern.pattern)
+
+
 @pytest.mark.parametrize("shard", range(4))
 def test_every_match_starts_where_its_head_does(shard: int) -> None:
     rng = random.Random(shard)

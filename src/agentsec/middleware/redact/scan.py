@@ -51,7 +51,7 @@ from agentsec.middleware.redact.views import (
 )
 
 # Literal prefilter: from a rule's parsed regex, a set of lowercase ASCII strings one of which
-# every match must contain. A text (lowered with _LOWER) holding none of them cannot match, so
+# every match must contain. A text (see fold._lowered) holding none of them cannot match, so
 # the rule's search is skipped: same findings, without ~170 full scans of ordinary prose.
 _PREFILTER_ON = True  # tests turn it off to compare against the unfiltered scan
 try:  # private modules: a Python without them scans unfiltered

@@ -553,7 +553,8 @@ def _line_tables(
     join: bool = True,
 ) -> _Findings:
     """The credentials in the tables of lines ``i`` to ``stop``. ``named``: the text holds a
-    credential's name. ``heads``: see _may_head. ``join``: read a CSV row whose quoted cell holds line breaks as one row."""
+    credential's name. ``heads``: see _may_head. ``join``: read a CSV row whose quoted cell
+    holds line breaks as one row."""
     ends: dict[int, int] | None = None  # see _open_row
     # Characters that may still be read in vain, so the cost stays linear: joined rows that turn
     # out short (with none left, a short line ends its table), and headers over several lines.

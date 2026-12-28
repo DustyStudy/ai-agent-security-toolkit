@@ -12,6 +12,7 @@ import pytest
 
 from agentsec.configscan import scan_config
 from agentsec.configscan.infra.shell import _split_command, opaque
+from agentsec.configscan.loaders import _python_dotenv
 from tests.timing import cpu_budget
 
 
@@ -49,3 +50,29 @@ def test_a_brace_list_is_opaque_as_before():
     assert opaque(_split_command("a\\b")[0][0])
     assert not opaque(_split_command("a\\b", "sh")[0][0])
     assert not opaque(_split_command("{a,b}", "cmd")[0][0])
+
+
+# ----------------------------------------------- J2: a run of spaces in a .env
+
+
+def test_a_long_run_of_spaces_in_an_env_value_is_linear(tmp_path):
+    long = "x" + " " * 200_000 + "y"
+    tree(tmp_path, {".env": f"A={long}\nB=x{' ' * 200_000}# note\n"})
+    with cpu_budget(5):
+        scan_config(tmp_path)
+        assert _python_dotenv(f"A={long}") == [("A", long)]
+
+
+@pytest.mark.parametrize(
+    ("line", "want"),
+    [
+        ("A=x # note", "x"),
+        ("A=x#y", "x#y"),
+        ("A=x#y # z", "x#y"),
+        ("A=x\u00a0# note", "x"),
+        ("A=x y  \t # a # b", "x y"),
+        ("A= # note", ""),
+    ],
+)
+def test_env_comments_read_as_before(line, want):
+    assert _python_dotenv(line) == [("A", want)]

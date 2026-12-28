@@ -202,7 +202,7 @@ def _python_dotenv(text: str) -> list[tuple[str, str | None]]:
                     value = ""
                 else:
                     end = _skip(_PY_UNQUOTED, text, pos)
-                    value, pos = re.sub(r"\s+#.*", "", text[pos:end]).rstrip(), end
+                    value, pos = re.sub(r"(?<!\s)\s+#.*", "", text[pos:end]).rstrip(), end
         if ok:
             pos = _skip(_PY_COMMENT, text, pos)
             m = _PY_END.match(text, pos)

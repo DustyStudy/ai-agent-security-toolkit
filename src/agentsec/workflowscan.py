@@ -386,7 +386,7 @@ def _containers(job: Mapping[Any, Any], work: _Work) -> Iterator[tuple[str, str]
 
 _ACTION_DEPTH = 3  # local actions calling local actions
 _ACTION_READS = 50  # action files read for one job: many steps each calling actions fan out
-_UNCHECKED = "a local action outside the repository, too deep or not readable: not checked"
+_UNCHECKED = "a local action linked out, from elsewhere, too deep or unreadable: not checked"
 _MISSING = "no action there"
 _YAML_ERRORS = (
     ValueError,

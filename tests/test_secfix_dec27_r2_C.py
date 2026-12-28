@@ -418,6 +418,24 @@ def test_a_date_template_or_pattern_after_a_label_stays(text: str) -> None:
 
 
 @pytest.mark.parametrize(
+    "text",
+    [
+        f'const s={{email:"",{PW}:"",{PW}2:"",address1:""}};',
+        f"var d={{user:'',{PW}:'',address1:'',address2:''}};",
+        'var s={token:"",oauth2_url:"",x:1};',
+        f'$user="";${PW}="";$db1name="app";',
+        f'{PW}=""||cfg.db1.name||"x"',
+        'Config{Password:"",Address1:""}',
+        f'z.object({{user:z.string(),{PW}:"",address1:""}})',
+        f"f({PW}:``,address1name:``)",
+    ],
+)
+def test_the_field_after_an_empty_value_stays(text: str) -> None:
+    _hidden_nothing(text)
+    assert OutputGuard.default().process(text).text == text
+
+
+@pytest.mark.parametrize(
     "tail",
     [
         "&useSSL=false&connectTimeout=3000",

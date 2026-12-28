@@ -127,8 +127,8 @@ def _xml_named(tags: str, name: str, value: str) -> re.Pattern[str]:
 
 # print("password:", "x"), "password=" + user + salt + "x", log.info("password: %s", "x"): the end of
 # the label's string, up to 3 names, then a string of one word (group 3). Strings are joined with
-# "+", "." (PHP), "&" (VB), "<<" (C++) or "%" (Python). It may stand in a JSON string, its quotes and line
-# breaks escaped.
+# "+", "." (PHP), "&" (VB), "<<" (C++), "%" (Python) or a blank (password:"" is an empty value). It may
+# stand in a JSON string, its quotes and line breaks escaped.
 _CODE_GAP = r"(?:\\{1,7}(?:\r?\n|[nrt])|\s)*+"
 _CODE_JOIN = _CODE_GAP + "(?:[,+.&%]|<<)" + _CODE_GAP
 _LABEL_THEN_STRING = (
@@ -138,7 +138,7 @@ _LABEL_THEN_STRING = (
     + _CODE_JOIN
     + "){0,3}+|"
     + _CODE_GAP
-    + r")(?:[bfruBFRU]{1,2}(?=\\{0,7}[\"']))?(\\{0,7}[\"'`])"
+    + r"(?<![\"'`]))(?:[bfruBFRU]{1,2}(?=\\{0,7}[\"']))?(\\{0,7}[\"'`])"
     + _REDACTED
     + r"((?:(?!\2)[^\s\"'\\]){8,256}+)(?=\2)"
 )

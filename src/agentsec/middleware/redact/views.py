@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import base64
-import bisect
+import functools
 import re
+import string
 from collections.abc import Callable, Iterable, Sequence
 
 _PCT = re.compile(r"%[0-9A-Fa-f]{2}")
@@ -54,6 +55,7 @@ _ESC = re.compile(
 # hide, but reads HTML references as written.
 _HTML_REF = re.compile(_HTML_REF_SRC)
 _WS = re.compile(r"\s")
+_TOKEN_CHARS = string.ascii_letters + string.digits + "_-+=./%"
 _TOKEN_RUN = re.compile(r"[A-Za-z0-9_\-+=./%]+")
 
 
@@ -149,8 +151,8 @@ def _esc_round(
     return "".join(out), s, e
 
 
-# An escape whose decoding may leave another: &amp;#112; or, for JSON, \\u0070.
-_ESC_TWICE = re.compile(r"(?i)&amp;|\\\\u")
+# An escape whose decoding may leave another: &amp;#112; or, for JSON, \\u0070 and \u0026quot;.
+_ESC_TWICE = re.compile(r"(?i)&amp;|\\\\u|\\u0026")
 
 
 def _esc_windows(
@@ -160,14 +162,76 @@ def _esc_windows(
     \\" around one) and HTML character references (&quot;, &#95;), as :func:`_pct_windows`.
     ``esc``: which escapes (_HTML_REF for HTML references alone). Empty when there is none."""
     spans = [m.span() for m in esc.finditer(text)]
+    return _windows(text, origin, spans, functools.partial(_esc_decoded, esc=esc))
 
-    def decode(chunk: str, starts: Sequence[int]) -> tuple[str, list[int], list[int]]:
-        view = _esc_round(chunk, starts, [i + 1 for i in starts], esc)
-        if _ESC_TWICE.search(chunk):  # double-encoded: one more round, no more
-            view = _esc_round(*view, esc)
-        return view
 
-    return _windows(text, origin, spans, decode)
+def _esc_decoded(
+    chunk: str, starts: Sequence[int], esc: re.Pattern[str]
+) -> tuple[str, list[int], list[int]]:
+    view = _esc_round(chunk, starts, [i + 1 for i in starts], esc)
+    if _ESC_TWICE.search(chunk):  # double-encoded: one more round, no more
+        view = _esc_round(*view, esc)
+    return view
+
+
+# A string that opens with one quote (a CSV cell, C#'s @"...", SQL's '...'), up to the next quote
+# that is not doubled, or the text's end, with a doubled one inside. What stands before the quote
+# opens a string and what follows starts one, so the text between two strings is not read.
+_DOUBLED_STRING = tuple(
+    re.compile(
+        rf"{q}(?:(?<![\w{q}\\)\]}}.!?]{q})|(?<=(?<!\w)[NnEeRrBbFfUu]{q}))"
+        rf"(?=(?:{q}{q})*+(?:\s*+[{{\[]|(?!\\\r?\n)[^\s,;:)\]}}|{q}]))([^{q}]*+(?:{q}{q}[^{q}]*+)++)"
+    )
+    for q in "\"'"
+)
+
+
+def _doubled_views(
+    text: str, starts: Sequence[int] | None, ends: Sequence[int] | None
+) -> list[tuple[str, list[int], list[int]]]:
+    """The strings of ``text`` with doubled quotes inside (JSON in a CSV column) read once more
+    with each pair as one quote, one string a line; up to 3 levels, for a CSV in a CSV."""
+    views: list[tuple[str, list[int], list[int]]] = []
+    for q, doubled in zip("\"'", _DOUBLED_STRING, strict=True):
+        if q + q not in text:
+            continue
+        view: tuple[str, Sequence[int], Sequence[int]] = (
+            text,
+            range(len(text)) if starts is None else starts,
+            range(1, len(text) + 1)
+            if starts is None
+            else [i + 1 for i in starts]
+            if ends is None
+            else ends,
+        )
+        for _ in range(3):
+            if q + q not in view[0]:
+                break
+            view = _undoubled(*view, q, doubled)
+            if view[0]:
+                views.append((view[0], list(view[1]), list(view[2])))
+    return views
+
+
+def _undoubled(
+    text: str, starts: Sequence[int], ends: Sequence[int], q: str, doubled: re.Pattern[str]
+) -> tuple[str, list[int], list[int]]:
+    out: list[str] = []
+    s: list[int] = []
+    e: list[int] = []
+    for m in doubled.finditer(text):
+        a, b = m.span(1)
+        while (at := text.find(q + q, a, b)) >= 0:
+            out.append(text[a : at + 1])
+            s.extend(starts[a : at + 1])
+            e.extend(ends[a:at])
+            e.append(ends[at + 1])
+            a = at + 2
+        # A key at one string's end does not read the next string as its value.
+        out.append(text[a:b] + "\n;\n")
+        s.extend((*starts[a:b], *[ends[b - 1]] * 3))
+        e.extend((*ends[a:b], *[ends[b - 1]] * 3))
+    return "".join(out), s, e
 
 
 def _windows(
@@ -189,19 +253,14 @@ def _windows(
     if spans:
         # An edge inside a run of token characters moves to the run's end, however long, so a
         # long escaped token (a 2k JWT) is never cut; then overlapping windows merge again.
-        runs = [m.span() for m in _TOKEN_RUN.finditer(text)]
-        run_starts = [s for s, _ in runs]
-
-        def _run_at(i: int, lo: int) -> tuple[int, int] | None:
-            k = bisect.bisect_right(run_starts, i) - 1
-            return runs[k] if k >= 0 and runs[k][0] + lo <= i < runs[k][1] else None
-
         merged: list[list[int]] = []
         for a, b in spans:
             # One character before the run, so the whitespace widening below keeps the word
             # in front of it (the "Bearer" of "Bearer <run>").
-            a = max(0, r[0] - 1) if (r := _run_at(a, 0)) else a
-            b = r[1] if (r := _run_at(b, 1)) else b
+            if _TOKEN_RUN.match(text, a):
+                a = max(0, len(text[:a].rstrip(_TOKEN_CHARS)) - 1)
+            if (r := _TOKEN_RUN.match(text, b)) and _TOKEN_RUN.match(text, b - 1):
+                b = r.end()
             if merged and a <= merged[-1][1]:
                 merged[-1][1] = max(merged[-1][1], b)
             else:

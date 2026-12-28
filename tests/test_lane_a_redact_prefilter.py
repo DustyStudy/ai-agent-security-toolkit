@@ -95,11 +95,6 @@ _FILES = sorted(
 _CORPUS = sorted({s for p in _FILES for s in _strings(p) if 4 <= len(s) <= 20_000})
 
 
-@pytest.fixture(autouse=True)
-def _filter_short_texts_too(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(scan, "_PREFILTER_MIN", 0)
-
-
 def _mutations(s: str, rng: random.Random) -> list[str]:
     swaps = {"=": ": ", ":": "=", "_": "-", "-": "_", '"': "'", "'": '"', " ": "\t"}
     flipped = "".join(c.swapcase() if rng.random() < 0.3 else c for c in s)
@@ -207,7 +202,7 @@ _BUILTIN = (*redact._RULES, *redact._RAW_RULES, redact._EMAIL)
 
 def test_most_builtin_rules_get_a_literal() -> None:
     analysed = redact._builtin_analysis()
-    assert set(analysed) == {r.pattern for r in _BUILTIN}
+    assert set(analysed) == {p for r in _BUILTIN for p in (r.pattern, r.lead) if p is not None}
     assert sum(need is not None for need, _ in analysed.values()) >= len(analysed) // 2
 
 

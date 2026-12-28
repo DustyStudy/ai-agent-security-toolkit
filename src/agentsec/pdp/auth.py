@@ -145,6 +145,8 @@ def mint_session(
 
     if not caller or any(c.isspace() for c in caller):
         raise ValueError("caller must be a non-empty name without spaces")
+    if session is not None and not session.strip():  # an unset variable would bind no session
+        raise ValueError("session must not be empty; leave it out to bind none")
     if not 1 <= ttl_s <= MAX_SESSION_TTL_S:
         raise ValueError(f"session credential TTL must be 1..{MAX_SESSION_TTL_S} seconds")
     ring = KeyRing.of(private_key)
@@ -156,7 +158,7 @@ def mint_session(
         "exp": iat + ttl_s,
         "jti": uuid.uuid4().hex,
     }
-    if session:
+    if session is not None:
         claims["sid"] = session
     header = {"alg": "EdDSA", "typ": SESSION_TYP, "kid": ring.kid}
     signing = (

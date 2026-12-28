@@ -568,7 +568,8 @@ def test_d5_classifier_service_answers_503_past_its_connection_limit(monkeypatch
             except (ConnectionError, urllib.error.URLError):
                 # Still over the cap: the 503 to a request with unread bytes can arrive as a
                 # reset on Windows (a known limit). Retry until the slot is given back.
-                time.sleep(0.05)
+                pass
+            time.sleep(0.05)
         else:
             pytest.fail("slot never released")
     finally:

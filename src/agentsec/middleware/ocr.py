@@ -175,6 +175,25 @@ def _views(img: Any, skipped: list[str]) -> Iterator[Any]:
         yield Image.alpha_composite(page, rgba).convert("RGB")
 
 
+_ORIENTATION = 0x0112  # the Exif tag: 2 to 8 turn or mirror the stored picture
+
+
+def _pictures(img: Any, skipped: list[str]) -> Iterator[Any]:
+    """:func:`_views` of the frame as stored and, with an Exif orientation, as a viewer turns it
+    (phone photos carry the tag; some viewers and models ignore it)."""
+    yield from _views(img, skipped)
+    try:
+        exif: Any = getattr(img, "getexif", dict)()
+        orientation = exif.get(_ORIENTATION, 1)
+    except Exception:  # noqa: BLE001  a viewer may still read what Pillow cannot
+        skipped.append("image: unreadable Exif data")
+        return
+    if orientation in range(2, 9):
+        from PIL import ImageOps
+
+        yield from _views(ImageOps.exif_transpose(img), skipped)
+
+
 def _image_text(data: bytes, skipped: list[str], deadline: float | None = None) -> str:
     import pytesseract
     from PIL import Image
@@ -209,7 +228,7 @@ def _image_text(data: bytes, skipped: list[str], deadline: float | None = None) 
                     )
                     break
                 img.load()
-                for view in _views(img, skipped):
+                for view in _pictures(img, skipped):
                     if _out_of_time(deadline, skipped):
                         return "\n".join(texts)
                     timeout = min(OCR_TIMEOUT_S, deadline - _now())

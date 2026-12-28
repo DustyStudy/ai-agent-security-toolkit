@@ -249,6 +249,18 @@ class Session:
     # commit re-check of an unchanged call with nothing recorded since does not fingerprint
     # it again.
     label_memo: tuple[Any, Any, bytes, Any] | None = field(default=None, repr=False, compare=False)
+    # Counting, tainting and recording are atomic per session, whichever guards share it (one
+    # per MCP server, say). Never one lock for every session: the commit re-check fingerprints
+    # the arguments again when something was recorded meanwhile, which takes seconds.
+    lock: threading.Lock = field(
+        default_factory=threading.Lock, init=False, repr=False, compare=False
+    )
+
+    def __getstate__(self) -> dict[str, Any]:  # a lock cannot be copied or pickled
+        return {k: v for k, v in self.__dict__.items() if k != "lock"}
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state, lock=threading.Lock())
 
     def __setattr__(self, name: str, value: Any) -> None:
         if name == "plan":
@@ -262,14 +274,18 @@ class Session:
         if source not in self.taint_sources:
             self.taint_sources.append(source)
 
-    def record_sensitive(self, source: str, value: Any, *, any_sink: bool = False) -> None:
+    def record_sensitive(
+        self, source: str, value: Any, *, any_sink: bool = False, strict: bool = False
+    ) -> None:
         """Remember what a ``returns_sensitive`` tool returned, so a ``public_sink`` call that
         repeats it is caught (``any_sink``: any ``side_effects`` call too). Integrations that
-        see tool results call :meth:`ToolGuard.record_result` instead."""
+        see tool results call :meth:`ToolGuard.record_result` instead (also for ``strict``)."""
         windows: set[bytes] = set()
         try:
             found = argchecks.value_fingerprints(value, windows=windows)
         except argchecks.Unreadable:
+            if strict:
+                raise
             found = None
         self.record_fingerprints(source, found, windows, any_sink=any_sink)
 
@@ -278,7 +294,7 @@ class Session:
     ) -> None:
         """Store what :meth:`record_sensitive` computed (``found`` None: unreadable). The PDP
         computes outside its session lease and calls this under it. Changes both sets."""
-        with _COMMIT_LOCK:
+        with self.lock:
             if source not in self.sensitive_sources:
                 self.sensitive_sources.append(source)
             if found is None:  # too deep, too encoded or too large to fingerprint: fail closed
@@ -301,10 +317,6 @@ Approver = Callable[[ToolCall, Decision], bool | Awaitable[bool]]
 
 _ASYNC_APPROVER_REASON = "approver is async; use aauthorize()/aexecute() instead of the sync API"
 _NON_BOOL_APPROVER_REASON = "approver returned a non-boolean answer"
-
-# One lock for every guard: a Session shared by several guards (one per MCP server, say) must
-# still count and taint atomically, and the critical section is a few dictionary operations.
-_COMMIT_LOCK = threading.Lock()
 
 # The audit id of the call being decided, on its tool_request, tool_decision, approval,
 # policy_hook and tool_result records: a log reader (policy-learn) pairs concurrent calls of
@@ -430,7 +442,6 @@ class ToolGuard:
             for rule in policy.tools.values()
             for arg in rule.args.values()
         )
-        self._lock = _COMMIT_LOCK
         self.default_session = Session()
         self._labels(self.default_session)
 
@@ -569,7 +580,7 @@ class ToolGuard:
         cap = self.policy.max_total_calls
         if cap is not None and session.total_calls >= cap:
             reasons.append(f"session total limit of {cap} tool calls reached")
-        with self._lock:
+        with session.lock:
             rate = self._rate_reason(session)
         if rate is not None:
             reasons.append(rate)
@@ -700,6 +711,7 @@ class ToolGuard:
         # Policy-wide checks scoped to fetch targets; the tool's own entry is not scoped.
         scoped = set(self.policy.arg_checks_targets_only) - set(rule.arg_checks)
         out: list[tuple[str, str]] = []
+        budget = [argchecks.HOST_BUDGET]  # for the whole call
         for arg_name, value in call.arguments.items():
             declared = rule.args.get(arg_name)
             kind = declared.type if declared is not None else "any"
@@ -712,13 +724,11 @@ class ToolGuard:
                 active = {c: a for c, a in active.items() if c not in scoped}
             if not active:
                 continue
-            # The argument is a host by name: a value without a scheme is a host too.
-            bare = isinstance(value, str) and argchecks.is_host_arg(str(arg_name), declared_type)
             # A url rule that blocks private hosts has checked the argument's own URL.
             own_url_checked = kind == "url" and declared is not None and declared.block_private
             hit: dict[str, str] = {}
             try:
-                if "ssrf" in active and (headers := argchecks.host_overrides(value)):
+                if "ssrf" in active and (headers := argchecks.host_overrides(value, str(arg_name))):
                     hit["ssrf"] = f"a {headers[0]!r} header override"
                 # An undeclared name (allow_extra_args) is the caller's text too: read it as a key.
                 scanned = value if declared is not None else {arg_name: value}
@@ -730,7 +740,8 @@ class ToolGuard:
                             why = argchecks.ssrf_reasons(
                                 text,
                                 skip_start=own_url_checked and not is_key,
-                                bare_host=bare and not is_key,
+                                prose=argchecks.is_content_arg(str(arg_name)),
+                                budget=budget,
                             )
                             if why:
                                 hit[check] = "; ".join(why[:3])
@@ -738,6 +749,16 @@ class ToolGuard:
                             continue  # resolved and checked against its roots
                         elif argchecks.payload_hits(text, check):
                             hit[check] = check
+                if "ssrf" in active and "ssrf" not in hit and not own_url_checked:
+                    # A host by its argument's name: a value without a scheme is one too.
+                    for text, names_only in argchecks.host_texts(
+                        str(call.name), str(arg_name), value, declared_type, budget=budget
+                    ):
+                        if why := argchecks.bare_host_reasons(
+                            text, names_only=names_only, budget=budget
+                        ):
+                            hit["ssrf"] = "; ".join(why[:3])
+                            break
             except argchecks.Unreadable as exc:
                 hit = dict.fromkeys(active, str(exc))
             for check, detail in hit.items():
@@ -752,6 +773,8 @@ class ToolGuard:
         return out
 
     def _dataflow_reason(self, call: ToolCall, rule: ToolRule, session: Session) -> str | None:
+        # Counted before the sets are read: what is recorded in between must miss the memo.
+        sizes = (len(session.sensitive), len(session.dlp_sensitive))
         recorded = session.dlp_sensitive if rule.side_effects else set()
         if rule.public_sink:
             recorded = recorded | session.sensitive
@@ -768,13 +791,7 @@ class ToolGuard:
         # not serialise to JSON are always checked again.
         digest = _arguments_digest(call.arguments)
         memo = session.flow_memo
-        state = (
-            len(session.sensitive),
-            len(session.dlp_sensitive),
-            digest or b"",
-            rule.side_effects,
-            rule.public_sink,
-        )
+        state = (*sizes, digest or b"", rule.side_effects, rule.public_sink)
         if digest is not None and memo is not None and memo[0] is call and memo[1] == state:
             return memo[2]
         why = self._dataflow_hit(call, recorded, sources)
@@ -798,24 +815,36 @@ class ToolGuard:
             return f"{_DATAFLOW_PREFIX} ({sources})? the arguments are {exc}"
         return None
 
-    def record_result(self, call_name: str, result: Any, session: Session | None = None) -> None:
+    def record_result(
+        self,
+        call_name: str,
+        result: Any,
+        session: Session | None = None,
+        *,
+        strict: bool = False,
+    ) -> None:
         """Record a tool's result for the write-back check: all of it if the tool is
         ``returns_sensitive``, and with ``dataflow.dlp_results`` what DLP finds in any
-        tool's result (an SSN, a card number, a key; not emails or allowlisted values)."""
+        tool's result (an SSN, a card number, a key; not emails or allowlisted values).
+
+        A result these checks cannot read refuses the session's later sink calls. ``strict``:
+        raise :class:`argchecks.Unreadable` instead, with nothing recorded, for a caller that
+        then withholds the result; not under a policy without sinks, which has no such call."""
         session = session or self.default_session
+        strict = strict and any(r.public_sink or r.side_effects for r in self.policy.tools.values())
         rule = self.policy.tools.get(call_name) if isinstance(call_name, str) else None
         labels = self._labels(session)
         if labels is not None:
             if rule is None or rule.returns_untrusted:  # an unknown tool's result: fail closed
-                labels.record(str(call_name), result)
+                labels.record(str(call_name), result, strict=strict)
             if rule is not None and rule.returns_sensitive:
-                labels.record(call_name, result, untrusted=False, sensitive=True)
+                labels.record(call_name, result, untrusted=False, sensitive=True, strict=strict)
         if rule is not None and rule.returns_sensitive:
-            session.record_sensitive(call_name, result)
+            session.record_sensitive(call_name, result, strict=strict)
         elif rule is None and any(r.returns_sensitive for r in self.policy.tools.values()):
             # A result from a tool the policy does not know (or a gateway history message with
             # no matching call): it may be what a returns_sensitive tool returned.
-            session.record_sensitive(str(call_name), result)
+            session.record_sensitive(str(call_name), result, strict=strict)
         if not self.policy.dataflow.dlp_results or self.dlp is None:
             return
         values: list[str] = []
@@ -823,6 +852,8 @@ class ToolGuard:
             # Once per distinct string: a repeat adds no value (they are fingerprinted as a set).
             texts = list(dict.fromkeys(t for t, _key in argchecks.record_strings(result)))
         except argchecks.Unreadable:
+            if strict:
+                raise
             session.record_sensitive(f"dlp:{call_name}", result, any_sink=True)  # overflows
             return
         for text in texts:
@@ -834,12 +865,12 @@ class ToolGuard:
                     if m.action != "allowed" and m.kind != "email"  # emails are everywhere
                 ]
         if values:
-            session.record_sensitive(f"dlp:{call_name}", values, any_sink=True)
+            session.record_sensitive(f"dlp:{call_name}", values, any_sink=True, strict=strict)
 
     def _labels(self, session: Session) -> ValueLabels | None:
         """The session's value labels, created on first use when the policy turns them on."""
         if session.flow is None and self.policy.flow.value_labels:
-            with _COMMIT_LOCK:
+            with session.lock:
                 if session.flow is None:
                     session.flow = ValueLabels()
         return session.flow
@@ -968,7 +999,10 @@ class ToolGuard:
                     decision = self._approver_failed(call, session, decision, exc)
                 else:
                     decision = self._answer(call, session, decision, answer)
-        return self._commit(call, session, await self._adns_checked(call, decision))
+        decision = await self._adns_checked(call, decision)
+        # Off the event loop, as its re-check may fingerprint large arguments again. A caller
+        # cancelled here may still be counted and tainted, which only refuses more.
+        return await asyncio.to_thread(self._commit, call, session, decision)
 
     def _ask(self, approver: Approver, call: ToolCall, decision: Decision) -> Any:
         """The sync approver's answer; TimeoutError past ``approval_timeout_s``."""
@@ -1178,7 +1212,7 @@ class ToolGuard:
     def _commit(self, call: ToolCall, session: Session, decision: Decision) -> Decision:
         monitor = self.policy.monitor
         if decision.allowed or monitor:
-            with self._lock:
+            with session.lock:
                 # evaluate() ran without the lock (and an approver may have blocked for a
                 # long time), so concurrent calls could all have passed the limit check.
                 # Re-check and count atomically so a limit really is a limit. This section
@@ -1297,12 +1331,15 @@ class ToolGuard:
         fn: Callable[..., Any],
         session: Session | None = None,
         refuse: str | None = None,
+        *,
+        record: bool = True,
     ) -> Any:
         """Async :meth:`execute`.
 
         ``fn`` may be a coroutine function or an ordinary function. Ordinary functions run in
         a worker thread so a blocking tool cannot stall the event loop. ``refuse``: as for
-        :meth:`authorize`.
+        :meth:`authorize`. ``record=False``: ``fn`` calls :meth:`record_result` for its own
+        result (what it raises is still recorded here).
         """
         session = session or self.default_session
         call = self._snapshot(call)
@@ -1325,7 +1362,8 @@ class ToolGuard:
         except Exception as exc:
             await asyncio.to_thread(self._record_failure, call.name, exc, session)
             raise
-        await asyncio.to_thread(self.record_result, call.name, result, session)
+        if record:
+            await asyncio.to_thread(self.record_result, call.name, result, session)
         # Off the event loop: redacting a large result for the record takes seconds.
         with _scope(_CALL_ID, cid):  # to_thread copies the context, so the record gets the id
             await asyncio.to_thread(
@@ -1429,7 +1467,7 @@ class ToolGuard:
         return self._rate_reason(session)
 
     def _rate_reason(self, session: Session) -> str | None:
-        """Call with ``_COMMIT_LOCK`` held: it prunes ``session.call_times``."""
+        """Call with ``session.lock`` held: it prunes ``session.call_times``."""
         rate = self.policy.rate_limit
         if rate is None:
             return None

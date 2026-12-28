@@ -10,6 +10,7 @@ from agentsec.middleware.dlp import DEFAULT_DLP, DlpPolicy
 from agentsec.middleware.redact import DEFAULT_MAX_SCAN_CHARS, redact_text
 from agentsec.middleware.redact import folded as _folded
 from agentsec.middleware.validators.base import Action, Violation
+from agentsec.middleware.validators.decoding import _string_levels
 from agentsec.middleware.validators.readings import _BARE_MIN, _also_decoded, _bare
 from agentsec.middleware.validators.rendering import _TABLE_BREAK
 
@@ -218,6 +219,26 @@ def _shown(text: str, undrawn: re.Pattern[str], erase: bool) -> tuple[str, list[
     return "".join(out), index
 
 
+# What a reader skips where a quote or a hard line break goes on: the ">" markers that start a
+# line ("&gt;" too), and a backslash that ends one. The second pattern also takes any other signs
+# that start one (list and comment markers, a task's box), but no start of markup, and the "|"
+# that ends a table row.
+_INDENT = r"[^\S\r\n\u2028\u2029]*+"
+_LINE_MARKS, _LIST_MARKS = (
+    re.compile(
+        rf"(?<![^\r\n\u2028\u2029]){_INDENT}"
+        rf"(?:(?:&(?i:gt|#0*+62|#x0*+3e);?|\\?{sign}){_INDENT})++|\\(?=[\r\n]){end}"
+    )
+    for sign, end in (
+        (">", ""),
+        (
+            r"(?:[^\w\s<\[`&\\]|\d{1,9}[.)](?=\s)|\[[ xX]\](?=\s))",
+            rf"|\|{_INDENT}(?=[\r\n\u2028\u2029])",
+        ),
+    )
+)
+
+
 class ProtectedStringValidator:
     """Blocks output containing strings that must never leave the system.
 
@@ -333,7 +354,18 @@ class ProtectedStringValidator:
         return [(start, end) for _, start, end in self._found(text, self._protected)]
 
     def check(self, text: str) -> list[Violation]:
-        return _also_decoded(text, self._check)
+        found = _also_decoded(text, self._check)
+        if found:
+            return found
+        # Any of a mark's characters may be written as a string escape (JSON's "\u003e").
+        for level in (text, *_string_levels(text, lines=True)):
+            seen = {level}
+            for marks in (_LINE_MARKS, _LIST_MARKS):
+                if (joined := marks.sub(" ", level)) not in seen:
+                    if found := _also_decoded(joined, self._check):
+                        return found
+                    seen.add(joined)
+        return []
 
     def _check(self, text: str) -> list[Violation]:
         return [

@@ -101,7 +101,7 @@ agentsec audit verify audit.jsonl --key file:/etc/agentsec/chain.key \
 check: it prints nothing and exits 0 on a log with no records, unless a checkpoint shows the log was
 cut; summary prints nothing for a log that
 fails them. Repeat `--key` to verify across a key rotation (section 1a). A chain key, given or from `AGENTSEC_AUDIT_KEY`,
-means the log must be keyed: to verify an old unkeyed log, run with `AGENTSEC_AUDIT_KEY=`, no `--key` and `--allow-unkeyed`. A `--key` that names no key (empty, from an unset variable in a script, or `none`) is an error (exit 2). Library: `verify_file(path, checkpoint=, keys=)`
+means the log must be keyed: to verify an old unkeyed log, run with `AGENTSEC_AUDIT_KEY=`, no `--key` and `--allow-unkeyed`. A `--key` that names no key (empty, from an unset variable in a script, or `none`) is an error (exit 2), and so is an empty `--checkpoint` or `--pubkey`. Library: `verify_file(path, checkpoint=, keys=)`
 returns `VerifyResult.status` in `keyed | unkeyed | broken | truncated | unknown_key | key_required |
 checkpoint_required` (the last only with `start_seq=`)
 (`require_keyed=` defaults to true when `keys` are given; `checkpoint=` takes one checkpoint or a list,
@@ -148,7 +148,9 @@ once on the anchors that work, not on one that failed. While no anchor that stor
 blocks wait and an ERROR says so: one background thread tries again every `INTERVAL_S` or 60 seconds,
 whichever is less, until they are anchored, also when no record or probe follows. That thread does not
 keep the process alive: a process that ends during the outage leaves them unanchored, unless the
-shutdown call below reaches an anchor.
+shutdown call below reaches an anchor. It also ends once no logger on that file is left in the process
+(the PDP keeps the chain between requests, and loggers made with `bind()` share the first one's): if
+you make a logger per call, keep one alive.
 
 Which calls wait for an upload:
 
@@ -283,6 +285,11 @@ What the verifier says when files are missing:
 Each replica writes its own chain to its own file. Set `AGENTSEC_REPLICA_ID` (Helm: the pod name);
 every record and checkpoint then carries `replica_id`. Verify one replica file at a time against that
 replica's anchor directory. Never point two processes at one file: the chain forks.
+`agentsec serve` (the gateway), `pdp serve`, `pdp clear-session --audit` and `audit-rotate` refuse
+(exit 2) a file that another of them is writing, by a lock on `<file>.lock`, so the file's folder must be
+writable. The lock file is private to the log's owner: run these commands as that account or as root. The
+LiteLLM plugin, the Claude Code hook and your own `FileSink` take no such lock: stop them before
+`audit-rotate`.
 
 ## 5. Record fields (0.26)
 
@@ -311,9 +318,15 @@ that secret starts. Some ordinary text reads the same way and loses the rest of 
 characters in one unbroken run of token characters (a large base64 blob), or the same length with no
 blank, slash or closing quote after a `scheme://host:port` (a comma-joined broker list, a long query
 string). A quoted value under a credential name (over several lines, a CSV cell, a cookie) that is
-still open at the cut ends the preview too. `sha256` and `length` are not affected. Not covered: a
-value longer than that, with blanks in it, whose name comes only after it
-(`"value": "...", "name": "DB_PASSWORD"`), as the cut drops the name.
+still open at the cut ends the preview too, and so does a heredoc under one (`client_secret = <<EOT`,
+`read -r client_secret <<EOT`), also as HTML (`&lt;&lt;EOT`) or a percent-encoded form writes it. There is no preview if so many
+heredocs of up to 256 lines under credential names are open at the cut that a rule could not read each
+to its end within 256 lines. A placeholder under such a name (`password: <<redacted>>`) reads as a
+heredoc. `sha256` and `length` are not affected. Not covered: a value longer than that, with blanks in
+it, whose name comes only after it (`"value": "...", "name": "DB_PASSWORD"`), as the cut drops the
+name; and what the redaction rules do not read in a text that is not cut either: a quoted value past
+its first 16 further lines (table cells apart) and, in a heredoc of over 256 lines, all but the first
+16.
 
 **One record has a redaction budget.** Redacting a record is charged 1,048,576 characters at most: its
 text, plus 32 for each list item or object entry, about 400 for each new label checked (some 2,300
@@ -410,4 +423,6 @@ Some requests are refused in monitor mode too, and their records are `block` the
   `execute_tool {gen_ai.tool.name}` spans with `gen_ai.operation.name`, `gen_ai.tool.name`,
   `gen_ai.tool.call.id`, `gen_ai.agent.id`, `gen_ai.conversation.id`; decisions go in `agentsec.*`
   attributes; a block sets span status ERROR. Only ids, names and decision scalars are exported,
-  never prompt, output or argument content. Needs `opentelemetry-api` plus your SDK/exporter.
+  never prompt, output or argument content. A record whose `ts` OTLP cannot hold (before 1970 or
+  after 2554) gets the time of its export. A lone surrogate (a tool named `"x\ud800"`), which
+  OTLP's UTF-8 strings cannot hold, becomes U+FFFD. Needs `opentelemetry-api` plus your SDK/exporter.

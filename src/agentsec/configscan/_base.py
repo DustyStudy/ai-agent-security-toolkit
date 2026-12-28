@@ -7,6 +7,7 @@ import json
 import os
 import re
 from dataclasses import dataclass, field
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
@@ -53,6 +54,8 @@ AGENT_DIRS = frozenset(
         ".zed",
     }
 )
+# Copilot's agent directories, only directly under .github.
+_COPILOT_DIRS = frozenset({"agents", "copilot", "skills"})
 # Names are compared casefolded: on Windows and macOS an agent opens agents.md as AGENTS.md.
 _INSTRUCTION_NAMES = frozenset(
     {
@@ -127,6 +130,7 @@ _YAML_SUFFIXES = (".yaml", ".yml")
 YAML_SUFFIXES = _YAML_SUFFIXES
 _YAML_SET = "tag:yaml.org,2002:set"
 _YAML_MERGE = "tag:yaml.org,2002:merge"
+_YAML_INT = "tag:yaml.org,2002:int"
 # What YAML 1.2 reads as a number where PyYAML (YAML 1.1) reads a string: 1e3, 0o17, 08.
 _YAML12_NUMBER = re.compile(
     r"[-+]?(\.[0-9]+|[0-9]+(\.[0-9]*)?)([eE][-+]?[0-9]+)?|0o[0-7]+|0x[0-9a-fA-F]+"
@@ -163,6 +167,8 @@ class ConfigScan:
     _walk_count: int = field(default=0, repr=False, compare=False)
     # Secret digests this scan has made, as sha256 of (name, value): see _MAX_SCAN_SECRETS.
     _digests: set[str] = field(default_factory=set, repr=False, compare=False)
+    # What the model server check keeps while one file's entries are read; None at a new file.
+    _servers: Any = field(default=None, repr=False, compare=False)
 
     @property
     def fingerprints(self) -> dict[str, str]:
@@ -193,7 +199,9 @@ def _sha256(data: bytes) -> str:
 def _classify(parts: tuple[str, ...]) -> str | None:
     name = parts[-1].casefold()
     above = [p.casefold() for p in parts[:-1]]
-    in_agent_dir = not AGENT_DIRS.isdisjoint(above)
+    in_agent_dir = not AGENT_DIRS.isdisjoint(above) or any(
+        a == ".github" and b in _COPILOT_DIRS for a, b in pairwise(above)
+    )
     if (
         name in _INSTRUCTION_NAMES
         or name.endswith(_INSTRUCTION_SUFFIXES)
@@ -218,6 +226,8 @@ def _classify(parts: tuple[str, ...]) -> str | None:
         # Visual Studio's solution-level MCP servers.
         or (name == "mcp.json" and above[-1:] == [".vs"])
         or (name.endswith(".json") and above[-2:] == [".github", "hooks"])
+        # Copilot CLI starts the servers these name.
+        or (name in ("mcp.json", "lsp.json") and above[-1:] == [".github"])
         or (in_agent_dir and name.endswith(_YAML_SUFFIXES))
         # A custom command (.gemini/commands/x.toml) is a prompt the agent runs by name.
         or (in_agent_dir and name.endswith(".toml") and "commands" in above)
@@ -245,6 +255,17 @@ def _no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return out
 
 
+_MAX_INT_CHARS = 3000  # even in hex, under the 4300 digits Python turns into text
+
+
+def _short_int(loader: Any, node: Any) -> Any:
+    """An integer, refused when long: PyYAML builds a YAML 1.1 base-60 one (``1:00:00...``) by
+    multiplying a growing number once a part."""
+    if len(loader.construct_scalar(node)) > _MAX_INT_CHARS:
+        raise yaml.constructor.ConstructorError(None, None, "integer too long", node.start_mark)
+    return loader.construct_yaml_int(node)
+
+
 class BoundedYamlLoader(yaml.SafeLoader):
     """Safe YAML with aliases and merge keys allowed, for files where they are ordinary (Compose,
     workflows), but merges bounded: PyYAML copies every key a ``<<`` merges in, so nested merges
@@ -263,6 +284,10 @@ class BoundedYamlLoader(yaml.SafeLoader):
                         if self._merged > self.MAX_MERGED:
                             raise ValueError("merge keys expand past the limit")
         super().flatten_mapping(node)
+
+
+# Registered, not overridden: PyYAML calls the function its table holds.
+BoundedYamlLoader.add_constructor(_YAML_INT, _short_int)
 
 
 class _YamlLoader(yaml.SafeLoader):
@@ -310,6 +335,9 @@ class _YamlLoader(yaml.SafeLoader):
         if len(mapping) != len(node.value) or not all(isinstance(k, str) for k in mapping):
             raise ValueError("duplicate or non-string key")
         return mapping
+
+
+_YamlLoader.add_constructor(_YAML_INT, _short_int)
 
 
 def _load_yaml(text: str) -> dict[str, Any]:

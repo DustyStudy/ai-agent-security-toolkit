@@ -76,7 +76,8 @@ _MAX_REF_PARTS = 255
 
 def _reads_through(context: tuple[str, ...], parts: tuple[str, ...]) -> bool:
     """Would an agent read settings through this directory: an agent directory, one under it,
-    ``.vscode``, ``.github/hooks`` or ``.github`` (whose ``hooks`` it reads)."""
+    ``.vscode``, ``.github/hooks`` or ``.github`` (whose ``hooks`` and Copilot folders it
+    reads)."""
     path = (*context, *parts)
     return any(_classify((*path, *probe)) for probe in (("settings.json",), ("hooks", "x.json")))
 

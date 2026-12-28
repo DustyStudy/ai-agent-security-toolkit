@@ -246,12 +246,11 @@ def provenance(chunk: Chunk) -> dict[str, Any]:
 
 
 def _value_labels(session: Session) -> ValueLabels:
-    """The session's value labels, created as ToolGuard creates them (under its commit lock)."""
+    """The session's value labels, created as ToolGuard creates them (under the session's lock)."""
     from agentsec.flow.check import ValueLabels
-    from agentsec.sandbox.guard import _COMMIT_LOCK
 
     if session.flow is None:
-        with _COMMIT_LOCK:
+        with session.lock:
             if session.flow is None:
                 session.flow = ValueLabels()
     return session.flow

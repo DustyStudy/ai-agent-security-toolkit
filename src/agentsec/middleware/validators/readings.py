@@ -8,6 +8,7 @@ import unicodedata
 from collections.abc import Callable
 
 from agentsec.middleware.cancel import checkpoint
+from agentsec.middleware.redact import shared_lines
 from agentsec.middleware.validators.base import Violation
 from agentsec.middleware.validators.bidi import _bidi_rtl, _bidi_shown
 from agentsec.middleware.validators.decoding import (
@@ -26,11 +27,13 @@ from agentsec.middleware.validators.markdown import (
 from agentsec.middleware.validators.rendering import _drop_underscores, _fostered, _rendered
 
 
-def _readings(text: str) -> list[str]:
-    """The decoded and rendered readings of ``text`` (see _also_decoded)."""
+def _readings(text: str, foster: bool = True) -> list[str]:
+    """The decoded and rendered readings of ``text`` (see _also_decoded). ``foster``: also of its
+    fostered layout, read once: a table tag that removing another one builds is text."""
     decoded: list[str] = []
-    if "<" in text and (fostered := _fostered(text)) != text:
-        decoded += [fostered, *_readings(fostered)]  # "123-45-<table><td>x</td>6789</table>"
+    if foster and "<" in text and (fostered := _fostered(text)) != text:
+        # "123-45-<table><td>x</td>6789</table>"
+        decoded += [fostered, *_readings(fostered, foster=False)]
     if "&" in text:
         decoded.append(_unescape(text))
     if "\\" in text:
@@ -54,7 +57,10 @@ def _readings(text: str) -> list[str]:
     # does "\u202b<second half>\u200f<first half>\u202c". Read every reading so (markup,
     # entities, escapes removed) as a bidi client shows it.
     return decoded + [
-        shown for r in dict.fromkeys((text, *decoded)) if _bidi_rtl(r) for shown in _bidi_shown(r)
+        shown
+        for r in dict.fromkeys((text, *decoded))
+        if _bidi_rtl("".join(set(r)))  # any one character makes it so
+        for shown in _bidi_shown(r)
     ]
 
 
@@ -81,10 +87,11 @@ def _also_decoded(text: str, check: Callable[[str], list[Violation]]) -> list[Vi
 
     Text holding "%" is read URL-decoded too (see _percent_views): a tool's server decodes
     "%5AEBRA" in a query string to "ZEBRA"."""
-    found = check(text)
-    for variant in _variants(text):
-        checkpoint()  # a timed-out check stops here, not after every reading
-        found += [v for v in check(variant) if v not in found]
+    with shared_lines():  # the readings share most of their lines
+        found = check(text)
+        for variant in _variants(text):
+            checkpoint()  # a timed-out check stops here, not after every reading
+            found += [v for v in check(variant) if v not in found]
     return found
 
 

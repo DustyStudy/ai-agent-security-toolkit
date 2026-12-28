@@ -35,6 +35,37 @@ class _Media(str):
     __slots__ = ()
 
 
+# The texts of a stream while it is read, each as its pieces: adding every delta to one string
+# would copy the whole text per delta.
+_Groups = dict[tuple[Any, ...], list[str]]
+
+
+class _Pieces(list[str]):
+    """A string field of the answer that later deltas extended: its pieces (see :func:`_whole`)."""
+
+
+_Open = list[tuple[dict[str, Any], str]]  # the fields that hold _Pieces
+
+
+def _extend(holder: dict[str, Any], key: str, text: str, fields: _Open) -> None:
+    old = holder.get(key)
+    if isinstance(old, _Pieces):
+        old.append(text)
+    else:
+        holder[key] = _Pieces([old if isinstance(old, str) else "", text])
+        fields.append((holder, key))
+
+
+def _whole(fields: _Open) -> None:
+    for holder, key in fields:
+        holder[key] = "".join(holder[key])
+
+
+def _texts(groups: _Groups) -> list[str]:
+    # A lone piece as it is: it may be a _Media.
+    return [g[0] if len(g) == 1 else "".join(g) for g in groups.values()]
+
+
 def _echoed(response: Any, request: Mapping[str, Any]) -> list[str]:
     """Responses keys that echo the request's own value unchanged: not model output. Any other
     value under them (a hostile upstream may put text there) is output-checked."""
@@ -65,7 +96,8 @@ def assemble(
         return _anthropic(items)
     if all(isinstance(v.get("choices"), list) for v in items):
         answer: dict[str, Any] = {}
-        joined: dict[tuple[Any, ...], str] = {}  # a client reading choices[0] joins every index
+        fields: _Open = []
+        joined: _Groups = {}  # a client reading choices[0] joins every index
         calls_at: list[Any] = []  # the one choice index that may carry tool calls
         last: Mapping[str, Any] = {}
         for v in items:
@@ -79,7 +111,7 @@ def assemble(
             # outgrow the scan limit on them alone).
             fresh = {k: x for k, x in v.items() if k == "choices" or last.get(k, v) != x}
             last = v
-            _merge(answer, fresh)
+            _merge(answer, fresh, fields)
             rest = {k: x for k, x in fresh.items() if k != "choices"}
             _join(joined, rest, (), at=("chunk",), part=())
             for choice in v["choices"]:
@@ -91,12 +123,13 @@ def assemble(
                 calls_at = calls_at or ([choice.get("index")] if calls else [])
                 skip = [c.arg_path for c in calls if c.arg_path]
                 _join(joined, choice, skip, at=("choice",), part=())
-        return answer, list(joined.values()), []
+        _whole(fields)
+        return answer, _texts(joined), []
     raise _Bad("unrecognised stream items")
 
 
 def _join(
-    groups: dict[tuple[Any, ...], str],
+    groups: _Groups,
     node: Any,
     skip: Any,
     *,
@@ -110,19 +143,19 @@ def _join(
     its own text, and so are the item's dict keys. Media strings are kept as :class:`_Media`."""
     names = "\n".join(dict.fromkeys(_keys(node, frozenset(skip))))
     if names:  # the same keys in every event are one text, checked once
-        groups[("keys", names)] = names
+        groups[("keys", names)] = [names]
     for s in strings(node, answer=True, skip=skip, every=True):
         if s.kind == "media":
-            groups[("media", len(groups))] = _Media(s.text)
+            groups[("media", len(groups))] = [_Media(s.text)]
             continue
         if part is None or s.path[: len(part)] != part:
             # Its own text (a later value may replace it for the client): one check per text.
-            groups[("own", s.text)] = s.text
+            groups[("own", s.text)] = [s.text]
             continue
         keys: list[tuple[Any, ...]] = [("delta", *at, s.path)]
         keys += [("across", *a, s.path) for a in across]
         for key in keys:
-            groups[key] = groups.get(key, "") + s.text
+            groups.setdefault(key, []).append(s.text)
 
 
 # SSE comments a client may get: empty or a keepalive word. Any other comment text is refused.
@@ -141,9 +174,10 @@ def _comment_only(raw: bytes) -> bool:
     return all(_keepalive(ln) for ln in lines)
 
 
-def _merge(acc: dict[str, Any], new: Mapping[str, Any]) -> None:
-    """Merge one chunk into the answer as the OpenAI SDK does: strings concatenate, lists of
-    indexed dicts merge per ``index``, ``type`` takes the last value, ``id``/``index`` the first."""
+def _merge(acc: dict[str, Any], new: Mapping[str, Any], fields: _Open) -> None:
+    """Merge one chunk into the answer as the OpenAI SDK does: strings concatenate (as pieces,
+    listed in ``fields``), lists of indexed dicts merge per ``index``, ``type`` takes the last
+    value, ``id``/``index`` the first."""
     for k, v in new.items():
         old = acc.get(k)
         if v is None:
@@ -152,7 +186,7 @@ def _merge(acc: dict[str, Any], new: Mapping[str, Any]) -> None:
             # Built by merging, never copied whole: nested indexed lists are merged per entry
             # as the SDK does, even within the first chunk.
             acc[k] = {} if isinstance(v, dict) else []
-            _merge(acc, {k: v})
+            _merge(acc, {k: v}, fields)
         elif old is None:
             acc[k] = v
         elif (
@@ -163,12 +197,14 @@ def _merge(acc: dict[str, Any], new: Mapping[str, Any]) -> None:
             # Scalars only: a structured value kept or replaced here would leave the check.
             if k == "type":
                 acc[k] = v
-        elif isinstance(old, str) and isinstance(v, str):
-            acc[k] = old + v
+        elif isinstance(old, str | _Pieces) and isinstance(v, str):
+            _extend(acc, k, v, fields)
+        elif isinstance(old, _Pieces):
+            raise _Bad("stream field changes type")
         elif isinstance(old, dict) and isinstance(v, dict):
             if k == "function_call" and old:
                 _continues(old, {k: v})
-            _merge(old, v)
+            _merge(old, v, fields)
         elif isinstance(old, list) and isinstance(v, list):
             for part in v:
                 if not _indexed(part):
@@ -181,10 +217,10 @@ def _merge(acc: dict[str, Any], new: Mapping[str, Any]) -> None:
                     raise _Bad("stream list index is not a position")
                 if at == len(old):
                     old.append({})
-                    _merge(old[-1], part)
+                    _merge(old[-1], part, fields)
                 elif isinstance(old[at], dict) and old[at].get("index") == at:
                     _continues(old[at], part)
-                    _merge(old[at], part)
+                    _merge(old[at], part, fields)
                 else:
                     raise _Bad("stream list index is not a position")
         elif isinstance(old, str | dict | list) or isinstance(v, str | dict | list):
@@ -258,8 +294,9 @@ def _anthropic(
     message: dict[str, Any] = {}
     blocks: dict[int, dict[str, Any]] = {}
     started = False
-    joined: dict[tuple[Any, ...], str] = {}
-    jsons: dict[int, str] = {}  # partial_json per block: never a key a block could hold
+    joined: _Groups = {}
+    fields: _Open = []
+    jsons: dict[int, list[str]] = {}  # partial_json per block: never a key a block could hold
     extra: list[_Call] = []
     try:
         for ev in events:
@@ -296,7 +333,7 @@ def _anthropic(
                 blocks[len(blocks)] = dict(ev["content_block"])
             elif kind == "content_block_delta":
                 at = int(ev["index"])
-                jsons[at] = jsons.get(at, "") + _block_delta(blocks[at], ev["delta"])
+                jsons.setdefault(at, []).append(_block_delta(blocks[at], ev["delta"], fields))
             elif kind == "message_delta":
                 message.update(ev.get("delta") or {})
                 if isinstance(ev.get("usage"), dict):
@@ -305,7 +342,9 @@ def _anthropic(
                 raise _Bad("error event in stream")
             elif kind not in _ANTHROPIC_EVENTS:
                 raise _Bad("unknown stream event type")  # never echoed: upstream-chosen text
-        for at, raw in jsons.items():
+        _whole(fields)
+        for at, pieces in jsons.items():
+            raw = "".join(pieces)
             if raw and blocks[at].get("input"):
                 # The client got the start input as sent; only the delta input is checked.
                 raise _Bad("tool_use start input replaced by input deltas")
@@ -316,7 +355,7 @@ def _anthropic(
     except Exception as exc:  # KeyError, TypeError, ValueError: malformed events
         raise _Bad("malformed stream event") from exc
     message["content"] = [blocks[i] for i in sorted(blocks)]
-    return message, list(joined.values()), extra
+    return message, _texts(joined), extra
 
 
 # The one field each delta type carries, as the SDK applies it: any other shape is refused.
@@ -329,7 +368,7 @@ _DELTAS = {
 }
 
 
-def _block_delta(block: dict[str, Any], delta: Mapping[str, Any]) -> str:
+def _block_delta(block: dict[str, Any], delta: Mapping[str, Any], fields: _Open) -> str:
     """Apply one delta to its block; returns its partial JSON ("" for other types)."""
     field = _DELTAS.get(str(delta.get("type")))
     if field is None or set(delta) != {"type", field}:
@@ -340,8 +379,7 @@ def _block_delta(block: dict[str, Any], delta: Mapping[str, Any]) -> str:
     elif field == "partial_json" and isinstance(value, str):
         return value
     elif field != "citation" and isinstance(value, str):
-        old = block.get(field)
-        block[field] = (old if isinstance(old, str) else "") + value
+        _extend(block, field, value, fields)
     else:
         raise _Bad("unrecognised content_block_delta")
     return ""
@@ -404,7 +442,7 @@ def _responses(
     final = {c.id: c for c in tool_calls(answer) if c.id}
     # Argument streams: what a client reading deltas (or the .done event) gets as arguments.
     versions: dict[Any, list[str]] = {}
-    deltas: dict[Any, str] = {}
+    deltas: dict[Any, list[str]] = {}
     names: dict[Any, list[str]] = {}
     for ev in events:
         if "arguments" in ev["type"] or "tool_call_input" in ev["type"]:
@@ -416,12 +454,12 @@ def _responses(
             if "name" in ev:  # a client may run the call the event names, not the final one
                 names.setdefault(ev.get("item_id"), []).append(ev["name"])
             if isinstance(ev.get("delta"), str):
-                deltas[ev.get("item_id")] = deltas.get(ev.get("item_id"), "") + ev["delta"]
+                deltas.setdefault(ev.get("item_id"), []).append(ev["delta"])
             for key in ("arguments", "input"):
                 if isinstance(ev.get(key), str):
                     versions.setdefault(ev.get("item_id"), []).append(ev[key])
-    for item_id, text in deltas.items():
-        versions.setdefault(item_id, []).append(text)
+    for item_id, pieces in deltas.items():
+        versions.setdefault(item_id, []).append("".join(pieces))
     for item_id, seen in versions.items():
         call = final.get(item_id)
         if call is None or any(v != call.arguments for v in seen):
@@ -430,7 +468,7 @@ def _responses(
         call = final.get(item_id)
         if call is None or any(n != call.name for n in seen):
             raise _Bad("streamed tool-call name differs from the final response")
-    groups: dict[tuple[Any, ...], str] = {}
+    groups: _Groups = {}
     if _seeded(events):
         # The SDK starts a part's text from its seed and appends deltas and later parts by
         # position, not stream order: no join here matches it. Normal providers (OpenAI, LiteLLM's
@@ -496,7 +534,7 @@ def _responses(
     for snap in snapshots:
         if isinstance(snap, dict):
             _parts(groups, snap, [(k,) for k in _echoed(snap, request)])
-    return answer, list(groups.values()), extra
+    return answer, _texts(groups), extra
 
 
 def _part_key(s: _Str) -> Path_ | None:
@@ -511,14 +549,14 @@ def _part_key(s: _Str) -> Path_ | None:
     return None
 
 
-def _parts(groups: dict[tuple[Any, ...], str], node: Any, skip: Any) -> None:
+def _parts(groups: _Groups, node: Any, skip: Any) -> None:
     """The ``text``/``output_text`` parts of ``node`` joined across message items and parts."""
-    parts: dict[tuple[Any, ...], str] = {}
+    parts: _Groups = {}
     for s in strings(node, answer=True, skip=skip):
         if s.kind == "text" and s.path[-1] in ("text", "refusal") and (key := _part_key(s)):
-            parts[key] = parts.get(key, "") + s.text
-    for key, text in parts.items():
-        groups[("parts", len(groups), key)] = text
+            parts.setdefault(key, []).append(s.text)
+    for key, pieces in parts.items():
+        groups[("parts", len(groups), key)] = pieces
 
 
 def _seeded(events: Sequence[dict[str, Any]]) -> bool:

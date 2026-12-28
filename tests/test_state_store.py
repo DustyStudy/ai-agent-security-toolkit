@@ -333,6 +333,31 @@ def test_sqlite_purges_expired_rows(tmp_path: Path) -> None:
     s.close()
 
 
+def test_sqlite_writes_one_page_per_change_of_a_known_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The PDP's writes for one check: a counter, then a lease around the session's state."""
+    import agentsec.state.sqlite as backend
+
+    monkeypatch.setattr(backend, "CHECKPOINT_EVERY_S", 60)
+    s = SqliteStore(tmp_path / "w.db", "t")
+
+    def check() -> None:
+        s.incr("count", ttl=60)
+        assert s.set_if_absent("lease", b"me", ttl=30)
+        assert s.set_fenced("state", b"x" * 300, "lease", b"me", ttl=60)
+        assert s.compare_and_delete("lease", b"me") and s.get("lease") is None
+
+    check()
+    wal = Path(f"{tmp_path / 'w.db'}-wal")
+    before = wal.stat().st_size
+    for _ in range(100):
+        check()
+    # Replacing or deleting a row also rewrote its index page: twice the pages, slower tails.
+    assert (wal.stat().st_size - before) / 100 / 4096 < 4.5
+    s.close()
+
+
 def test_sqlite_checkpoints_in_the_background_and_the_wal_stays_bounded(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

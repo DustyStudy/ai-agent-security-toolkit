@@ -5,8 +5,9 @@ from __future__ import annotations
 import functools
 import re
 from collections.abc import Callable
+from typing import Any
 
-from agentsec.middleware.redact.fragments import _ESC_QUOTE, _NOT_LITERAL, _REDACTED
+from agentsec.middleware.redact.fragments import _NOT_LITERAL, _REDACTED
 from agentsec.middleware.redact.rule import _Rule
 from agentsec.middleware.redact.values import (
     _ESCAPE,
@@ -26,9 +27,37 @@ _DOUBLED = r"'(?:\\'|\"'\")?'(?=[^'\n]*+')"
 _DOUBLED_DQ = r"\"\"(?=[^\"\n]*+\")"
 # What may follow the quote that closes a value of more than one line.
 _AFTER_QUOTE = r"[ \t]*+[,;)}\]]*+[ \t]*+(?:(?:#|//)[^\n]*+)?(?:\r?\n|\Z)"
-# Before a key that starts its line.
+_PLACEHOLDER = re.compile(r"\[REDACTED:[a-z0-9_]+\]\s*+")
+# Text whose quotes all pair up. One right after a word (don't) opens nothing, unless the word
+# is a string's prefix (f'x').
+_PAIRED = (
+    r"(?:[^\"'\r\n]|(?:(?<!\w)|(?<=(?<!\w)[bfruBFRU])|(?<=(?<!\w)[bfrBFR]{2}))"
+    r"(?:\"(?:\\.|[^\"\\\r\n])*+\"|'(?:\\.|[^'\\\r\n])*+'))*+"
+)
+_LABEL_CLOSED = re.compile(_PAIRED + r"(?<=[\"'])")
+# One of the next 16 lines holds a quote (or, before any code fence, a backtick) that closes what an
+# earlier line opened. An apostrophe in a word (it's) closes nothing.
+_CLOSED_LATER = re.compile(
+    r"(?:\r?\n|\r)(?:[^\r\n]*+(?:\r?\n|\r)){0,15}?"
+    + _PAIRED.removesuffix(")*+")
+    + r"|(?<=\w)'(?=\w))*+"
+    + r"(?:[\"'](?!\w)|(?<=\w)\")"
+    r"|(?:(?:\r?\n|\r)[^\r\n`]*+){1,16}+`(?!``)(?:[^\r\n`]*+`[^\r\n`]*+`)*+[^\r\n`]*+(?:[\r\n]|\Z)"
+)
+# The next line with code on it starts with a string, maybe after an operator or a prefix: what
+# print('password:', user,\n 'x') and "password=" +\n "x" go on with. A code fence is none.
+_STRING_NEXT = re.compile(
+    r"(?:\s++|(?:#|//|--)[^\r\n]*+|/\*[^*]*+(?:\*(?!/)[^*]*+)*+\*/){0,64}+"
+    r"[^\w\s\"'`;}]*+[ \t]*+(?:[bfruBFRULN]{1,2}|u8R?)?+(?:[\"']|`(?!``))"
+)
+# A string or a bracket, and what ends the reading: a blank line or a code fence.
+_CODE_TOKEN = re.compile(
+    r"\"(?:\\.|[^\"\\\r\n])*+\"|'(?:\\.|[^'\\\r\n])*+'|`[^`]++`|[()\[\]{}]|\n[ \t]*+\r?\n|```|~~~"
+)
+# Before a key that starts its line, or the text in a JSON or Python string ({"stdout": "KEY=...).
 _KEY_HEAD = re.compile(
-    r"(?m:^)[ \t]*+(?:-[ \t]+)?(?:export[ \t]+)?[\"']?[\w.-]{0,64}\Z",
+    r"(?:(?m:^)|(?:(?m:^)|(?<=[:\[,{])|(?<=[:\[,{] ))[\"'])[ \t]*+(?:-[ \t]+)?(?:export[ \t]+)?"
+    r"[\"']?(?:\$(?:\w{1,16}:)?|@)?[\w.-]{0,64}\Z",
 )
 
 
@@ -41,30 +70,118 @@ def _quoted_rest(quote: str, unit: str) -> Callable[[re.Match[str]], re.Pattern[
     return lambda m: more if _KEY_HEAD.search(m.string, max(0, m.start() - 128), m.start()) else one
 
 
+def _call_goes_on(text: str, start: int) -> bool:
+    """Whether the code after ``start`` holds a string and then closes a call or list opened
+    before it: print('password:', user,\\n salt, 'x')."""
+    depth, string = 0, False
+    for token in _CODE_TOKEN.finditer(text, start, start + 2048):
+        c = token[0][0]
+        if c in "\"'`" and token[0] != "```":
+            string = True
+        elif c in "([{":
+            depth += 1
+        elif c in ")]}" and depth:
+            depth -= 1
+        else:
+            return string and c in ")]"
+    return False
+
+
+def _quoted_value(quote: str, unit: str) -> dict[str, Any]:
+    """The check and rest of a quoted value. In print('password:'[REDACTED:x] the quote closed the
+    label and the redaction took the rest of the line, so that placeholder is ours. After a
+    quote that opened a value, or with a closing quote on a later line, the value goes on, as it
+    may where the next lines hold a string of the same statement."""
+
+    def check(m: re.Match[str]) -> bool:
+        if _PLACEHOLDER.fullmatch(m[1]):
+            text, start = m.string, m.start(1)
+            line = max(text.rfind("\n", 0, start), text.rfind("\r", 0, start)) + 1
+            label = _LABEL_CLOSED.fullmatch(text, line, start)
+            end = start + len(m[1].rstrip())
+            if label and not (
+                _CLOSED_LATER.match(text, end)
+                or _STRING_NEXT.match(text, end)
+                or _call_goes_on(text, end)
+            ):
+                return False
+        return _not_a_closer(m)
+
+    return {"check": check, "rest": _quoted_rest(quote, unit)}
+
+
+def _multi_line_rules(kind: str, key: str) -> tuple[_Rule, ...]:
+    """A quoted value that starts on the line after its quote, for a key that starts its line: up
+    to 16 lines, if a quote at a line end closes it (see _quoted_rest)."""
+
+    def check(m: re.Match[str]) -> bool:
+        head = _KEY_HEAD.search(m.string, max(0, m.start() - 128), m.start())
+        whole = m.group(1).strip()
+        return head is not None and _not_a_closer(m) and not _REFERENCE.fullmatch(whole)
+
+    return tuple(
+        _Rule(
+            kind,
+            "secret",
+            re.compile(
+                key
+                + _LITERAL_PREFIX
+                + quote
+                + r"[ \t]*+(?:\r?\n[ \t]*+){1,16}+"
+                + _REDACTED
+                + "((?=[^\\s"
+                + quote
+                + "])(?:"
+                + unit
+                + r")*+(?:\n(?:"
+                + unit
+                + ")*+){0,15}+)(?="
+                + quote
+                + _AFTER_QUOTE
+                + ")"
+            ),
+            check=check,
+            group=1,
+        )
+        for quote, unit in (
+            ('"', r"[^\"\\\n]|" + _ESCAPE + "|" + _DOUBLED_DQ),
+            ("'", r"[^'\\\n]|" + _ESCAPE + "|" + _DOUBLED),
+        )
+    )
+
+
 def _assignment_rules(
-    kind: str, key: str, check: Callable[[re.Match[str]], bool] | None
+    kind: str, key: str, check: Callable[[re.Match[str]], bool] | None, comma: bool = False
 ) -> tuple[_Rule, ...]:
-    """Unquoted, double-quoted and single-quoted values after ``key``.
+    """Unquoted, double-quoted and single-quoted values after ``key``. ``comma``: an unquoted one
+    is a shell word, so a comma inside it is its own (but not one before the next field, name=).
 
     Quoted values may hold spaces and escapes, so they get their own rules. ``check`` vets
     the unquoted value only: a quoted one is a literal, unless its "quote" closed the string
     the key is in (input("Password: ") leaves ")").
     """
+    more = r",++(?![\w.-]{1,64}[ \t]*[=:])[^\s\"'`<>&,;|)\]}\\]++" if comma else r"(?!)"
+    # After a flag, `correct horse battery` is one value: to the mark that closes it.
+    marked = r"(`{1,3}|\*{1,3}|_{1,3})(?=\S)(?:(?!\2)[^\n]){1,256}\2[^\s\"'&,;]*+|"
     return (
         _Rule(
             kind,
             "secret",
-            # A shorter first part counts when a backslash continues it (KEY=ab\, KEY=\).
+            # A shorter first part counts when a backslash continues it (KEY=ab\, KEY=\), or a
+            # comma and a digit follow.
             re.compile(
                 key
                 + r"(?!\\{0,7}[\"'])"
                 + _REDACTED
-                + r"([^\s\"'&,;]{4,}|[^\s\"'&,;\\]{0,3}\\(?=\r?\n))"
+                + "("
+                + (marked if kind == "cli_credential" else "")
+                + r"[^\s\"'&,;]{4,}|[^\s\"'&,;\\]{0,3}\\(?=\r?\n)"
+                + (r"|[^\s\"'&,;\\]{1,3}(?=,[^\s\"'&;]{0,64}\d)(?=" + more + "))" if comma else ")")
             ),
             check=check,
             group=1,
             # A trailing backslash continues the value on the next line (shell, .properties).
-            rest=re.compile(r"(?:(?<=\\)\r?\n[ \t]*[^\s\"'&,;]*+)*+"),
+            rest=re.compile(r"(?:(?<=\\)\r?\n[ \t]*[^\s\"'&,;]*+|" + more + ")*+"),
         ),
         _Rule(
             kind,
@@ -78,9 +195,8 @@ def _assignment_rules(
                 + _DOUBLED_DQ
                 + r"){1,4096})\"?"
             ),
-            check=_not_a_closer,
             group=1,
-            rest=_quoted_rest('"', r"[^\"\\\n]|" + _ESCAPE + "|" + _DOUBLED_DQ),
+            **_quoted_value('"', r"[^\"\\\n]|" + _ESCAPE + "|" + _DOUBLED_DQ),
         ),
         _Rule(
             kind,
@@ -95,9 +211,8 @@ def _assignment_rules(
                 + _DOUBLED
                 + r"){1,4096})'?"
             ),
-            check=_not_a_closer,
             group=1,
-            rest=_quoted_rest("'", r"[^'\\\n]|" + _ESCAPE + "|" + _DOUBLED),
+            **_quoted_value("'", r"[^'\\\n]|" + _ESCAPE + "|" + _DOUBLED),
         ),
         # Python triple quotes ("""x""", '''x'''), which may span lines.
         *(
@@ -207,6 +322,92 @@ def _split_password(m: re.Match[str]) -> bool:
     return listed is not None and _first_word_holds(m, 1) and _holds_value(m)
 
 
+def _split_run(stop: str, sep: str) -> tuple[str, re.Pattern[str]]:
+    """A value (group 1) with a ``sep`` inside, in a format where it runs on to one of ``stop``. A
+    separator before the next field (name=) or before nothing ends it. The pattern reads only its
+    first 8 parts, for the check; the second one reads on once that passes. Unbounded, a text of
+    values that fail the check ("pw=a;!" repeated) was read to its end from each of them."""
+    unit = "[^" + stop + sep + "]"
+    more = "[" + sep + r"]++(?![\w.-]{1,64}[ \t]*[=:])"
+    return (
+        r"(?!\\{0,7}[\"'])"
+        + _REDACTED
+        + "("
+        + unit
+        + "{0,128}+(?:"
+        + more
+        + unit
+        + "{1,128}+){1,8}+)",
+        re.compile("(?:" + unit + "++|" + more + "(?=" + unit + "))*+"),
+    )
+
+
+# The fields beside the password in a libpq string (host=h user=u password=a,b dbname=x) and in a
+# StackExchange.Redis one (h:6379,password=a;b,ssl=True).
+_DSN_FIELD = r"(?i:host(?:addr)?|port|user|dbname|sslmode|connect_timeout|application_name)="
+_REDIS_FIELD = (
+    r"(?i:ssl|user|name|abortConnect|allowAdmin|(?:connect|sync|async)Timeout|connectRetry"
+    r"|keepAlive|defaultDatabase|sslHost|sslProtocols|serviceName|channelPrefix)="
+)
+
+
+def _beside(before: str, after: str) -> Callable[[re.Match[str]], bool]:
+    """A check for a _split_run: ``before`` ends where the key starts or ``after`` follows."""
+    head, tail = re.compile("(?:" + before + r")\Z"), re.compile(after)
+
+    def ok(m: re.Match[str]) -> bool:
+        if not (_first_word_holds(m, 1) and _holds_value(m)):  # the cheaper check first
+            return False
+        s, start = m.string, m.start()
+        near = head.search(s, max(0, start - 256), start) or tail.match(s, m.end(1), m.end(1) + 256)
+        return near is not None
+
+    return ok
+
+
+# Where a value goes on past the "," ";" or "&" that ends it elsewhere: what comes before its key,
+# the value, and what must stand beside them.
+_SPLIT_RUNS: tuple[
+    tuple[str, tuple[str, re.Pattern[str] | None], Callable[[re.Match[str]], bool]], ...
+] = (
+    # A URL's query or a form body: to the "&".
+    (
+        "",
+        _split_run(r"\s\"'`<>#&)\\", ",;"),
+        _beside(r"[?&](?:amp;)?[\w.-]{0,64}", r"&(?:amp;)?[\w.-]{1,64}="),
+    ),
+    (
+        r"(?<![\w.-])",
+        _split_run(r"\s\"'`\\", ",;&"),
+        _beside(
+            r"(?<![\w-])" + _DSN_FIELD + r"[^\s\"']*[ \t]+",
+            r"[ \t]+(?:[\w.-]{1,64}=[^\s\"']*[ \t]+){0,4}?" + _DSN_FIELD,
+        ),
+    ),
+    (
+        r"(?<![\w.-])",
+        _split_run(r"\s\"'`\\,", ";&"),
+        _beside(
+            r"[\w.-]:\d{1,5},|(?<![\w-])" + _REDIS_FIELD + r"[^\s\"',;&]*,",
+            r",(?:[\w.-]{1,64}=[^\s\"',;&]*,){0,4}?" + _REDIS_FIELD,
+        ),
+    ),
+    # A shell word: -e NAME=a,b, -var name=a,b, --password=a,b, -Dname=a,b. Not --set and -o, which
+    # take a list, where only an escaped comma is the value's.
+    (
+        r"(?<![\w-])-{1,2}(?!(?:set|o|opt|options?)(?![A-Za-z]))"
+        r"(?:[A-Za-z][\w-]{0,32}(?:=|[ \t]+))?[\w.-]{0,64}?",
+        _split_run(r"\s\"'`<>&;|)", ","),
+        lambda m: _first_word_holds(m, 1) and _holds_value(m),
+    ),
+    (
+        r"(?<![\w-])--set(?:-[a-z]{1,16})?(?:=|[ \t]+)[^\s\"']{0,256}?",
+        (_REDACTED + r"([^\s\"'`&;|,\\]{0,4096}+(?:\\[^\s\"'][^\s\"'`&;|,\\]*+)++)", None),
+        lambda m: _first_word_holds(m, 1),
+    ),
+)
+
+
 def _split_argument(m: re.Match[str]) -> bool:
     """A quoted NAME=value whose value holds a separator, and is not a list of fields."""
     value = m.group(2)
@@ -304,24 +505,35 @@ def _yaml_block(indicator: str, indent: str = "") -> str:
 _YAML_BLOCK = _yaml_block(r"[|>][1-9+-]{0,2}")
 
 # A heredoc (HCL, Ruby, PHP, Perl, the shell's $(cat <<'EOF'): <<EOT, <<-EOT, <<~EOT.chomp,
-# <<<'EOT', then up to 256 lines (group 3) to the one that is the word alone. With no such line
-# (a text cut short) the value is the next 16.
-_HEREDOC_END = r"[ \t]*+\2[;,)\"\]]*+[ \t]*+(?:\r?\n|\Z)"
+# PHP's <<<'EOT' (the shell's <<< is a here-string), then up to 256 lines (group 3) to the one that
+# is the word alone. With no such line (a text cut short) the value is the next 16. PowerShell's
+# here-string (@" to a line that starts with "@) is read the same way. In each, group 2 is what
+# ends it.
+HEREDOC_OP = (
+    r"[ \t]*+(?:[:?]?=>?|:)[ \t]*+"
+    r"(?:\\{0,7}[\"']?(?:\$\(|`)[ \t]*+cat[ \t]*+(?:-[ \t]++)?(?!<<<))?"
+)
+HEREDOC_WORD = r"<<<?[-~]?[ \t]*+\\?([\"']?)([A-Za-z_]\w{0,63}+)\1"
+_HEREDOC = (
+    HEREDOC_WORD + r"[^\r\n]*+",
+    r"[ \t]*+\2[;,)\"`\]]*+[ \t]*+(?:\r?\n|\Z)",
+)
+_HERE_STRING = (r"@()([\"'])[ \t]*+", r"[ \t]*+\2@")
 
 
-def _heredoc(name: str) -> re.Pattern[str]:
+def _heredoc(name: str, form: tuple[str, str]) -> re.Pattern[str]:
+    start, end = form
     return re.compile(
         name
-        + _ESC_QUOTE
-        + r"[ \t]*+(?:[:?]?=>?|:)[ \t]*+(?:\\{0,7}[\"']?\$\([ \t]*+cat[ \t]++)?"
-        + r"<<<?[-~]?([\"']?)([A-Za-z_]\w{0,63}+)\1[^\r\n]*+\r?\n(?:[ \t]*+\r?\n)*+[ \t]*+"
+        + start
+        + r"\r?\n(?:[ \t]*+\r?\n)*+[ \t]*+"
         + _REDACTED
         + "((?=\\S)(?!"
-        + _HEREDOC_END
+        + end
         + r")[^\r\n]*+(?:(?:\r?\n(?!"
-        + _HEREDOC_END
+        + end
         + r")[^\r\n]*+){0,255}+(?=\r?\n"
-        + _HEREDOC_END
+        + end
         + r")|(?:(?:\r?\n)++[^\r\n]++){0,15}+))"
     )
 

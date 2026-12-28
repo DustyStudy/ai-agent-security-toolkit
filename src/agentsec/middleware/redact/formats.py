@@ -280,11 +280,11 @@ _CONN_KEY = (
     r"|dsn|initial catalog|driver|provider|encrypt|trusted_connection"
     r"|(?:integrated|persist) security(?: info)?)[ \t]*="
 )
-# The value runs to a blank, so after redaction only a blank or the end follows the placeholder,
-# or the other fields of a connection string whose password _CONN_PASSWORD cut. Each must be
+# The value runs to a blank, so after redaction only a blank or the end follows the placeholder
+# (or the brackets of the JSON it was in), or the other fields of a connection string whose password _CONN_PASSWORD cut. Each must be
 # name=value up to one of _CONN_KEY: a placeholder written before a bare secret hides nothing.
 _LINE_VALUE = (
-    r"(?!\\{0,7}[\"'])(?!\[REDACTED:[a-z0-9_]+\](?:\s|$|;(?:[ \t]*+[A-Za-z][\w. -]{0,31}="
+    r"(?!\\{0,7}[\"'])(?!\[REDACTED:[a-z0-9_]+\](?:[)}\]]{0,8}(?:\s|$)|;(?:[ \t]*+[A-Za-z][\w. -]{0,31}="
     r"[^;\"'\r\n]{0,256}+;){0,16}?[ \t]*+" + _CONN_KEY + r"))(\S{4,})"
 )
 _CONN_BEFORE = re.compile(r"(?<![\w-])" + _CONN_KEY + r"[^\"'\r\n]*;[ \t]*\Z")
@@ -467,6 +467,9 @@ _EXPR_ELEM = (
     + r"|[(\[])"
 )
 _EXPR_VALUE = (
+    # Not a[b] [c]: placeholders (a value in a JSON string takes the next line's label too:
+    # password: x\napi_key: y), with no quote or bracket up to the string's or the line's end.
+    r"(?!(?:\[REDACTED:[a-z0-9_]+\][^\"'`()\[\]\r\n]{0,256}+){1,16}+(?:[\"']\s*+[,}\]]|[\r\n]|\Z))"
     r"((?:(?=[(\[]\s{0,64}"
     + _EXPR_HEAD
     + ")|"
@@ -519,6 +522,8 @@ _HEREDOC = (
     r"[ \t]*+\2[;,)\"`\]]*+[ \t]*+(?:\r?\n|\Z)",
 )
 _HERE_STRING = (r"@()([\"'])[ \t]*+", r"[ \t]*+\2@")
+# What stands between the name and it: =, += or = (, and a type.
+HERE_STRING_OP = r"[ \t]*+\+?=[ \t]*+\(?[ \t]*+(?:\[[\w.]{1,64}\][ \t]*+)?"
 
 
 def _heredoc(name: str, form: tuple[str, str]) -> re.Pattern[str]:

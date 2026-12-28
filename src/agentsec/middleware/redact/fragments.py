@@ -60,7 +60,13 @@ _TYPED_VALUE = r"(?:[\w.]{1,64}\()?[rRbBuUfF]{0,2}(?=\\{0,7}[\"'`])"
 _TYPED_TAIL = _TYPE + r"[ \t]*:?=[ \t]*" + _TYPED_VALUE
 # Go's var password string = "x" takes a single type word: with more words it is SQL or prose
 # (WHERE token IS NOT NULL AND status = 'active').
-_GO_TAIL = r"[ \t]+[\w.*\[\]]{1,64}[ \t]*=[ \t]*" + _TYPED_VALUE
+# Behind a quoted key (<param name="password" default="x">) not an attribute that holds no value;
+# rules_context._field_tag reads value= wherever it stands in the tag.
+_GO_TAIL = (
+    r"(?!(?<=[\"'])[ \t]+(?i:name|id|class(?:name)?|type|title|style|label|placeholder|size|tabindex"
+    r"|required|readonly|disabled|hidden|(?:min|max)length|pattern|role|form|spellcheck|inputmode"
+    r"|(?:auto|on)[a-z]{1,32})=)[ \t]+[\w.*\[\]]{1,64}[ \t]*=[ \t]*" + _TYPED_VALUE
+)
 # YAML node properties before the scalar: a tag (!!str, !secret) or an anchor (&pw). Only when
 # a value follows on the same line, or on an indented next line that is not a key or list item,
 # so a value that itself starts with "!" or "&" still counts. Each one ends at a blank and is

@@ -46,6 +46,7 @@ from agentsec.middleware.redact.views import (
     _doubled_views,
     _esc_decoded,
     _esc_windows,
+    _line_views,
     _pct_windows,
     _spaced_views,
 )
@@ -618,20 +619,29 @@ def find_sensitive(
         # Also as written: an escape sequence takes the character after it ("ESC SP A" ends in
         # the A of AKIA...), which the stripped view then loses.
         passes.append((*_folded(prefix), None, rules))
+    read: list[list[tuple[int, int]]] = []  # of each fold, what its strings' views read
     for shown, starts in folds if builtin else ():
         if "%" in shown:
             # A token hidden by percent-escapes (gh%70_...): the secret rules on decoded windows.
             passes.extend((*view, _SECRET_RULES) for view in _pct_windows(shown, starts))
+        inside: list[tuple[int, int]] = []
+        if "\\n" in shown or "\\t" in shown:
+            # A file or a command's output in a JSON string: the lines it holds.
+            lined, inside = _line_views(shown, starts)
+            passes.extend((*view, _SECRET_RULES) for view in lined)
+        read.append(inside)
         if "&" in shown or (escapes and "\\" in shown):
             # A key or token behind JSON or HTML escapes ({"password": ...}, &quot;).
             esc = _ESC if escapes else _HTML_REF
-            passes.extend((*view, _SECRET_RULES) for view in _esc_windows(shown, starts, esc))
+            passes.extend(
+                (*view, _SECRET_RULES) for view in _esc_windows(shown, starts, esc, inside)
+            )
     if builtin:
         for shown, starts, stops, _ in tuple(passes):
             passes.extend((*view, _SECRET_RULES) for view in _doubled_views(shown, starts, stops))
-        for shown, starts in () if escapes else folds:
+        for (shown, starts), done in () if escapes else zip(folds, read, strict=True):
             # A JSON string that holds such a string: its doubled quotes are escaped too.
-            for decoded in _esc_windows(shown, starts, _ESC) if '\\"\\"' in shown else ():
+            for decoded in _esc_windows(shown, starts, _ESC, done) if '\\"\\"' in shown else ():
                 passes.extend((*view, _SECRET_RULES) for view in _doubled_views(*decoded))
         # A vendor token base64-encoded, or spelled out with a space after every character.
         # shortcut: one decoding round at the run's own alignment; hex, base32 and nested
@@ -726,7 +736,9 @@ def find_sensitive(
                 if origin is not None:  # back to positions in the caller's text
                     start, end = origin[start], _end_of(origin, ends, end)
                 f = Finding(rule.kind, start, end, rule.category)
-                if (f.kind, f.start) not in whole and (skip is None or not skip(f)):
+                if start >= end:  # only what a view adds after a string, none of the text
+                    pass
+                elif (f.kind, f.start) not in whole and (skip is None or not skip(f)):
                     found.append(f)
                 pos = next_pos
         if builtin and n < vendor:  # the built-in rules read tables too

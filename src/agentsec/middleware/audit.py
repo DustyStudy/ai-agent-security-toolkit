@@ -68,7 +68,7 @@ from agentsec.middleware.redact import (
     Rule as _Rule,
 )
 from agentsec.middleware.redact.fold import _FOLD_RUN, INLINE_TAG, TAG_RUN, _scan_fold_char
-from agentsec.middleware.redact.formats import _URL_QUOTE, HEREDOC_OP, HEREDOC_WORD
+from agentsec.middleware.redact.formats import _URL_QUOTE, HERE_STRING_OP, HEREDOC_OP, HEREDOC_WORD
 from agentsec.middleware.redact.fragments import _ESC_QUOTE
 from agentsec.middleware.redact.rules_context import _READ, _READ_HEREDOC
 from agentsec.middleware.redact.scan import _join_runs
@@ -858,7 +858,7 @@ _HEREDOC_HINT = re.compile(_HEREDOC_OPEN)
 # One under a credential name, as the rules read it. The opener is only looked at, as its word
 # may be the name of the next one (password = <<secret = <<EOT).
 _HEREDOC_SECRET = re.compile(
-    rf"(?:{_CREDENTIAL_LABEL}{_ESC_QUOTE}{HEREDOC_OP}|{_READ}{_CREDENTIAL_LABEL}{_READ_HEREDOC})"
+    rf"(?:{_CREDENTIAL_LABEL}{_ESC_QUOTE}(?:{HERE_STRING_OP}(?=@)|{HEREDOC_OP})|{_READ}{_CREDENTIAL_LABEL}{_READ_HEREDOC})"
     f"(?={_HEREDOC_OPEN})"
 )
 # A line that may be the end of one, as formats._HEREDOC reads it.

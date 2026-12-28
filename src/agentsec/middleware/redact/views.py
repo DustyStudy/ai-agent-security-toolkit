@@ -6,7 +6,9 @@ import base64
 import functools
 import re
 import string
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
+
+from agentsec.middleware.redact.fragments import _AUTH_SEP
 
 _PCT = re.compile(r"%[0-9A-Fa-f]{2}")
 
@@ -82,6 +84,20 @@ def _pct_round(
     return "".join(out), s, e
 
 
+# A heredoc's or here-string's opener with its << or quote escaped. The rules read the lines after
+# it, which may hold no escape, so its window goes on to the text's end.
+_PCT_HEREDOC = re.compile(r"(?i)(?:%(?:25)?3c){2}|@%(?:25)?2[27]")
+_ESC_HEREDOC = re.compile(
+    r"(?i)(?:&(?:amp;)?(?:lt|#0*+60|#x0*+3c);|\\u003c){2}"
+    r"|@(?:&(?:amp;)?(?:quot|apos|#0*+3[49]|#x0*+2[27]);|\\u002[27])[ \t]*+\r?\n"
+)
+
+
+def _heredoc_span(text: str, opener: re.Pattern[str]) -> list[tuple[int, int]]:
+    m = opener.search(text)
+    return [] if m is None or not _names_label(text) else [(m.start(), len(text))]
+
+
 def _pct_windows(text: str, origin: list[int] | None) -> list[tuple[str, list[int], list[int]]]:
     """Decoded views (gh%70_..., ghp%5F..., gh%2570_...) of the windows of ``text`` around suspicious
     escapes, each with its characters' starts and ends in the caller's text (``origin`` maps
@@ -96,6 +112,7 @@ def _pct_windows(text: str, origin: list[int] | None) -> list[tuple[str, list[in
         else:
             near.append([a, b])
     raw += [k.span() for a, b in near for k in _PCT_KEY.finditer(text, a, b)]
+    raw += _heredoc_span(text, _PCT_HEREDOC)
 
     def decode(chunk: str, starts: Sequence[int]) -> tuple[str, list[int], list[int]]:
         view = _pct_round(chunk, starts, [i + 1 for i in starts])
@@ -115,6 +132,8 @@ def _esc_char(m: re.Match[str]) -> str:
         code = int(t[2:], 16)
     elif g == "bs":
         return t[1]
+    elif g == "ws":
+        return {"n": "\n", "r": "\r", "t": "\t"}.get(t[1], t[1])
     elif g == "num":
         # Leading zeros dropped: int() refuses more than 4300 digits.
         body = t.rstrip(";")
@@ -156,12 +175,20 @@ _ESC_TWICE = re.compile(r"(?i)&amp;|\\\\u|\\u0026")
 
 
 def _esc_windows(
-    text: str, origin: list[int] | None, esc: re.Pattern[str] = _ESC
+    text: str,
+    origin: list[int] | None,
+    esc: re.Pattern[str] = _ESC,
+    inside: Sequence[tuple[int, int]] = (),
 ) -> list[tuple[str, list[int], list[int]]]:
     """Decoded views of the windows of ``text`` around JSON string escapes (a \\u0070 in a key,
     \\" around one) and HTML character references (&quot;, &#95;), as :func:`_pct_windows`.
-    ``esc``: which escapes (_HTML_REF for HTML references alone). Empty when there is none."""
-    spans = [m.span() for m in esc.finditer(text)]
+    ``esc``: which escapes (_HTML_REF for HTML references alone). ``inside``: parts that
+    :func:`_line_views` has read already. Empty when there is none."""
+    spans = _heredoc_span(text, _ESC_HEREDOC)
+    at = 0
+    for a, b in (*inside, (len(text), 0)):
+        spans += [m.span() for m in esc.finditer(text, at, a)]
+        at = b
     return _windows(text, origin, spans, functools.partial(_esc_decoded, esc=esc))
 
 
@@ -213,6 +240,15 @@ def _doubled_views(
     return views
 
 
+# An empty string in code (password: "", or f(x="")) rather than a doubled quote: what may stand
+# before it and after it. Not before a value that starts with a mark (Password=""#x"";User=al):
+# the next quotes are a pair and close it.
+_EMPTY_AFTER = tuple(":=(,[{>-")
+_EMPTY_BEFORE = re.compile(
+    r"(?![)}\]/>#.&][^\"'\n]{0,256}?[^\"'\s:=(,\[{>-](?:\"\"|''))(?:[\s,;)\]}/>#.&]|\\[nrt])"
+)
+
+
 def _undoubled(
     text: str, starts: Sequence[int], ends: Sequence[int], q: str, doubled: re.Pattern[str]
 ) -> tuple[str, list[int], list[int]]:
@@ -221,7 +257,18 @@ def _undoubled(
     e: list[int] = []
     for m in doubled.finditer(text):
         a, b = m.span(1)
+        pair = False  # a doubled quote ends at a
         while (at := text.find(q + q, a, b)) >= 0:
+            before = text[a:at].rstrip(" \t")
+            # Right after a key in doubled quotes (""password"": "" x"") they open its value.
+            opens = pair and not before[:-1].strip(" \t=<-")
+            if before[-1:] in _EMPTY_AFTER and not opens and _EMPTY_BEFORE.match(text, at + 2):
+                out.append(text[a : at + 2])
+                s.extend(starts[a : at + 2])
+                e.extend(ends[a : at + 2])
+                a, pair = at + 2, False
+                continue
+            pair = True
             out.append(text[a : at + 1])
             s.extend(starts[a : at + 1])
             e.extend(ends[a:at])
@@ -277,6 +324,77 @@ def _windows(
         starts: Sequence[int] = range(a, b) if origin is None else origin[a:b]
         views.append(decode(text[a:b], starts))
     return views
+
+
+# A string with an escaped line break or tab (a file or a command's output in JSON or a repr) that
+# names a credential, up to its end or the text's.
+_LINES_STRING = re.compile(
+    # b'...': what subprocess returns.
+    r"(?:(?<![^\s:,\[{(=])|(?<=(?<!\w)b))(?:\"((?:[^\"\\\n]|\\.)*+)(?:\"|\\?\Z)|'((?:[^'\\\n]|\\.)*+)(?:'|\\?\Z))"
+)
+_LINES_BREAK = re.compile(r"\\[nt]")
+_LINES_LABELS = (
+    *("pass", "pw", "key", "secret", "token", "cred", "sig", "auth", "cookie"),
+    *("securestring", "psk"),
+)
+_LINES_PIN = re.compile("pin" + _AUTH_SEP)  # not in "mapping"
+_LINES_EDGE = _PCT_REACH + 256  # how far _windows reads past an escape
+_LINES_ESC = re.compile(r"(?P<ws>\\[nrt'])|" + _ESC.pattern)
+
+
+def _names_label(text: str) -> bool:
+    low = text.lower()
+    return any(word in low for word in _LINES_LABELS) or _LINES_PIN.search(low) is not None
+
+
+def _line_strings(text: str) -> Iterator[tuple[int, int]]:
+    """The spans in those strings' quotes, and in a '...' (curl -d '{"a": "x\\n"}') also the "..."."""
+    for m in _LINES_STRING.finditer(text):
+        a, b = m.span(m.lastindex or 1)
+        yield a, b
+        if m.lastindex == 2:
+            yield from (n.span(1) for n in _LINES_STRING.finditer(text, a, b) if n.lastindex == 1)
+
+
+def _line_views(
+    text: str, origin: Sequence[int] | None
+) -> tuple[list[tuple[str, list[int], list[int]]], list[tuple[int, int]]]:
+    """Those strings of ``text`` decoded, so that a table's header, a YAML key or a block starts
+    its line; up to 3 levels, for JSON in JSON. And the parts of ``text`` where a window around an
+    escape would not reach past its string, so that it shows nothing more."""
+    views: list[tuple[str, list[int], list[int]]] = []
+    inside: list[tuple[int, int]] = []
+    starts: Sequence[int] = range(len(text)) if origin is None else origin
+    ends: Sequence[int] = [i + 1 for i in starts]
+    for level in range(3):
+        if not _names_label(text):
+            break
+        out: list[str] = []
+        s: list[int] = []
+        e: list[int] = []
+        lines = False
+        for a, b in _line_strings(text):
+            if _LINES_BREAK.search(text, a, b) is None or not _names_label(text[a:b]):
+                continue
+            shown, first, last = _esc_round(text[a:b], starts[a:b], ends[a:b], _LINES_ESC)
+            # A window decodes a double escape (&amp;quot;) twice, this view once.
+            new = level == 0 and (not inside or a > inside[-1][1])
+            if new and b - a > 2 * _LINES_EDGE and not _ESC_TWICE.search(text, a, b):
+                inside.append((a + _LINES_EDGE, b - _LINES_EDGE))
+            lines = lines or "\n" in shown or "\t" in shown
+            # More lines than a table goes on over: the next string is another text.
+            end = "\n;" + "\n" * 17
+            out.append(shown + end)
+            s += first + [last[-1]] * len(end)
+            e += last + [last[-1]] * len(end)
+        if not out:
+            break
+        text, starts, ends = "".join(out), s, e
+        if lines:  # else the breaks are a level deeper: this one reads as the text above it
+            views.append((text, s, e))
+        elif level == 0:
+            inside.clear()  # no view reads them
+    return views, inside
 
 
 # A run of single characters each followed by one or two spaces or tabs, or a line break:

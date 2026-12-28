@@ -20,6 +20,7 @@ import os
 import posixpath
 import re
 from collections.abc import Iterator, Mapping
+from contextlib import suppress
 from itertools import chain
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -146,6 +147,7 @@ class _Work:
         self.left = _BUDGET
         self.reads = 0  # action files one step may still read, see _ACTION_READS
         self.checkouts = [_REPOSITORY]  # what the job's steps so far have checked out
+        self.gated = False  # inside a gated step: only checkouts matter, see _note_gated
         self.actions = actions  # parsed; _UNCHECKED when it cannot be
         self.agents = agents  # the agent a script or Dockerfile names, "" for none, None: unread
 
@@ -164,6 +166,7 @@ class _Work:
 _TYPED = "${{"
 _NOT_AS_WRITTEN = re.compile(r"[eEox+]|^-?0[0-9]")
 _REPOSITORY = _Checkout((), foreign=False, exact=True, certain=True)
+_UNSEEN = _Checkout(None, foreign=False, exact=False, certain=False)  # may be anywhere
 
 
 def _parts(path: str) -> tuple[str, ...]:
@@ -248,13 +251,15 @@ def _ungated_agent(job: Mapping[Any, Any], env: Any, repo: Path | None, work: _W
     for step in chain([job], _steps(job, work)):
         at_job = step is job
         _note_checkout(step, work)
-        if not _gated(step, work):
+        work.reads = _ACTION_READS
+        if _gated(step, work):
+            _note_gated(step, repo, 0, frozenset(), work)
+        else:
             run = step.get("run")
             if isinstance(run, str) and "${{" in run:  # run: ${{ matrix.tool }} -p "$BODY"
                 work.spend(len(run))
                 contexts = _env([env, job.get("env"), step.get("env")], matrix, work)
                 step = {"uses": step.get("uses"), "run": _filled(run, contexts, work)}
-            work.reads = _ACTION_READS
             found = _agent_in(step, repo, 0, frozenset(), work)
             if repo is None and at_job and found is not None and found.endswith(_UNCHECKED):
                 continue  # a job's own uses: is a reusable workflow, which is not followed
@@ -442,6 +447,20 @@ def _agent_in(
     return None
 
 
+def _note_gated(
+    step: Mapping[Any, Any], repo: Path | None, depth: int, seen: frozenset[str], work: _Work
+) -> None:
+    """Record what the local action a gated step calls checks out: a later step with no gate can
+    use it. An agent in the action itself is behind the gate."""
+    uses = step.get("uses")
+    if not isinstance(uses, str):
+        return
+    outer, work.gated = work.gated, True
+    with suppress(ValueError):  # a path no file can have: GitHub cannot run it either
+        _local_action_agent(uses, repo, depth, seen, work)
+    work.gated = outer
+
+
 def _local_action_agent(
     uses: str, repo: Path | None, depth: int, seen: frozenset[str], work: _Work
 ) -> str | None:
@@ -475,7 +494,10 @@ def _local_action_agent(
             found = _repository_action(inner, repo, depth, seen, work)
         if found is _MISSING:
             found = _UNCHECKED if lost or not c.exact else None
-        if found is not None:
+        if work.gated:
+            if found == _UNCHECKED and _UNSEEN not in work.checkouts:
+                work.checkouts.append(_UNSEEN)
+        elif found is not None:
             return found
     return None
 
@@ -531,7 +553,8 @@ def _repository_action(
         return None
     for step in _steps(runs, work):
         _note_checkout(step, work, nested=True)
-        if _gated(step, work):  # the same author check as a workflow step's own if:
+        if work.gated or _gated(step, work):  # the same check as a workflow step's own if:
+            _note_gated(step, repo, depth + 1, seen | {real}, work)
             continue
         found = _agent_in(step, repo, depth + 1, seen | {real}, work)
         if found is not None:

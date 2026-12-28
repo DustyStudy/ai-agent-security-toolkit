@@ -218,10 +218,13 @@ _JOIN_RUN = _terminal("", r"\x90\x98\x9b-\x9f")
 # ignored (conhost, and others in UTF-8 mode).
 _JOIN_RUNS_C1 = (_terminal("", r"\x80-\x9f"), _terminal(r"\x80-\x9f", ""))
 # The tags a browser draws nothing for and highlighters write (<span>password</span> <span>=...).
-# Not <a>: a link's text is not the value of the label before it.
+# Not <a>: a link's text is not the value of the label before it. And comments (React writes one
+# between a text and a value). An attribute's quotes may hold a ">" (class="[&>svg]:size-4").
+# Neither reads past the next start, so a run of starts with no end is linear.
 INLINE_TAG = re.compile(
     r"</?(?:span|code|b|i|em|strong|u|font|mark|kbd|samp|var|tt|ins|del|small)"
-    r"(?:\s[^<>]{0,1024}+)?>",
+    r"(?:\s(?:[^<>\"']|\"[^\"<]*+\"|'[^'<]*+'|[\"']){0,1024}+)?>"
+    r"|<!--(?:[^-<]|-(?!->)|<(?!!--)){0,4096}+-->",
     re.I,
 )
 # "<" as an HTML reference or a JSON escape, as in a page inside a feed or Go's JSON.

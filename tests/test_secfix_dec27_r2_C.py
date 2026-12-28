@@ -237,6 +237,11 @@ HTML = {
     "split name": f"<mark>pass</mark>word{_tag('=')}{S}",
     "split value": f"{PW}={S1}<wbr>{S2}".replace("<wbr>", "<b>") + "</b>",
     "flag": f"{_tag('--' + PW)} {_tag(S)}",
+    "react": f"{PW}: <!-- -->{S}",
+    "react split": f"{_tag(PW)}<!-- -->=<!-- a <b> -- c -->{S}",
+    "quoted >": f"{_tag(PW + ':')} {_tag(S, attr=' class=\"flex [&>svg]:size-4 p-1\"')}",
+    "quoted > in name": f"{_tag(PW, attr=' title=\'a > b c\'')}: {S}",
+    "lone quote": f"{_tag(PW, attr=' title=don\'t')}: {_tag(S)} it's",
     "heredoc": f"client_secret {_tag('=')} &lt;&lt;EOT\n{S}\n{T}\nEOT\n",
 }
 
@@ -426,6 +431,19 @@ def test_a_cut_here_string_shows_no_line(quote: str, name: str, end: str) -> Non
         assert S not in _logged(whole)
 
 
+@pytest.mark.parametrize(
+    "page",
+    [
+        f"{_tag('client_secret')} {_tag('=')} &lt;&lt;EOT\n{{}}\nEOT\n",
+        f"{_tag('$client_secret')} {_tag('=')} {_tag('@&quot;')}\n{{}}\n&quot;@\n",
+        f"client_secret<!-- --> = &lt;&lt;EOT\n{{}}\nEOT\n",
+    ],
+)
+@pytest.mark.parametrize("wrap", [str, html.escape, _go_json, lambda x: html.escape(_go_json(x))])
+def test_a_cut_heredoc_in_a_page_shows_no_line(page: str, wrap: Callable[[str], str]) -> None:
+    assert S not in _logged(wrap(page.format("\n".join(LINES))))
+
+
 def test_the_text_after_a_closed_here_string_stays() -> None:
     text = f'${PW} = @"\n{S}\n{T}\n"@\n' + "plain words here\n" * 700
     logged = _logged(text)
@@ -445,6 +463,9 @@ def test_the_text_after_a_closed_here_string_stays() -> None:
         f"read {PW} <<< ",
         f"{PW}=$(cat <<< ",
         "<b x",
+        "<!-- ",
+        "<b \"'",
+        "<b '" + "\"" * 99,
         "<span><b>",
         f'"{PW}=" + a + b + ',
         f'"{PW}="' + "\\\n" * 50,

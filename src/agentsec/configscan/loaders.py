@@ -138,12 +138,13 @@ _TOML_KEY_BUDGET = 2_000_000
 _TOML_PART = r"""(?:[A-Za-z0-9_-]++|"(?:[^"\\\n]|\\[^\n])*+"?|'[^'\n]*+'?)"""
 # A comment or multi-line string (skipped), or a dotted name: a table header after "[", a key
 # before "=", else a value. An unclosed string runs on (tomllib refuses it), so each character
-# is read once. A multi-line string may end in two quotes of its own.
+# is read once. A multi-line string may end in two quotes of its own, and one right after "["
+# is an array's first item, not a header's empty name.
 _TOML_TOKEN = re.compile(
     r"""\#[^\n]*+"""
     r"""|"{3}(?:[^"\\]|\\[\s\S]|"(?!""))*+(?:"{3,5})?"""
     r"""|'{3}(?:[^']|'(?!''))*+(?:'{3,5})?"""
-    rf"""|(\[[ \t]*+)?({_TOML_PART}(?:[ \t]*+\.[ \t]*+{_TOML_PART})*+)[ \t]*+(=)?"""
+    rf"""|(\[[ \t]*+(?!"{{3}}|'{{3}}))?({_TOML_PART}(?:[ \t]*+\.[ \t]*+{_TOML_PART})*+)[ \t]*+(=)?"""
 )
 _TOML_PARTS = re.compile(_TOML_PART)
 

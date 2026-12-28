@@ -544,8 +544,9 @@ def _merge(*envs: Mapping[str, list[str]]) -> _Env:
     return {n: list(dict.fromkeys(values)) for n, values in merged.items()}
 
 
-# What one file's llama-server lines may spend on settings they share with other lines (the
-# file's and the entry's environment, which every such line is checked with), in characters.
+# What one file's llama-server lines may spend on settings they share with other lines, which
+# every such line is checked with: the file's and the entry's environment, an earlier `export`
+# and the variables before a shell launcher. See _cost.
 _SHARED_BUDGET = 2_000_000
 
 
@@ -557,6 +558,11 @@ class _FileState:
         _env_values(file_env if isinstance(file_env, Mapping) else {}, env)
         self.env = _llama_env(env)
         self.left = _SHARED_BUDGET
+
+
+def _cost(values: Iterable[str]) -> int:
+    """Characters, and more for each item of a list: every address in it is parsed."""
+    return sum(10 + len(v) + 10 * v.count(",") for v in values)
 
 
 def _llama_env(env: Mapping[str, list[str]]) -> _Env:
@@ -598,9 +604,10 @@ def _check_model_servers(scan: ConfigScan, item: str, keyed: Any, file_env: Any)
             continue
         if found is not None:
             if llama_shared is None and file.left >= 0:
-                values = [v for e in (llama_own, file.env) for vs in e.values() for v in vs]
-                cost = sum(10 + len(v) for v in values)
-            file.left -= cost
+                cost = _cost(v for e in (llama_own, file.env) for vs in e.values() for v in vs)
+            if file.left >= 0:
+                file.left -= cost + _cost(latest.values())
+                file.left -= _cost(v for n in _LLAMA_ENV_NAMES for v in scope.get(n, []))
             if file.left < 0:
                 details[
                     "llama-server lines and the LLAMA_* settings they share are too many to "

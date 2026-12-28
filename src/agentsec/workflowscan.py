@@ -31,7 +31,7 @@ from agentsec.configscan import ConfigFinding, show
 from agentsec.configscan import read_small as _read_small
 from agentsec.configscan import through_link as _through_link
 from agentsec.configscan import within as _within
-from agentsec.configscan._base import BoundedYamlLoader
+from agentsec.configscan._base import _YAML12_NUMBER, BoundedYamlLoader
 
 MAX_FILE_BYTES = 1_000_000
 
@@ -68,9 +68,10 @@ _AUTHOR_GATE = re.compile(
     r"author_association|github\.(?:triggering_)?actor\b|\.sender\.login|\.user\.login"
 )
 _SECRET = re.compile(r"\bsecrets\.([A-Za-z0-9_]+)", re.IGNORECASE | re.ASCII)
-# In a ${{ }}, the whole ``secrets`` object, or one of it: ``.X`` or ``['X']``.
+# In a ${{ }}: a string literal, or the whole ``secrets`` object, or one of it: ``.X`` or
+# ``['X']``.
 _SECRETS = re.compile(
-    r"(?<![\w.'-])secrets(?![\w-])(?:\s*+(?:\.\s*([\w-]+)|\[\s*'([\w-]+)'\s*\]))?",
+    r"'[^']*'|(?<![\w.'-])(secrets)(?![\w-])(?:\s*+(?:\.\s*([\w-]+)|\[\s*'([\w-]+)'\s*\]))?",
     re.IGNORECASE | re.ASCII,
 )
 
@@ -100,7 +101,9 @@ def _secrets(workflow: Mapping[Any, Any], jobs: Mapping[Any, Any]) -> str:
                 names.setdefault(name.upper(), name)
             for expression in _EXPRESSION.finditer(held):
                 for ref in _SECRETS.finditer(expression[1]):
-                    name = ref[1] or ref[2]
+                    if ref[1] is None:
+                        continue
+                    name = ref[2] or ref[3]
                     if name is None:
                         return "all"
                     names.setdefault(name.upper(), name)
@@ -156,6 +159,10 @@ class _Work:
         return _AGENT.search(value) is not None
 
 
+# For an input PyYAML gives a type of its own (`on`, `1_0`, `010`, a date) or GitHub does (1e3,
+# 0o17, 08): what GitHub reads there is not known, as with an expression.
+_TYPED = "${{"
+_NOT_AS_WRITTEN = re.compile(r"[eEox+]|^-?0[0-9]")
 _REPOSITORY = _Checkout((), foreign=False, exact=True, certain=True)
 
 
@@ -177,9 +184,11 @@ def _note_checkout(step: Mapping[Any, Any], work: _Work, nested: bool = False) -
     for key, value in given.items() if isinstance(given, Mapping) else ():
         work.spend(10)
         if isinstance(key, str) and key.casefold() in ("path", "repository", "ref"):
-            if isinstance(value, str | int | float):
-                work.spend(len(str(value)))
-                inputs[key.casefold()] = str(value).strip()
+            text = value if isinstance(value, str) else "" if value is None else _TYPED
+            work.spend(len(text))
+            if _YAML12_NUMBER.fullmatch(text) and _NOT_AS_WRITTEN.search(text):
+                text = _TYPED
+            inputs[key.casefold()] = text.strip()
     where, repository = inputs.get("path", ""), inputs.get("repository", "")
     parts = tuple(p.casefold() for p in _parts(where))
     path: tuple[str, ...] | None = parts
@@ -499,7 +508,7 @@ def _repository_action(
             return _UNCHECKED  # a name GitHub may not read the way this disk does
         return _MISSING  # not an action (a reusable workflow, a typo): GitHub fails it
     if file not in work.actions:
-        text = None if _through_link(repo, f"{rel}/{file.name}") else _read_small(file)
+        text = None if _through_link(repo, posixpath.join(rel, file.name)) else _read_small(file)
         try:  # None: linked out, unreadable, over the size limit or not UTF-8
             work.actions[file] = _UNCHECKED if text is None else _load(text)
         except _YAML_ERRORS:
@@ -551,7 +560,7 @@ def _file_agent(name: Any, repo: Path, rel: str, work: _Work) -> str | None:
     that cannot be read from inside the repository is not checked."""
     if not isinstance(name, str):
         return _UNCHECKED
-    ref = f"{rel}/{name}"
+    ref = f"{rel}/{name}".lstrip("/")  # in the root, rel is empty
     work.spend(1000 + 20 * len(ref))
     file = repo / ref
     if _through_link(repo, ref) or not _within((os.path.realpath(repo),), os.path.realpath(file)):

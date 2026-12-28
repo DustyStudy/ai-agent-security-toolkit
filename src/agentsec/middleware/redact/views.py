@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import base64
-import bisect
 import functools
 import re
+import string
 from collections.abc import Callable, Iterable, Sequence
 
 _PCT = re.compile(r"%[0-9A-Fa-f]{2}")
@@ -55,6 +55,7 @@ _ESC = re.compile(
 # hide, but reads HTML references as written.
 _HTML_REF = re.compile(_HTML_REF_SRC)
 _WS = re.compile(r"\s")
+_TOKEN_CHARS = string.ascii_letters + string.digits + "_-+=./%"
 _TOKEN_RUN = re.compile(r"[A-Za-z0-9_\-+=./%]+")
 
 
@@ -191,7 +192,9 @@ def _doubled_views(
     """The strings of ``text`` with doubled quotes inside (JSON in a CSV column) read once more
     with each pair as one quote, one string a line; up to 3 levels, for a CSV in a CSV."""
     views: list[tuple[str, list[int], list[int]]] = []
-    for q, string in zip("\"'", _DOUBLED_STRING, strict=True):
+    for q, doubled in zip("\"'", _DOUBLED_STRING, strict=True):
+        if q + q not in text:
+            continue
         view: tuple[str, Sequence[int], Sequence[int]] = (
             text,
             range(len(text)) if starts is None else starts,
@@ -204,19 +207,19 @@ def _doubled_views(
         for _ in range(3):
             if q + q not in view[0]:
                 break
-            view = _undoubled(*view, q, string)
+            view = _undoubled(*view, q, doubled)
             if view[0]:
                 views.append((view[0], list(view[1]), list(view[2])))
     return views
 
 
 def _undoubled(
-    text: str, starts: Sequence[int], ends: Sequence[int], q: str, string: re.Pattern[str]
+    text: str, starts: Sequence[int], ends: Sequence[int], q: str, doubled: re.Pattern[str]
 ) -> tuple[str, list[int], list[int]]:
     out: list[str] = []
     s: list[int] = []
     e: list[int] = []
-    for m in string.finditer(text):
+    for m in doubled.finditer(text):
         a, b = m.span(1)
         while (at := text.find(q + q, a, b)) >= 0:
             out.append(text[a : at + 1])
@@ -250,19 +253,14 @@ def _windows(
     if spans:
         # An edge inside a run of token characters moves to the run's end, however long, so a
         # long escaped token (a 2k JWT) is never cut; then overlapping windows merge again.
-        runs = [m.span() for m in _TOKEN_RUN.finditer(text)]
-        run_starts = [s for s, _ in runs]
-
-        def _run_at(i: int, lo: int) -> tuple[int, int] | None:
-            k = bisect.bisect_right(run_starts, i) - 1
-            return runs[k] if k >= 0 and runs[k][0] + lo <= i < runs[k][1] else None
-
         merged: list[list[int]] = []
         for a, b in spans:
             # One character before the run, so the whitespace widening below keeps the word
             # in front of it (the "Bearer" of "Bearer <run>").
-            a = max(0, r[0] - 1) if (r := _run_at(a, 0)) else a
-            b = r[1] if (r := _run_at(b, 1)) else b
+            if _TOKEN_RUN.match(text, a):
+                a = max(0, len(text[:a].rstrip(_TOKEN_CHARS)) - 1)
+            if (r := _TOKEN_RUN.match(text, b)) and _TOKEN_RUN.match(text, b - 1):
+                b = r.end()
             if merged and a <= merged[-1][1]:
                 merged[-1][1] = max(merged[-1][1], b)
             else:

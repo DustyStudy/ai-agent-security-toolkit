@@ -5,8 +5,11 @@ from __future__ import annotations
 import bisect
 import functools
 import hashlib
+import itertools
 import re
-from collections.abc import Callable, Iterable
+import threading
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from typing import Any
 
 from agentsec.middleware.cancel import checkpoint
@@ -23,6 +26,7 @@ from agentsec.middleware.redact.fold import (
     INLINE_TAG,
     TAG_RUN,
     _folded,
+    _lowered,
     _scan_fold_char,
     _strip_char,
 )
@@ -47,12 +51,8 @@ from agentsec.middleware.redact.views import (
 )
 
 # Literal prefilter: from a rule's parsed regex, a set of lowercase ASCII strings one of which
-# every match must contain. A text (lowered with _LOWER) holding none of them cannot match, so
+# every match must contain. A text (see fold._lowered) holding none of them cannot match, so
 # the rule's search is skipped: same findings, without ~170 full scans of ordinary prose.
-# Non-ASCII characters whose ASCII case match str.lower() misses: the Kelvin sign, dotted and
-# dotless i, long s (re's IGNORECASE matches them to k, i, s). Checked over all of Unicode in
-# tests/test_lane_a_redact_prefilter.py.
-_LOWER = str.maketrans({"K": "k", "İ": "i", "ı": "i", "ſ": "s"})
 _PREFILTER_ON = True  # tests turn it off to compare against the unfiltered scan
 try:  # private modules: a Python without them scans unfiltered
     from re import _constants as _c
@@ -277,6 +277,21 @@ def _analysis_by_id() -> tuple[dict[int, tuple[_Lits, _Lits]], frozenset[str]]:
     return {id(p): v for p, v in analysis.items()}, need
 
 
+def computed_heads() -> tuple[list[tuple[str, _Lits, _Lits]], dict[tuple[str, int], int]]:
+    """Every built-in rule's head (see heads.py) with its own analysis, each once, and by rule
+    key its place in that list (-1: none), from scratch, as computed_builtin_analysis."""
+    from agentsec.middleware.redact.heads import head_of
+
+    places: dict[str, int] = {}
+    of: dict[tuple[str, int], int] = {}
+    for rule in (*_RULES, _EMAIL):
+        key = (rule.pattern.pattern, rule.pattern.flags & ~(re.ASCII | re.UNICODE))
+        if key not in of:
+            head = head_of(*key)
+            of[key] = places.setdefault(head, len(places)) if head else -1
+    return [(h, *_analyze(h, 0)) for h in places], of
+
+
 def _analyze(source: str, flags: int) -> tuple[_Lits, _Lits]:
     """(one of these is in every match, every match starts with one of these); None: unknown.
     Any failure (a parser that changed shape, a deep pattern) gives unknown: the rule runs."""
@@ -360,6 +375,140 @@ def _starts_at(low: str, lit: str) -> list[int] | None:
     return out
 
 
+# A text of _LINES_MIN characters is scanned by its lines' heads if its readings share them (see
+# shared_lines) or the heads are compiled already. Compiling them (0.2 s, once per process) pays
+# off alone on one of _LINES_ALONE characters.
+_LINES_MIN = 2_000
+_LINES_ALONE = 100_000
+
+
+@functools.cache
+def _heads() -> tuple[tuple[tuple[str, _Lits, _Lits], ...], dict[int, int]]:
+    """The generated heads, and by a built-in rule's pattern's id, its head's place (no entry: it
+    has none, and is searched for as a whole)."""
+    from agentsec.middleware._redact_analysis import HEAD_OF, HEADS
+
+    of = {}
+    for rule in (*_RULES, *_RAW_RULES, _EMAIL):
+        key = analysis_key(rule.pattern.pattern, rule.pattern.flags & ~(re.ASCII | re.UNICODE))
+        if (place := HEAD_OF.get(key, -1)) >= 0:
+            of[id(rule.pattern)] = place
+    return HEADS, of
+
+
+@functools.cache
+def _head_patterns(ascii_only: bool) -> tuple[re.Pattern[str], ...]:
+    return tuple(re.compile(h, re.ASCII if ascii_only else 0) for h, _, _ in _heads()[0])
+
+
+@functools.lru_cache(maxsize=64)
+def _needs(heads: frozenset[int]) -> frozenset[str]:
+    """Every literal one of ``heads`` needs."""
+    known = _heads()[0]
+    return frozenset().union(*(n for h in heads if (n := known[h][1]) is not None))
+
+
+def _joined(lines: list[str]) -> str:
+    """Lines as _Lines keys them, back in one text: a text's last one, if there, stands last."""
+    if lines and lines[-1].startswith("\n"):
+        return "\n".join((*lines[:-1], lines[-1][1:]))
+    return "\n".join((*lines, ""))
+
+
+class _Lines:
+    """Where each rule's head matches in the lines seen so far: a head reads one line only, so a
+    line that comes again (in the next pass, or in another reading of an answer) is not searched
+    again. It holds the text's lines: one per call, dropped with it."""
+
+    def __init__(self) -> None:
+        self.present: frozenset[str] = frozenset()  # the needed literals in the lines seen
+        self.heads: set[int] = set()  # those searched for in every line seen
+        # By line, under Unicode and under ASCII rules: (head, offset) of each match.
+        self.seen: tuple[dict[str, tuple[tuple[int, int], ...]], ...] = ({}, {})
+
+    def spots(self, text: str, rules: list[_Rule], ascii_only: bool) -> dict[int, list[int]]:
+        """By head, where it matches in ``text``: each head of ``rules`` that may (others too)."""
+        lines = text.split("\n")
+        lines[-1] = "\n" + lines[-1]  # it ends at the text's end, not at a line feed: its own kind
+        analysis, needed = _analysis_by_id()
+        low, here = "", frozenset[str]()  # the new lines in small letters, the literals in them
+        seen = self.seen[ascii_only]
+        new = [x for x in dict.fromkeys(lines) if x not in seen]
+        if ascii_only:  # an ASCII line reads the same under both rules
+            other = self.seen[False]
+            seen.update((x, other[x]) for x in new if x in other and x.isascii())
+            new = [x for x in new if x not in seen]
+        joined = _joined(new)
+        if new:
+            low = _lowered(joined)
+            here = frozenset(x for x in needed if x in low)
+            self.present |= here
+        place = _heads()[1]
+        heads = {
+            place[id(r.pattern)]
+            for r in rules
+            if id(r.pattern) in place
+            and ((need := analysis[id(r.pattern)][0]) is None or not need.isdisjoint(self.present))
+        }
+        if not heads <= self.heads:  # rare: an answer's readings hold about the same literals
+            self.heads |= heads
+            self.seen = {}, {}
+            seen = self.seen[ascii_only]
+            if len(new) < len(whole := list(dict.fromkeys(lines))):
+                new, joined = whole, _joined(whole)
+                low = _lowered(joined)
+                here = frozenset(x for x in needed if x in low)
+        if new:
+            here |= {x for x in _needs(frozenset(self.heads)) - needed if x in low}
+            self._search(new, joined, low, here, seen, ascii_only)
+        spots: dict[int, list[int]] = {}
+        at = 0
+        for x in lines:
+            if hits := seen[x]:
+                for head, offset in hits:
+                    spots.setdefault(head, []).append(at + offset)
+            at += len(x) + 1
+        return spots
+
+    def _search(
+        self,
+        new: list[str],
+        text: str,
+        low: str,
+        present: frozenset[str],
+        seen: dict[str, tuple[tuple[int, int], ...]],
+        ascii_only: bool,
+    ) -> None:
+        starts = list(itertools.accumulate((len(x) + 1 for x in new[:-1]), initial=0))
+        found: list[list[tuple[int, int]]] = [[] for _ in new]
+        known, patterns = _heads()[0], _head_patterns(ascii_only)
+        at: dict[str, list[int] | None] = {}
+        for head in sorted(self.heads):
+            checkpoint()
+            search = _gate(patterns[head], *known[head][1:], low, present, at)
+            for spot in _matches_at(search, text):  # none at the end: a head reads a character
+                line = bisect.bisect_right(starts, spot) - 1
+                found[line].append((head, spot - starts[line]))
+        seen.update(zip(new, map(tuple, found), strict=True))
+
+
+_SHARED = threading.local()
+
+
+@contextmanager
+def shared_lines() -> Iterator[None]:
+    """While open, this thread's scans share what they find in the lines of their texts: for the
+    many readings of one text. Closing it drops them."""
+    if getattr(_SHARED, "lines", None) is not None:  # opened by a caller already
+        yield
+        return
+    _SHARED.lines = _Lines()
+    try:
+        yield
+    finally:
+        _SHARED.lines = None
+
+
 # Rules for one unbroken value that its own shape gives away, whatever is around it.
 _SHAPED_RULES = _PREFIXED_RULES + tuple(
     r for r in _RULES if r.kind in ("jwt", "bearer_token", "us_ssn", "payment_card")
@@ -385,14 +534,17 @@ def _join_runs(text: str) -> list[re.Pattern[str]]:
     ]
 
 
-def _tag_view(text: str, escapes: bool) -> tuple[str, list[int], list[int]] | None:
+def _tag_view(text: str, escapes: bool) -> tuple[str, list[int], list[int] | None] | None:
     """``text`` as a browser draws it, if it has inline HTML tags: its character references (and
     JSON escapes, with ``escapes`` or where they hide a tag) decoded, then without the tags. With
-    each character's start and end in ``text``."""
+    each character's start and end (None: start + 1) in ``text``."""
     hidden = ESCAPED_TAG.search(text) is not None
     if not hidden and INLINE_TAG.search(text) is None:
         return None
     esc = _ESC if escapes or (hidden and "\\u003c" in text.lower()) else _HTML_REF
+    if esc.search(text) is None:  # nothing to decode
+        drawn, origin = _folded(text, _scan_fold_char, TAG_RUN)
+        return None if origin is None else (drawn, origin, None)
     shown, starts, ends = _esc_decoded(text, range(len(text)), esc)
     drawn, origin = _folded(shown, _scan_fold_char, TAG_RUN)
     if INLINE_TAG.search(shown) is None or origin is None:
@@ -493,6 +645,13 @@ def find_sensitive(
         if stripped[0] != prefix:  # nothing to strip (accents, emoji, CJK): the pass above
             passes.append((*stripped, None, _RAW_RULES))
     vendor = len(passes)
+    shared: _Lines | None = getattr(_SHARED, "lines", None)
+    by_line = len(prefix) >= _LINES_MIN and (
+        shared is not None
+        or len(prefix) >= _LINES_ALONE
+        or _head_patterns.cache_info().currsize > 0
+    )
+    lines = shared or _Lines()
     if builtin and "\x00" in prefix:
         # Values with a shape of their own also with NUL dropped. NUL separates fields
         # (find -print0, git -z), so other rules would join two of them.
@@ -508,11 +667,20 @@ def find_sensitive(
         whole = {(f.kind, f.start) for f in found} if n >= vendor else ()
         # A short text costs the rules little: there the prefilter's own work would dominate.
         filtered = _PREFILTER_ON and len(scanned) >= _PREFILTER_MIN
-        low = scanned.translate(_LOWER).lower() if filtered else ""
+        low: str | None = None
         present: frozenset[str] = frozenset()  # the needed literals in low, found once
+        place: dict[int, int] = {}  # see _heads: the rules tried only where their head matches
+        spots_of: dict[int, list[int]] = {}
         if filtered:
             analysis, needed = _analysis_by_id()
-            present = frozenset(x for x in needed if x in low)
+            if by_line and rules is not _PREFIXED_RULES and rules is not _SHAPED_RULES:
+                place = _heads()[1]
+                wanted = [r for r in rules if include_pii or r.category != "pii"]
+                spots_of = lines.spots(scanned, wanted, rules is _RAW_RULES)
+                present = lines.present  # in these lines or others: more than there are
+            else:
+                low = _lowered(scanned)
+                present = frozenset(x for x in needed if x in low)
         at: dict[str, list[int] | None] = {}
         leads: dict[int, list[int]] = {}
         for rule in rules:
@@ -523,17 +691,23 @@ def find_sensitive(
                 # Most rules stop here on most texts: the per-rule cost is this check.
                 if known[0] is not None and known[0].isdisjoint(present):
                     continue
-                if rule.lead is not None:
-                    if (spots := leads.get(id(rule.lead))) is None:
-                        gated = _gate(rule.lead, *analysis[id(rule.lead)], low, present, at)
-                        spots = leads[id(rule.lead)] = _matches_at(gated, scanned)
-                    if not spots:
+                if (head := place.get(id(rule.pattern))) is not None:
+                    if head not in spots_of:
                         continue
-                    search = functools.partial(_search_at, rule.pattern, spots)
-                elif (gated := _gate(rule.pattern, *known, low, present, at)) is not None:
-                    search = gated
+                    search = functools.partial(_search_at, rule.pattern, spots_of[head])
                 else:
-                    continue
+                    low = _lowered(scanned) if low is None else low
+                    if rule.lead is not None:
+                        if (spots := leads.get(id(rule.lead))) is None:
+                            gated = _gate(rule.lead, *analysis[id(rule.lead)], low, present, at)
+                            spots = leads[id(rule.lead)] = _matches_at(gated, scanned)
+                        if not spots:
+                            continue
+                        search = functools.partial(_search_at, rule.pattern, spots)
+                    elif (gated := _gate(rule.pattern, *known, low, present, at)) is not None:
+                        search = gated
+                    else:
+                        continue
             checkpoint()  # an abandoned check stops here instead of scanning to the end
             pos = 0
             while (m := search(scanned, pos)) is not None:
@@ -616,6 +790,8 @@ def redact_text(
 
 
 def warm() -> None:
-    """Load the built-in rules' analysis now (read from the generated table: milliseconds,
-    once per process). A long-lived host (the gateway, LiteLLM) calls this at startup."""
+    """Load the built-in rules' analysis and compile their heads now (0.2 s, once per process).
+    A long-lived host (the gateway, LiteLLM) calls this at startup."""
     _builtin_analysis()
+    _head_patterns(False)
+    _head_patterns(True)

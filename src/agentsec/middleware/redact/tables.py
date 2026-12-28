@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import bisect
 import itertools
 import re
 from collections.abc import Container, Iterator
 
 from agentsec.middleware.cancel import checkpoint
+from agentsec.middleware.redact.fold import _lowered
 from agentsec.middleware.redact.formats import _QUALIFIER
 from agentsec.middleware.redact.fragments import (
     _CREDENTIAL_NAME,
@@ -200,11 +202,14 @@ def _odd_header(line: str) -> str | None:
     "last, first", more than 4 words), as pandas and R write one: a credential's name is a cell of
     its own. Of two separators, the one that makes more cells."""
     best, most = None, 1
-    if _DATA.search(line):  # an event log's row (time,user,password,ok)
+    kinds = [
+        kind
+        for kind, sep in ((",", ","), (";", ";"), ("tsv", "\t"), ("psv", "|"))
+        if sep in line and ('"' in line or not _PROSE_CELL[kind].search(line))
+    ]
+    if not kinds or _DATA.search(line):  # an event log's row (time,user,password,ok)
         return None
-    for kind, sep in ((",", ","), (";", ";"), ("tsv", "\t"), ("psv", "|")):
-        if sep not in line or ('"' not in line and _PROSE_CELL[kind].search(line)):
-            continue
+    for kind in kinds:
         cells = _table_cells(line, kind, quoted=True)
         if len(cells) - (cells[-1][0] == cells[-1][1]) <= most or not _written(line, kind, cells):
             continue
@@ -489,12 +494,32 @@ def _trimmed(line: str, a: int, b: int) -> tuple[int, int]:
 
 
 def _table_findings(text: str) -> _Findings:
+    low = _lowered(text)
+    if not any(word in low for word in _LABEL_WORDS):
+        return  # a value is one by its column's name or its label
     text = box_ascii(text)
     lines = text.split("\n")
     starts = list(itertools.accumulate((len(x) + 1 for x in lines), initial=0))
-    yield from _line_tables(text, lines, starts, 0, len(lines), _names_credential(text))
+    heads = _may_head(low, lines, starts)
+    yield from _line_tables(text, lines, starts, 0, len(lines), _names_credential(text), heads)
     if "<" in text:
         yield from _html_table_findings(text)
+
+
+def _may_head(low: str, lines: list[str], starts: list[int]) -> list[int]:
+    """The lines where _line_tables may find something to read, in order: they name a credential,
+    open a quoted cell that goes on, or head a psql record or a table with a delimiter row."""
+    found = {i for i, x in enumerate(lines) if x.count('"') % 2 or "[ RECORD " in x}
+    for word in _LABEL_WORDS:
+        at = low.find(word)
+        while at >= 0:
+            i = bisect.bisect_right(starts, at) - 1
+            found.add(i)
+            at = low.find(word, starts[i + 1])
+    for i, (x, below) in enumerate(itertools.pairwise(lines)):
+        if "|" in x and _DELIM_ROW.fullmatch(below.strip()):
+            found.add(i)
+    return sorted(found)
 
 
 # How many lines in a row that hold no whole row (blank, short, a note) a table goes on over.
@@ -527,10 +552,12 @@ def _line_tables(
     i: int,
     stop: int,
     named: bool,
+    heads: list[int],
     join: bool = True,
 ) -> _Findings:
     """The credentials in the tables of lines ``i`` to ``stop``. ``named``: the text holds a
-    credential's name. ``join``: read a CSV row whose quoted cell holds line breaks as one row."""
+    credential's name. ``heads``: see _may_head. ``join``: read a CSV row whose quoted cell
+    holds line breaks as one row."""
     ends: dict[int, int] | None = None  # see _open_row
     # Characters that may still be read in vain, so the cost stays linear: joined rows that turn
     # out short (with none left, a short line ends its table), and headers over several lines.
@@ -539,6 +566,10 @@ def _line_tables(
     reach = nested = 0  # the furthest line a table read, and the tables started before it
     while i < stop:
         checkpoint()
+        at = bisect.bisect_left(heads, i)
+        if at == len(heads) or heads[at] >= stop:
+            return
+        i = heads[at]
         line = lines[i]
         below = lines[i + 1] if i + 1 < len(lines) else ""
         if "[ RECORD " in line and _RECORD_ROW.fullmatch(line.strip()):
@@ -650,7 +681,9 @@ def _line_tables(
                 gap = None
             rows = [(base, row, cells)]
             if j > first:  # as may one inside its quoted cell
-                yield from _line_tables(text, lines, starts, first + 1, j + 1, named, join=False)
+                yield from _line_tables(
+                    text, lines, starts, first + 1, j + 1, named, heads, join=False
+                )
                 # Or the quote was a stray one (a ditto mark) and each line is a row.
                 each = ((starts[k], lines[k]) for k in range(first + 1, j + 1))
                 rows += [

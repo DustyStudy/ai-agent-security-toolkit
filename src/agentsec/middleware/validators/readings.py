@@ -8,6 +8,7 @@ import unicodedata
 from collections.abc import Callable
 
 from agentsec.middleware.cancel import checkpoint
+from agentsec.middleware.redact import shared_lines
 from agentsec.middleware.validators.base import Violation
 from agentsec.middleware.validators.bidi import _bidi_rtl, _bidi_shown
 from agentsec.middleware.validators.decoding import (
@@ -56,7 +57,10 @@ def _readings(text: str, foster: bool = True) -> list[str]:
     # does "\u202b<second half>\u200f<first half>\u202c". Read every reading so (markup,
     # entities, escapes removed) as a bidi client shows it.
     return decoded + [
-        shown for r in dict.fromkeys((text, *decoded)) if _bidi_rtl(r) for shown in _bidi_shown(r)
+        shown
+        for r in dict.fromkeys((text, *decoded))
+        if _bidi_rtl("".join(set(r)))  # any one character makes it so
+        for shown in _bidi_shown(r)
     ]
 
 
@@ -83,10 +87,11 @@ def _also_decoded(text: str, check: Callable[[str], list[Violation]]) -> list[Vi
 
     Text holding "%" is read URL-decoded too (see _percent_views): a tool's server decodes
     "%5AEBRA" in a query string to "ZEBRA"."""
-    found = check(text)
-    for variant in _variants(text):
-        checkpoint()  # a timed-out check stops here, not after every reading
-        found += [v for v in check(variant) if v not in found]
+    with shared_lines():  # the readings share most of their lines
+        found = check(text)
+        for variant in _variants(text):
+            checkpoint()  # a timed-out check stops here, not after every reading
+            found += [v for v in check(variant) if v not in found]
     return found
 
 

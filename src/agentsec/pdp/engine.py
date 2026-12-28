@@ -326,6 +326,7 @@ class Engine:
         self.sessions = StoreSessions(self.store)
         self.tenants: dict[str, Tenant] = dict(tenants or {})
         self.audit = audit
+        self._last_log: AuditLogger | None = None
         self.signing_key = signing_key
         self.credential_ttl_s = credential_ttl_s
         self.audience = audience
@@ -385,7 +386,12 @@ class Engine:
         if self.audit:
             # AuditLogger serialises appends to one file within a process; across processes
             # each needs its own audit file.
-            AuditLogger(FileSink(self.audit), actor=caller).log(
+            log = AuditLogger(FileSink(self.audit), actor=caller)
+            if log.anchoring is not None:
+                # Not written to again (the next request reads the file's end afresh): it keeps
+                # the chain head alive, which the retry of a block no anchor took waits for.
+                self._last_log = log
+            log.log(
                 "pdp_decision",
                 check=check,
                 action=out["action"],

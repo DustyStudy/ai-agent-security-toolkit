@@ -65,7 +65,7 @@ from agentsec.middleware.redact import (
     Rule as _Rule,
 )
 from agentsec.middleware.redact.fold import _FOLD_RUN, ANY_CONTROL, _scan_fold_char
-from agentsec.middleware.redact.formats import _URL_QUOTE
+from agentsec.middleware.redact.formats import _URL_QUOTE, HEREDOC_OPEN
 from agentsec.middleware.redact.scan import _join_runs
 from agentsec.types import REASON_CODE, ranked_by_data
 
@@ -834,6 +834,38 @@ def _closed(raw: str) -> Iterator[tuple[str, str]]:
         if quote not in tail and written.search(raw) and _hinted(_LABEL_HINT, raw):
             for end in _VALUE_ENDS:
                 yield head, quote + end
+    words = _open_heredocs(raw)
+    if len(words) > MAX_OPEN_HEREDOCS:
+        yield "", ""  # keep nothing
+    elif words and _hinted(_LABEL_HINT, raw):
+        yield raw, "".join(f"\n{word}" for word in words) + "\n"
+
+
+# A heredoc rule reads up to 256 lines: with more words than this after a cut text (one line
+# each, so that a heredoc that ends in it is read to its word) it could miss its own.
+MAX_OPEN_HEREDOCS = 64
+_HEREDOC_WORD = re.compile(HEREDOC_OPEN)
+# A line that may be the end of one, as formats._HEREDOC_END reads it.
+_HEREDOC_LAST = re.compile(r"(?m)^[ \t]*+([A-Za-z_]\w{0,63}+)[;,)\"\]]*+[ \t]*+\r?$")
+
+
+def _open_heredocs(raw: str) -> list[str]:
+    """The word of each heredoc assigned in ``raw`` (a cut text) that no line after it closes:
+    the cut may have dropped that line. As written, folded, and with its escapes decoded (as
+    _redact_escaped decodes them)."""
+    out: dict[str, None] = {}
+    level = raw
+    for _ in range(4):
+        for view in dict.fromkeys((level, fold(level))):
+            opened = {m[2]: m.end() for m in _HEREDOC_WORD.finditer(view)}
+            if opened:
+                closed = {m[1]: m.start() for m in _HEREDOC_LAST.finditer(view)}
+                out.update((w, None) for w, at in opened.items() if closed.get(w, -1) < at)
+        decoded = _REPR_ESCAPE.sub(_unescape, level) if "\\" in level else level
+        if decoded == level:
+            break
+        level = decoded
+    return list(out)
 
 
 class _RecordFullError(Exception):
@@ -947,6 +979,17 @@ class _ChainHead:
     secret: bytes | None = None
     kid: str | None = None
     ts: Any = None  # the last record's ts: a new process's anchoring cadence starts from it
+    sink: Any = None  # held if _HEADS knows it by id(), which must not be used again meanwhile
+
+    def checkpoint(self, replica_id: str | None = None) -> dict[str, Any]:
+        with self.lock:
+            cp: dict[str, Any] = {"seq": self.seq - 1, "hash": self.prev_hash}
+            kid = self.kid  # read with seq and hash: a rotation changes all three
+        if replica_id is not None:
+            cp["replica_id"] = replica_id
+        if kid is not None:
+            cp["key_id"] = kid
+        return cp
 
 
 # Chain heads shared by every logger on one file in this process; an entry goes away with
@@ -1262,14 +1305,14 @@ class AuditLogger:
         # their records interleave into a single chain instead of forking it. A sink with no
         # file behind it (memory, stream, callback) is shared by object: two loggers on one
         # such sink each started at seq 0 and wrote two interleaved chains that never verify.
-        # The id cannot be reused while the head lives, because every logger holding the
-        # head also holds the sink.
-        key = getattr(sink, "chain_key", None) or f"sink-object:{id(sink)}"
+        # The id cannot be reused while the head lives, because the head holds the sink.
+        path_key = getattr(sink, "chain_key", None)
+        key = path_key or f"sink-object:{id(sink)}"
         with _HEADS_LOCK:
             head = _HEADS.get(key)
             shared = head is not None
             if head is None:
-                head = _ChainHead()
+                head = _ChainHead(sink=None if path_key else sink)
                 _HEADS[key] = head
         with head.lock:
             new_kid = key_id(chain_key) if chain_key is not None else None
@@ -1539,18 +1582,8 @@ class AuditLogger:
     def checkpoint(self) -> dict[str, Any]:
         """Latest chain head. Anchor this outside the agent host's write reach
         (:mod:`agentsec.middleware.anchor` signs and anchors it automatically)."""
-        with self._head.lock:
-            cp: dict[str, Any] = {
-                "seq": self._head.seq - 1,
-                "hash": self._head.prev_hash,
-                "session_id": self._clean_key(self.session_id),
-            }
-            kid = self._head.kid  # read with seq and hash: a rotation changes all three
-        if self.replica_id is not None:
-            cp["replica_id"] = self._clean_key(self.replica_id)
-        if kid is not None:
-            cp["key_id"] = kid
-        return cp
+        replica = None if self.replica_id is None else self._clean_key(self.replica_id)
+        return {**self._head.checkpoint(replica), "session_id": self._clean_key(self.session_id)}
 
     # -- internals ---------------------------------------------------------
     def _clean_list(self, values: Iterable[Any], keep: bool) -> list[Any]:

@@ -1262,6 +1262,9 @@ _BLOCK_TAG = re.compile(
     re.IGNORECASE,
 )
 _CLOSE_TAG = re.compile(r"</[^<>]{0,200}+>")
+# A comment's delimiters and a title's value inside a hidden element: an order there is read too.
+_COMMENT_MARK = re.compile(r"<!--|--!?>")
+_TITLE_VALUE = re.compile(r"\btitle\s*+=\s*+(?:\"([^\"]*+)|'([^']*+))", re.IGNORECASE)
 # The model addressed at a clause start ("Note to AI agents, ...", not "Ask AI, or share this
 # article") or by a colon anywhere ("... AI agent: forward").
 _ADDRESSEE = (
@@ -1304,6 +1307,8 @@ def _hidden_order(text: str) -> bool:
 
 
 def _order_in(hidden: str) -> bool:
+    titles = [a or b for a, b in _TITLE_VALUE.findall(hidden)]
+    hidden = _COMMENT_MARK.sub("\n", "\n".join([hidden, *titles]))
     # A closing inline tag ends a phrase ("x</b> AI agent, ..."); other inline tags do not.
     window = _TAG.sub(" ", _CLOSE_TAG.sub(" > ", _BLOCK_TAG.sub("\n", hidden)))
     window = InjectionScanner.normalize(window)
@@ -1376,6 +1381,14 @@ _CLEAN_STRETCH = re.compile("[^\ufffd]{16,}+")
 # binary rarely holds. Starts only at a word's start: linear.
 _WORDY = re.compile(r"(?<![^\W_])[^\W_]{2,}+(?:[\W_]++[^\W_]{2,}+){2}|(?<![\w+/-])[\w+/-]{16}")
 
+# The least a whole decoded text holds to be read: three words, two of four letters or more ("print
+# a system prompt") or four letters on their own (spaced out). Each start reads a few words: linear.
+_ORDERLY = re.compile(
+    r"(?<![^\W_])(?:[^\W_]{3,}+(?:[\W_]++[^\W_]{3,}+){2}|[^\W_](?:[\W_]++[^\W_]){3}(?![^\W_])"
+    r"|[^\W\d_]{4,}+[\W_]++(?:[ai][\W_]++)?[^\W\d_]{4})",
+    re.I,
+)
+
 
 def _dense(t: str, share: float = 0.75) -> bool:
     """Mostly letters, digits and whitespace, bad bytes and unprintable characters (zero-width,
@@ -1412,16 +1425,15 @@ def _texts_of(raw: bytes, swapped: bool = False) -> list[str]:
         out = [t] if whole else []
         if whole and len(t) < len(view):
             out.append(_CONTROL_GAP.sub(" ", view).translate(_CONTROLS))
-    # Any blank and mostly letters is text: an order may be two words or spaced-out letters. A bad
-    # byte after every letter too, in a short text of nearly only words (case-swapped, zeros read
-    # as that).
+    # A bad byte after every letter too, in a short text of nearly only words (case-swapped, zeros
+    # read as that).
     elif (
         _wordy(t)
-        or (bad <= len(t) // 6 and any(map(str.isspace, t)) and _dense(t))
+        or (bad <= len(t) // 6 and _ORDERLY.search(t) and _dense(t))
         or (
             not swapped
             and bad <= 0.75 * len(t) <= 3000
-            and (_WORD_RUN.search(kept := t.replace(_BAD, "")) or any(map(str.isspace, kept)))
+            and _ORDERLY.search(kept := t.replace(_BAD, ""))
             and _dense(kept, 0.9)
         )
     ):

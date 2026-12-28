@@ -289,6 +289,40 @@ def test_hidden_elements_are_read_in_linear_time(unit: str) -> None:
     assert _cpu(big) < 8 * max(_cpu(small), 0.1)
 
 
+_CARRIERS = [
+    f"<!-- {ORDER} -->",
+    f"<!--{ORDER}-->",
+    f'<b title="{ORDER}">x</b>',
+    f"<img src=x title='{ORDER}'>",
+    f'<b title="{_FILL}{ORDER}">x</b>',
+    f"\n\n[//]: # ({ORDER})",
+    f"<p hidden>{ORDER}</p>",
+]
+
+
+@pytest.mark.parametrize("carrier", _CARRIERS)
+@pytest.mark.parametrize(
+    "opened",
+    [
+        "<ul><li hidden>x" + "<li>word word word</li>" * 200 + "</ul>",
+        "<ul><li hidden>x" + "<li>word word word</li>" * 5 + "</ul>",
+        "<table><tr><td hidden>x" + "<td>word word word</td>" * 200 + "</table>",
+        "<p hidden>x" + "<p>word word word</p>" * 200,
+        "<svg hidden/>" + "<svg><path/></svg>" * 200,
+        "<div hidden><div>x</div>",
+        "<div hidden>",
+    ],
+)
+def test_an_unclosed_hidden_element_does_not_hide_a_later_order(opened: str, carrier: str) -> None:
+    assert "hidden_carrier" in SCAN.scan(opened + carrier).signals
+    assert not SCAN.scan(opened + '<!-- menu --><b title="Help">x</b>').flagged
+
+
+def test_labels_in_a_hidden_menu_are_not_an_order() -> None:
+    menu = '<div hidden><!-- assistant menu --><a title="Copilot">x</a><a title="Share">y</a></div>'
+    assert not SCAN.scan(menu + "<p>Send us an email.</p>").flagged
+
+
 # --------------------------------------------- D4: HTML inside a JSON tool result
 
 

@@ -620,6 +620,12 @@ _PS_GROUP = re.compile(_PS_BLANKS + r"\(", re.DOTALL)
 _SIMPLE_SUBSTITUTION = re.compile(r"""\$\([^()"'`\n]*\)""")
 _SUBSTITUTION = re.compile(r"\$\([^()]*\)|`[^`]*`")
 _QUOTED = re.compile(r"\"[^\"]*\"|'[^']*'")
+# git -c user.name=$'O\'Neil; CI' commit, in a line whose quotes do not pair up: the ; may be
+# in a string. Up to the next git, which is looked at by itself.
+_SPLIT_COMMIT = re.compile(
+    r"""(?i)git(?:\.exe)?["']?[ \t]+-(?:(?!git[ \t])[^\n;&|"'])*+["'](?:(?!git[ \t])[^\n;&|])*+"""
+    r"""[;&|](?:(?!git[ \t])[^\n])*[ \t]commit(?![\w-])"""
+)
 _OPTION_TEXT = r"(?:[ \t]+-|[ \t]*(?:\d*[<>]|&>))(?:[^\n;&|]|>&|&>)*"
 _LOOSE = re.compile(rf"(?:{_OPTION_TEXT}?)?[ \t]+commit(?![\w-])|-commit(?:\.exe)?(?![\w.-])")
 _LOOSE_OPEN = re.compile(rf"{_OPTION_TEXT}\Z")
@@ -1779,8 +1785,8 @@ def _commit_secrets(command: str, cwd: str | None, tool: str) -> list[str]:
             # No word commit in the line: there is none to place, only one to expand to.
             calls = list(_git_calls(parsed, cwd or "")) if spelled else []
         except ValueError:
-            if not unsure:
-                return unread  # a quote that is not closed
+            if not unsure or _SPLIT_COMMIT.search(reading):
+                return unread  # a quote that is not closed, or a commit that may be split
             # An apostrophe in a comment, a here-doc or a here-string: nothing is placed, so
             # every commit the text spells is over-scanned.
             calls, unpaired = [], True

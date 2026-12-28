@@ -10,7 +10,7 @@ import time
 import pytest
 
 from agentsec.integrations.claude_code import BLOCK
-from agentsec.integrations.claude_code_git import _git_calls, commit_secrets
+from agentsec.integrations.claude_code_git import _SPLIT_COMMIT, _git_calls, commit_secrets
 from agentsec.sandbox.validators import check_arg
 from tests.conftest import fake_github_token
 from tests.test_claude_code_hook_events import (
@@ -88,6 +88,7 @@ def test_many_redirections_take_linear_time(repos):
         ("Bash", "# don't push yet\ngit commit -am wip", True),
         ("Bash", "# don't\nsudo git -C . com\\mit -am wip", True),
         ("Bash", "git commit -am $'it\\'s'", True),
+        ("Bash", "# don't\ngit -c a.b='c d' add -u && git commit -m x", True),
         ("PowerShell", "git commit -am @'\nFix the parser's error\n'@", True),
         ("PowerShell", 'git commit -am "Say `"it\'s`" once"', True),
     ],
@@ -109,10 +110,26 @@ def test_apostrophe_outside_a_string_is_over_scanned_not_refused(repos, tool, co
         ("# don't\ngit --git-dir=sub/.git commit -m x", "folder"),
         ("# don't\nGIT_DIR=sub/.git git commit -m x", "GIT_*"),
         ("# don't\ngit -C none commit -m x", "folder"),
+        ("git -c user.name=$'Pat O\\'Neil; CI' commit -m x", "could not be read"),
+        ("git -c user.name=$'it\\'s me & you' commit -m x", "could not be read"),
     ],
 )
 def test_apostrophe_does_not_open_what_cannot_be_checked(repos, line, reason):
     assert reason in reasons(line, repos[0])
+
+
+@pytest.mark.parametrize(
+    "line", ['git -c "a.b=Pat `"Bo; Li" commit', '# don\'t\ngit -c "a.b=`"Bo`" & Li" commit']
+)
+def test_powershell_escaped_quote_before_a_separator_is_refused(repos, line):
+    assert "could not be read" in reasons(line, repos[0], "PowerShell")
+
+
+@pytest.mark.parametrize("unit", ["git -", "git -'", "git -';", "git -';x", "' ", "; "])
+def test_split_commit_is_looked_for_in_linear_time(unit):
+    start = time.perf_counter()
+    assert not _SPLIT_COMMIT.search("git -'" + unit * (200_000 // len(unit)))
+    assert time.perf_counter() - start < 1
 
 
 @pytest.mark.parametrize(

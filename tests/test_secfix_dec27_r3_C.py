@@ -393,7 +393,7 @@ def test_a_page_far_inside_json_in_json_is_hidden(page: str) -> None:
         f'<input type="{PW}" required value="@">',
         f'<input type="{PW}" id="p" readonly="readonly" disabled value="@">',
         f'<input type="{PW}" data-x="1" aria-label="Sign in" tabindex="1" value="@">',
-        f'<input type="text" name="api_key" autofocus :class="wide" value="@">',
+        '<input type="text" name="api_key" autofocus :class="wide" value="@">',
     ],
 )
 def test_a_page_with_a_filled_field_is_delivered_without_its_value(field: str) -> None:
@@ -432,7 +432,7 @@ def test_a_psk_or_a_pin_in_a_json_string_is_hidden(text: str, secret: str) -> No
 @pytest.mark.parametrize(
     "line",
     [
-        "TOKEN=$(jq -r \".data[0].token\" <<< \"$RESPONSE\" | tr -d '\"')",
+        'TOKEN=$(jq -r ".data[0].token" <<< "$RESPONSE" | tr -d \'"\')',
         f"{PW.upper()}=$(tr -d '\\n' <<< \"$1\")",
         f'{PW.upper()}=$(cat /run/secrets/db | tr -d "\\n")',
     ],

@@ -8,6 +8,8 @@ import re
 import string
 from collections.abc import Callable, Iterable, Sequence
 
+from agentsec.middleware.redact.fragments import _AUTH_SEP
+
 _PCT = re.compile(r"%[0-9A-Fa-f]{2}")
 
 
@@ -330,15 +332,16 @@ _LINES_STRING = re.compile(
 _LINES_BREAK = re.compile(r"\\[nt]")
 _LINES_LABELS = (
     *("pass", "pw", "key", "secret", "token", "cred", "sig", "auth", "cookie"),
-    *("securestring", "psk", "pin"),
+    *("securestring", "psk"),
 )
+_LINES_PIN = re.compile("pin" + _AUTH_SEP)  # not in "mapping"
 _LINES_EDGE = _PCT_REACH + 256  # how far _windows reads past an escape
 _LINES_ESC = re.compile(r"(?P<ws>\\[nrt'])|" + _ESC.pattern)
 
 
 def _names_label(text: str) -> bool:
     low = text.lower()
-    return any(word in low for word in _LINES_LABELS)
+    return any(word in low for word in _LINES_LABELS) or _LINES_PIN.search(low) is not None
 
 
 def _line_views(

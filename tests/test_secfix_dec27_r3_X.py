@@ -12,6 +12,7 @@ import yaml
 
 from agentsec.configscan import scan_config
 from agentsec.configscan._base import _COPILOT_DIRS, _classify
+from agentsec.inventory import scan_inventory
 from agentsec.sandbox import Policy
 from agentsec.sandbox.validators import check_arg
 
@@ -177,3 +178,63 @@ def test_a_ca_file_from_the_repository_is_a_finding_for_hook_remote(tmp_path):
     assert findings(tmp_path, REMOTE, own) == ["failopen"]
     assert findings(tmp_path, REMOTE, {"SSL_CERT_FILE": "/etc/ssl/corp.pem"}) == []
     assert findings(tmp_path, "agentsec hook --policy /etc/p.yaml", own) == []
+
+
+# ------------------------------------------------------------- X3: Poetry and PEP 735
+
+
+def dependencies(tmp_path, text: str) -> list[tuple[str, int | None, str]]:
+    (tmp_path / "pyproject.toml").write_text(text, encoding="utf-8")
+    found = scan_inventory(tmp_path)
+    assert found.findings == []
+    return [(e.name, e.line, e.detail) for e in found.entries if e.kind == "dependency"]
+
+
+def test_poetry_dependencies_are_listed(tmp_path):
+    text = """[tool.poetry]
+name = "openai-bot"
+[tool.poetry.dependencies]
+python = "^3.12"
+openai = "^1.0"
+requests = "*"
+[tool.poetry.dev-dependencies]
+crewai = {version = "*"}
+[tool.poetry.group.ai.dependencies]
+LangChain_OpenAI = "*"
+[tool.poetry.group.ai.dependencies.anthropic]
+version = "*"
+"""
+    assert sorted(dependencies(tmp_path, text), key=str) == [
+        ("anthropic", None, "pypi tool.poetry.group.ai.dependencies"),
+        ("crewai", 8, "pypi tool.poetry.dev-dependencies"),
+        ("langchain-openai", 10, "pypi tool.poetry.group.ai.dependencies"),
+        ("openai", 5, "pypi tool.poetry.dependencies"),
+    ]
+
+
+def test_dependency_groups_are_listed(tmp_path):
+    text = """[project]
+name = "x"
+dependencies = ["anthropic"]
+[dependency-groups]
+lint = ["ruff"]
+dev = [{include-group = "lint"}, "openai>=1"]
+"""
+    assert sorted(dependencies(tmp_path, text)) == [
+        ("anthropic", 3, "pypi dependencies"),
+        ("openai", 6, "pypi dependency-groups.dev"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "tool = 1\ndependency-groups = []",
+        "[tool]\npoetry = 'openai'",
+        "[tool.poetry]\ndependencies = ['openai']\ngroup = 3",
+        "[tool.poetry.group]\nai = 1\nb = {dependencies = 2}",
+        "[dependency-groups]\ndev = 'openai'",
+    ],
+)
+def test_a_table_of_another_type_is_skipped(tmp_path, text):
+    assert dependencies(tmp_path, text) == []

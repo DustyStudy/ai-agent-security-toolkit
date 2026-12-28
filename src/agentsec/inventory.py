@@ -332,6 +332,10 @@ def _pypi(name: str) -> str | None:
     return norm if norm in _PYPI or norm.startswith(_PYPI_PREFIXES) else None
 
 
+def _table(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
 def _npm(name: str) -> bool:
     return name in _NPM or name.startswith(_NPM_PREFIXES)
 
@@ -482,10 +486,11 @@ class _Collector:
 
     def _pyproject(self, text: str, lines: list[str], rel: str) -> None:
         try:
-            project = _load_toml(text).get("project", {})
+            doc = _load_toml(text)
         except (ValueError, RecursionError):
             self.findings.append(ConfigFinding(rel, "unparsed", "not valid TOML"))
             return
+        project = doc.get("project", {})
         if not isinstance(project, dict):
             self.findings.append(ConfigFinding(rel, "unparsed", "project is not a table"))
             return
@@ -493,12 +498,22 @@ class _Collector:
         optional = project.get("optional-dependencies")
         if isinstance(optional, dict):
             groups += [(f"optional-dependencies.{k}", v) for k, v in sorted(optional.items())]
+        named = _table(doc.get("dependency-groups"))
+        groups += [(f"dependency-groups.{k}", v) for k, v in sorted(named.items())]
         deps = []
         for group, reqs in groups:
             for req in reqs if isinstance(reqs, list) else []:
                 m = _REQUIREMENT.match(req) if isinstance(req, str) else None
                 if m and (dep := _pypi(m.group(1))):
                     deps.append((dep, req, group))
+        poetry = _table(_table(doc.get("tool")).get("poetry"))
+        tables = [(k, poetry.get(k)) for k in ("dependencies", "dev-dependencies")]
+        for name, held in sorted(_table(poetry.get("group")).items()):
+            tables.append((f"group.{name}.dependencies", _table(held).get("dependencies")))
+        for group, table in tables:
+            for key in _table(table):
+                if dep := _pypi(key):  # Poetry writes `name = `; no line for another spelling
+                    deps.append((dep, f"{key} =", f"tool.poetry.{group}"))
         at = self._lines_of(lines, [req for _, req, _ in deps], rel)
         for (dep, _, group), line in zip(deps, at, strict=True):
             self.add("dependency", dep, rel, line, f"pypi {show(group, 80)}")

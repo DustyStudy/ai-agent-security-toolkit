@@ -1161,8 +1161,8 @@ def _whole_file_hits(cwd: str, diff: str, staged: bool) -> Iterator[tuple[str, s
 
 def _worktree_path(top: str, name: str) -> Path:
     path = os.path.join(top, name)
-    if os.name == "nt" and len(path) >= 248:  # longer ones may need the prefix to be found
-        path = os.path.abspath(path)
+    if os.name == "nt":  # the prefix keeps a long name, and one that ends in a dot or a blank
+        path = os.path.normpath(path)
         if path.startswith("\\\\"):  # \\server\share is \\?\UNC\server\share
             path = path if path.startswith("\\\\?\\") else "\\\\?\\UNC" + path[1:]
         else:

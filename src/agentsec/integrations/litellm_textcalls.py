@@ -776,6 +776,7 @@ _LOOSE_KEYS = re.compile(
     r"""\\*+["'`\u201c\u201d]?(?:\s*+:|(?<=["'])\s*+(?=["']))"""
     r"""(?(1)\s*+\\*+(["'`\u201c]?)([^"'`\u201d\n,{}]{1,128}))"""
 )
+_KEY_BEFORE = "{,\"'\u201c\u201d"  # what a key follows (or "": it is not near)
 # A string that holds escaped JSON is data: "{\"name\": ...}" (to its closing quote, over lines
 # only if it is an object or a list), '{\"name\": ...}'.
 _JSON_TEXT = re.compile(
@@ -901,9 +902,12 @@ def _lenient_calls(
         return k >= 0 and at < blocks[k][1] and which[k]
 
     def foreign(at: int, key: int) -> bool:
-        """A key in code, or in a block that an object opened before it goes on into: a brace in
-        the prose, then YAML."""
-        return inside(key, code) or inside(key, fenced) and not inside(at, fenced)
+        """A key in a block of code. But for an object that opened outside all blocks the block may
+        be a fence in one of its strings: only a key that follows no quote, comma or brace is
+        another's (a brace in the prose, then YAML)."""
+        if inside(at, fenced) or not inside(key, fenced):
+            return inside(key, code)
+        return text[max(at, key - 256) : key].rstrip()[-1:] not in _KEY_BEFORE
 
     def call(at: int, name: str, quoted: bool) -> tuple[str, Any] | None:
         name = name.strip().rstrip("\\")  # of an escaped closing quote
@@ -962,7 +966,8 @@ def _lenient_calls(
                 last.append(tok)
                 continue
             at, names, args = stack[-1]
-            here = at in broken and not foreign(at, m.start())
+            # Not foreign(): YAML has no comma before its keys, so they are no keys here.
+            here = at in broken and not (inside(at, fenced) and inside(m.start(), code))
             if tok == ":":
                 key = _loose_word(last).replace("\\", "") if here else ""
                 if key in _ARG_KEYS and not _LEFT_OUT.match(text, end):

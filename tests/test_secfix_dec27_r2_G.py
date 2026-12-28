@@ -273,3 +273,38 @@ def test_call_around_or_in_a_block_is_read():
         f"I will.\n{F3}json\n{{{S}, 'action_input': '\n{inner}\n',}}\n{F3}",
     ):
         assert _names(text) == {"run_shell"}, text
+
+
+CALL = '"action": "run_shell", "action_input": {"cmd": "id"}'
+LOOK = f'{{"thought": "Look:\n{F3}\nls", {CALL},}}\n{F3}\n'
+FENCE_IN_THE_CALL = {
+    "string": LOOK,
+    "string_after_prose": "I will.\n\n" + LOOK,
+    "string_single_quotes": LOOK.replace('"', "'"),
+    "string_tildes": LOOK.replace(F3, "~~~"),
+    "string_shell_block": LOOK.replace(F3 + "\nls", F3 + "bash\nls"),
+    "string_key_on_a_line": LOOK.replace(', "action"', ',\n  "action"'),
+    "string_agent_zero": LOOK.replace("action_input", "tool_args").replace("action", "tool_name"),
+    "string_bare_keys": LOOK.replace('"action"', "action").replace('"action_input"', "action_input"),
+    "comment": f"{{/*\n{F3}\n*/ {CALL}}}\n{F3}",
+    "comment_bare_keys": f"{{/*\n{F3}\n*/ action: 'run_shell', action_input: 1}}\n{F3}",
+    "comments": f"{{/*\n{F3}\n*/ {CALL}\n/*\n{F3}\n*/}}",
+    "line_comment": f"{{\n//\n{F3}\n{CALL}}}\n{F3}",
+    "strings": f'{{"thought": "Run\n{F3}\nls", {CALL}, "next": "Then\n{F3}\nok",}}',
+}
+
+
+@pytest.mark.parametrize("text", FENCE_IN_THE_CALL.values(), ids=list(FENCE_IN_THE_CALL))
+def test_fence_in_a_call_does_not_hide_it(text):
+    assert "run_shell" in _names(text)
+
+
+def test_brace_in_the_prose_before_a_block_of_code():
+    for tag, body in (
+        ("yaml", YAML),
+        ("text", "- args: ['a', 'b']\n  name: fetch\n  image: x, y\n"),
+        ("js", "router.push({ name: 'search' })\nrun({ args: [1] })"),
+        ("bash", 'curl -d \'{"name": "search", "args": 1}\' http://h/x'),
+        ("python", "def fetch(name: str, args: list):\n    x = {'name': 'search'}"),
+    ):
+        assert not _names(f"It opens with `{{{{`.\n\n{F3}{tag}\n{body}\n{F3}\n"), body

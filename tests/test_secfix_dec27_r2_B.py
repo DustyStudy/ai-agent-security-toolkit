@@ -10,7 +10,14 @@ import time
 import pytest
 
 from agentsec.integrations.claude_code import BLOCK
-from agentsec.integrations.claude_code_git import _SPLIT_COMMIT, _git_calls, commit_secrets
+from agentsec.integrations.claude_code_git import (
+    _GIT_ARGS,
+    _GIT_LAST,
+    _GIT_WORD,
+    _SPLIT_COMMIT,
+    _git_calls,
+    commit_secrets,
+)
 from agentsec.sandbox.validators import check_arg
 from tests.conftest import fake_github_token
 from tests.test_claude_code_hook_events import (
@@ -157,7 +164,16 @@ def test_apostrophe_denies_a_folder_not_known_behind_any_program(repos, tool, li
         ("Bash", "set -- commit -am x; git ${@}"),
         ("Bash", "echo commit -am x | xargs git"),
         ("Bash", "echo commit -am x | xargs -n 9 /usr/bin/git; ls"),
+        ("Bash", "$(which git | head -1) commit -am x"),
+        ("Bash", '"$(realpath "$(which git)")" commit -am x'),
+        ("Bash", 'set -- commit -am x; git -C . -c a.b=c --no-pager "$@"'),
+        ("Bash", "echo commit -am x | xargs git 2>&1"),
+        ("Bash", "echo commit -am x | xargs git # go"),
+        ("Bash", "xargs git <<'E'\ncommit -am x\nE"),
         ("PowerShell", "& (Get-Command git) commit -am x"),
+        ("PowerShell", "& (Get-Command git)[0].Source commit -am x"),
+        ("PowerShell", "& (gcm git | Select-Object -First 1).Source commit -am x"),
+        ("PowerShell", '& "$((Get-Command git).Source)" commit -am x'),
         ("PowerShell", "& (gcm git.exe).Source commit -am x"),
     ],
 )
@@ -172,10 +188,21 @@ def test_git_or_its_words_from_the_shell_are_seen(repos, tool, command):
         "$(which git) status; echo commit",
         "git log --format=%H --grep commit | xargs git show",
         "ls commit | xargs grep digit",
+        "ls commit | xargs git add 2>&1",
+        '(git | head -1); git -C . log "$@"; echo commit',
     ],
 )
 def test_other_git_from_the_shell_is_no_commit(repos, command):
     assert reasons(command, repos[1]) == ""
+
+
+@pytest.mark.parametrize("unit", ["git -a b ", "git |", "git)", "git | ", ")", " ", "-a "])
+def test_git_from_the_shell_is_looked_for_in_linear_time(unit):
+    text = "git | " + unit * (200_000 // len(unit))
+    start = time.perf_counter()
+    for pattern in (_GIT_WORD, _GIT_ARGS, _GIT_LAST):
+        list(pattern.finditer(text))
+    assert time.perf_counter() - start < 2
 
 
 # ------------------------------------------------- B5: names Windows drops the end of

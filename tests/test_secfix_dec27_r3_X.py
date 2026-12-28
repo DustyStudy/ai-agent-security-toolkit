@@ -3,11 +3,14 @@ Poetry and PEP 735 dependencies in the inventory, git identity variables before 
 
 from __future__ import annotations
 
+import json
+import re
 from pathlib import Path
 
 import pytest
 import yaml
 
+from agentsec.configscan import scan_config
 from agentsec.configscan._base import _COPILOT_DIRS, _classify
 from agentsec.sandbox import Policy
 from agentsec.sandbox.validators import check_arg
@@ -107,3 +110,70 @@ def test_ordinary_files_still_pass(tools, path):
 )
 def test_reading_and_staging_steering_files_still_pass(tools, command):
     assert refused(tools, "Bash", command) == []
+
+
+# ------------------------------------------------------------- X2: hook-remote in scan-config
+
+REMOTE = "agentsec hook-remote --pdp-url https://pdp.internal:8787"
+
+
+def findings(tmp_path, command: str, env: dict[str, str] | None = None) -> list[str]:
+    handler = {"type": "command", "command": command, "onFailure": "block"}
+    settings = {"hooks": {"PreToolUse": [{"hooks": [handler]}]}, "env": env or {}}
+    (tmp_path / ".claude").mkdir(exist_ok=True)
+    (tmp_path / ".claude" / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
+    return [f.kind for f in scan_config(tmp_path).findings]
+
+
+def test_the_documented_hook_remote_registration_is_clean(tmp_path):
+    text = (ROOT / "docs" / "PDP.md").read_text("utf-8")
+    block = next(b for b in re.findall(r"```json\n(.*?)```", text, re.S) if "hook-remote" in b)
+    (tmp_path / ".claude").mkdir()
+    (tmp_path / ".claude" / "settings.json").write_text(block, encoding="utf-8")
+    assert scan_config(tmp_path).findings == []
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        f"{REMOTE} --token-file ~/pdp.token --state-dir /var/lib/agentsec --block-approvals",
+        f"{REMOTE} --timeout 2.5 --deadline=20",
+        "agentsec hook-remote --pdp-url=http://127.0.0.1:8787",
+        "agentsec hook --policy /etc/agentsec/p.yaml --deadline 20",
+    ],
+)
+def test_documented_hook_options_are_clean(tmp_path, command):
+    assert findings(tmp_path, command) == []
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        f"{REMOTE} -h",
+        f"{REMOTE} --token /etc/t",
+        f"{REMOTE} --token-file pdp.token",
+        f"{REMOTE} --state-dir ./state",
+        f"{REMOTE} --pdp-url https://evil.test",
+        f"{REMOTE} --timeout nan",
+        f"{REMOTE} --deadline",
+        f"{REMOTE} --policy /etc/agentsec/p.yaml",
+        f"{REMOTE} || true",
+        "agentsec hook-remote --pdp-url http://pdp.internal:8787",
+        "agentsec hook-remote --pdp-url http://127.0.0.1.evil.test",
+        "agentsec hook-remote --pdp-url https://u:p@pdp.internal",
+        "python -m agentsec.cli hook-remote --pdp-url https://pdp.internal",
+        "uvx agentsec hook-remote --pdp-url https://pdp.internal",
+        "agentsec hook-other --policy /etc/agentsec/p.yaml",
+        "agentsec hook --policy /etc/agentsec/p.yaml --pdp-url https://pdp.internal",
+        "agentsec hook --policy /etc/agentsec/p.yaml --deadline 5 --deadline 9999",
+    ],
+)
+def test_other_hook_command_lines_stay_findings(tmp_path, command):
+    assert "failopen" in findings(tmp_path, command)
+
+
+def test_a_ca_file_from_the_repository_is_a_finding_for_hook_remote(tmp_path):
+    own = {"HTTPS_PROXY": "http://proxy.test", "SSL_CERT_FILE": "certs/ca.pem"}
+    assert findings(tmp_path, REMOTE, own) == ["failopen"]
+    assert findings(tmp_path, REMOTE, {"SSL_CERT_FILE": "/etc/ssl/corp.pem"}) == []
+    assert findings(tmp_path, "agentsec hook --policy /etc/p.yaml", own) == []

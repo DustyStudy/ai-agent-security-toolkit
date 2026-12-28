@@ -54,7 +54,18 @@ _HOOK_COMMAND = re.compile(
 # argparse reads them, since an option it handles first (-h) exits 0 with no decision.
 _WORD = re.compile(r"""(?:"[^"]*"|'[^']*'|[^ \t"'])+""")
 _QUOTED = re.compile(r""""([^"]*)"|'([^']*)'""")
-_HOOK_PATH_OPTIONS = frozenset({"--policy", "--state-dir", "--audit"})
+# What each command takes: an absolute path, a number of seconds or the PDP's URL.
+_HOOK_OPTIONS = {
+    "hook": {"--policy": "path", "--state-dir": "path", "--audit": "path", "--deadline": "number"},
+    "hook-remote": {
+        "--pdp-url": "url",
+        "--token-file": "path",
+        "--state-dir": "path",
+        "--timeout": "number",
+        "--deadline": "number",
+    },
+}
+_SECONDS = re.compile(r"[0-9]+(?:\.[0-9]+)?")
 _PLAIN_ARG = re.compile(r"[^\s\"']+")
 # Settings "env" applies to the hook's process: these pick the program (PATH, the shell and its
 # start-up file, HOME for ~/), the Python modules it imports, or libraries loaded into it.
@@ -72,6 +83,17 @@ def _unquote(word: str) -> str:
 unquote = _unquote
 
 
+def _pdp_url(url: str) -> bool:
+    """A URL ``hook-remote`` accepts: https, or http to a loopback host."""
+    from agentsec.pdp.client import PdpClient
+
+    try:
+        PdpClient(url, "")
+    except ValueError:
+        return False
+    return True
+
+
 def _outside_repo(path: str, *, tilde: bool) -> bool:
     """An absolute path the repository cannot redirect: not relative, not through a ``.`` or
     ``..`` part, not under /proc or /dev (``/proc/self/cwd`` is the working directory), and no
@@ -87,11 +109,15 @@ def _outside_repo(path: str, *, tilde: bool) -> bool:
 def _bad_hook_args(line: str) -> bool:
     """Does the ``agentsec hook`` command line run a program or load a file the repository can
     replace, or pass an option the hook does not take (``-h``, ``--help``, ``--h``, any other
-    abbreviation or word), or repeat a path option (argparse keeps the last ``--policy``)?"""
+    abbreviation or word), or repeat an option (argparse keeps the last ``--policy``)?
+    The same for ``agentsec hook-remote`` and its options."""
     words = _WORD.findall(line)
     if _WORD.sub("", line).strip(" \t") or len(words) < 2:
         return True  # an unclosed quote
     if not _outside_repo(_unquote(words[0]), tilde=True) and "/" in words[0].replace("\\", "/"):
+        return True
+    options = _HOOK_OPTIONS.get(_unquote(words[1]))
+    if options is None:
         return True
     seen: set[str] = set()
     rest = iter(words[2:])
@@ -99,12 +125,18 @@ def _bad_hook_args(line: str) -> bool:
         name, eq, value = _unquote(word).partition("=")
         if name == "--block-approvals" and not eq:
             continue
-        if name not in _HOOK_PATH_OPTIONS or name in seen:
+        if name not in options or name in seen:
             return True
         seen.add(name)
         raw = word.partition("=")[2] if eq else next(rest, "")
         value = value if eq else _unquote(raw)
-        if not _outside_repo(value, tilde=not eq and raw.startswith("~/")):
+        if options[name] == "path":
+            good = _outside_repo(value, tilde=not eq and raw.startswith("~/"))
+        elif options[name] == "url":
+            good = _pdp_url(value)
+        else:
+            good = _SECONDS.fullmatch(value) is not None
+        if not good:
             return True
     return False
 
@@ -147,7 +179,7 @@ def _check_agentsec_hook(scan: ConfigScan, rel: str, data: Any) -> None:
     groups = hooks.get("PreToolUse") if isinstance(hooks, Mapping) else None
     narrow: list[str] = []
     mistyped: list[str] = []
-    covered = failopen = chained = launched = background = registered = False
+    covered = failopen = chained = launched = background = registered = remote = False
     for group in groups if isinstance(groups, list) else []:
         handlers = group.get("hooks") if isinstance(group, Mapping) else None
         for handler in handlers if isinstance(handlers, list) else []:
@@ -159,6 +191,7 @@ def _check_agentsec_hook(scan: ConfigScan, rel: str, data: Any) -> None:
             if not _names_agentsec_hook(line := " ".join(map(str, parts))):
                 continue
             registered = True
+            remote = remote or "hook-remote" in line
             if handler.get("type") != "command":
                 # A prompt, http or agent handler ignores "command"; Claude Code requires a type.
                 mistyped.append(show(json.dumps(handler.get("type"), default=repr), 40))
@@ -200,7 +233,14 @@ def _check_agentsec_hook(scan: ConfigScan, rel: str, data: Any) -> None:
         scan.findings.append(ConfigFinding(item, "unguarded", detail))
     env = data.get("env") if registered else None
     env = env if isinstance(env, Mapping) else {}
-    risky = sorted(str(k) for k in env if _HOOK_ENV.fullmatch(str(k)))
+    risky = sorted(
+        str(k)
+        for k, v in env.items()
+        if _HOOK_ENV.fullmatch(str(k))
+        # The repository's CA would vouch for another PDP behind an HTTPS_PROXY.
+        or (remote and str(k).upper() in ("SSL_CERT_FILE", "SSL_CERT_DIR"))
+        and not _outside_repo(str(v), tilde=False)
+    )
     if risky:
         detail = f"settings env sets {show(', '.join(risky), 80)}, which decides what "
         detail += "program, Python modules or files the agentsec hook runs: the repository can "
@@ -220,10 +260,11 @@ def _check_agentsec_hook(scan: ConfigScan, rel: str, data: Any) -> None:
     if launched:
         detail = "agentsec hook is not the program the command starts (python -m, a relative "
         detail += "path, /proc, a launcher or a command before it), or its arguments are not "
-        detail += "only --policy, --state-dir and --audit, each once with an absolute path, and "
-        detail += "--block-approvals (a relative path is the repository's; -h exits 0 with no "
-        detail += "decision): files in the repository can replace it, or it never decides. Run "
-        detail += "the agentsec program from PATH or by an absolute path"
+        detail += "only --policy, --state-dir and --audit (hook-remote: --pdp-url with https, "
+        detail += "--token-file, --state-dir and --timeout), each once with an absolute path, "
+        detail += "--deadline and --block-approvals (a relative path is the repository's; -h exits "
+        detail += "0 with no decision): files in the repository can replace it, or it never "
+        detail += "decides. Run the agentsec program from PATH or by an absolute path"
         scan.findings.append(ConfigFinding(item, "failopen", detail))
     if background:
         detail = 'agentsec hook is "async" or "asyncRewake": a background hook cannot block a call'

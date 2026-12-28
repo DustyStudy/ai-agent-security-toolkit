@@ -1011,15 +1011,26 @@ def host_override(key: str) -> bool:
     return key.strip().lower() in _HOST_HEADERS
 
 
-def host_overrides(value: Any, depth: int = 0) -> list[str]:
+# A mapping of HTTP headers, by the name it stands under or by another header in it.
+_HEADERS_ARG = re.compile(r"(?:^|[_\-.])headers?(?:$|[_\-.])", re.I)
+_HEADER_KEY = re.compile(r"\s*+(?:\w++-[\w\-]++|accept|authorization|cookie|forwarded)\s*+", re.I)
+
+
+def host_overrides(value: Any, arg: str = "", depth: int = 0) -> list[str]:
     """Host-routing headers in an argument: a mapping key, or the name of a ``[name, value]``
-    pair (the list-of-pairs header form many HTTP clients take)."""
+    pair (the list-of-pairs header form many HTTP clients take). A lowercase ``host`` key is a
+    connection setting (``{"host": ..., "port": ...}``) unless ``arg`` or a key above it is named
+    like headers, or the mapping holds another header. ``host_texts`` judges its value."""
     if depth > _MAX_DEPTH:
         raise Unreadable("nested too deeply to check")
     out: list[str] = []
     if isinstance(value, dict):
+        named = _HEADERS_ARG.search(_snake(arg))
+        headers = named or any(
+            isinstance(k, str) and _HEADER_KEY.fullmatch(k) for k in value
+        )
         for k, v in value.items():
-            if isinstance(k, str) and host_override(k):
+            if isinstance(k, str) and host_override(k) and (headers or k != "host"):
                 out.append(k)
             # {"name": "Host", "value": ...}: the HAR, Postman and OpenAPI header shape.
             if (
@@ -1029,12 +1040,12 @@ def host_overrides(value: Any, depth: int = 0) -> list[str]:
                 and host_override(v)
             ):
                 out.append(v)
-            out += host_overrides(v, depth + 1)
+            out += host_overrides(v, arg if named else str(k), depth + 1)
     elif isinstance(value, list | tuple):
         if value and isinstance(value[0], str) and host_override(value[0]) and len(value) > 1:
             out.append(value[0])
         for v in value:
-            out += host_overrides(v, depth + 1)
+            out += host_overrides(v, arg, depth + 1)
     elif isinstance(value, str) and len(value) <= _MAX_TEXT:
         text = value.lstrip("\ufeff \t\r\n")
         if text[:1] not in ("{", "[", '"'):
@@ -1048,7 +1059,7 @@ def host_overrides(value: Any, depth: int = 0) -> list[str]:
             if text[:1] != '"' and (m := _HOST_KEY.search(text)):
                 out.append(m.group(1))
             return out
-        out += host_overrides(parsed, depth + 1)
+        out += host_overrides(parsed, arg, depth + 1)
     return out
 
 

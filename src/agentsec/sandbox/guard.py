@@ -717,7 +717,9 @@ class ToolGuard:
             own_url_checked = kind == "url" and declared is not None and declared.block_private
             hit: dict[str, str] = {}
             try:
-                if "ssrf" in active and (headers := argchecks.host_overrides(value)):
+                if "ssrf" in active and (
+                    headers := argchecks.host_overrides(value, str(arg_name))
+                ):
                     hit["ssrf"] = f"a {headers[0]!r} header override"
                 # An undeclared name (allow_extra_args) is the caller's text too: read it as a key.
                 scanned = value if declared is not None else {arg_name: value}

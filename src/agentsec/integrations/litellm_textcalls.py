@@ -455,7 +455,8 @@ _ANY_FENCE_MAX = 32
 # A fence with a language, and any fence that starts a line (see _open_blocks).
 _LANG_FENCE = re.compile(r"(?<![`~])(?:`{3,}+|~{3,}+)([^\n`~]++)\n")
 _LINE_FENCE = re.compile(r"\n[ \t]*+(?:`{3}|~{3})")
-_OPEN_MAX = 4  # openers with no closer read from each end of the text
+_OPEN_MAX = 4  # code tags with no closer tried from the first on, before the last
+_TICKS = re.compile(r"`{3,}+")
 _IDENT = re.compile(r"[^\W\d]\w*")
 _CALL_START = re.compile(r"\s*(?:await\s+)?(?:[\w.]+\s*=\s*)?([^\W\d][\w.]{0,127})\s*\(")
 _JSON_STARTS = 256  # "{" positions decoded per text
@@ -528,25 +529,81 @@ def _tagged(text: str) -> list[_Block]:
     return out
 
 
-def _open_blocks(text: str) -> list[_Block]:
+def _open_blocks(
+    text: str,
+    tick: Callable[[], None] = lambda: None,
+    tag_blocks: Iterable[str] = (),
+    py_blocks: Iterable[str] = (),
+) -> list[_Block]:
     """The Python blocks the text does not close, each to the end of the text: a client that stops
-    its model at the closer (smolagents, at "</code>") adds it back. The prose before the block may
-    name its tag or hold a stray fence, so there may be several to try."""
+    its model at the closer (smolagents, at "</code>") adds it back. At most three: the first tag
+    and the first fence (as clients read them) that Python follows, for the prose may name one.
+    One that is no Python alone may be with the closed blocks before it (see :func:`_joined`)."""
     last = {tag: text.rfind(f"</{tag}>") for tag in _CODE_TAGS}
-    opens = [m for m in _CODE_TAG.finditer(text) if m.start() > last[m.group(1)]]
+    tags = [m for m in _CODE_TAG.finditer(text) if m.start() > last[m.group(1)]]
     fence = _ANY_FENCE.search(text)
-    while fence is not None and (close := _FENCE_CLOSE.search(text, fence.end() - 1)):
-        fence = _ANY_FENCE.search(text, close.end())
+    while fence is not None:
+        # The ticks that close an inline span (```pip install x```) at the end of a line.
+        line = text[text.rfind("\n", 0, fence.start()) + 1 : fence.start()]
+        if not fence.group(1).strip() and len(_TICKS.findall(line)) % 2:
+            fence = _ANY_FENCE.search(text, fence.end())
+        elif close := _FENCE_CLOSE.search(text, fence.end() - 1):
+            fence = _ANY_FENCE.search(text, close.end())
+        else:
+            break
     tagged = [None, *_LANG_FENCE.finditer(text)][-1]
     if tagged is not None and _LINE_FENCE.search(text, tagged.end() - 1):
         tagged = None
-    for m in (fence, tagged):
-        if m is not None:
-            lang = m.group(1).strip().casefold()
-            opens += [m] if lang in _PY_LANGS or _PY_PREFIX.match(lang) else []
-    if len(opens) > 2 * _OPEN_MAX:
-        opens = [*opens[:_OPEN_MAX], *opens[-_OPEN_MAX:]]
-    return [(m.start(), len(text), m.group(1), text[m.end() :]) for m in opens]
+    out: dict[int, _Block] = {}
+    found = (
+        (tag_blocks, [*tags[:_OPEN_MAX], *tags[_OPEN_MAX:][-1:]]),
+        (py_blocks, [fence, tagged]),
+    )
+    for closed, opens in found:
+        for m in opens:
+            if m is None:
+                continue
+            info = m.group(1).strip().casefold()
+            if not (info in _CODE_TAGS or info in _PY_LANGS or _PY_PREFIX.match(info)):
+                continue
+            tick()
+            body = text[m.end() :]
+            runs = _runs(textwrap.dedent(body).strip(), tick)
+            if runs is None and closed:
+                runs = _runs(_joined([*closed, body]), tick)
+            if runs:
+                out[m.start()] = (m.start(), len(text), info, body)
+                if info:  # a client that looks for "```py" does not take an untagged fence first
+                    break
+    return [out[at] for at in sorted(out)]
+
+
+def _joined(blocks: Iterable[str]) -> str:
+    """The one program smolagents runs its blocks as."""
+    return "\n\n".join(b.strip() for b in blocks)
+
+
+def _runs(src: str, tick: Callable[[], None]) -> bool | None:
+    """Whether ``src`` is Python that does something, as :func:`_code_calls` reads it, and not
+    words that parse: a Markdown list of names, ``search, fetch``, JSON, ``Note: x``. None: it is
+    no Python. Of a long one, whether it starts as Python."""
+    runs = None
+    for text in (src, *(view for view, _ in _views(src))):
+        try:
+            if len(text) > _PY_MAX:
+                piece, big = next(_pieces(text, tick))
+                return big or bool(ast.parse(piece).body)
+            tree = ast.parse(text)
+        except (RecursionError, MemoryError):
+            return True
+        except (SyntaxError, ValueError, tokenize.TokenError):
+            continue
+        runs = False
+        for node in tree.body:
+            words = isinstance(node, ast.Expr) or isinstance(node, ast.AnnAssign) and not node.value
+            if not words or any(isinstance(n, ast.Call) for n in ast.walk(node)):
+                return True
+    return runs
 
 
 def _cut_blocks(
@@ -742,15 +799,15 @@ def _prompted(
     # smolagents runs its blocks as one program (<code> ones, else the ```py ones, joined): a
     # string opened in one block and closed in the next hides a call from each alone.
     programs = [tag_blocks, py_blocks]
-    for _, _, tag, body in _open_blocks(text) if known is not None else ():
-        # Only if it is Python as a whole: else it is prose, or cut off.
+    for _, _, tag, body in (
+        _open_blocks(text, tick, tag_blocks, py_blocks) if known is not None else ()
+    ):
         if code(body, lines=False):
             return list(uniq.values())[: MAX_OPENERS + 1]
         programs.append([*(tag_blocks if tag in _CODE_TAGS else py_blocks), body])
     for blocks in programs:
         if len(blocks) > 1:
-            joined = "\n\n".join(b.strip() for b in blocks)
-            if code(joined, lines=False):
+            if code(_joined(blocks), lines=False):
                 return list(uniq.values())[: MAX_OPENERS + 1]
     # A whole answer that parses as Python (smolagents runs it): one tree, so an alias on one
     # line (or statement) and its call on the next are read together. On one line only a "("
@@ -2209,7 +2266,7 @@ def without_code(text: str) -> str:
 
     text = _cut_blocks(text, _fenced(text), code)
     text = _cut_blocks(text, _tagged(text), code)
-    return _cut_blocks(text, [b for b in _open_blocks(text) if code(b[3])][:1])
+    return _cut_blocks(text, _open_blocks(text), code)
 
 
 def _llama4(stripped: str) -> list[tuple[str, Any]]:

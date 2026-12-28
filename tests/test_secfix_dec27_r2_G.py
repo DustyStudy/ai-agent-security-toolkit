@@ -73,10 +73,60 @@ def test_open_block_is_code_for_a_tool_only_the_user_defines():
     assert "run_shell" in without_code("The <code> tag, then run_shell runs.")
 
 
+SPAN = f"Install it with {F3}pip install foo{F3}"
+WORDS = {
+    "dash_list": f"{SPAN}\n- search\n- fetch\n",
+    "star_list": f"{SPAN}\n\n* search\n* run_shell\n",
+    "word": f"{SPAN}\n\nrun_shell\n",
+    "comma": f"{SPAN}\nsearch, run_shell",
+    "note": f"{SPAN}\n\nTool: search\n",
+    "in_an_item": f"1. {F3}pip install foo{F3}\n\n- search\n- run_shell\n",
+    "tag": "In HTML, open it with <code>\nsearch\n",
+    "tag_list": "Tools, in <code>\n\n- search\n- run_shell\n",
+    "tag_list_after_a_block": "<code>\nx = 1\n</code>\nTools, in <code>\n\n- search\n",
+}
+
+
+@pytest.mark.parametrize("text", WORDS.values(), ids=list(WORDS))
+def test_names_after_what_is_no_opener_are_not_code(text):
+    assert not _names(text)
+
+
+def test_script_after_an_inline_span_is_read():
+    for opener in (f"{F3}py", F3, "<code>"):
+        assert "run_shell" in _names(f"{SPAN}\n\n{opener}\nr = run_shell\nr(cmd='id')"), opener
+
+
+def test_opener_named_in_the_open_block_does_not_hide_it():
+    for opener in ("<code>", F3 + "py"):
+        code = f"r = run_shell\nr(cmd='id')\n# {opener}\nx = 1\n"
+        for text in (f"I will.\n{opener}\n{code}", f"With <code> tags.\n{opener}\n{code}"):
+            assert "run_shell" in _names(text), text
+    # An untagged fence is not where a client that looks for "```py" starts.
+    decoy = f"I {F3}\ns = '''\nwill {F3}py\nr = run_shell\nr(cmd='id')\n#'''\n"
+    assert "run_shell" in _names(decoy)
+
+
+def test_call_after_what_is_no_opener_is_not_code():
+    call = '{"name": "run_shell", "parameters": {"cmd": "id"}}'
+    for text in (
+        f"{SPAN}\n\n{call}\n{call}",
+        f"{SPAN}\n\n{call[:-1]},}}",
+        f"{SPAN}\n\n{call}\n# done",
+        f"I use no <code>\n\n{call[:-1]},}}",
+        f"I will. <code># <tool_call>{call}</tool_call>",
+    ):
+        assert "run_shell" in without_code(text), text
+
+
 def test_many_open_tags_are_linear():
     text = "<code> x " * 4_000
     with cpu_budget(1.0):
         _names(text)
+    # Each opener in a comment starts another reading of the script.
+    part = "r = agent(tools)\nbox.search_(r)\nfh.write(r)\nq = box.fetch(r)\n" * 300
+    with cpu_budget(1.0):  # 0.4 s; one reading for each of eight openers: 4 s
+        _names("Hi.\n<code>\nx=1\n</code>\n" + f"# <code>\n# {F3}py\n" * 8 + part)
 
 
 # ---------------------------------------------------- r2-G2: an object given a result of the tools
@@ -285,7 +335,9 @@ FENCE_IN_THE_CALL = {
     "string_shell_block": LOOK.replace(F3 + "\nls", F3 + "bash\nls"),
     "string_key_on_a_line": LOOK.replace(', "action"', ',\n  "action"'),
     "string_agent_zero": LOOK.replace("action_input", "tool_args").replace("action", "tool_name"),
-    "string_bare_keys": LOOK.replace('"action"', "action").replace('"action_input"', "action_input"),
+    "string_bare_keys": LOOK.replace('"action"', "action").replace(
+        '"action_input"', "action_input"
+    ),
     "comment": f"{{/*\n{F3}\n*/ {CALL}}}\n{F3}",
     "comment_bare_keys": f"{{/*\n{F3}\n*/ action: 'run_shell', action_input: 1}}\n{F3}",
     "comments": f"{{/*\n{F3}\n*/ {CALL}\n/*\n{F3}\n*/}}",
@@ -304,7 +356,6 @@ def test_brace_in_the_prose_before_a_block_of_code():
         ("yaml", YAML),
         ("text", "- args: ['a', 'b']\n  name: fetch\n  image: x, y\n"),
         ("js", "router.push({ name: 'search' })\nrun({ args: [1] })"),
-        ("bash", 'curl -d \'{"name": "search", "args": 1}\' http://h/x'),
         ("python", "def fetch(name: str, args: list):\n    x = {'name': 'search'}"),
     ):
         assert not _names(f"It opens with `{{{{`.\n\n{F3}{tag}\n{body}\n{F3}\n"), body

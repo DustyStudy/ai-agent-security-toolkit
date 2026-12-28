@@ -394,6 +394,8 @@ _CHDIR_WORD = re.compile(
     r"(?=[\s.\\/]|$)|(popd|pop-location)(?![\w-]))"
 )
 _CHDIR_ARG = re.compile(r"""([;&|(){}<>\n`])|"([^"\n]*)"|'([^'\n]*)'|([^\s;&|(){}<>`'"]+)""")
+# A quote in a string in the same quotes: bash -c "cd \"a b\"", bash -c 'cd '\''a b'\'''.
+_NESTED_QUOTE = re.compile(r"""\\(")|'(?:\\'|"'")(')""")
 MAX_FOLDERS = 8  # folders a commit check reads; a command that names more is denied
 _MAX_TARGETS = 64
 
@@ -403,6 +405,9 @@ def _chdir_targets(text: str, tool: str = "Bash") -> tuple[set[str], int, bool, 
     none; how many such words; whether one names a folder that cannot be known: ``-``, a
     variable, a subexpression, ``popd``; the folders of the changes that stand where a
     command can start and name just one, as a shell takes no more: "cd to the app" is prose)."""
+    if tool == "PowerShell":
+        text = text.replace('`"', '"')
+    text = _NESTED_QUOTE.sub(r"\1\2", text)
     # An escaped blank is part of its word.
     text = text.replace("` " if tool == "PowerShell" else "\\ ", "\0")
     targets: set[str] = set()

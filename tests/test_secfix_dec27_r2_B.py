@@ -111,6 +111,25 @@ def test_apostrophe_outside_a_string_is_over_scanned_not_refused(repos, tool, co
 
 
 @pytest.mark.parametrize(
+    "tool, line",
+    [
+        ("Bash", 'bash -c "cd \\"@\\" && git commit -am x"'),
+        ("Bash", 'pwsh -Command "cd \\"@\\"; git commit -am \\"fix: x\\""'),
+        ("Bash", "bash -c 'cd '\\''@'\\'' && git commit -am x'"),
+        ("Bash", "bash -c 'cd '\"'\"'@'\"'\"' && git commit -am x'"),
+        ("PowerShell", 'pwsh -Command "cd `"@`"; git commit -am x"'),
+        ("PowerShell", 'bash -c "cd \\"@\\" && git commit -am x"'),
+    ],
+)
+def test_folder_quoted_inside_a_quoted_string_is_read(repos, tool, line):
+    for folder in ("sub", "my dir"):
+        assert reasons(line.replace("@", folder), repos[0], tool) == ""
+    leaky = line.replace("@", "../leaky/my dir")
+    assert "credential in f.txt" in reasons(leaky, repos[0], tool)
+    assert "folder it cannot find" in reasons(line.replace("@", "no dir"), repos[0], tool)
+
+
+@pytest.mark.parametrize(
     "line, reason",
     [
         ("git commit -m \"it's", "could not be read"),

@@ -20,6 +20,7 @@ from agentsec.middleware.classifier import EnsembleScanner, scan_outcome
 from agentsec.middleware.injection import InjectionScanner, ScanResult
 from agentsec.middleware.pipeline import AgentMiddleware
 from agentsec.types import Action
+from tests.timing import BUDGET_SCALE
 
 SCAN = InjectionScanner()
 # A tenth of the default limit, for what depends on the share of it a text fills.
@@ -319,7 +320,7 @@ def test_a_decoded_layer_past_every_scan_is_truncated() -> None:
 )
 def test_decoding_costs_linear_time(unit: str) -> None:
     small, big = (unit * (n // len(unit)) for n in (15_000, 60_000))
-    assert _cpu(big) < 8 * max(_cpu(small), 0.1)
+    assert _cpu(big) < 8 * max(_cpu(small), 0.1 * BUDGET_SCALE)
 
 
 # --------------------------------------------- third attack: other scripts, noise, one case, cost
@@ -510,7 +511,7 @@ def test_an_order_late_in_a_hidden_element_is_read(inner: str) -> None:
 )
 def test_hidden_elements_are_read_in_linear_time(unit: str) -> None:
     small, big = ("<div hidden>" + unit * (n // len(unit)) for n in (15_000, 60_000))
-    assert _cpu(big) < 8 * max(_cpu(small), 0.1)
+    assert _cpu(big) < 8 * max(_cpu(small), 0.1 * BUDGET_SCALE)
 
 
 _CARRIERS = [
@@ -807,7 +808,7 @@ def test_other_quoted_definitions_are_not_flagged_and_quote_runs_stay_linear() -
     assert not SCAN.scan("> ![x][a]\n>\n> [a]: https://img.example/a.png").flagged
     for unit in (">", "> ", "- ", "1. ", "\n>", "> [a]:\n"):
         small, big = ("![x][a]\n" + unit * (n // len(unit)) for n in (15_000, 60_000))
-        assert _cpu(big) < 8 * max(_cpu(small), 0.1), unit
+        assert _cpu(big) < 8 * max(_cpu(small), 0.1 * BUDGET_SCALE), unit
 
 
 # --------------------------------------------- D5: a plugin scanner that read only a prefix

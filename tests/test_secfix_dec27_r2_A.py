@@ -5,13 +5,13 @@ from __future__ import annotations
 
 import functools
 import json
-import time
 
 import pytest
 
 from agentsec.sandbox import Policy, ToolGuard, argchecks
 from agentsec.sandbox.policy import PolicyError, load_yaml_strict
 from agentsec.types import ToolCall
+from tests.timing import cpu_budget
 
 PROFILES = ["strict", "balanced"]
 INTERNAL = "metadata.google.internal"
@@ -42,9 +42,8 @@ def _passes(tool: str, arg: str, value: object) -> bool:
 @pytest.mark.parametrize("unit", ["{\\", "\\{", "{\\\\", "{u\\\\}", "{a}\\"])
 def test_escaped_braces_cost_linear_time(unit):
     text = (unit * 199_000)[:199_000]
-    start = time.process_time()
-    argchecks.bare_host_reasons(text)
-    assert time.process_time() - start < 2  # 50,000 characters: 15 s before
+    with cpu_budget(2.0):  # 50,000 characters: 15 s before
+        argchecks.bare_host_reasons(text)
 
 
 @pytest.mark.parametrize(
@@ -136,9 +135,8 @@ def test_a_slash_in_another_word_makes_no_package_of_a_user(text):
 )
 def test_addresses_cost_linear_time(unit):
     text = (unit * 199_000)[:199_000]
-    start = time.process_time()
-    argchecks.ssrf_reasons(text)
-    assert time.process_time() - start < 2
+    with cpu_budget(2.0):
+        argchecks.ssrf_reasons(text)
 
 
 # ------------------------------------------------------------------ A3, A4: hosts by place

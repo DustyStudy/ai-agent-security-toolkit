@@ -13,6 +13,7 @@ from agentsec.flow import SENSITIVE_TO_SINK, UNTRUSTED_TO_SINK, ValueLabels
 from agentsec.sandbox import Policy, Session, ToolGuard, argchecks
 from agentsec.sandbox.replay import replay
 from agentsec.types import ToolCall
+from tests.timing import BUDGET_SCALE, cpu_budget
 
 PROFILES = ["strict", "balanced"]
 
@@ -30,9 +31,10 @@ def _code(profile: str, tool: str, arg: str, value: object, kind: str = "any") -
 
 # ------------------------------------------------------------------ A1: linear patterns
 def _cpu(fn, text: str) -> float:
+    """CPU seconds, on the scale of a quiet machine (see tests/timing.py)."""
     start = time.process_time()
     fn(text)
-    return time.process_time() - start
+    return (time.process_time() - start) / BUDGET_SCALE
 
 
 @pytest.mark.parametrize("sep", [";", "|", "||", "&", "&&", "\r", "\n", "%0a", "%0A", ";%0a"])
@@ -747,9 +749,8 @@ PATTERN = "[a-p][a-p].b.co"  # 256 hosts
     ],
 )
 def test_the_hosts_of_one_call_cost_bounded_time(profile, tool, arg, value):
-    start = time.process_time()
-    assert _code(profile, tool, arg, value) == "arg.ssrf"
-    assert time.process_time() - start < 8  # 80 s and more before
+    with cpu_budget(8.0):  # 80 s and more before
+        assert _code(profile, tool, arg, value) == "arg.ssrf"
 
 
 def test_the_budget_is_for_the_call_not_the_argument():

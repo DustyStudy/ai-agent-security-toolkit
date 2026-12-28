@@ -31,6 +31,7 @@ from agentsec.pdp.sessions import StoreSessions, session_key  # noqa: E402
 from agentsec.sandbox import Policy, ToolDenied, ToolGuard  # noqa: E402
 from agentsec.state import StateError, open_store  # noqa: E402
 from tests.test_l5_pdp import AUTH, ENVOY, POLICY, TOKEN, req, rpc  # noqa: E402
+from tests.timing import cpu_budget  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 MCP = "/envoy/ext_authz/mcp"
@@ -142,9 +143,8 @@ def test_envoy_refuses_other_unicode_encodings_and_compression(serve):
 
 def test_the_content_type_check_is_linear():
     for text in ("application/" + "a" * 60_000, "application/json" + " " * 60_000 + "x"):
-        started = time.perf_counter()
-        assert not _JSON_TYPE.fullmatch(text)
-        assert time.perf_counter() - started < 1
+        with cpu_budget(1.0):
+            assert not _JSON_TYPE.fullmatch(text)
 
 
 def test_the_envoy_examples_forward_what_the_pdp_needs():

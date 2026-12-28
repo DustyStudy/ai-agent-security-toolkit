@@ -27,6 +27,7 @@ from tests.test_claude_code_hook_events import (
 )
 from tests.test_claude_code_shell_rules import RULE
 from tests.test_secfix_dec27_B import PUSH, example
+from tests.timing import cpu_budget
 
 pytestmark = pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
 
@@ -239,9 +240,8 @@ def test_powershell_escaped_quote_before_a_separator_is_refused(repos, line):
 
 @pytest.mark.parametrize("unit", ["git -", "git -'", "git -';", "git -';x", "' ", "; "])
 def test_split_commit_is_looked_for_in_linear_time(unit):
-    start = time.perf_counter()
-    assert not _SPLIT_COMMIT.search("git -'" + unit * (200_000 // len(unit)))
-    assert time.perf_counter() - start < 1
+    with cpu_budget(1.0):
+        assert not _SPLIT_COMMIT.search("git -'" + unit * (200_000 // len(unit)))
 
 
 @pytest.mark.parametrize(
@@ -310,10 +310,9 @@ def test_other_git_from_the_shell_is_no_commit(repos, command):
 )
 def test_git_from_the_shell_is_looked_for_in_linear_time(unit):
     text = "git | " + unit * (200_000 // len(unit))
-    start = time.perf_counter()
-    for pattern in (_GIT_WORD, _GIT_ARGS, _GIT_LAST):
-        list(pattern.finditer(text))
-    assert time.perf_counter() - start < 2
+    with cpu_budget(2.0):
+        for pattern in (_GIT_WORD, _GIT_ARGS, _GIT_LAST):
+            list(pattern.finditer(text))
 
 
 # ------------------------------------------------- B5: names Windows drops the end of

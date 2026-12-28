@@ -30,6 +30,7 @@ from tests.test_claude_code_hook_events import (
     stage,
 )
 from tests.test_claude_code_shell_rules import RULE
+from tests.timing import cpu_budget
 
 pytestmark = pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
 
@@ -974,6 +975,5 @@ def test_example_rules_stay_fast(unit):
     ],
 )
 def test_redirection_pattern_is_linear(unit):
-    start = time.perf_counter()
-    _REDIRECTION.sub(" ", unit * (200_000 // len(unit)))
-    assert time.perf_counter() - start < 2.0
+    with cpu_budget(2.0):
+        _REDIRECTION.sub(" ", unit * (200_000 // len(unit)))

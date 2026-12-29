@@ -10,7 +10,7 @@ import pytest
 from agentsec.middleware.dlp import DEFAULT_DLP
 from agentsec.middleware.redact import find_sensitive, redact_text
 from tests.test_gateway_mcp_results import screened, text_result
-from tests.test_secfix_dec27_r3_C import PW, S, T, _delivered, _kept
+from tests.test_secfix_dec27_r3_C import PW, S, T, _delivered, _hidden, _kept
 from tests.timing import cpu_budget
 
 P = PW.title()
@@ -78,6 +78,18 @@ def test_the_gateway_delivers_a_script_with_a_login_command(tmp_path, commands):
     text = "set -e\n" + "\n".join(commands) + "\necho done\n"
     _delivered(json.dumps({"stdout": text}))
     _gateway_delivers(tmp_path, text)
+
+
+@pytest.mark.parametrize("flags", ["-su", "-sSu", "-fsSLu", "-ku", "-vu", "-iu", "-X POST -sSu"])
+def test_curl_user_in_a_cluster_of_flags(flags):
+    for who in (f"al:{S}", f"'al:{S}'", f'"al:{S}"'):
+        _hidden(f"curl {flags} {who} http://x/y\n")
+    _hidden(json.dumps(["curl", *flags.split(), f"al:{S}", "http://x/y"]))
+
+
+def test_another_curl_option_that_ends_in_u_stays():
+    text = "curl -omenu http://h:8080/x\ncurl -Tmenu ftp://h:21/x\ncurl -sU http://h/x\n"
+    assert redact_text(text)[0] == text
 
 
 def test_a_command_without_a_credential_stays():
@@ -231,7 +243,11 @@ def test_a_powershell_help_line_stays():
 
 
 def test_a_doubled_quote_behind_a_flag_is_read():
-    for cell in (f'x -{P} ""{S}"" -y', f'Set-Variable {PW} -Value ""{S}""', f'x -a "" -{P} ""{S}""'):
+    for cell in (
+        f'x -{P} ""{S}"" -y',
+        f'Set-Variable {PW} -Value ""{S}""',
+        f'x -a "" -{P} ""{S}""',
+    ):
         assert S not in redact_text(f'1,"{cell}",2\n')[0]
 
 
@@ -262,6 +278,8 @@ def test_a_time_behind_an_escaped_line_break_stays():
     "unit",
     [
         "curl -s http://x/y\\n",
+        "curl -sSsS",
+        " -sSsSsSs",
         "exp \\t",
         ":1:a:a",
         "<a ",

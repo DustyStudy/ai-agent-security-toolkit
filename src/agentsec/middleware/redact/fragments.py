@@ -628,8 +628,14 @@ def _ps_set_literal(m: re.Match[str]) -> bool:
 _PS_NOT_A_VALUE = _PATTERNS.compile("named.ps_not_a_value")
 
 
-# curl -u user:PASSWORD - the user name stays for context.
-_CURL_USER = _EDGE_START + r"curl\b[^\n]{0,200}?[\s\"'](?:-u|--user)(?:" + _ARGV_SEP + r"|[ \t]*)"
+# curl -u user:PASSWORD - the user name stays for context. -u may end a cluster of flags that
+# take no value (-sSu); after one that takes a value (-o, -H) the u is that value's.
+_CURL_USER = (
+    _EDGE_START
+    + r"curl\b[^\n]{0,200}?[\s\"'](?:-[aBfGgIijJkLlMNnOpqRSsvZ#0-46]{0,16}+u|--user)(?:"
+    + _ARGV_SEP
+    + r"|[ \t]*)"
+)
 # An Authorization credential written as auth-params (Digest, OAuth 1.0): name=value or
 # name="value", comma separated on one line, with optional blanks around "=" (RFC 7235 BWS).
 # A quoted value may be in backslash-escaped quotes (JSON inside a JSON string). A cut-off quoted

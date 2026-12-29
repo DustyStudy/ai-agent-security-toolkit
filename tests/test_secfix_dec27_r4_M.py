@@ -226,8 +226,40 @@ def test_a_guarded_name_as_a_code_span_in_a_message_runs(rules, text):
     assert not refused(rules, f"gh pr create --body '{text}'")
 
 
-def test_a_path_that_starts_with_a_substitution_is_refused(rules):
-    assert refused(rules, "cp a `pwd`/.claude/settings.json")
+@pytest.mark.parametrize(
+    "command",
+    [
+        r'git commit -m "docs: copy \`CLAUDE.md\` rules into README"',
+        r'git commit -m "move \`.husky\` hooks to pre-commit"',
+        r'gh pr create --body "Copy the hooks to \`.claude/hooks\` first, then stop"',
+        "gh pr create --body 'Copy `CLAUDE.md`/`AGENTS.md` into the package'",
+        "gh pr create --body 'Move **`CLAUDE.md`** to docs'",
+        "gh pr create --body 'Move \"`CLAUDE.md`\" to docs'",
+        "gh pr create --body 'Copy `CLAUDE.md`s to docs'",
+        "git commit -m 'docs: copy step, run `cat CLAUDE.md` first'",
+        # A copy out of a guarded file: the backtick opens a substitution.
+        "cp CLAUDE.md `mktemp -d`",
+        "cp CLAUDE.md `pwd`/b",
+        "cp `git ls-files .claude` /tmp/x",
+    ],
+)
+def test_a_backtick_that_opens_or_quotes_does_not_end_a_copy(rules, command):
+    assert not refused(rules, command)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cp a `pwd`/.claude/settings.json",
+        'cp a "`pwd`/CLAUDE.md"',
+        "cp `ls x` .cursor/mcp.json",
+        "x=`cp a .cursor ` y",
+        "x=`cd b; mv a '.git'`",
+        'x="`cp a CLAUDE.md`"',
+    ],
+)
+def test_a_copy_with_a_backtick_onto_a_guarded_file_is_refused(rules, command):
+    assert refused(rules, command)
 
 
 @pytest.mark.parametrize(

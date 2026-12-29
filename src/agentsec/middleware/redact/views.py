@@ -391,6 +391,11 @@ _LINES_BREAK = re.compile(r"\\[nt]")
 _LINES_LABELS = (
     *("pass", "pw", "key", "secret", "token", "cred", "sig", "auth", "cookie"),
     *("securestring", "psk"),
+    # Commands and calls whose password has no label of its own (_CLI_FLAG, _CURL_USER, smbclient).
+    *("curl", "login", "mysql", "redis", "mongo", "ldap", "oracle", "sqlcmd", "bcp", "osql"),
+    *("isql", "sqlplus", "sql>", "expdp", "impdp", "sqlldr", "dgmgrl", "rman ", "psexec"),
+    *("freerdp", "7z", "zip", "openssl", "ipmitool", "smbclient", "net use", "rabbitmqctl"),
+    *("sudo", "ftp"),
 )
 _LINES_PIN = re.compile("pin" + _AUTH_SEP)  # not in "mapping"
 _LINES_EDGE = _PCT_REACH + 256  # how far _windows reads past an escape

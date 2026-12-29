@@ -251,6 +251,32 @@ def test_a_response_head_trickled_a_byte_at_a_time_is_cut_at_the_deadline(stub):
     assert time.monotonic() - started < 5
 
 
+def test_a_connection_made_after_the_deadline_is_not_read(stub, monkeypatch):
+    """Regression: the timer had already cut the open sockets, so nothing cut this one and a
+    trickled head held the case open (62 minutes in CI)."""
+
+    def drip(h, _body):
+        h.wfile.write(b"HTTP/1.1 200 OK\r\n")
+        for _ in range(120):  # 6 s, not forever: a regression fails instead of hanging
+            if s.stop.wait(0.05):
+                return
+            h.wfile.write(b"X")
+
+    connect = socket.create_connection
+
+    def late(*a, **kw):
+        sock = connect(*a, **kw)
+        time.sleep(0.6)
+        return sock
+
+    s = stub(drip)
+    monkeypatch.setattr(socket, "create_connection", late)
+    started = time.monotonic()
+    with pytest.raises(TimeoutError, match="0.3s case timeout"):
+        oai(s.url, timeout=0.3)(INP)
+    assert time.monotonic() - started < 4
+
+
 def test_an_error_body_trickled_a_byte_at_a_time_is_cut_at_the_deadline(stub):
     """Regression (lane C pass 3, Codex): the 400 body was read after the deadline timer."""
 

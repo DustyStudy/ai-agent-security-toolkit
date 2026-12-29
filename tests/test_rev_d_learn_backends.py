@@ -90,26 +90,30 @@ def test_concurrent_calls_of_one_tool_are_paired_by_call_id(tmp_path):
     policy = Policy.from_dict({"profile": "balanced", "tools": {
         "read_file": {"require_approval": True, "args": {"path": {"type": "string"}}}}})  # fmt: skip
     good, bad = str(tmp_path / "work" / "a.py"), str(tmp_path / "secret" / "b.txt")
-    second_asked = asyncio.Event()
+    first_asked, second_asked = asyncio.Event(), asyncio.Event()
+    first: asyncio.Task[Any]
 
     async def human(call: ToolCall, decision: Any) -> bool:
         # Answer only once both requests are logged, the good one first: the log then reads
         # req good, req bad, allow, deny; only the call id ties a decision to its request.
+        # The guard logs from worker threads, so each step waits for the one before it.
         if call.arguments["path"] == good:
+            first_asked.set()
             await second_asked.wait()
             return True
         second_asked.set()
-        await asyncio.sleep(0)
-        await asyncio.sleep(0)
+        await first  # its allow is logged
         return False
 
     async def main() -> None:
+        nonlocal first
         g = ToolGuard(policy, approver=human, audit=AuditLogger(FileSink(log)))
         s = Session()
-        await asyncio.gather(
-            g.aauthorize(ToolCall(name="read_file", arguments={"path": good}), s),
-            g.aauthorize(ToolCall(name="read_file", arguments={"path": bad}), s),
+        first = asyncio.create_task(
+            g.aauthorize(ToolCall(name="read_file", arguments={"path": good}), s)
         )
+        await first_asked.wait()
+        await g.aauthorize(ToolCall(name="read_file", arguments={"path": bad}), s)
 
     asyncio.run(main())
     events = [(r["event"], r["data"].get("verdict")) for r in read_records(log)

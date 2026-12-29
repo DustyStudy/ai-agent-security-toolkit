@@ -8,6 +8,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 - GitHub Action: `bedrock:` targets work. For them the action now installs boto3 from a hash-pinned lock (`requirements/requirements-bedrock.txt`); before, boto3 was missing and the job failed. The job still supplies the AWS credentials.
 - The Envoy example (`examples/deploy/envoy-istio`) starts again: its PDP exited because it could not write its audit chain key to a read-only home. The example now runs Envoy 1.40.
+- `agentsec fuzz`: the `--timeout` per case also holds when the connection to the target is made only after it ran out (slow DNS, a busy machine). Before, a server that then sent its reply one byte at a time could hold the case open for an hour.
 
 ## [1.3.0] - 2026-12-29
 

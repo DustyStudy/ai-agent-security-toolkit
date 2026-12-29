@@ -310,6 +310,62 @@ def test_a_download_after_a_jq_substitution_is_refused(rules, program):
     assert refused(rules, command)
 
 
+# ------------------------------------------------------------- r4b-M1: a redirection at the end
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cp a .claude/settings.json 2>/dev/null",
+        "cp a .claude/settings.json > /dev/null 2>&1",
+        "cp a CLAUDE.md </dev/null 2>> err.txt",
+        "cp a CLAUDE.md 2>|err.txt",
+        "cp a .cursor 2>/dev/null",
+        "cp a .cursor>/dev/null",
+        "cp -t .cursor>/dev/null a",
+        "mv a .mcp.json 2>/dev/null",
+        "ln -sf a .git 2>&1",
+        "install -m 644 a .claude/x 2>/dev/null",
+        "rm -rf .claude 2>/dev/null",
+        "rm -rf .cursor>/dev/null",
+        "rm -rf .git>/dev/null",
+        "curl --output-dir .cursor>/dev/null -O https://x.test/a",
+        "echo gitdir: x | tee .git>/dev/null",
+        "dd if=x of=.git>/dev/null",
+    ],
+)
+def test_a_redirection_after_a_guarded_file_does_not_hide_it(rules, command):
+    # In double quotes the hook's view without redirections does not see it either.
+    for text in (
+        command,
+        f"x=$({command})",
+        f"x=`{command}`",
+        f'x="$({command})"',
+        f'x="`{command}`" y',
+    ):
+        assert refused(rules, text), text
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cp CLAUDE.md /tmp/x 2>/dev/null",
+        "cp CLAUDE.md 2>/dev/null /tmp/x",
+        "ls .claude 2>/dev/null",
+        "pip install -r .devcontainer/requirements.txt 2>/dev/null",
+        "jq -r .cursor page.json 2>/dev/null",
+    ],
+)
+def test_reading_a_guarded_file_with_a_redirection_runs(rules, command):
+    for text in (command, f"x=$({command})", f'x="$({command})"', f"x=`{command}`"):
+        assert not refused(rules, text), text
+
+
+def test_a_folder_in_html_code_tags_runs(rules):
+    assert not refused(rules, "gh pr create --body 'Move hooks to <code>.cursor</code>'")
+    assert not refused(rules, "cp CLAUDE.md 2>/dev/null `mktemp -d`")
+
+
 # ------------------------------------------------------------- cost
 
 
@@ -326,6 +382,9 @@ def test_a_download_after_a_jq_substitution_is_refused(rules, program):
         ("uv run -", "=/"),
         ("uv ", "-p uv -p run "),
         ("wget -", "n"),
+        ("cp ", " CLAUDE.md >a"),
+        ("cp a CLAUDE.md", " >>a"),
+        ("cp a CLAUDE.md ", ">"),
     ],
 )
 def test_long_commands_stay_cheap(rules, head, piece):

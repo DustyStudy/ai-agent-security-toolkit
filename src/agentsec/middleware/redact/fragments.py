@@ -296,13 +296,16 @@ _ARGV_ITEM = (
 # around it: `--password` x.
 _FLAG_END = _FLAG_MARKS + r"[ \t]++(?:[\\`^]\r?\n[ \t]*+)?+"
 # docker run -p 127.0.0.1:3306:3306 is a port map, not the password of a client named before it.
-_PORT = r"(?:\d{1,5}(?:-\d{1,5})?|\$[A-Z_][A-Z0-9_]{0,63}|\$\{\w{1,64}(?::-\d{1,5})?\})"
+_VAR = r"\$(?:[A-Z_][A-Z0-9_]{0,63}|[a-z_]{1,64})\b|\$\{\w{1,64}(?::-[\w.]{1,64})?\}|\$\(\w{1,64}\)|%\w{1,64}%"
+_PORT = r"(?:\d{1,5}(?:-\d{1,5})?|" + _VAR + ")"
 _NOT_PORTS = (
-    r"(?!\\{0,7}[\"']?(?:(?:\d{1,3}\.){3}\d{1,3}:)?"
+    r"(?!\\{0,7}[\"']?(?:(?:(?:\d{1,3}\.){3}\d{1,3}|localhost|\[[\da-fA-F:.]{2,45}\]|"
+    + _VAR
+    + "):)?"
     + _PORT
     + ":"
     + _PORT
-    + r"(?:/(?:tcp|udp))?(?![^\s\"'`\\,;)\]]))"
+    + r"(?:/(?i:tcp|udp))?(?![^\s\"'`\\,;)\]]))"
 )
 # -p then the value: a JSON item after it, or attached or after blanks (but not the item's end).
 _P_VALUE = (

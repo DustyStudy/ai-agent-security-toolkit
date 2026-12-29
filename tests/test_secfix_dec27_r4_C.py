@@ -499,6 +499,33 @@ def test_a_password_behind_a_reference_is_read(who):
     _hidden(f'curl \\\n  -u "{who}" \\\n  http://x/y\n')
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        "wget a.zip {}-P /tmp/dl",
+        "docker compose -f mysql.yml {}-p shop {}up -d",
+        "ssh -N {}-L 3306:mysql.internal:3306 {}-p 2222 {}al@h",
+        "nmap --script mysql-info {}-p 3306 host",
+        *(
+            f"docker run -d {{}}--name mysql {{}}-p {port} {{}}mysql:8"
+            for port in (
+                "$port:3306",
+                "$(PORT):3306",
+                "%PORT%:27017",
+                "localhost:3306:3306",
+                "$BIND_IP:3306:3306",
+                "[::1]:3306:3306",
+                "27017:27017/TCP",
+            )
+        ),
+    ],
+)
+def test_another_tool_that_names_a_client_stays(command):
+    text = command.replace("{}", "\\\n  ") + "\n"
+    _kept(text)
+    assert DEFAULT_DLP.scan_args({"c": text}, "sh").action is None
+
+
 # --- Time -----------------------------------------------------------------------------------------
 
 

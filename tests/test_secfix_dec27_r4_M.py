@@ -1,0 +1,182 @@
+"""Dec 27 round 4, lane M: the example policy's rules for `install`, downloads and deletes."""
+
+from __future__ import annotations
+
+import time
+from pathlib import Path
+
+import pytest
+import yaml
+
+from agentsec.sandbox import Policy
+from agentsec.sandbox.validators import check_arg
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture(scope="module")
+def rules():
+    text = (ROOT / "examples" / "claude-code.policy.yaml").read_text("utf-8")
+    return Policy.from_dict(yaml.safe_load(text)).tools
+
+
+def refused(rules, command: str, tool: str = "Bash") -> bool:
+    return bool(check_arg(command, rules[tool].args["command"]))
+
+
+# ------------------------------------------------------------- M1: a program a package manager runs
+
+
+@pytest.mark.parametrize(
+    "runner",
+    [
+        "uv run",
+        "uv run --",
+        "uv --directory . run --with x",
+        "poetry run",
+        "pipenv run",
+        "pdm run",
+        "conda run -n base",
+        "bundle exec",
+        "pnpm exec",
+        "yarn exec",
+        "npm exec --",
+        "npm --silent exec -y --",
+        "cd x && uv run",
+        "sudo uv.exe run",
+    ],
+)
+def test_install_run_by_a_package_manager_is_a_copy(rules, runner):
+    assert refused(rules, f"{runner} install -m 644 a .claude/settings.json")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "npm exec -c 'install a .claude/x'",
+        "npm exec --call='install a .agents/x'",
+        "npx -c 'install a .claude/settings.json'",
+        'npx --call "install a .devcontainer/x"',
+    ],
+)
+def test_install_in_a_call_string_is_a_copy(rules, command):
+    assert refused(rules, command)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "uv run pip install -r .devcontainer/requirements.txt",
+        "uv run -m pip install -r .devcontainer/requirements.txt",
+        "uv run python -m pip install -r .devcontainer/requirements.txt",
+        "conda run -n base pip install -r .devcontainer/requirements.txt",
+        "npm install ./.agents/plugin",
+        "npm exec playwright install",
+        "npx playwright install --with-deps .agents/x",
+        "poetry run pre-commit install",
+        "npm run install",
+        "grep -rn 'run install ' .agents/",
+        "echo run install .agents/x",
+        "uv run install -m 644 a build/x",
+    ],
+)
+def test_a_package_managers_own_install_still_runs(rules, command):
+    assert not refused(rules, command)
+
+
+# ------------------------------------------------------------- M2: a URL's folders are not written
+
+RAW = "https://raw.githubusercontent.com/o/r/main"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        f"curl -fsSL {RAW}/.devcontainer/devcontainer.json",
+        f"curl -fsSL '{RAW}/.devcontainer/devcontainer.json' -o /tmp/d.json",
+        f"curl -o /tmp/d.json {RAW}/.devcontainer/devcontainer.json {RAW}/.github/workflows/ci.yml",
+        f"curl -s {RAW}/.github/workflows/ci.yml",
+        "curl -s https://api.github.com/repos/o/r/contents/.claude/settings.json",
+        f"wget -qO- {RAW}/.devcontainer/post.sh",
+        "curl -s http://localhost:8080/.vscode/tasks.json | jq .",
+    ],
+)
+def test_reading_a_url_with_a_guarded_folder_runs(rules, command):
+    assert not refused(rules, command)
+    assert not refused(rules, command.replace("curl", "iwr"), "PowerShell")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "curl -O https://x.test/CLAUDE.md",
+        "wget https://x.test/.mcp.json",
+        "wget https://x.test/.devcontainer/.devcontainer.json",
+        "wget -x -nH https://x.test/.claude/settings.json",
+        "wget https://x.test/.claude/settings.json -xnH",
+        "wget -r --no-host-directories https://x.test/.claude/settings.json",
+        "wget -x -e add_hostdir=off https://x.test/.claude/settings.json",
+        "curl -o .claude/settings.json https://x.test/y",
+        "curl https://x.test/.claude/y -o .claude/settings.json",
+        "curl https://x.test/y/ --output=.claude/settings.json",
+        "wget -O CLAUDE.md https://x.test/y",
+        # Not a plain URL: a file name that only looks like one, a word the shell splits or expands.
+        "curl --create-dirs -o https://../.claude/settings.json https://x.test/y",
+        "curl --create-dirs -o https://a/../../.claude/settings.json https://x.test/y",
+        "curl https://x.test/y$IFS-o$IFS.claude/settings.json",
+        "touch {https://x/a,.claude/settings.json}",
+        "curl https://x.test/y>.claude/settings.json",
+    ],
+)
+def test_a_download_onto_a_guarded_file_is_refused(rules, command):
+    assert refused(rules, command)
+
+
+def test_a_powershell_list_with_a_url_is_refused(rules):
+    assert refused(rules, "Remove-Item https://x/a,.claude/settings.json", "PowerShell")
+
+
+# ------------------------------------------------------------- M3: a guarded folder named bare
+
+
+@pytest.mark.parametrize(
+    "folder",
+    "claude cursor codex gemini vscode husky windsurf agents devcontainer github".split(),
+)
+def test_a_guarded_folder_named_bare_is_refused(rules, folder):
+    for command in (
+        f"wget -P .{folder} https://x.test/a.json",
+        f"curl --output-dir './.{folder}' -O https://x.test/a.json",
+        f"rm -rf .{folder}",
+        f"rm -rf .{folder};ls",
+        f"(rm -rf pkg/.{folder})",
+    ):
+        assert refused(rules, command), command
+    assert refused(rules, f"Remove-Item .{folder}", "PowerShell")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "rm -r src/Contoso.Agents/bin",
+        "rm -r src/Contoso.Agents",
+        "touch src/my-app.devcontainer/x",
+        "rm .gitignore",
+        "rm -rf .cursors .agents-old",
+        "curl -o /tmp/x https://e.test/a",
+        "curl -s https://api.github.com/repos/o/r",
+        "curl https://github.com/o/r.git/info/refs",
+    ],
+)
+def test_ordinary_deletes_and_downloads_still_run(rules, command):
+    assert not refused(rules, command)
+
+
+# ------------------------------------------------------------- cost
+
+
+@pytest.mark.parametrize("piece", ["npm exec -a b ", "npm -a ", "curl https://a/ ", "https://a/b/"])
+def test_long_commands_stay_cheap(rules, piece):
+    start = time.perf_counter()
+    refused(rules, "curl " + (piece * 8000)[:7900])
+    assert time.perf_counter() - start < 10

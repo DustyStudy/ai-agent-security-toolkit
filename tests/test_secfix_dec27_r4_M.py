@@ -192,7 +192,7 @@ def test_a_guarded_folder_named_bare_is_refused(rules, folder):
         "touch src/my-app.devcontainer/x",
         "rm .gitignore",
         "rm -f assets/pointer.cursor",
-        "curl -s https://api.x.test/v1/a -d '{\"k\": \"x.cursor\"}'",
+        'curl -s https://api.x.test/v1/a -d \'{"k": "x.cursor"}\'',
         "(curl -s https://x.test/a).cursor",
         "rm -rf .cursors .agents-old",
         "curl -o /tmp/x https://e.test/a",

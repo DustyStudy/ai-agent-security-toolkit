@@ -65,6 +65,7 @@ from agentsec.middleware.redact.fragments import (
     _MARKUP,
     _NOT_LITERAL,
     _NOT_NUMBER,
+    _PS_GAP,
     _PS_PARAM,
     _PS_SECURE,
     _PW_KEY,
@@ -131,13 +132,25 @@ def _xml_named(tags: str, name: str, value: str) -> re.Pattern[str]:
 # checkbox, whose value is a label. A ">" ends the tag unless it is an arrow's (onChange={() => x}).
 # A quoted or braced attribute value is one unit (x-show="step > 1", id="<%= id %>"). It holds no
 # "<" and a letter: a scan from one "<a" ends at the next, which keeps many open tags linear.
+# An ERB, JSP or PHP tag (<%= x ? "a" : "b" %>) is a unit too, in a value or on its own.
+_TEMPLATE_TAG = r"<[%?][^<]{0,1024}?[%?]>"
+_BRACES = r"\{[^<{}]{0,1024}+\}"
+for _ in range(2):  # braces in it: onChange={(e) => { if (n > 3) { go(e) } }}
+    _BRACES = r"\{(?:[^<{}]|" + _BRACES + r"){0,1024}+\}"
 _ATTR_VALUE = (
-    r"=\\{0,7}(?:\"(?:[^<\"]|<(?![A-Za-z])){0,1024}+\"|'(?:[^<']|<(?![A-Za-z])){0,1024}+')"
-    r"|=\{[^<{}]{0,1024}+\}"
+    r"=[ \t]{0,8}+(?:\\{0,7}(?:\"(?:"
+    + _TEMPLATE_TAG
+    + r"|[^<\"]|<(?![A-Za-z])){0,1024}+\"|'(?:"
+    + _TEMPLATE_TAG
+    + r"|[^<']|<(?![A-Za-z])){0,1024}+')|"
+    + _BRACES
+    + ")"
 )
 _IN_TAG = (
     r"(?:"
     + _ATTR_VALUE
+    + "|"
+    + _TEMPLATE_TAG
     + r"|(?!"
     + _ATTR_VALUE
     + r")(?:[^<>]|(?<==)>)){0,2048}?(?:\s|\\{1,7}[nrt])"
@@ -265,17 +278,35 @@ _CALL_QUOTE = r"[\w$]\(\s*(\\{0,7}[\"'])(?!-)"
 
 # PowerShell's Set-Variable, New-Variable or Set-Item Env: with a credential's name, up to the value:
 # -Name and -Value may be left out, other parameters stand on either side of the name.
-_PS_OPTIONS = r"(?:-(?!(?i:name|value|(?:literal)?path)[ \t])[A-Za-z]{1,16}+[ \t]++(?:\w{1,32}+[ \t]++|(?=-))){0,3}+"
+_PS_TO = r"(?::[ \t]*+|" + _PS_GAP + ")"  # -Name x, -Name:x
+_PS_WORD = r"(?:\"[^\"\n]{0,256}+\"|'[^'\n]{0,256}+'|\$?\w{1,32}+)"
+_PS_OPTIONS = (
+    r"(?:-(?!(?i:name|value|(?:literal)?path)(?![A-Za-z]))[A-Za-z]{1,16}+"
+    + _PS_TO
+    + "(?:"
+    + _PS_WORD
+    + r"(?:[ \t]*+,[ \t]*+"
+    + _PS_WORD
+    + "){0,4}+"
+    + _PS_GAP
+    + r"|(?=-))){0,3}+"
+)
 _PS_SET = (
-    r"(?<![\w-])(?i:(?:set|new)-(?:variable|item))[ \t]++"
+    r"(?<![\w-])(?i:(?:set|new)-(?:variable|item))"
+    + _PS_GAP
     + _PS_OPTIONS
-    + r"(?:-(?i:name|(?:literal)?path)[ \t]++)?[\"']?(?:(?i:env|variable):[\\/]?)?[\w.]{0,64}?(?:"
+    + r"(?:-(?i:name|(?:literal)?path)"
+    + _PS_TO
+    + r")?[\"']?(?:(?i:env|variable):[\\/]?)?[\w.]{0,64}?(?:"
     + _PW_NAME
     + "|"
     + _CREDENTIAL_NAME
-    + r")[\"']?[ \t]++"
+    + r")[\"']?"
+    + _PS_GAP
     + _PS_OPTIONS
-    + r"(?:-(?i:value)[ \t]++|(?!-))"
+    + r"(?:-(?i:value)"
+    + _PS_TO
+    + "|(?!-))"
 )
 
 _CONTEXT_RULES: tuple[_Rule, ...] = (

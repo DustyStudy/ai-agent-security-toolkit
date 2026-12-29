@@ -114,6 +114,13 @@ def test_a_value_that_starts_with_a_placeholder_is_read(quote, gap):
         'id="<?= $id ?>"',
         "disabled={n > 0}",
         'x-on:input="() => go()"',
+        'class="<%= x ? "a" : "b" %>"',
+        "class='<%= h['a'] > 1 %>'",
+        "<%= ro %>",
+        "<?php echo $row->ro; ?>",
+        "style={{width: n > 3 ? 1 : 2}}",
+        "render={(e) => { if (n > 3) { go(e) } }}",
+        'title = "a > b"',
     ],
 )
 def test_a_password_field_with_an_angle_bracket_in_an_attribute(attribute):
@@ -128,6 +135,7 @@ def test_a_password_field_with_an_angle_bracket_in_an_attribute(attribute):
 def test_a_tag_without_a_password_value_stays():
     _kept(f'<input type="{PW}" x-show="step > 1" value="">\n<input type="text" value="Oslo">\n')
     _kept(f'<input type="{PW}" x-show="a > 1" placeholder="set value=Berlin99 here">\n')
+    _kept(f'<input type="{PW}" <%= ro %>>\n<input class="<%= x ? "a" : "b" %>" value="Oslo">\n')
 
 
 # --- PowerShell cmdlets that set a variable -------------------------------------------------------
@@ -144,6 +152,11 @@ def test_a_tag_without_a_password_value_stays():
         f"Set-Item Env:\\API_KEY '{S}'",
         f"Set-Variable -Scope Script -Name client_secret -Value '{S}'",
         f"Set-Item Env:DB_{PW.upper()} -Value @'\n{S}\n{T}\n'@",
+        f"Set-Variable -Name:{PW} -Value:'{S}'",
+        f"Set-Variable -Name {PW} -Option ReadOnly,AllScope -Value '{S}'",
+        f"Set-Variable -Option ReadOnly, AllScope -Name {PW} -Value '{S}'",
+        f"New-Variable -Name {PW} -Description 'the db' -Force:$true -Value '{S}'",
+        f"Set-Variable `\n  -Name {PW} `\n  -Value '{S}'",
     ],
 )
 def test_powershell_sets_a_credential(line):
@@ -158,6 +171,8 @@ def test_powershell_sets_a_credential(line):
         f"Set-Variable -Name {PW} -Value (Get-Secret db)",
         f"Set-Variable {PW} $x",
         f"Set-Variable -Name {PW} -Scope Script",
+        f"Set-Variable -Name {PW} -Description 'the db' -Option ReadOnly,AllScope",
+        f"Set-Variable -Name:{PW} -Value:$x",
         f"New-Item -Path {PW}s -ItemType Directory",
         "Set-Variable -Name city -Value 'Oslo'",
     ],
@@ -198,9 +213,13 @@ def test_a_time_behind_an_escaped_line_break_stays():
         "<a ",
         '<a b="',
         "<a b={",
+        "<a <% %>",
+        "={{a}",
+        "<% ",
         f'b="> {PW}" ',
         f"Set-Variable {PW} ",
         f"Set-Variable {PW} -Scope ",
+        f'Set-Variable {PW} -a:b,b `\\n -a "',
         "\\n219-09-98",
         f"{PW}='" + "\\n" * 50,
     ],

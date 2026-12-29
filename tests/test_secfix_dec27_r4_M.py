@@ -198,10 +198,20 @@ def test_a_guarded_folder_named_bare_is_refused(rules, folder):
         "curl -o /tmp/x https://e.test/a",
         "curl -s https://api.github.com/repos/o/r",
         "curl https://github.com/o/r.git/info/refs",
+        # A jq filter is a field, not a file.
+        'curl -s "https://x.test/items?cursor=$(jq -r .cursor page.json)&limit=100" -o next.json',
+        'curl -sG https://x.test/i --data-urlencode "cursor=$(jq -r .cursor page.json)"',
+        "curl -s https://x.test/run -d \"$(jq -c '.agents' cfg.json)\"",
     ],
 )
 def test_ordinary_deletes_and_downloads_still_run(rules, command):
     assert not refused(rules, command)
+
+
+@pytest.mark.parametrize("program", [".cursor", "'f(.a)'"])
+def test_a_download_after_a_jq_substitution_is_refused(rules, program):
+    command = f'curl "https://x.test/$(jq -r {program} p.json)" -o .cursor/mcp.json'
+    assert refused(rules, command)
 
 
 # ------------------------------------------------------------- cost
@@ -214,6 +224,7 @@ def test_ordinary_deletes_and_downloads_still_run(rules, command):
         ("curl ", "npx -c "),
         ("curl ", "curl https://a/ "),
         ("curl ", "https://a/b/"),
+        ("curl ", "$(jq "),
         ("npx -", "="),
         ("uv run -", "=/"),
         ("uv ", "-p uv -p run "),

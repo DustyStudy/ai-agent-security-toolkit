@@ -845,6 +845,7 @@ def find_sensitive(
             known |= present
         at: dict[str | frozenset[str], list[int] | None] = {}
         leads: dict[int, list[int]] = {}
+        led: dict[tuple[int, int], list[int]] = {}  # of a head's places, those of a lead
         for rule in _may_match(rules, present) if filtered else rules:
             if rule.category == "pii" and not include_pii:
                 continue
@@ -853,7 +854,13 @@ def find_sensitive(
                 if (head := place.get(id(rule.pattern))) is not None:
                     if head not in spots_of:
                         continue
-                    search = functools.partial(_search_at, rule.pattern, spots_of[head])
+                    places = spots_of[head]
+                    if len(rule.lead) == 1:  # it reads on past the head: once for its rules
+                        if (key := (id(rule.lead), head)) not in led:
+                            lead = rule.lead[0]
+                            led[key] = [i for i in places if lead.match(scanned, i)]
+                        places = led[key]
+                    search = functools.partial(_search_at, rule.pattern, places)
                 else:
                     low = _lowered(scanned) if low is None else low
                     if rule.lead:

@@ -228,6 +228,28 @@ def _mixed(chars: str) -> str:
     return "".join(rf"(?=[{chars}]{{0,256}}?[{c}])" for c in ("0-9", "A-Z", "a-z"))
 
 
+# Lines that go on end at the command's end: a ";", "&" or "|" after a blank (a URL and a header hold
+# them too) or at a line's end (Dockerfile's "; \"). A backslash, a backtick (PowerShell, after a
+# blank: `x` ends Markdown's code) or a caret (cmd) ends each.
+# shortcut: " | " in a quoted argument ends it too; follow the quotes if such a command turns up.
+_LINE_ON = r"(?:(?<=[\\^])|(?<=[\\^]\r)|(?<=[ \t]`)|(?<=[ \t]`\r))\n"
+_CMD_CHAR = r"(?:[^\n;&|]|(?<!\s)[;&|](?![ \t]*[\\`^]?\r?\n))"
+_CMD_LINES = "(?:" + _CMD_CHAR + "++" + _LINE_ON + ")"
+_CMD_LINE = _CMD_CHAR + "{0,200}?"
+_ONE_COMMAND = r"[^\n;&|]{0,200}?"  # not past any of the three
+
+
+def _client(name: str, line: str = r"[^\n]{0,200}?") -> str:
+    """The command ``name`` and what stands before its password's option: ``line``, or up to 8 lines
+    that go on and 200 characters. Those only after a word of its own (not mysql.yml), and the last
+    such on its line: one read per line, however often the line names it."""
+    word = name + r"(?=(?:\.exe)?[\"']?[ \t\\])"
+    last = word + r"(?![^\n]*?" + _EDGE_START + word + ")"
+    return "(?:" + name + r"\b" + line + "|" + last + _CMD_LINES + "{1,8}?" + _CMD_LINE + ")"
+
+
+_ARG_GAP = r"[ \t]+(?:[\\`^]\r?\n[ \t]*+)?"  # between two words, also over such a line end
+
 # Command lines give the secret after a space, with no "=" or ":" for the rules above to key
 # on: --password X, sshpass -p X, mysql -pX, docker login -p X. "-p" stays case-sensitive
 # (mysql -P is the port), and a following "-" is the next flag, not a value. The gap after
@@ -237,7 +259,7 @@ def _mixed(chars: str) -> str:
 # _ARGV_SEP leaves the value's opening quote to the value rules: a quoted value, not the next
 # flag (an unquoted one is code: ["--password", pw]). Pretty-printed JSON breaks lines there.
 _ARGV_END = r"\\{0,7}[\"']\s*,"
-_ARGV_GAP = r"(?:[ \t]+|" + _ARGV_END + r"\s*\\{0,7}[\"'])"
+_ARGV_GAP = "(?:" + _ARG_GAP + "|" + _ARGV_END + r"\s*\\{0,7}[\"'])"
 # The next flag: a dash word with no digits (-v, --verbose). Any other dash token (-Xq7v...)
 # is the value itself. Markdown marks may stand around it (`-p`), and the end of a sentence after it.
 _FLAG_MARKS = r"[*_`]{0,3}+"
@@ -270,10 +292,35 @@ _ARGV_ITEM = (
     r"(?=\\{0,7}[\"'](?:[^\"'\\\n]|\\(?!\\{0,6}[\"']))*+\\{0,7}[\"']"
     r"\s*(?:\]|,\s*\\{0,7}[\"']))"
 )
-# The blanks after a flag, and before them the marks that close Markdown around it: `--password` x.
-_FLAG_END = _FLAG_MARKS + r"[ \t]++"
+# The blanks after a flag, also over a line end (plain, or as a JSON string writes it: \\\n), and
+# before them the marks that close Markdown around it: `--password` x.
+_FLAG_END = _FLAG_MARKS + r"[ \t]++(?:[\\`^](?:\r?\n|\\{1,14}(?:r\\{1,7})?n)[ \t]*+)?+"
+# docker run -p 127.0.0.1:3306:3306 is a port map, not the password of a client named before it.
+_VAR = r"\$(?:[A-Z_][A-Z0-9_]{0,63}|[a-z_]{1,64})\b|\$\{\w{1,64}(?::-[\d.]{1,15})?\}|\$\(\w{1,64}\)|%\w{1,64}%"
+_PORT = r"(?:\d{1,5}(?:-\d{1,5})?|" + _VAR + ")"
+_NOT_PORTS = (
+    r"(?!\\{0,7}[\"']?(?:(?:(?:\d{1,3}\.){3}\d{1,3}|localhost|\[[\da-fA-F:.]{2,45}\]|"
+    + _VAR
+    + "):)?"
+    + _PORT
+    + ":"
+    + _PORT
+    + r"(?:/(?i:tcp|udp))?(?![^\s\"'`\\,;)\]]))"
+)
 # -p then the value: a JSON item after it, or attached or after blanks (but not the item's end).
-_P_VALUE = r"-p(?:" + _ARGV_SEP + "|(?:" + _FLAG_END + ")?+(?!" + _ARGV_END + "))"
+_P_VALUE = (
+    "-p(?:"
+    + _ARGV_SEP
+    + _NOT_PORTS
+    + "|"
+    + _FLAG_END
+    + _NOT_PORTS
+    + r"|(?!"
+    + _FLAG_END
+    + "|"
+    + _ARGV_END
+    + "))"
+)
 # A blank, or "=" (--value=x), before a value.
 _FLAG_GAP = "(?:=|" + _FLAG_END + "|" + _ARGV_SEP + ")"
 # A secret store's entry named like a credential, then its value, in either order: aws ssm
@@ -285,7 +332,7 @@ _CRED_ENTRY = (
     r"[\"']?[^\s\"']{0,128}?(?:" + _PW_NAME + "|" + _CREDENTIAL_NAME + r")[\"']?(?=\s|\Z)"
 )
 _VALUE_FLAG = r"--(?:value|body|secret-string)"
-_OTHER_ARGS = r"(?:[ \t]+\S{1,256}+){0,8}?[ \t]+"
+_OTHER_ARGS = r"(?:" + _ARG_GAP + r"\S{1,256}+){0,8}?" + _ARG_GAP
 # mysqladmin password, then the gap before NEW (a blank, or the next argv item).
 _MYSQLADMIN_BARE = r"mysqladmin(?:\.exe)?" + _ARGV_GAP + r"password(?:[ \t]+|" + _ARGV_END + r"\s*)"
 # NEW's optional quote, and not a placeholder (<new>, NEW_PASSWORD) or a word ending a sentence.
@@ -331,16 +378,28 @@ _MYSQLADMIN_CMD = (
     _CMD_PREFIX + r"(?:[\"'][^\"'\n]{0,256}[/\\]mysqladmin(?:\.exe)?[\"'][ \t]+password[ \t]+"
     r"|(?:[^\s\"'`;&|()$<>]{0,256}[/\\])?" + _MYSQLADMIN_BARE + ")"
 )
-_CLI_FLAG = (
-    r"(?:(?:(?<![\w-])--(?i:(?:[a-z0-9]+[-_])*(?:password|passwd|passphrase|pass|pw|token|secret"
+_FLAG_NAME = (
+    r"--(?i:(?:[a-z0-9]+[-_])*(?:password|passwd|passphrase|pass|pw|token|secret"
     r"|secret[-_]string|(?:secret|access)[-_]key|api[-_]?key))"
+)
+_CLI_FLAG = (
+    r"(?:(?:(?<![\w-])"
+    + _FLAG_NAME
     # A blank, an argv item, or a shell-quoted flag and value ('--password' 'x').
-    r"(?:"
+    + r"(?:"
     + _FLAG_END
     + r"|"
     + _ARGV_SEP
     + _ARGV_ITEM
     + r"|\\{0,7}[\"'][ \t]+(?=\\{0,7}[\"']))"
+    # Two items of a YAML list (- --password, then - X): X is one word, or quoted, and not a
+    # variable ($(DB_PASSWORD)) or a template.
+    + r"|(?:(?<=- )|(?<=- [\"']))"
+    + _FLAG_NAME
+    + r"[\"']?[ \t]*+\r?\n[ \t]*+-[ \t]++(?![\"']?(?:"
+    + _VAR
+    + r"|\{\{[^\n]{0,256}\}\})[\"']?[ \t]*+(?:\r?\n|\Z))"
+    r"(?=(?:\"[^\"\n]{1,4096}\"|'[^'\n]{1,4096}'|[^\s\"']{1,4096}+)[ \t]*+(?:\r?\n|\Z|(?<=[ \t])#))"
     + r"|(?<![\w-])--name(?:=|[ \t]+)"
     + _CRED_ENTRY
     + _OTHER_ARGS
@@ -357,20 +416,25 @@ _CLI_FLAG = (
     # whatever it is named.
     + r"|"
     + _EDGE_START
-    + r"(?:gh[ \t]+secret[ \t]+set\b[^\n]{0,200}?[ \t](?:--body|-b)"
-    + r"|az[ \t]+keyvault[ \t]+secret[ \t]+set\b[^\n]{0,200}?[ \t]--value)"
+    + "(?:"
+    + _client(r"gh[ \t]+secret[ \t]+set")
+    + r"\s(?:--body|-b)|"
+    + _client(r"az[ \t]+keyvault[ \t]+secret[ \t]+set")
+    + r"\s--value)"
     + _FLAG_GAP
     # sqlcmd, bcp: -P is the password.
     + r"|"
     + _EDGE_START
-    + r"(?:sqlcmd|bcp|osql|isql)\b[^\n;&|]{0,200}?[\s\"']-P(?:"
+    + _client("(?:sqlcmd|bcp|osql|isql)", _ONE_COMMAND)
+    + r"[\s\"']-P(?:"
     + _FLAG_END
     + r"|"
     + _ARGV_SEP
     + r")"
     + r"|"
     + _EDGE_START
-    + r"ssh-keygen\b[^\n;&|]{0,200}?[\s\"']-[NP](?:"
+    + _client("ssh-keygen", _ONE_COMMAND)
+    + r"[\s\"']-[NP](?:"
     + _FLAG_END
     + r"|"
     + _ARGV_SEP
@@ -382,22 +446,27 @@ _CLI_FLAG = (
     + _P_VALUE
     + r"|"
     + _EDGE_START
-    + r"mysql(?:dump|admin)?\b[^\n]{0,200}?[\s\"']"
+    + _client("mysql(?:dump|admin)?")
+    + r"[\s\"']"
     + _P_VALUE
     # A bare -p then a blank prompts: "password" after it is mysqladmin's command (or a
     # database name), so the mysqladmin password NEW branch below reads NEW.
     + r"(?![ \t]*password(?:[ \t]|\Z))"
     + r"|"
     + _EDGE_START
-    + r"(?:docker|podman|buildah|nerdctl|skopeo|oc|az|helm"
-    + _ARGV_GAP
-    + r"registry)"
-    + _ARGV_GAP
-    + r"login\b[^\n]{0,200}?[\s\"']-p(?:"
+    + _client(
+        "(?:docker|podman|buildah|nerdctl|skopeo|oc|az|helm"
+        + _ARGV_GAP
+        + "registry)"
+        + _ARGV_GAP
+        + "login"
+    )
+    + r"[\s\"']-p(?:"
     + _FLAG_END
     + r"|"
     + _ARGV_SEP
     + r")"
+    + _NOT_PORTS
     # keytool -storepass/-keypass (and -srcstorepass, -destkeypass ...), redis-cli -a.
     + r"|(?<![\w-])-(?:src|dest|new)?(?:store|key)pass(?:"
     + _FLAG_END
@@ -405,7 +474,8 @@ _CLI_FLAG = (
     + _ARGV_SEP
     + r")|"
     + _EDGE_START
-    + r"redis-cli\b[^\n]{0,200}?[\s\"']-a(?:"
+    + _client("redis-cli")
+    + r"[\s\"']-a(?:"
     + _FLAG_END
     + r"|"
     + _ARGV_SEP
@@ -414,25 +484,37 @@ _CLI_FLAG = (
     # openssl enc -k, zip/unzip -P, xfreerdp /p:, 7z -pX.
     + r"|"
     + _EDGE_START
-    + r"(?:(?:mongosh|mongo|psexec(?:64)?)(?:\.exe)?\b[^\n]{0,200}?[\s\"']-p"
-    r"|(?:un)?zip\b[^\n]{0,200}?[\s\"']-P"
-    r"|openssl\b[^\n]{0,200}?[\s\"']-k)(?:"
+    + "(?:"
+    + _client("(?:mongosh|mongo|psexec(?:64)?)")
+    + r"[\s\"']-p|"
+    + _client(r"(?<!\.)(?:un)?zip")  # not a.zip
+    + r"[\s\"']-P|"
+    + _client("openssl")
+    + r"[\s\"']-k)(?:"
     + _FLAG_END
     + r"|"
     + _ARGV_SEP
-    + r")|"
+    + r")"
+    + _NOT_PORTS
+    + "|"
     # ldapsearch -w and ipmitool -P also take the value attached (-wX, -PX).
     + _EDGE_START
-    + r"(?:ldap(?:search|modify|add|delete|whoami|passwd|compare|modrdn|exop)\b[^\n]{0,200}?[\s\"']-[A-Za-z]{0,8}?w"
-    r"|ipmitool\b[^\n]{0,200}?[\s\"']-P)(?:"
+    + "(?:"
+    + _client("ldap(?:search|modify|add|delete|whoami|passwd|compare|modrdn|exop)")
+    + r"[\s\"']-[A-Za-z]{0,8}?w|"
+    + _client("ipmitool")
+    + r"[\s\"']-P)(?:"
     + _FLAG_END
     + r"|"
     + _ARGV_SEP
     # Attached, also quoted: -wX, -xwX, -w"X", -P'X'.
     + r"|(?=[^\s\"']|\\{0,7}[\"'][^\s\"',]))|"
     + _EDGE_START
-    + r"(?:(?:xfreerdp|wlfreerdp|sdl-freerdp)\b[^\n]{0,200}?[\s\"']/p:"
-    r"|7z[ar]?(?:\.exe)?\b[^\n]{0,200}?[\s\"']-p(?=[^\s\"']))"
+    + "(?:"
+    + _client("(?:xfreerdp|wlfreerdp|sdl-freerdp)")
+    + r"[\s\"']/p:|"
+    + _client("7z[ar]?")
+    + r"[\s\"']-p(?=[^\s\"']))"
     # Positional: sqlplus user/X@db, net use \\srv\share X, rabbitmqctl add_user u X,
     # htpasswd -b FILE USER X (-nb USER X), echo X | sudo -S, echo user:X | chpasswd.
     + r"|"
@@ -440,13 +522,15 @@ _CLI_FLAG = (
     + r"(?:(?i:sqlplus|expdp|impdp|sqlldr|dgmgrl)(?:\.exe)?(?:[ \t]++-[A-Za-z]{1,8})*+[ \t]++"
     r"(?i:userid=)?\\{0,7}[\"']?[^\s/@\"']{1,128}+/"
     # userid= after other arguments: sqlldr control=x.ctl userid=u/X.
-    r"|(?i:sqlplus|expdp|impdp|sqlldr)(?:\.exe)?[ \t][^\n]{0,200}?[ \t](?i:userid)=\\{0,7}[\"']?"
+    "|"
+    + _client(r"(?i:sqlplus|expdp|impdp|sqlldr)(?=(?:\.exe)?[ \t])")
+    + r"[ \t](?i:userid)=\\{0,7}[\"']?"
     r"[^\s/@\"']{1,128}+/"
     # exp/imp u/X only as a command (line start or after ; & | ( or a $ prompt), not prose.
     r"|(?:(?m:^)|(?<=[;&|(]))[ \t]*+(?:\$[ \t]++)?(?i:exp|imp)(?:\.exe)?[ \t]++[^\s/@\"'-][^\s/@\"']{0,127}+/"
     r"(?=[^\s/@\"'])"
     # Oracle: rman target|auxiliary|catalog u/X@db, and SQL*Plus CONNECT u/X as a statement.
-    r"|(?i:rman)\b[^\n]{0,200}?[ \t](?i:target|auxiliary|catalog)(?:[ \t]*+=[ \t]*+|[ \t]++)"
+    "|" + _client("(?i:rman)") + r"[ \t](?i:target|auxiliary|catalog)(?:[ \t]*+=[ \t]*+|[ \t]++)"
     r"\\{0,7}[\"']?[^\s/@\"']{1,128}+/"
     # After SQL> any u/X counts; elsewhere (line start, echo '...' | sqlplus) only u/X@db or
     # u/X as sysdba, so "connect input/output" stays prose. "connect a/b@c" still counts.
@@ -464,7 +548,7 @@ _CLI_FLAG = (
     r"|(?i:net(?:\.exe)?[ \t]++user)(?:[ \t]++/(?i:add|domain))?[ \t]++"
     r"(?:\"[^\"\n]{1,256}\"|[^\s/\"]{1,256}+)[ \t]++"
     r"(?=[^\s/*][^\s]{0,255}+(?:[ \t]++/|[ \t]*+(?:\r?\n|\Z|[;&|\"'])))"
-    r"|rabbitmqctl\b[^\n]{0,200}?[ \t](?:change_password|add_user)[ \t]++[^\s]{1,256}+[ \t]++"
+    "|" + _client("rabbitmqctl") + r"[ \t](?:change_password|add_user)[ \t]++[^\s]{1,256}+[ \t]++"
     r"|htpasswd(?:[ \t]++-[A-Za-z]{1,8}+){0,6}?[ \t]++-(?![A-Za-z]{0,8}n)[A-Za-z]{0,8}b[A-Za-z]{0,8}+"
     r"(?:[ \t]++-[A-Za-z]{1,8}+)*+(?:[ \t]++[^\s-][^\s]{0,255}+){2}[ \t]++"
     r"|htpasswd(?:[ \t]++-[A-Za-z]{1,8}+){0,6}?[ \t]++-(?=[A-Za-z]{0,8}n)[A-Za-z]{0,8}b[A-Za-z]{0,8}+"
@@ -530,9 +614,8 @@ _CLI_FLAG = (
     # (or an argv array) must come first: prose naming mysqladmin and a password is not read.
     + r"|"
     + _EDGE_START
-    + r"mysqladmin(?:\.exe)?(?:[ \t]+-|"
-    + _ARGV_END
-    + r")[^\n]{0,200}?[\s\"']password(?:[ \t]+|"
+    + _client(r"mysqladmin(?=(?:\.exe)?(?:[ \t]+-|" + _ARGV_END + "))")
+    + r"[\s\"']password(?:[ \t]+|"
     + _ARGV_END
     + r"\s*(?=\\{0,7}[\"']))"
     # Bare mysqladmin password NEW (see _MYSQLADMIN_NEW): the last word only where mysqladmin
@@ -609,16 +692,52 @@ def _ps_literal(m: re.Match[str]) -> bool:
         return False
     # Help and prose name the value's type or the flag itself: -Password <SecureString>,
     # -token string, the -secret option, -Password Required.
-    if _PS_NOT_A_VALUE.fullmatch(m.group(1)):
-        return False
-    return not re.match(r"[$@(]", m.group(1))
+    value = _ESC_LINE_END.sub("", m.group(1))
+    return not (_PS_NOT_A_VALUE.fullmatch(value) or re.match(r"[$@(]", value))
+
+
+_ESC_LINE_END = re.compile(r"(?:\\{1,7}[nr])++\Z")
+_PS_VALUE_NAMED = re.compile(r"-(?i:value)\b\W*+\Z")
+
+
+def _ps_set_literal(m: re.Match[str]) -> bool:
+    """The output guard also reads an escaped line break as a blank, where the next line's command
+    follows the name (New-Variable password Write-Host ok). So a value without -Value needs a
+    digit."""
+    named = _PS_VALUE_NAMED.search(m.string, m.start(), m.start(1)) is not None
+    return _ps_literal(m) and (named or re.search(r"\d", m.group(1)) is not None)
 
 
 _PS_NOT_A_VALUE = _PATTERNS.compile("named.ps_not_a_value")
 
 
-# curl -u user:PASSWORD - the user name stays for context.
-_CURL_USER = _EDGE_START + r"curl\b[^\n]{0,200}?[\s\"'](?:-u|--user)(?:" + _ARGV_SEP + r"|[ \t]*)"
+# curl -u user:PASSWORD, and -U for its proxy: the user name stays for context. -u may end a cluster
+# of flags that take no value (-sSu); after one that takes a value (-o, -H) the u is that value's.
+# Not a variable or a placeholder that DLP's check of a reference does not know ("${!U}:${!P}",
+# ${U:-al}:${P:-}, $env:U:$env:P, <user>:<pw>, {user}:{self.pw}), nor the URL of -sU http://h.
+# $user:$pass, $1:$2, ${C[0]}:${C[1]} only as a pair: a password may start with "$".
+_CURL_FLAGS = r"[\s\"'](?:-[aBfGgIijJkLlMNnOpqRSsvZ#0-46]{0,16}+"
+_CURL_DEFAULT = r"\$\{\w{1,64}:[^}\"'\n]{0,64}\}"
+_CURL_VAR = r"\\?\$(?:[A-Za-z_]{1,64}|\d|\{\w{1,64}(?:\[\w{1,16}\])?\})"
+_CURL_VALUE = (
+    "(?:" + _ARGV_SEP + r"|[ \t]*)(?!\\{0,7}[\"']?(?:https?://"
+    r"|(?:(?:" + _CURL_DEFAULT + "|" + _CURL_VAR + "):" + _CURL_VAR + "|"
+    r"(?:" + _CURL_DEFAULT + r"|\$env:\w{1,64}|[^\s:\"']{1,128}+):"
+    r"(?:\$\{!\w{1,64}\}|\$\{\w{1,64}:?(?:-|\?[^}\"'\n]{0,64})\}|\$env:\w{1,64}"
+    r"|<[A-Za-z_ -]{1,64}>|\{[a-z_.]{1,64}\}))"
+    r"(?:[\s\"'\\]|\Z)))"
+)
+_CURL_USER = (
+    _EDGE_START
+    + "(?:"
+    + _client("curl", _CMD_LINE)
+    + _CURL_FLAGS
+    + r"u|--user)|curl\b[^\n]{0,200}?[\s\"'](?:-u|--user))"
+    + _CURL_VALUE
+)
+_CURL_PROXY = (
+    _EDGE_START + _client("curl", _CMD_LINE) + _CURL_FLAGS + "U|--proxy-user)" + _CURL_VALUE
+)
 # An Authorization credential written as auth-params (Digest, OAuth 1.0): name=value or
 # name="value", comma separated on one line, with optional blanks around "=" (RFC 7235 BWS).
 # A quoted value may be in backslash-escaped quotes (JSON inside a JSON string). A cut-off quoted

@@ -291,8 +291,9 @@ def _doubled_views(
 # before it and after it. Not before a value that starts with a mark (Password=""#x"";User=al):
 # the next quotes are a pair and close it.
 _EMPTY_AFTER = tuple(":=(,[{>-")
+_EMPTY_FLAG = re.compile(r"(?<![\w-])--?[A-Za-z][\w-]{0,31}+[ \t]++\Z")  # -Value ""
 _EMPTY_BEFORE = re.compile(
-    r"(?![)}\]/>#.&][^\"'\n]{0,256}?[^\"'\s:=(,\[{>-](?:\"\"|''))(?:[\s,;)\]}/>#.&]|\\[nrt])"
+    r"(?![)}\]/>#.&;,][^\"'\n]{0,256}?[^\"'\s:=(,\[{>-](?:\"\"|''))(?:[\s,;)\]}/>#.&]|\\[nrt])"
 )
 
 
@@ -309,7 +310,8 @@ def _undoubled(
             before = text[a:at].rstrip(" \t")
             # Right after a key in doubled quotes (""password"": "" x"") they open its value.
             opens = pair and not before[:-1].strip(" \t=<-")
-            if before[-1:] in _EMPTY_AFTER and not opens and _EMPTY_BEFORE.match(text, at + 2):
+            after = before[-1:] in _EMPTY_AFTER or _EMPTY_FLAG.search(text, max(a, at - 48), at)
+            if after and not opens and _EMPTY_BEFORE.match(text, at + 2):
                 out.append(text[a : at + 2])
                 s.extend(range(a, at + 2))
                 e.extend(range(a, at + 2))
@@ -391,8 +393,33 @@ _LINES_BREAK = re.compile(r"\\[nt]")
 _LINES_LABELS = (
     *("pass", "pw", "key", "secret", "token", "cred", "sig", "auth", "cookie"),
     *("securestring", "psk"),
+    # Commands and calls whose password has no label of its own (_CLI_FLAG, _CURL_USER, smbclient).
+    *("oracle", "sqlplus", "sql>", "expdp", "impdp", "sqlldr", "dgmgrl", "rman"),
+    *("bind_s", "simple_bind", "rabbitmqctl"),
 )
-_LINES_PIN = re.compile("pin" + _AUTH_SEP)  # not in "mapping"
+# Those that take it in an option or a call's arguments: a text that names one and holds no option,
+# no "(" and no escape that may stand for one (a page on "the login of the zip file") has none.
+# Here and in _LINES_PLACE each pattern starts with a literal, which re finds fast.
+_LINES_COMMANDS = (
+    *("curl", "login", "mysql", "redis", "mongo", "ldap", "sqlcmd", "bcp", "osql", "isql"),
+    *("psexec", "freerdp", "7z", "zip", "openssl", "ipmitool", "smbclient", "sudo", "ftp"),
+)
+_LINES_OPTION = re.compile(r"-(?:(?<!\w-)|(?<=\\[nrt]-))")
+# "pin:", not "mapping"; words that are common alone, with what follows them in a command:
+# connect u/X, exp u/X, net use, Connection(server, dn, X); a .pgpass line (:5432:db:user:).
+_LINES_PLACE = tuple(
+    re.compile(x)
+    for x in (
+        "pin" + _AUTH_SEP,
+        *(
+            word + r"(?:\.exe)?(?:[ \t]|\\t)++[^\s/]{1,128}+/"
+            for word in ("conn(?:ect)?", "exp", "imp")
+        ),
+        r"net(?:\.exe)?(?:[ \t]|\\t)++use",
+        r"connection[ \t]*+\(",
+        r":(?:\d{1,5}|\*):[^\s:\\]{1,256}+:[^\s:\\]{1,256}+:",
+    )
+)
 _LINES_EDGE = _PCT_REACH + 256  # how far _windows reads past an escape
 _LINES_ESC = re.compile(r"(?P<ws>\\[nrt'])|" + _ESC.pattern)
 _ESC_SHORT = {
@@ -403,7 +430,17 @@ _ESC_SHORT = {
 
 def _names_label(text: str) -> bool:
     low = text.lower()
-    return any(word in low for word in _LINES_LABELS) or _LINES_PIN.search(low) is not None
+    return (
+        any(word in low for word in _LINES_LABELS)
+        or any(p.search(low) for p in _LINES_PLACE)
+        or (
+            any(x in low for x in _LINES_COMMANDS)
+            and (
+                any(x in low for x in ("(", "&", "%", "/p:", "\\u"))
+                or _LINES_OPTION.search(low) is not None
+            )
+        )
+    )
 
 
 _PCT_WORD = re.compile(r"[\w.%-]+")
@@ -416,7 +453,8 @@ def _pct_label(text: str) -> bool:
         return _PCT.sub(lambda m: chr(int(m[0][1:], 16)), word)
 
     words = {w for w in _PCT_WORD.findall(text) if "%" in w} if "%" in text else set()
-    return any(_names_label(once(once(w))) for w in words)
+    # The "(": an option may stand in the next word.
+    return any(_names_label("(" + once(once(w))) for w in words)
 
 
 def _line_strings(text: str) -> Iterator[tuple[int, int]]:

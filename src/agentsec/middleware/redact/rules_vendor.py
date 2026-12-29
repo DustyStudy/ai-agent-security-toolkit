@@ -9,12 +9,14 @@ from dataclasses import replace
 from agentsec.middleware.redact.fragments import (
     _AUTH_PARAM,
     _AUTH_PARAMS,
+    _CURL_PROXY,
     _CURL_USER,
     _EDGE_END,
     _EDGE_START,
     _ESC_QUOTE,
     _HDR_SEP,
     _REDACTED,
+    _client,
     _mixed,
 )
 from agentsec.middleware.redact.rule import (
@@ -26,7 +28,7 @@ from agentsec.middleware.redact.rule import (
     _in_jwk,
     _Rule,
 )
-from agentsec.middleware.redact.rules_context import _CONTEXT_RULES
+from agentsec.middleware.redact.rules_context import _CONTEXT_RULES, _with_lead
 from agentsec.middleware.redact.values import _list_rule, _not_a_reference
 
 # After a scheme: the marks that close Markdown around it, and those that open the value's own.
@@ -98,6 +100,9 @@ _COOKIE_FIRST = (
     + r"([^\s=;,\"'\\]{1,256}(?:=|[ \t]{1,8}=(?![\s=])))"
 )
 
+# Also right behind an escaped line break or tab of a JSON string, whose n or t is a letter.
+_NUMBER_START = r"(?:(?<![A-Za-z0-9])|(?<=\\[nrt]))"
+
 _VENDOR_RULES: tuple[_Rule, ...] = (
     # smbclient -U user%password.
     _Rule(
@@ -105,7 +110,8 @@ _VENDOR_RULES: tuple[_Rule, ...] = (
         "secret",
         re.compile(
             _EDGE_START
-            + r"smbclient\b[^\n]{0,200}?[\s\"'](?:-U|--user)(?:=|[ \t]+)[\"']?[^\s%\"']{1,256}%"
+            + _client("smbclient")
+            + r"[\s\"'](?:-U|--user)(?:=|[ \t]+)[\"']?[^\s%\"']{1,256}%"
             + _REDACTED
             + r"([^\s\"']+)"
         ),
@@ -123,49 +129,19 @@ _VENDOR_RULES: tuple[_Rule, ...] = (
         check=_not_a_reference,
         group=1,
     ),
-    _Rule(
-        "cli_credential",
-        "secret",
-        re.compile(_CURL_USER + r"[^\s:\"']+:" + _REDACTED + r"(?!\$')([^\s\"']+)"),
-        group=1,
-    ),
-    _Rule(
-        "cli_credential",
-        "secret",
-        re.compile(
+    *(
+        _Rule("cli_credential", "secret", re.compile(option + user + _REDACTED + value), group=1)
+        for option in (_CURL_USER, _CURL_PROXY)
+        for user, value in (
+            (r"[^\s:\"']+:", r"(?!\$')([^\s\"']+)"),
             # The quote around both, or the password alone (bob:"x").
-            _CURL_USER
-            + r"(?:\"[^\":\n]*:|[^\s:\"']+:\"(?![\s,;)\]]))"
-            + _REDACTED
-            + r"((?:[^\"\\\n]|\\.)+)"
-        ),
-        group=1,
-    ),
-    _Rule(
-        "cli_credential",
-        "secret",
-        re.compile(
-            _CURL_USER + r"(?:'[^':\n]*:|[^\s:\"']+:'(?![\s,;)\]]))" + _REDACTED + r"([^'\n]+)"
-        ),
-        group=1,
-    ),
-    _Rule(
-        "cli_credential",
-        "secret",
-        # The shell's $'...', which has backslash escapes.
-        re.compile(
-            _CURL_USER + r"(?:\$'[^':\n]*:|[^\s:\"']+:\$')" + _REDACTED + r"((?:[^'\\\n]|\\.)+)"
-        ),
-        group=1,
-    ),
-    _Rule(
-        "cli_credential",
-        "secret",
-        # In backslash-escaped quotes (a JSON argv array inside a JSON string).
-        re.compile(
-            _CURL_USER + r"\\{1,7}\"[^\"\\\n:]*:" + _REDACTED + r"((?:[^\"\\\n]|\\(?!\\{0,6}\"))+)"
-        ),
-        group=1,
+            (r"(?:\"[^\":\n]*:|[^\s:\"']+:\"(?![\s,;)\]]))", r"((?:[^\"\\\n]|\\.)+)"),
+            (r"(?:'[^':\n]*:|[^\s:\"']+:'(?![\s,;)\]]))", r"([^'\n]+)"),
+            # The shell's $'...', which has backslash escapes.
+            (r"(?:\$'[^':\n]*:|[^\s:\"']+:\$')", r"((?:[^'\\\n]|\\.)+)"),
+            # In backslash-escaped quotes (a JSON argv array inside a JSON string).
+            (r"\\{1,7}\"[^\"\\\n:]*:", r"((?:[^\"\\\n]|\\(?!\\{0,6}\"))+)"),
+        )
     ),
     _Rule(
         "authorization_header",
@@ -574,7 +550,7 @@ _VENDOR_RULES: tuple[_Rule, ...] = (
         "pii",
         # 123-45-6789 or 123 45 6789, with the same separator twice.
         re.compile(
-            _EDGE_START + r"(?!000|666|9\d\d)\d{3}([- ])(?!00)\d{2}\1(?!0000)\d{4}" + _EDGE_END
+            _NUMBER_START + r"(?!000|666|9\d\d)\d{3}([- ])(?!00)\d{2}\1(?!0000)\d{4}" + _EDGE_END
         ),
     ),
     _Rule(
@@ -598,11 +574,11 @@ _VENDOR_RULES: tuple[_Rule, ...] = (
         # card ("<card> 2 items") does not make one too-long candidate.
         # shortcut: a 19-digit card written in groups is read as its first 16 digits; widen
         # the search if 19-digit cards in 4-4-4-4-3 form show up in practice.
-        re.compile(_EDGE_START + r"(?:\d[ -]?){12,18}?\d" + _EDGE_END),
+        re.compile(_NUMBER_START + r"(?:\d[ -]?){12,18}?\d" + _EDGE_END),
         check=lambda m: _card_ok(m.group()),
     ),
 )
-_RULES: tuple[_Rule, ...] = (*_CONTEXT_RULES, *_VENDOR_RULES)
+_RULES: tuple[_Rule, ...] = (*_CONTEXT_RULES, *map(_with_lead, _VENDOR_RULES))
 RULES = _RULES
 
 # Not in _RULES: the audit log redacts _RULES everywhere, and an email address is often the

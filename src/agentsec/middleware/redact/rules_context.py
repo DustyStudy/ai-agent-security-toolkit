@@ -54,17 +54,21 @@ from agentsec.middleware.redact.fragments import (
     _CLI_FLAG,
     _CREDENTIAL_FIELD,
     _CREDENTIAL_NAME,
+    _CURL_PROXY,
+    _CURL_USER,
     _EDGE_END,
     _EDGE_START,
     _ESC_QUOTE,
     _FETCH_MODE,
     _FLAG_GAP,
     _KEY_START,
+    _LINE_ON,
     _LINE_OP,
     _LINE_REST,
     _MARKUP,
     _NOT_LITERAL,
     _NOT_NUMBER,
+    _PS_GAP,
     _PS_PARAM,
     _PS_SECURE,
     _PW_KEY,
@@ -73,6 +77,7 @@ from agentsec.middleware.redact.fragments import (
     _RMAN_CLAUSE,
     _TAG_REST,
     _ps_literal,
+    _ps_set_literal,
     _rman_context,
 )
 from agentsec.middleware.redact.rule import (
@@ -129,7 +134,32 @@ def _xml_named(tags: str, name: str, value: str) -> re.Pattern[str]:
 # A tag with name="password" (or id=, key=) or type="password", and its value= before or after
 # that, whatever attributes and line breaks (also escaped) stand between. Not a button or a
 # checkbox, whose value is a label. A ">" ends the tag unless it is an arrow's (onChange={() => x}).
-_IN_TAG = r"(?:[^<>]|(?<==)>){0,2048}?(?:\s|\\{1,7}[nrt])"
+# A quoted or braced attribute value is one unit (x-show="step > 1", id="<%= id %>"). It holds no
+# "<" and a letter: a scan from one "<a" ends at the next, which keeps many open tags linear.
+# An ERB, JSP or PHP tag (<%= x ? "a" : "b" %>) is a unit too, in a value or on its own.
+# It ends at its first %>: with a choice of ends, n tags have 2^n readings.
+_TEMPLATE_TAG = r"<[%?](?:[^<%?]|[%?](?!>)){0,1024}+[%?]>"
+_BRACES = r"\{[^<{}]{0,1024}+\}"
+for _ in range(2):  # braces in it: onChange={(e) => { if (n > 3) { go(e) } }}
+    _BRACES = r"\{(?:[^<{}]|" + _BRACES + r"){0,1024}+\}"
+_ATTR_VALUE = (
+    r"=[ \t]{0,8}+(?:\\{0,7}(?:\"(?:"
+    + _TEMPLATE_TAG
+    + r"|[^<\"]|<(?![A-Za-z])){0,1024}+\"|'(?:"
+    + _TEMPLATE_TAG
+    + r"|[^<']|<(?![A-Za-z])){0,1024}+')|"
+    + _BRACES
+    + ")"
+)
+_IN_TAG = (
+    r"(?:"
+    + _ATTR_VALUE
+    + "|"
+    + _TEMPLATE_TAG
+    + r"|(?!"
+    + _ATTR_VALUE
+    + r")(?:[^<>]|(?<==)>)){0,2048}?(?:\s|\\{1,7}[nrt])"
+)
 
 
 def _field_tag(name: str, value: str) -> re.Pattern[str]:
@@ -250,6 +280,39 @@ def _run_then(
 
 # A call's quoted first argument: setHeader("...
 _CALL_QUOTE = r"[\w$]\(\s*(\\{0,7}[\"'])(?!-)"
+
+# PowerShell's Set-Variable, New-Variable or Set-Item Env: with a credential's name, up to the value:
+# -Name and -Value may be left out, other parameters stand on either side of the name.
+_PS_TO = r"(?::[ \t]*+|" + _PS_GAP + ")"  # -Name x, -Name:x
+_PS_WORD = r"(?:\"[^\"\n]{0,256}+\"|'[^'\n]{0,256}+'|\$?\w{1,32}+)"
+_PS_OPTIONS = (
+    r"(?:-(?!(?i:name|value|(?:literal)?path)(?![A-Za-z]))[A-Za-z]{1,16}+"
+    + _PS_TO
+    + "(?:"
+    + _PS_WORD
+    + r"(?:[ \t]*+,[ \t]*+"
+    + _PS_WORD
+    + "){0,4}+"
+    + _PS_GAP
+    + r"|(?=-))){0,3}+"
+)
+_PS_SET = (
+    r"(?<![\w-])(?i:(?:set|new)-(?:variable|item))"
+    + _PS_GAP
+    + _PS_OPTIONS
+    + r"(?:-(?i:name|(?:literal)?path)"
+    + _PS_TO
+    + r")?[\"']?(?:(?i:env|variable):[\\/]?)?[\w.]{0,64}?(?:"
+    + _PW_NAME
+    + "|"
+    + _CREDENTIAL_NAME
+    + r")[\"']?"
+    + _PS_GAP
+    + _PS_OPTIONS
+    + r"(?:-(?i:value)"
+    + _PS_TO
+    + "|(?!-))"
+)
 
 _CONTEXT_RULES: tuple[_Rule, ...] = (
     _Rule(
@@ -406,7 +469,10 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
         "secret",
         re.compile(
             _EDGE_START
-            + r"ssh-keygen\b[^\n;&|]{0,200}[\s\"']-[NP][*_`]{0,3}+[ \t]++[*_`]{0,3}+[\"']?"
+            # From the last on its line: one read per line.
+            + r"ssh-keygen\b(?![^\n]*?[^A-Za-z0-9\n]ssh-keygen\b)(?:[^\n;&|]{0,200}"
+            + _LINE_ON
+            + r"){0,8}[^\n;&|]{0,200}[\s\"']-[NP][*_`]{0,3}+[ \t]++[*_`]{0,3}+[\"']?"
             + _REDACTED
             + r"((?<=[\"'])[^\"'\n]{1,256}|(?<![\"'])[^\s\"';&|]{1,256})"
         ),
@@ -442,8 +508,9 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
             check=lambda m: not _REFERENCE.fullmatch(m.group(3).strip()),
             group=3,
         )
-        for before in (_PS_PARAM, _PS_SECURE)
+        for before in (_PS_PARAM, _PS_SECURE, _PS_SET)
     ),
+    *_assignment_rules("cli_credential", _PS_SET, _ps_set_literal),
     # "x" | ConvertTo-SecureString -AsPlainText
     *(
         _Rule(
@@ -879,12 +946,17 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
         ),
         group=1,
     ),
-    # A .pgpass line: host:port:database:user:password.
+    # A .pgpass line: host:port:database:user:password. Not a MAC address, a fingerprint or an
+    # IPv6 address, told by its own shape: a host, database and user may be hex letters (db).
+    # A line of openssl's hex ends in a colon, and the last one may hold 5 pairs.
     _Rule(
         "password_assignment",
         "secret",
         re.compile(
-            r"(?m:^)[ \t]*[^\s:#]{1,256}:(?:\d{1,5}|\*):[^\s:]{1,256}:[^\s:]{1,256}:"
+            r"(?m:^)[ \t]*+(?!\[?(?:(?:[0-9A-Fa-f]{2}:){4,63}[0-9A-Fa-f]{2}"
+            r"|(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}"
+            r"|(?:[0-9A-Fa-f]{1,4}:){3,6}[0-9A-Fa-f]{1,4}::[0-9A-Fa-f:]{0,20}+):?+(?![0-9A-Za-z:]))"
+            r"[^\s:#]{1,256}:(?:\d{1,5}|\*):[^\s:]{1,256}:[^\s:]{1,256}:"
             + _REDACTED
             + r"(\S[^\r\n]{0,4095})"
         ),
@@ -975,7 +1047,17 @@ def _alternatives(source: str) -> list[str]:
 # The starts that many rules share, the longer first: found once per text (see _Rule.lead).
 _LEADS = tuple(
     (x, tuple(map(re.compile, _alternatives(x) if x is _CLI_FLAG else [x])))
-    for x in (_CLI_FLAG, _CALL_QUOTE, _PW_KEY, _CREDENTIAL_FIELD, _PW_NAME, _CREDENTIAL_NAME)
+    for x in (
+        _CLI_FLAG,
+        _CURL_PROXY,
+        _CURL_USER,
+        _PS_SET,
+        _CALL_QUOTE,
+        _PW_KEY,
+        _CREDENTIAL_FIELD,
+        _PW_NAME,
+        _CREDENTIAL_NAME,
+    )
 )
 
 

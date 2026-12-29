@@ -420,16 +420,20 @@ def test_a_time_behind_an_escaped_line_break_stays():
         "mysqldump {}-u root {}-p {}| gzip",
         "mongosh h {}-u al {}-p {}--authenticationDatabase admin",
         "ldapsearch -x {}-w {}-b dc=x",
-        "docker login {}-u al {}-p {}--help",
+        "docker login {}-u al {}-p {}--help x",
         "curl x.example/openssl.cnf {}-k {}-o a",
-        f"tool --{PW} {{}}--verbose",
+        f"tool --{PW} {{}}--verbose x",
     ],
 )
-def test_a_flag_that_prompts_stays_before_a_line_end(command):
+def test_a_flag_that_prompts_stays_before_a_line_end(tmp_path, command):
     for gap in ("", "\\\n  ", "\\\r\n", "`\n  "):
         text = command.replace("{}", gap) + "\n"
-        _kept(text)
+        for shown in (text, json.dumps({"o": text}), json.dumps(json.dumps({"o": text}))):
+            _kept(shown)
         assert DEFAULT_DLP.scan_args({"c": text}, "sh").action is None
+    out = screened(tmp_path, text_result(text))
+    out = out[0] if isinstance(out, tuple) else out
+    assert "withheld by policy" not in "".join(getattr(c, "text", "") for c in out.content)
 
 
 @pytest.mark.parametrize("value", [S, f"'{S}'", f'"{S}"', "-" + S])
@@ -438,8 +442,10 @@ def test_a_flag_that_prompts_stays_before_a_line_end(command):
     ["mysql {}-u root {}-p {}", "docker login {}-p {}", "ldapsearch {}-w {}", f"x --{PW} {{}}"],
 )
 def test_a_value_on_the_line_after_its_flag(command, value):
-    _hidden(command.replace("{}", "\\\n  ") + value + "\n")
-    _hidden(command.replace("{}", "\\\n  ") + value + " \\\n  -v\n")
+    for end in ("\n", " \\\n  -v\n"):
+        text = command.replace("{}", "\\\n  ") + value + end
+        _hidden(text)
+        assert S not in redact_text(json.dumps({"o": text}))[0]
 
 
 # Longer than the 200 characters a line of its own is read for.

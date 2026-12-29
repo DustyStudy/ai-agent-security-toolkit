@@ -292,9 +292,9 @@ _ARGV_ITEM = (
     r"(?=\\{0,7}[\"'](?:[^\"'\\\n]|\\(?!\\{0,6}[\"']))*+\\{0,7}[\"']"
     r"\s*(?:\]|,\s*\\{0,7}[\"']))"
 )
-# The blanks after a flag, also over a line end, and before them the marks that close Markdown
-# around it: `--password` x.
-_FLAG_END = _FLAG_MARKS + r"[ \t]++(?:[\\`^]\r?\n[ \t]*+)?+"
+# The blanks after a flag, also over a line end (plain, or as a JSON string writes it: \\\n), and
+# before them the marks that close Markdown around it: `--password` x.
+_FLAG_END = _FLAG_MARKS + r"[ \t]++(?:[\\`^](?:\r?\n|\\{1,14}(?:r\\{1,7})?n)[ \t]*+)?+"
 # docker run -p 127.0.0.1:3306:3306 is a port map, not the password of a client named before it.
 _VAR = r"\$(?:[A-Z_][A-Z0-9_]{0,63}|[a-z_]{1,64})\b|\$\{\w{1,64}(?::-[\d.]{1,15})?\}|\$\(\w{1,64}\)|%\w{1,64}%"
 _PORT = r"(?:\d{1,5}(?:-\d{1,5})?|" + _VAR + ")"

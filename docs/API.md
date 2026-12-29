@@ -50,8 +50,8 @@ name. A helper shared across modules gets a public name in its home module.
 |---|---|
 | `agentsec.gateway` | The gateway is **Preview** in 1.0. The config keys listed under "Frozen keys" in [GATEWAY.md](GATEWAY.md) are stable. |
 | `agentsec.flow` | Per-value information flow and plan execution |
-| `agentsec.integrations.litellm*` | Moving to the `agentsec-litellm` distribution |
-| `agentsec.configscan`, `agentsec.workflowscan`, `agentsec.inventory` | Infra linting moves to the `agentsec-scan` distribution; MCP and hook config pinning stays in core |
+| `agentsec.integrations.litellm*` | `litellm`, `litellm_gate`, `litellm_preflight` and `litellm_rag` ship as the separate `agentsec-litellm` distribution; `litellm_policy` and `litellm_textcalls` stay in core |
+| `agentsec.configscan`, `agentsec.workflowscan`, `agentsec.inventory` | `configscan.infra` (infra linting), `workflowscan` and `inventory` ship as the separate `agentsec-scan` distribution; MCP and hook config pinning stays in core |
 | `agentsec.fuzzer` | Ships as the separate `agentsec-fuzz` distribution, versioned with core |
 
 ## Policy files

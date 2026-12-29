@@ -67,7 +67,7 @@ Do this in agentsec first, then in the deploy. The deploy does not move until ag
 1. Read LiteLLM's release notes for the proxy, guardrail, router and provider handlers. Pull the new image by tag and record its digest (`docker buildx imagetools inspect <image>:<tag>`).
 2. Re-check what agentsec wraps against the new source: `Logging.pre_call` and its callers (`llm_http_handler.py`, `openai.py`, the Rust Messages bridge), the handlers named in the `litellm_gate.py` docstring, the Bedrock CountTokens handlers, and `litellm._version.version`.
 3. Change, in one commit:
-   - `TESTED_LITELLM` in `src/agentsec/integrations/litellm_policy.py` (add the new version; drop the old one once nothing runs it);
+   - `TESTED_LITELLM` in `src/agentsec/integrations/litellm_policy/constants.py` (add the new version; drop the old one once nothing runs it);
    - `litellm = [...]` in `pyproject.toml`;
    - `requirements/requirements-litellm.in`, then `python scripts/lock.py litellm` to refresh the hash lock (needs `uv`, from `requirements/requirements-lock-tools.txt`; `--upgrade` also moves every transitive pin). A CI job fails if the committed lock differs;
    - the `LITELLM_IMAGE` default in `examples/litellm/docker/Dockerfile`, the table and the rollback example in `docs/LITELLM.md`, and the version mention in the `src/agentsec/integrations/litellm.py` docstring.

@@ -469,7 +469,8 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
         "secret",
         re.compile(
             _EDGE_START
-            + r"ssh-keygen\b(?:[^\n;&|]{0,200}"
+            # From the last on its line: one read per line.
+            + r"ssh-keygen\b(?![^\n]*?[^A-Za-z0-9\n]ssh-keygen\b)(?:[^\n;&|]{0,200}"
             + _LINE_ON
             + r"){0,8}[^\n;&|]{0,200}[\s\"']-[NP][*_`]{0,3}+[ \t]++[*_`]{0,3}+[\"']?"
             + _REDACTED

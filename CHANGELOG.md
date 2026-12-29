@@ -6,7 +6,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Fixed
 
-- GitHub Action: `bedrock:` targets work. For them the action now installs boto3 from a hash-pinned lock (`requirements/requirements-bedrock.txt`); before, boto3 was missing and the fuzz step failed. The job still supplies the AWS credentials.
+- GitHub Action: `bedrock:` targets work. For them the action now installs boto3 from a hash-pinned lock (`requirements/requirements-bedrock.txt`); before, boto3 was missing and the job failed. The job still supplies the AWS credentials.
 
 ## [1.3.0] - 2026-12-29
 

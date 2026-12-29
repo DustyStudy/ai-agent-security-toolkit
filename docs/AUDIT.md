@@ -131,6 +131,7 @@ logger = AuditLogger(sink, chain_key=load_chain_key(), anchoring=anchoring_from_
 | `AGENTSEC_AUDIT_ANCHOR_REKOR_PUBKEY` | path to the Rekor instance's public key PEM, pinned (public instance: `GET /api/v1/log/publicKey`, checked out of band) |
 | `AGENTSEC_AUDIT_ANCHOR_EVERY` | anchor every N records (default 1000) |
 | `AGENTSEC_AUDIT_ANCHOR_INTERVAL_S` | or every N seconds (default 300), whichever comes first |
+| `AGENTSEC_AUDIT_ANCHOR` | `none` (lower case): accept a log with no anchor. It only silences the `NOT ANCHORED` start-up warning: it does not turn off anchors set above, and with none set `audit-rotate` still needs `--no-anchor` |
 
 Anchors are stored as `<replica_id>/<seq:012d>.json`. A checkpoint holds `seq`, `hash`, `replica_id`,
 `key_id`, `ts` and the signature: no record content, so the public Rekor log sees nothing sensitive.

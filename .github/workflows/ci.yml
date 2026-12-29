@@ -289,7 +289,7 @@ jobs:
   litellm-integration:
     # The LiteLLM guardrail against the exact, hash-locked LiteLLM proxy (no model is called).
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30 # usually 6 to 9; a slow runner needed more than 15
     steps:
       - name: Harden Runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0

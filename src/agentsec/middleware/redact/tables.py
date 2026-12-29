@@ -574,6 +574,8 @@ def _line_tables(
         below = lines[i + 1] if i + 1 < len(lines) else ""
         if "[ RECORD " in line and _RECORD_ROW.fullmatch(line.strip()):
             yield from _record_findings(lines, starts, i)
+        if i + 1 >= stop and not (named and _pair_values(line)):
+            return  # no row below it: it heads nothing
         kind, plain = _header_kind(line, below)
         if named and kind not in ("md", "tsv") and (pairs := _pair_values(line)):
             for _, a, b, name in pairs:

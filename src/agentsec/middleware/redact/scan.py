@@ -8,7 +8,7 @@ import hashlib
 import itertools
 import re
 import threading
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from typing import Any
 
@@ -30,7 +30,7 @@ from agentsec.middleware.redact.fold import (
     _scan_fold_char,
     _strip_char,
 )
-from agentsec.middleware.redact.rule import Finding, _Rule
+from agentsec.middleware.redact.rule import Finding, _in_jwk, _Rule
 from agentsec.middleware.redact.rules_vendor import (
     _EMAIL,
     _PREFIXED_RULES,
@@ -46,6 +46,7 @@ from agentsec.middleware.redact.views import (
     _doubled_views,
     _esc_decoded,
     _esc_windows,
+    _line_views,
     _pct_windows,
     _spaced_views,
 )
@@ -149,28 +150,34 @@ def _lits(items: Iterable[tuple[Any, Any]], memo: _Memo) -> tuple[_Lits, _Lits]:
     return whole, _best(candidates)
 
 
-def _starts(items: Iterable[tuple[Any, Any]], memo: _Memo) -> _Lits:
-    """A set of lowercase strings every match of a parsed sequence starts with (None: none)."""
+def _starts(items: Iterable[tuple[Any, Any]], memo: _Memo, free: bool = True) -> _Lits:
+    """A set of lowercase strings every match of a parsed sequence starts with (None: none).
+    ``free``: no anchor stands before it, so what an optional repeat reads is worth a look."""
     c = _c
     run: frozenset[str] = frozenset({""})
     items = list(items)
     for at, (op, av) in enumerate(items):
         if run == {""} and (anchor := _anchor(op, av, memo)) is not None:
             # What follows starts at the same place: its literals, if any, are rarer.
-            return _starts(items[at + 1 :], memo) or anchor
+            return _starts(items[at + 1 :], memo, False) or anchor
         exact, _ = _elem(op, av, memo)
         if exact is not None and len(run) * len(exact) <= _MAX_SET:
             run = frozenset(a + b for a in run for b in exact)
             continue
+        if (
+            free and op in _REPEATS and av[0] == 0 and run == {""}
+        ):  # \\{0,7}["']: with it or without
+            some, none = _starts(av[2], memo, free), _starts(items[at + 1 :], memo)
+            return None if some is None or none is None else _prefixes(some | none)
         head: _Lits = None
         if op is c.SUBPATTERN:
-            head = _starts(av[3], memo)
+            head = _starts(av[3], memo, free)
         elif op is c.ATOMIC_GROUP:
-            head = _starts(av, memo)
+            head = _starts(av, memo, free)
         elif op in _REPEATS and av[0] >= 1:
-            head = _starts(av[2], memo)
+            head = _starts(av[2], memo, free)
         elif op is c.BRANCH:
-            heads = [_starts(b, memo) for b in av[1]]
+            heads = [_starts(b, memo, free) for b in av[1]]
             if all(h is not None for h in heads):
                 head = _prefixes(frozenset().union(*(h for h in heads if h is not None)))
         if head is not None and run == {""}:
@@ -226,8 +233,7 @@ def _builtin_keys() -> list[tuple[re.Pattern[str], tuple[str, int]]]:
     return [
         (p, (p.pattern, p.flags & ~(re.ASCII | re.UNICODE)))
         for r in (*_RULES, *_RAW_RULES, _EMAIL)
-        for p in (r.pattern, r.lead)
-        if p is not None
+        for p in (r.pattern, *r.lead)
     ]
 
 
@@ -271,9 +277,84 @@ def _analysis_by_id() -> tuple[dict[int, tuple[_Lits, _Lits]], frozenset[str]]:
     program: that lookup, once per rule per pass, cost more than the scan of a short text), and
     every literal any rule needs. The built-in patterns live as long as the module, so no other
     pattern can have one of their ids."""
-    analysis = _builtin_analysis()
+    analysis = dict(_builtin_analysis())
+    for rule in (*_RULES, *_RAW_RULES):
+        if rule.check is _in_jwk:  # the check wants a "kty" near the match
+            analysis[rule.pattern] = frozenset({"kty"}), analysis[rule.pattern][1]
     need = frozenset().union(*(n for n, _ in analysis.values() if n is not None))
     return {id(p): v for p, v in analysis.items()}, need
+
+
+@functools.cache
+def _needed() -> tuple[list[str], list[str], dict[str, list[str]]]:
+    """The needed literals that hold no shorter one, without a blank and with one, and by such a
+    literal the longer ones that hold it (each under one of those it holds)."""
+    words: list[str] = []
+    blank: list[str] = []
+    longer: dict[str, list[str]] = {}
+    for x in sorted(_analysis_by_id()[1], key=lambda x: (len(x), x)):
+        if held := next((y for y in (*words, *blank) if y in x), None):
+            longer.setdefault(held, []).append(x)
+        else:
+            (words if x.split() == [x] else blank).append(x)
+    return words, blank, longer
+
+
+# What a decoded view may hold that the text does not, unless _ESC_ASCII is in that: a literal with
+# one of these.
+_MADE = frozenset("\n\r\t\"'/\\")
+# An escape that may decode to an ASCII character, or to one that matches a letter (see _LOWER).
+_ESC_ASCII = re.compile(r"&|\\u(?:00[0-7]|212a|013[01]|017f)", re.I)
+
+
+def _present(low: str, known: frozenset[str] | None = None) -> frozenset[str]:
+    """The needed literals in ``low``. ``known``: those in the text it was decoded from."""
+    # One without a blank stands in a word: a word that comes again is not searched again.
+    once = low if len(low) < 1_000 else " ".join(set(low.split()))
+    words, blank, longer = _needed()
+    if known is not None:
+        words = [x for x in words if x in known or not _MADE.isdisjoint(x)]
+        blank = [x for x in blank if x in known or not _MADE.isdisjoint(x)]
+    here = [x for x in words if x in once]
+    here += [x for x in blank if x in low]
+    here += [y for x in here if x in longer for y in longer[x] if y in low]
+    return frozenset(here)
+
+
+@functools.cache
+def _held(start: str) -> frozenset[str]:
+    """The needed literals in a start token."""
+    return frozenset(x for x in _analysis_by_id()[1] if x in start)
+
+
+@functools.cache
+def _places(which: str) -> tuple[tuple[_Rule, ...], tuple[int, ...], dict[str, tuple[int, ...]]]:
+    """The built-in rules of one kind of pass, the places of those that need no literal, and by
+    literal those of the rules that need it (or another)."""
+    rules = _KINDS[which]
+    analysis = _analysis_by_id()[0]
+    always: list[int] = []
+    by: dict[str, list[int]] = {}
+    for i, rule in enumerate(rules):
+        need = analysis[id(rule.pattern)][0]
+        for x in need or ():
+            by.setdefault(x, []).append(i)
+        if need is None:
+            always.append(i)
+    return rules, tuple(always), {x: tuple(v) for x, v in by.items()}
+
+
+def _may_match(rules: tuple[_Rule, ...], present: frozenset[str]) -> Iterable[_Rule]:
+    """``rules`` without the built-in ones that need a literal not ``present``, in order: most
+    of them, on most texts."""
+    which = next((k for k, v in _KINDS.items() if v is rules), None)
+    if which is None and rules[: len(_RULES)] == _RULES:
+        which = "all"  # and others behind them
+    if which is None:
+        return rules
+    known, always, by = _places(which)
+    places = {*always, *(i for x in present for i in by.get(x, ()))}
+    return [*(known[i] for i in sorted(places)), *rules[len(known) :]]
 
 
 def computed_heads() -> tuple[list[tuple[str, _Lits, _Lits]], dict[tuple[str, int], int]]:
@@ -309,10 +390,10 @@ def _gate(
     heads: _Lits,
     low: str,
     present: frozenset[str],
-    at: dict[str, list[int] | None],
+    at: dict[str | frozenset[str], list[int] | None],
 ) -> Callable[[str, int], re.Match[str] | None] | None:
     """The search to run for a rule on a text lowered to low: None when no match can be there
-    (none of need in low, as ``present`` says), a search of only the start positions when they
+    (none of need in low; ``present``: at least every needed literal in it), or only at the starts if they
     are rare."""
     if need is not None and need.isdisjoint(present):
         return None
@@ -320,17 +401,30 @@ def _gate(
         # Every match starts at one of these: try only there (match at a start is what search
         # tries at it; lookbehinds still see the text before it). Worth it only while the
         # starts are rare: a match call costs a few chars.
-        lists: list[list[int]] = []
-        total = 0
-        for h in heads:
-            got = at[h] if h in at else at.setdefault(h, _starts_at(low, h))
-            if got is None or (total := total + len(got)) > len(low) // _SPOT_RATE:
-                break
-            lists.append(got)
-        else:
-            spots = sorted({i for s in lists for i in s})
-            return functools.partial(_search_at, pattern, spots)
+        if heads not in at:  # several rules have the same ones
+            at[heads] = _spots(heads, low, present, at)
+        if (spots := at[heads]) is not None:
+            return functools.partial(_search_at, pattern, spots) if spots else None
     return pattern.search
+
+
+def _spots(
+    heads: frozenset[str],
+    low: str,
+    present: frozenset[str],
+    at: dict[str | frozenset[str], list[int] | None],
+) -> list[int] | None:
+    """Where one of the start tokens ``heads`` stands in ``low``; None if they are not rare."""
+    spots: set[int] = set()
+    total = 0
+    for h in heads:
+        if h not in at:  # none if it holds a needed literal that is not there
+            at[h] = _starts_at(low, h) if _held(h) <= present else []
+        got = at[h]
+        if got is None or (total := total + len(got)) > len(low) // _SPOT_RATE:
+            return None
+        spots.update(got)
+    return sorted(spots)
 
 
 def _search_at(
@@ -344,12 +438,45 @@ def _search_at(
     return None
 
 
-def _matches_at(search: Callable[[str, int], re.Match[str] | None] | None, text: str) -> list[int]:
-    """Every position where a match starts, overlaps too."""
+def _search_to(pattern: re.Pattern[str], end: int, text: str, pos: int) -> re.Match[str] | None:
+    return pattern.search(text, pos, end)
+
+
+def _matches_at(
+    search: Callable[[str, int], re.Match[str] | None] | None, text: str, start: int = 0
+) -> list[int]:
+    """Every position from ``start`` on where a match starts, overlaps too."""
     out: list[int] = []
-    while search is not None and (m := search(text, out[-1] + 1 if out else 0)) is not None:
+    while search is not None and (m := search(text, out[-1] + 1 if out else start)) is not None:
         out.append(m.start())
     return out
+
+
+def _lines_with(
+    need: _Lits,
+    low: str,
+    starts: list[int],
+    present: frozenset[str],
+    holds: dict[str, list[int] | None],
+) -> list[int] | None:
+    """The lines of ``low`` (they start at ``starts``) with one of ``need``: a head reads one line,
+    so it matches in no other. None unless they are few: then the whole text is searched."""
+    most = len(starts) // _SPOT_RATE
+    if need is None or not most:
+        return None
+    lines: set[int] = set()
+    for x in need & present:
+        if x not in holds:
+            got: list[int] = []
+            at = low.find(x)
+            while at >= 0 and len(got) <= most:
+                got.append(line := bisect.bisect_right(starts, at) - 1)
+                at = low.find(x, starts[line + 1]) if line + 1 < len(starts) else -1
+            holds[x] = got if len(got) <= most else None
+        if (some := holds[x]) is None:
+            return None
+        lines.update(some)
+    return sorted(lines)
 
 
 _SPOT_RATE = 8
@@ -425,8 +552,11 @@ class _Lines:
         # By line, under Unicode and under ASCII rules: (head, offset) of each match.
         self.seen: tuple[dict[str, tuple[tuple[int, int], ...]], ...] = ({}, {})
 
-    def spots(self, text: str, rules: list[_Rule], ascii_only: bool) -> dict[int, list[int]]:
-        """By head, where it matches in ``text``: each head of ``rules`` that may (others too)."""
+    def spots(
+        self, text: str, rules: list[_Rule], ascii_only: bool, decoded: bool = False
+    ) -> dict[int, list[int]]:
+        """By head, where it matches in ``text``: each head of ``rules`` that may (others too).
+        ``decoded``: from a text read before, as :func:`_present` wants it."""
         lines = text.split("\n")
         lines[-1] = "\n" + lines[-1]  # it ends at the text's end, not at a line feed: its own kind
         analysis, needed = _analysis_by_id()
@@ -440,7 +570,7 @@ class _Lines:
         joined = _joined(new)
         if new:
             low = _lowered(joined)
-            here = frozenset(x for x in needed if x in low)
+            here = _present(low, self.present if decoded else None)
             self.present |= here
         place = _heads()[1]
         heads = {
@@ -456,7 +586,7 @@ class _Lines:
             if len(new) < len(whole := list(dict.fromkeys(lines))):
                 new, joined = whole, _joined(whole)
                 low = _lowered(joined)
-                here = frozenset(x for x in needed if x in low)
+                here = _present(low)
         if new:
             here |= {x for x in _needs(frozenset(self.heads)) - needed if x in low}
             self._search(new, joined, low, here, seen, ascii_only)
@@ -481,9 +611,17 @@ class _Lines:
         starts = list(itertools.accumulate((len(x) + 1 for x in new[:-1]), initial=0))
         found: list[list[tuple[int, int]]] = [[] for _ in new]
         known, patterns = _heads()[0], _head_patterns(ascii_only)
-        at: dict[str, list[int] | None] = {}
+        at: dict[str | frozenset[str], list[int] | None] = {}
+        holds: dict[str, list[int] | None] = {}  # by literal, the lines that hold it
         for head in sorted(self.heads):
             checkpoint()
+            if (some := _lines_with(known[head][1], low, starts, present, holds)) is not None:
+                for line in some:
+                    start = starts[line]
+                    end = starts[line + 1] if line + 1 < len(starts) else len(text)
+                    at_line = functools.partial(_search_to, patterns[head], end)
+                    found[line] += ((head, x - start) for x in _matches_at(at_line, text, start))
+                continue
             search = _gate(patterns[head], *known[head][1:], low, present, at)
             for spot in _matches_at(search, text):  # none at the end: a head reads a character
                 line = bisect.bisect_right(starts, spot) - 1
@@ -512,6 +650,13 @@ def shared_lines() -> Iterator[None]:
 _SHAPED_RULES = _PREFIXED_RULES + tuple(
     r for r in _RULES if r.kind in ("jwt", "bearer_token", "us_ssn", "payment_card")
 )
+_KINDS = {
+    "all": _RULES,
+    "secret": _SECRET_RULES,
+    "raw": _RAW_RULES,
+    "prefixed": _PREFIXED_RULES,
+    "shaped": _SHAPED_RULES,
+}
 # A control character other than the start of a CSI (what colours a terminal's output).
 _NOT_CSI = re.compile(r"[\x00-\x08\x0e-\x1a\x1c-\x1f\x7f-\x84\x86-\x9f]|\x1b(?!\[)")
 
@@ -548,10 +693,11 @@ def _tag_view(text: str, escapes: bool) -> tuple[str, list[int], list[int] | Non
     drawn, origin = _folded(shown, _scan_fold_char, TAG_RUN)
     if INLINE_TAG.search(shown) is None or origin is None:
         return None
+    starts, ends = starts[:], ends[:]
     return drawn, [starts[i] for i in origin], [ends[i] for i in origin]
 
 
-def _end_of(origin: list[int], ends: list[int] | None, end: int) -> int:
+def _end_of(origin: Sequence[int], ends: Sequence[int] | None, end: int) -> int:
     return origin[end - 1] + 1 if ends is None else ends[end - 1]
 
 
@@ -590,8 +736,8 @@ def find_sensitive(
     (or ``math.inf``) to scan all of it regardless of size.
     """
     prefix = text if len(text) <= max_scan_chars else text[:max_scan_chars]
-    scanned, origin = _folded(prefix, _scan_fold_char, _FOLD_RUN)
-    folds = [(scanned, origin)]
+    scanned, fold_of = _folded(prefix, _scan_fold_char, _FOLD_RUN)
+    folds = [(scanned, fold_of)]
     controls = ANY_CONTROL.search(prefix) is not None
     joins = _join_runs(prefix)
     for run in joins:
@@ -608,7 +754,7 @@ def find_sensitive(
     )
     # Each pass: text, each character's start in the caller's text, its end (None: start + 1),
     # rules.
-    passes: list[tuple[str, list[int] | None, list[int] | None, tuple[_Rule, ...]]] = [
+    passes: list[tuple[str, Sequence[int] | None, Sequence[int] | None, tuple[_Rule, ...]]] = [
         (*fold, None, rules) for fold in folds
     ]
     if (drawn := _tag_view(prefix, escapes)) is not None:
@@ -618,27 +764,42 @@ def find_sensitive(
         # Also as written: an escape sequence takes the character after it ("ESC SP A" ends in
         # the A of AKIA...), which the stripped view then loses.
         passes.append((*_folded(prefix), None, rules))
+    undecoded = len(passes)
+    read: list[list[tuple[int, int]]] = []  # of each fold, what its strings' views read
     for shown, starts in folds if builtin else ():
         if "%" in shown:
             # A token hidden by percent-escapes (gh%70_...): the secret rules on decoded windows.
             passes.extend((*view, _SECRET_RULES) for view in _pct_windows(shown, starts))
+        inside: list[tuple[int, int]] = []
+        if "\\n" in shown or "\\t" in shown:
+            # A file or a command's output in a JSON string: the lines it holds.
+            lined, inside = _line_views(shown, starts)
+            passes.extend((*view, _SECRET_RULES) for view in lined)
+        read.append(inside)
         if "&" in shown or (escapes and "\\" in shown):
             # A key or token behind JSON or HTML escapes ({"password": ...}, &quot;).
             esc = _ESC if escapes else _HTML_REF
-            passes.extend((*view, _SECRET_RULES) for view in _esc_windows(shown, starts, esc))
+            passes.extend(
+                (*view, _SECRET_RULES) for view in _esc_windows(shown, starts, esc, inside)
+            )
+    # Of them, passes[fresh:views] show nothing new but what _MADE says.
+    views = len(passes)
+    # In the folded texts, not prefix: a fullwidth % is one only there.
+    fresh = views if any("%" in f[0] or _ESC_ASCII.search(f[0]) for f in folds) else undecoded
+    known: frozenset[str] = frozenset()  # the needed literals in the passes read
     if builtin:
-        for shown, starts, stops, _ in tuple(passes):
-            passes.extend((*view, _SECRET_RULES) for view in _doubled_views(shown, starts, stops))
-        for shown, starts in () if escapes else folds:
+        for shown, first, stops, _ in tuple(passes):
+            passes.extend((*view, _SECRET_RULES) for view in _doubled_views(shown, first, stops))
+        for (shown, starts), done in () if escapes else zip(folds, read, strict=True):
             # A JSON string that holds such a string: its doubled quotes are escaped too.
-            for decoded in _esc_windows(shown, starts, _ESC) if '\\"\\"' in shown else ():
+            for decoded in _esc_windows(shown, starts, _ESC, done) if '\\"\\"' in shown else ():
                 passes.extend((*view, _SECRET_RULES) for view in _doubled_views(*decoded))
         # A vendor token base64-encoded, or spelled out with a space after every character.
         # shortcut: one decoding round at the run's own alignment; hex, base32 and nested
         # encodings are not read (docs/DETECTION.md).
         passes.extend((*view, _PREFIXED_RULES) for view in _spaced_views(prefix))
         passes.extend((*view, _PREFIXED_RULES) for view in _b64_views(prefix))
-    if raw and builtin and origin is not None:  # ASCII text folds to itself
+    if raw and builtin and fold_of is not None:  # ASCII text folds to itself
         passes.append((prefix, None, None, _RAW_RULES))
         stripped = _folded(prefix, _strip_char, _FOLD_RUN)
         if stripped[0] != prefix:  # nothing to strip (accents, emoji, CJK): the pass above
@@ -672,39 +833,40 @@ def find_sensitive(
         place: dict[int, int] = {}  # see _heads: the rules tried only where their head matches
         spots_of: dict[int, list[int]] = {}
         if filtered:
-            analysis, needed = _analysis_by_id()
+            analysis = _analysis_by_id()[0]
             if by_line and rules is not _PREFIXED_RULES and rules is not _SHAPED_RULES:
                 place = _heads()[1]
                 wanted = [r for r in rules if include_pii or r.category != "pii"]
-                spots_of = lines.spots(scanned, wanted, rules is _RAW_RULES)
+                spots_of = lines.spots(scanned, wanted, rules is _RAW_RULES, fresh <= n < views)
                 present = lines.present  # in these lines or others: more than there are
             else:
                 low = _lowered(scanned)
-                present = frozenset(x for x in needed if x in low)
-        at: dict[str, list[int] | None] = {}
+                present = _present(low, known if fresh <= n < views else None)
+            known |= present
+        at: dict[str | frozenset[str], list[int] | None] = {}
         leads: dict[int, list[int]] = {}
-        for rule in rules:
+        for rule in _may_match(rules, present) if filtered else rules:
             if rule.category == "pii" and not include_pii:
                 continue
             search: Callable[[str, int], re.Match[str] | None] = rule.pattern.search
-            if filtered and (known := analysis.get(id(rule.pattern))) is not None:
-                # Most rules stop here on most texts: the per-rule cost is this check.
-                if known[0] is not None and known[0].isdisjoint(present):
-                    continue
+            if filtered and (lits := analysis.get(id(rule.pattern))) is not None:
                 if (head := place.get(id(rule.pattern))) is not None:
                     if head not in spots_of:
                         continue
                     search = functools.partial(_search_at, rule.pattern, spots_of[head])
                 else:
                     low = _lowered(scanned) if low is None else low
-                    if rule.lead is not None:
+                    if rule.lead:
                         if (spots := leads.get(id(rule.lead))) is None:
-                            gated = _gate(rule.lead, *analysis[id(rule.lead)], low, present, at)
-                            spots = leads[id(rule.lead)] = _matches_at(gated, scanned)
+                            starts_of: set[int] = set()
+                            for lead in rule.lead:
+                                gated = _gate(lead, *analysis[id(lead)], low, present, at)
+                                starts_of.update(_matches_at(gated, scanned))
+                            spots = leads[id(rule.lead)] = sorted(starts_of)
                         if not spots:
                             continue
                         search = functools.partial(_search_at, rule.pattern, spots)
-                    elif (gated := _gate(rule.pattern, *known, low, present, at)) is not None:
+                    elif (gated := _gate(rule.pattern, *lits, low, present, at)) is not None:
                         search = gated
                     else:
                         continue
@@ -726,7 +888,9 @@ def find_sensitive(
                 if origin is not None:  # back to positions in the caller's text
                     start, end = origin[start], _end_of(origin, ends, end)
                 f = Finding(rule.kind, start, end, rule.category)
-                if (f.kind, f.start) not in whole and (skip is None or not skip(f)):
+                if start >= end:  # only what a view adds after a string, none of the text
+                    pass
+                elif (f.kind, f.start) not in whole and (skip is None or not skip(f)):
                     found.append(f)
                 pos = next_pos
         if builtin and n < vendor:  # the built-in rules read tables too

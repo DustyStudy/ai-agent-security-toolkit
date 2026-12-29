@@ -32,6 +32,7 @@ import itertools
 import json
 import logging
 import time
+import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, MutableMapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -83,6 +84,7 @@ MAX_USER_SESSIONS = 32  # open MCP sessions one user may hold, so no one fills M
 MAX_TOOLS = 1000  # tools one upstream may list, across pages
 MAX_PAGES = 20  # tools/list pages fetched from one upstream
 LISTING_S = 30.0  # to wait for an upstream, to connect and list: it delays the others' tools
+LISTING_TRIES = 3  # listings a call makes when other requests' failures close its connection
 MAX_BLOCKS = MAX_RESULT_BLOCKS  # content blocks in one tool result, as MAX_EXTRA_PARTS
 # What a withheld result's first reason starts with -> its reason code.
 _RESULT_CODES = (
@@ -218,12 +220,12 @@ class _Connection:
         self.client: Any = None
         self._task: asyncio.Task[None] | None = None
         self._entered = False
-        self._calls = 0  # tool calls being served on it
+        self._calls = 0  # tool calls and listings being served on it
         self._closed = False
 
     @contextlib.contextmanager
     def calling(self) -> Iterator[None]:
-        """Keep the session open for a tool call, whatever else closes it meanwhile."""
+        """Keep the session open for a call or a listing, whatever else closes it meanwhile."""
         self._calls += 1
         try:
             yield
@@ -282,7 +284,10 @@ class _State:
     last_used: float
     clients: dict[tuple[Rev, str], GuardedMCPClient] = field(default_factory=dict)
     connections: dict[tuple[Rev, str], _Connection] = field(default_factory=dict)
-    locks: dict[tuple[Rev, str], asyncio.Lock] = field(default_factory=dict)
+    # Weak: a lock goes once no request holds it or waits for it, and never before.
+    locks: weakref.WeakValueDictionary[tuple[Rev, str], asyncio.Lock] = field(
+        default_factory=weakref.WeakValueDictionary
+    )
     # The clients whose upstream was listed whole: a call lists one that is not here first.
     listed: set[tuple[Rev, str]] = field(default_factory=set)
     # Tools the last listing of every upstream under these rules withheld for an instruction
@@ -326,10 +331,10 @@ class _State:
             self.drop(key)
 
     def prune(self, rev: Rev) -> None:
-        """Close guards built from other rules: a request only ever uses its own revision."""
-        for key in [k for k in self.connections if k[0] != rev]:
+        """Close guards built from other rules, but for one in use: two requests under different
+        rules would each close the other's for ever."""
+        for key in [k for k, c in self.connections.items() if k[0] != rev and not c._calls]:
             self.drop(key)
-            self.locks.pop(key, None)
 
     def close(self) -> None:
         for key in list(self.connections):
@@ -615,12 +620,15 @@ class McpGateway:
         async def pages(client: GuardedMCPClient) -> list[Any]:
             tools: list[Any] = []
             cursor = None
-            for _ in range(MAX_PAGES):
-                page = await client.list_tools(wire=wire, **({"cursor": cursor} if cursor else {}))
-                tools.extend(page.tools)
-                cursor = page.next_cursor
-                if not cursor:
-                    break
+            with state.connections[key].calling():
+                for _ in range(MAX_PAGES):
+                    page = await client.list_tools(
+                        wire=wire, **({"cursor": cursor} if cursor else {})
+                    )
+                    tools.extend(page.tools)
+                    cursor = page.next_cursor
+                    if not cursor:
+                        break
             if state.clients.get(key) is client:
                 state.listed.add(key)
             return tools
@@ -633,8 +641,17 @@ class McpGateway:
                 if client is None:
                     client = await self._connect(caller, state, rev, name, wire)
                 if not again:
-                    if key not in state.listed:
+                    for _ in range(LISTING_TRIES):
+                        if key in state.listed:
+                            break
                         await pages(client)
+                        idle = 0.0  # it answered, so it does not hang
+                        # Another request's failure may have dropped it meanwhile: list the next.
+                        client = state.clients.get(key) or await self._connect(
+                            caller, state, rev, name, wire
+                        )
+                    if key not in state.listed:
+                        raise ConnectionError("the connection was lost during every listing")
                     return client, []
             return client, await pages(client)
         except Exception:

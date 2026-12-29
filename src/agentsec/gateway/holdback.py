@@ -875,8 +875,12 @@ class Holdback:
 
     def _doubled_secret(self, window: str) -> bool:
         """Whether ``window`` holds something once its doubled quotes are read as one (JSON in a
-        CSV cell). The quote that opens the string may be long released, so all of them are."""
+        CSV cell), and its escaped line breaks as a JSON string's. The quote that opens the string
+        may be long released, so all of them are, and one stands before the window's text."""
         text = _QUOTE_RUN.sub(r"\1", window)
+        if "\\n" in text:
+            text = '"' + text.removeprefix("<\n")
+            return self._guard.process(text).text != text
         return text != window and self._guard.process(text).text != text
 
     @property

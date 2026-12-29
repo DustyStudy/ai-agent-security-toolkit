@@ -178,7 +178,7 @@ def test_group_anchored_pattern_through_the_filter(source: str, hit: str) -> Non
     text = _filler(hit)
     low = text.translate(redact._LOWER).lower()
     need, heads = redact._analyze(source, pattern.flags)
-    present = frozenset(x for x in need or () if x in low)
+    present = scan._present(low) | {x for x in need or () if x in low}
     search = redact._gate(pattern, need, heads, low, present, {})
     assert search is not None
     m = search(text, 0)
@@ -202,7 +202,7 @@ _BUILTIN = (*redact._RULES, *redact._RAW_RULES, redact._EMAIL)
 
 def test_most_builtin_rules_get_a_literal() -> None:
     analysed = redact._builtin_analysis()
-    assert set(analysed) == {p for r in _BUILTIN for p in (r.pattern, r.lead) if p is not None}
+    assert set(analysed) == {p for r in _BUILTIN for p in (r.pattern, *r.lead)}
     assert sum(need is not None for need, _ in analysed.values()) >= len(analysed) // 2
 
 

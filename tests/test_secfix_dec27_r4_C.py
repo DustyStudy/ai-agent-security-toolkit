@@ -545,6 +545,7 @@ def test_a_flag_and_its_value_as_items_of_a_yaml_list(tmp_path, flag, value):
     for indent in ("", "    "):
         text = "".join(f"{indent}- {x}\n" for x in ("tool", flag, value, "-v"))
         _delivered("command:\n" + text)
+        _hidden(f"{indent}- {flag}\n{indent}- {value} # prod\n")
         assert S not in redact_text(json.dumps({"o": "command:\n" + text}))[0]
     _gateway_delivers(tmp_path, f"args:\n- {flag}\n- {value}\n")
 

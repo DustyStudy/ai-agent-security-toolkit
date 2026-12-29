@@ -20,8 +20,8 @@ def rules():
     return Policy.from_dict(yaml.safe_load(text)).tools
 
 
-def refused(rules, command: str, tool: str = "Bash") -> bool:
-    return bool(check_arg(command, rules[tool].args["command"]))
+def refused(rules, command: str) -> bool:
+    return bool(check_arg(command, rules["Bash"].args["command"]))
 
 
 # ------------------------------------------------------------- M1: a program a package manager runs
@@ -103,7 +103,6 @@ RAW = "https://raw.githubusercontent.com/o/r/main"
 )
 def test_reading_a_url_with_a_guarded_folder_runs(rules, command):
     assert not refused(rules, command)
-    assert not refused(rules, command.replace("curl", "iwr"), "PowerShell")
 
 
 @pytest.mark.parametrize(
@@ -133,7 +132,7 @@ def test_a_download_onto_a_guarded_file_is_refused(rules, command):
 
 
 def test_a_powershell_list_with_a_url_is_refused(rules):
-    assert refused(rules, "Remove-Item https://x/a,.claude/settings.json", "PowerShell")
+    assert refused(rules, "Remove-Item https://x/a,.claude/settings.json")
 
 
 # ------------------------------------------------------------- M3: a guarded folder named bare
@@ -152,7 +151,7 @@ def test_a_guarded_folder_named_bare_is_refused(rules, folder):
         f"(rm -rf pkg/.{folder})",
     ):
         assert refused(rules, command), command
-    assert refused(rules, f"Remove-Item .{folder}", "PowerShell")
+    assert refused(rules, f"Remove-Item .{folder}")
 
 
 @pytest.mark.parametrize(

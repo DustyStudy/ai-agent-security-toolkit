@@ -201,10 +201,33 @@ def test_powershell_sets_a_credential(line):
         f"Set-Variable -Name:{PW} -Value:$x",
         f"New-Item -Path {PW}s -ItemType Directory",
         "Set-Variable -Name city -Value 'Oslo'",
+        "New-Item token -ItemType File\nGet-Content token",
+        f"New-Variable -Name {PW}\n",
+        f'Set-Variable -Name {PW} -Value ""',
+        f'Set-Variable -Name {PW} -Value "" -Scope Global',
+        'Set-Item -Path Env:API_TOKEN -Value ""',
+        f'Connect-X -{P} "" -Scope Global',
+        f"function f {{ New-Variable {PW} }}",
+        f"`Set-Variable -Name {PW}` makes it",
     ],
 )
-def test_powershell_without_a_literal_stays(line):
-    _kept(line + "\n")
+def test_powershell_without_a_literal_stays(tmp_path, line):
+    text = f"{line}\nWrite-Host ok\n"
+    _kept(text)
+    _kept(json.dumps({"o": text}))
+    out = screened(tmp_path, text_result(text))
+    out = out[0] if isinstance(out, tuple) else out
+    assert "withheld by policy" not in "".join(getattr(c, "text", "") for c in out.content)
+
+
+def test_a_powershell_help_line_stays():
+    text = json.dumps({"o": f"Set-Variable -Name {PW} -Value <Object>\n"})
+    assert redact_text(text)[0] == text
+
+
+def test_a_doubled_quote_behind_a_flag_is_read():
+    for cell in (f'x -{P} ""{S}"" -y', f'Set-Variable {PW} -Value ""{S}""', f'x -a "" -{P} ""{S}""'):
+        assert S not in redact_text(f'1,"{cell}",2\n')[0]
 
 
 # --- A number behind an escaped line break --------------------------------------------------------

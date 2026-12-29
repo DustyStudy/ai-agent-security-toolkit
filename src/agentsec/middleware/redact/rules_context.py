@@ -74,6 +74,7 @@ from agentsec.middleware.redact.fragments import (
     _RMAN_CLAUSE,
     _TAG_REST,
     _ps_literal,
+    _ps_set_literal,
     _rman_context,
 )
 from agentsec.middleware.redact.rule import (
@@ -503,7 +504,7 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
         )
         for before in (_PS_PARAM, _PS_SECURE, _PS_SET)
     ),
-    *_assignment_rules("cli_credential", _PS_SET, _ps_literal),
+    *_assignment_rules("cli_credential", _PS_SET, _ps_set_literal),
     # "x" | ConvertTo-SecureString -AsPlainText
     *(
         _Rule(

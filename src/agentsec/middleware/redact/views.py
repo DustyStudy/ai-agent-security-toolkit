@@ -291,6 +291,7 @@ def _doubled_views(
 # before it and after it. Not before a value that starts with a mark (Password=""#x"";User=al):
 # the next quotes are a pair and close it.
 _EMPTY_AFTER = tuple(":=(,[{>-")
+_EMPTY_FLAG = re.compile(r"(?<![\w-])--?[A-Za-z][\w-]{0,31}+[ \t]++\Z")  # -Value ""
 _EMPTY_BEFORE = re.compile(
     r"(?![)}\]/>#.&][^\"'\n]{0,256}?[^\"'\s:=(,\[{>-](?:\"\"|''))(?:[\s,;)\]}/>#.&]|\\[nrt])"
 )
@@ -309,7 +310,8 @@ def _undoubled(
             before = text[a:at].rstrip(" \t")
             # Right after a key in doubled quotes (""password"": "" x"") they open its value.
             opens = pair and not before[:-1].strip(" \t=<-")
-            if before[-1:] in _EMPTY_AFTER and not opens and _EMPTY_BEFORE.match(text, at + 2):
+            after = before[-1:] in _EMPTY_AFTER or _EMPTY_FLAG.search(text, max(a, at - 48), at)
+            if after and not opens and _EMPTY_BEFORE.match(text, at + 2):
                 out.append(text[a : at + 2])
                 s.extend(range(a, at + 2))
                 e.extend(range(a, at + 2))

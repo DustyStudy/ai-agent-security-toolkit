@@ -609,9 +609,20 @@ def _ps_literal(m: re.Match[str]) -> bool:
         return False
     # Help and prose name the value's type or the flag itself: -Password <SecureString>,
     # -token string, the -secret option, -Password Required.
-    if _PS_NOT_A_VALUE.fullmatch(m.group(1)):
-        return False
-    return not re.match(r"[$@(]", m.group(1))
+    value = _ESC_LINE_END.sub("", m.group(1))
+    return not (_PS_NOT_A_VALUE.fullmatch(value) or re.match(r"[$@(]", value))
+
+
+_ESC_LINE_END = re.compile(r"(?:\\{1,7}[nr])++\Z")
+_PS_VALUE_NAMED = re.compile(r"-(?i:value)\b\W*+\Z")
+
+
+def _ps_set_literal(m: re.Match[str]) -> bool:
+    """The output guard also reads an escaped line break as a blank, where the next line's command
+    follows the name (New-Variable password Write-Host ok). So a value without -Value needs a
+    digit."""
+    named = _PS_VALUE_NAMED.search(m.string, m.start(), m.start(1)) is not None
+    return _ps_literal(m) and (named or re.search(r"\d", m.group(1)) is not None)
 
 
 _PS_NOT_A_VALUE = _PATTERNS.compile("named.ps_not_a_value")

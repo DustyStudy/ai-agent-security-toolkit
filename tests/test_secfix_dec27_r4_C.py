@@ -8,7 +8,7 @@ import json
 import pytest
 
 from agentsec.middleware.dlp import DEFAULT_DLP
-from agentsec.middleware.redact import find_sensitive, redact_text
+from agentsec.middleware.redact import find_sensitive, redact_text, views
 from tests.test_gateway_mcp_results import screened, text_result
 from tests.test_secfix_dec27_r3_C import PW, S, T, _delivered, _hidden, _kept
 from tests.timing import cpu_budget
@@ -123,6 +123,12 @@ def test_a_password_on_a_continued_line(command):
             out = redact_text(reader)[0]
             assert S not in out
             assert T not in out
+
+
+def test_only_a_text_with_a_command_and_an_option_is_read_twice():
+    assert not views._names_label("a page on\\nthe login of the well-known zip file, and curl")
+    assert views._names_label("curl\\n-u")
+    assert views._names_label('server.login("al", x)')
 
 
 def test_the_gateway_delivers_a_continued_command(tmp_path):

@@ -88,6 +88,8 @@ def _pct_round(
 # A heredoc's or here-string's opener with its << or quote escaped. The rules read the lines after
 # it, which may hold no escape, so its window goes on to the text's end.
 _PCT_HEREDOC = re.compile(r"(?i)(?:%(?:25)?3c){2}|@%(?:25)?2[27]")
+# An escaped line break or tab (a JSON string's) in front of a letter.
+_PCT_BREAK = re.compile(r"(?P<ws>\\[nrt])(?=[^\W\d_])")
 _ESC_HEREDOC = re.compile(
     r"(?i)(?:&(?:amp;)?(?:lt|#0*+60|#x0*+3c);|\\u003c){2}"
     r"|@(?:&(?:amp;)?(?:quot|apos|#0*+3[49]|#x0*+2[27]);|\\u002[27])[ \t]*+\r?\n"
@@ -123,7 +125,10 @@ def _pct_windows(
             view = _pct_round(*view)
         return view
 
-    return _windows(text, origin, raw, decode)
+    views = _windows(text, origin, raw, decode)
+    # Once more with each escaped break as a break: its letter would join the label behind it. On
+    # its own, as a value may hold a backslash and a letter.
+    return views + [_esc_round(*v, _PCT_BREAK) for v in views if _PCT_BREAK.search(v[0])]
 
 
 def _esc_char(m: re.Match[str]) -> str:

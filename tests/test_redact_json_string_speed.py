@@ -47,6 +47,20 @@ def test_a_label_that_only_its_view_spells_is_found(p: str) -> None:
     assert S not in redact_text(text)[0]
 
 
+@pytest.mark.parametrize("percent", ["%", "\uff05", "\ufe6a"])
+def test_a_fullwidth_percent_sign_decodes_too(percent: str) -> None:
+    token = fake_github_token()
+    for secret, text in (
+        (token[4:], f"x {token[:2]}{percent}70{token[3:]}"),
+        (S, f"p{percent}61ssword={S}"),
+    ):
+        # In the string, the break's n stands right before the label.
+        once = json.dumps({"o": f"my key\n{text}\n"}, ensure_ascii=False)
+        for shown in (text, once, json.dumps({"r": once}, ensure_ascii=False)):
+            for padded in (shown, "a: b\n" * 2_000 + shown):  # by line too
+                assert secret not in redact_text(padded)[0]
+
+
 def test_a_long_s_or_a_kelvin_sign_in_an_escape_is_a_letter() -> None:
     for text in (f"my token\npa\u017f\u017fword: {S}\n", f"my token\napi_\u212aey: {S}\n"):
         assert S not in redact_text(json.dumps({"o": text}))[0]

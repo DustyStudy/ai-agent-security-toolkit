@@ -784,7 +784,8 @@ def find_sensitive(
             )
     # Of them, passes[fresh:views] show nothing new but what _MADE says.
     views = len(passes)
-    fresh = views if "%" in prefix or any(_ESC_ASCII.search(f[0]) for f in folds) else undecoded
+    # In the folded texts, not prefix: a fullwidth % is one only there.
+    fresh = views if any("%" in f[0] or _ESC_ASCII.search(f[0]) for f in folds) else undecoded
     known: frozenset[str] = frozenset()  # the needed literals in the passes read
     if builtin:
         for shown, first, stops, _ in tuple(passes):

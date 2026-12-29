@@ -75,7 +75,7 @@ jobs:
 
 The action can also [fuzz your agent in the same job](docs/EVAL.md#github-action); hosted models bill every call. Inputs and outputs are in [action.yml](action.yml).
 
-**New in 1.2.0:** a stronger audit trail (log rotation, visible anchor failures, FIPS endpoint checks, a [NIST 800-53 AU mapping](docs/threat-model/nist-800-53-au.md)) and more security fixes. Read the [upgrade notes](CHANGELOG.md#120---2026-12-27) before you upgrade.
+**New in 1.3.0:** fixes from four rounds of attacks on every guard: tool arguments, redaction, the injection scanner, the output guard, the gateway, the policy server, LiteLLM and the Claude Code hook. Some checks are stricter, so read the [upgrade notes](CHANGELOG.md#130---2026-12-29) before you upgrade.
 
 <a name="what-you-can-do"></a>
 

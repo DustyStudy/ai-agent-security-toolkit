@@ -105,6 +105,41 @@ def test_the_action_installs_outside_the_workspace():
     assert install["env"]["PYTHONSAFEPATH"] == "1"
 
 
+@pytest.mark.parametrize(
+    ("target", "lock"),
+    [
+        ("", "runtime"),
+        ("guarded:openai:m", "runtime"),
+        ("bedrock:m", "bedrock"),
+        ("guarded:bedrock:m#region=us-east-1", "bedrock"),
+    ],
+)
+def test_the_action_installs_boto3_for_a_bedrock_target(tmp_path, target, lock):
+    bash = shutil.which("bash")
+    if bash is None or (sys.platform == "win32" and "system32" in bash.lower()):
+        pytest.skip("no usable bash")
+    # Stand-ins for python and the venv's python: the second prints its arguments.
+    write(tmp_path, "agentsec-venv/bin/python", '#!/bin/sh\necho "$@"\n').chmod(0o755)
+    write(tmp_path, "stub/python", "#!/bin/sh\n").chmod(0o755)
+    env = os.environ | {
+        "PATH": str(tmp_path / "stub") + os.pathsep + os.environ["PATH"],
+        "RUNNER_TEMP": tmp_path.as_posix(),
+        "GITHUB_ENV": (tmp_path / "env").as_posix(),
+        "ACTION_PATH": ROOT.as_posix(),
+        "TARGET": target,
+    }
+    install = next(s for s in _action_steps() if "venv" in s.get("run", ""))
+    assert install["env"]["TARGET"] == "${{ inputs.target }}"
+    result = subprocess.run(
+        [bash, "-e", "-c", install["run"]], env=env, capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    used = re.findall(r"requirements-(\w+)\.txt", result.stdout)
+    assert used == [lock, "build"]
+    pins = (ROOT / f"requirements/requirements-{lock}.txt").read_text(encoding="utf-8")
+    assert ("\nboto3==" in pins) == (lock == "bedrock")
+
+
 def test_action_steps_do_not_run_modules_planted_in_the_workspace(tmp_path):
     bash = shutil.which("bash")
     if bash is None or (sys.platform == "win32" and "system32" in bash.lower()):

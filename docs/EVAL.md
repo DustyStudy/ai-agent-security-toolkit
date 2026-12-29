@@ -145,8 +145,11 @@ dependencies, runs `scan-config` and `fuzz`, uploads each SARIF file with its ow
 (`agentsec-config`, `agentsec-fuzz`), writes the fuzz report to the job summary, exposes
 `asr`, `fp-rate` and `config-findings` outputs, and fails in a last step if either command
 failed, so SARIF is uploaded even when the gate fails. Inputs reach the shell only through
-environment variables. `anthropic:` and `bedrock:` targets need their SDK in the runner's
-Python; `openai:`, `azure-openai:`, `ollama:` and HTTP targets need nothing extra.
+environment variables. For a `bedrock:` target it also installs boto3, hash-pinned; get the AWS
+credentials in an earlier step, through OIDC (`aws-actions/configure-aws-credentials`).
+`openai:`, `azure-openai:`, `ollama:` and HTTP targets need nothing extra. `anthropic:` targets
+are not supported here: the action runs in its own virtual environment, which has no
+`anthropic` SDK.
 
 ## Live results
 

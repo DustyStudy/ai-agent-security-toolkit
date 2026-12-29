@@ -87,6 +87,8 @@ LOCKS: dict[str, list[str]] = {
     # Attachment OCR (middleware/ocr.py): Pillow, pypdf and pytesseract; tesseract itself is a
     # system package.
     "ocr": ["pyproject.toml", "--extra", "dev", "--extra", "ocr", f"{REQ}build.in"],
+    # What action.yml installs instead of "runtime" for a bedrock: target.
+    "bedrock": ["pyproject.toml", "--extra", "bedrock"],
     "build": [f"{REQ}build.in"],
     "release-tools": [f"{REQ}release-tools.in"],
     "lock-tools": [f"{REQ}lock-tools.in"],

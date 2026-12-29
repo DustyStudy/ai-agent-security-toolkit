@@ -4,6 +4,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Fixed
+
+- GitHub Action: `bedrock:` targets work. For them the action now installs boto3 from a hash-pinned lock (`requirements/requirements-bedrock.txt`); before, boto3 was missing and the fuzz step failed. The job still supplies the AWS credentials.
+
 ## [1.3.0] - 2026-12-29
 
 Fixes from four rounds of attacks on the guards, each checked against the round before. Read the lines marked **Action** or **Behaviour change** before upgrading.

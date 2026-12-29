@@ -393,11 +393,29 @@ _LINES_LABELS = (
     *("securestring", "psk"),
     # Commands and calls whose password has no label of its own (_CLI_FLAG, _CURL_USER, smbclient).
     *("curl", "login", "mysql", "redis", "mongo", "ldap", "oracle", "sqlcmd", "bcp", "osql"),
-    *("isql", "sqlplus", "sql>", "expdp", "impdp", "sqlldr", "dgmgrl", "rman ", "psexec"),
-    *("freerdp", "7z", "zip", "openssl", "ipmitool", "smbclient", "net use", "rabbitmqctl"),
+    *(
+        "isql",
+        "sqlplus",
+        "sql>",
+        "expdp",
+        "impdp",
+        "sqlldr",
+        "dgmgrl",
+        "rman",
+        "psexec",
+        "bind_s",
+        "simple_bind",
+    ),
+    *("freerdp", "7z", "zip", "openssl", "ipmitool", "smbclient", "rabbitmqctl"),
     *("sudo", "ftp"),
 )
-_LINES_PIN = re.compile("pin" + _AUTH_SEP)  # not in "mapping"
+# "pin:", not "mapping"; words that are common alone, with what follows them in a command:
+# connect u/X, exp u/X, net use, Connection(server, dn, X); a .pgpass line (:5432:db:user:).
+_LINES_PLACE = re.compile(
+    "pin" + _AUTH_SEP + r"|(?:conn(?:ect)?|exp|imp)(?:\.exe)?(?:[ \t]|\\t)++[^\s/]{1,128}+/"
+    r"|net(?:\.exe)?(?:[ \t]|\\t)++use|connection[ \t]*+\("
+    r"|:(?:\d{1,5}|\*):[^\s:]{1,256}+:[^\s:]{1,256}+:"
+)
 _LINES_EDGE = _PCT_REACH + 256  # how far _windows reads past an escape
 _LINES_ESC = re.compile(r"(?P<ws>\\[nrt'])|" + _ESC.pattern)
 _ESC_SHORT = {
@@ -408,7 +426,7 @@ _ESC_SHORT = {
 
 def _names_label(text: str) -> bool:
     low = text.lower()
-    return any(word in low for word in _LINES_LABELS) or _LINES_PIN.search(low) is not None
+    return any(word in low for word in _LINES_LABELS) or _LINES_PLACE.search(low) is not None
 
 
 _PCT_WORD = re.compile(r"[\w.%-]+")

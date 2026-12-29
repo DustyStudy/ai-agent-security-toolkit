@@ -54,6 +54,14 @@ COMMANDS = [
     f'ftplib.FTP("h", "al", "{S}")',
     f'redis.Redis("h", 6379, 0, "{S}")',
     f'oracledb.connect("al", "{S}", "db")',
+    f"connect al/{S}@db",
+    f"conn sys/{S} as sysdba",
+    f"exp al/{S}@db file=a.dmp",
+    f"imp al/{S}@db file=a.dmp",
+    f"net.exe use Z: \\\\srv\\share {S}",
+    f'c = Connection(server, "cn=al,dc=x", "{S}")',
+    f'l.simple_bind_s("cn=al,dc=x", "{S}")',
+    f"db.example.org:5432:app:al:{S}",
 ]
 
 
@@ -64,14 +72,16 @@ def test_a_command_on_a_later_line_of_a_json_string(command):
     assert S not in DEFAULT_DLP.scan(text, "output").text
 
 
-def test_the_gateway_delivers_a_script_with_a_login_command(tmp_path):
-    text = "set -e\n" + "\n".join(COMMANDS[:4]) + "\necho done\n"
+@pytest.mark.parametrize("commands", [COMMANDS[:4], COMMANDS[-8:]])
+def test_the_gateway_delivers_a_script_with_a_login_command(tmp_path, commands):
+    text = "set -e\n" + "\n".join(commands) + "\necho done\n"
     _delivered(json.dumps({"stdout": text}))
     _gateway_delivers(tmp_path, text)
 
 
 def test_a_command_without_a_credential_stays():
     _kept(json.dumps({"stdout": "set -e\ncurl -s x.json\ndocker login\nmysql -u root\n"}))
+    _kept(json.dumps({"o": "a\nconnect input/output here\nexp a/b\n10:20:30:40:50\nnet use\n"}))
 
 
 # --- A here-string that is redacted already -------------------------------------------------------
@@ -183,6 +193,8 @@ def test_a_time_behind_an_escaped_line_break_stays():
     "unit",
     [
         "curl -s http://x/y\\n",
+        "exp \\t",
+        ":1:a:a",
         "<a ",
         '<a b="',
         "<a b={",

@@ -174,6 +174,55 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - **Redaction: a placeholder before a closing bracket (`TOKEN=[REDACTED:x]}`) is not redacted again**, so the output guard no longer withholds a result for it.
 - **Redaction: a table in JSON that stands in single quotes is read** (`curl -d '{"stdout": "id,user,password\\n..."}'`, SQL, YAML). Before, its secrets stayed in clear when the header was the text's first line.
 - **Output guard: two credentials on neighbouring lines of a JSON string no longer withhold the answer.** Both were redacted, but the check after it read the two placeholders as a value.
+- **Redaction: a command with a password on a later line of a text in a JSON string is redacted** (`curl -u`,
+  `mysql -p`, `docker login -p`, `redis-cli -a`, `sqlcmd -P`, `ldapsearch -w`, `mongosh -p`, `sqlplus user/x`,
+  SQL*Plus `connect user/x@db`, `exp`, `imp`, `net use`, ldap3 `Connection(...)`, ...), and so is a `.pgpass` line.
+  Before, `redact_text` and DLP kept the password, the output guard withheld the text, and the MCP gateway withheld
+  every script or shell history with such a command below its first line. **Behaviour change:** a JSON string that
+  names one of these commands and holds an option or a call is read twice.
+- **Redaction: a MAC address, a certificate fingerprint or an IPv6 address at the start of a line is no longer cut as
+  a `.pgpass` line** (`00:11:22:33:44:55`, `2001:470:10:20::1`, `[2001:470:1f0b:1234::1]:443`), nor is
+  a line of `openssl x509 -text`'s hex.
+- **MCP gateway: a result with a redacted PowerShell here-string is delivered.** The check of the redacted text took
+  the placeholder on its own line for a value and withheld the whole result.
+- **Redaction: a password field with a `<` or `>` in another attribute is redacted** (`x-show="step > 1"`,
+  `class="<%= x ? "a" : "b" %>"`, `<?= $ro ?>`, `disabled={n > 0}`). Before, `<input type="password" x-show="step > 1" value="x">` kept its value.
+- **Redaction: `Set-Variable`, `New-Variable` and `Set-Item Env:` with a credential's name are read**, also with a
+  here-string, `-Name:x`, a parameter with a list or a quoted text (`-Option ReadOnly,AllScope`) and backtick line ends. Before, `Set-Variable -Name password -Value 'x'` kept its value.
+  A name with no value, or with `""`, is left alone, and so is `Connect-X -Password ""` in a JSON string: before,
+  the rest of that string was cut and the MCP gateway withheld the result.
+- **Redaction: an SSN or a payment card right behind an escaped line break or tab in a JSON string is found** by
+  `redact_text` and DLP. Before, only the output guard saw it, and withheld the whole text.
+- **Redaction: curl's `-u` at the end of a cluster of short options is read** (`curl -su user:x`, `-sSu`, `-fsSLu`).
+  Before, `redact_text`, DLP and the MCP gateway kept that password, and DLP let a tool call with it through.
+- **Redaction: a command's password on a continued line is read** (`curl \` with `-sSu user:x`, `-u` or `--user` on a
+  later line; also `mysql -p`, `docker login -p`, `sshpass -p`, `sqlcmd -P`, `ssh-keygen -N`, `redis-cli -a`,
+  `ldapsearch -w`, `smbclient -U`, `gh secret set --body`, `az keyvault secret set --value`, `aws ssm put-parameter
+  --value`, ...), up to 8 lines after the command's, of any length, each ended by a backslash, a PowerShell backtick or a cmd caret.
+  Before, `redact_text`, DLP and the MCP gateway kept that password.
+  The search ends at the command's end (`;`, `&` or `|` after a blank or at a line's end), so a Dockerfile's
+  `apt-get install mysql-client \` with `&& mkdir -p /srv/app` stays; a Markdown line that ends in `` `docker login` ``
+  does not go on.
+- **Redaction: curl's proxy credential is read** (`curl -U user:x`, `-sU`, `--proxy-user user:x`). Before, `redact_text`,
+  DLP and the output guard kept that password.
+- **Redaction: a port map is not a password.** `docker run --name mysql -p 3306:3306` is no longer cut, nor blocked in a
+  tool call, nor is one with a variable, `localhost` or a bracketed address (`$port:3306`, `localhost:3306:3306`).
+  `wget a.zip -P /tmp/dl` is left alone too. **Behaviour change:** `mysql -p 1234:5678` (two port numbers after a blank) is not redacted either.
+- **Redaction: references after `curl -u` are left alone**: `"${!U}:${!P}"`, `"${U:-al}:${P:-}"`,
+  `"$env:U:$env:P"`, `<user>:<pw>`, `{user}:{self.pw}`, and a pair of variables (`"$user:$pass"`, `"$1:$2"`,
+  `"${C[0]}:${C[1]}"`, `"${U:?no user}:${P:?no pw}"`). Before, DLP blocked a tool call with one.
+- **Redaction: an option that prompts for its password is left alone at a line's end** (`mysql -u root -p \` with
+  `-h db`, `< dump.sql` or `| gzip` on the next line). Before, `redact_text` cut the next line's flag, DLP blocked the
+  tool call, and the MCP gateway withheld a result with one. A value in quotes on that next line is now read.
+- **Redaction: a password option and its value as two items of a YAML list are read** (`- --password`, then `- x`, as
+  `kubectl get pod -o yaml` prints them). Before, `redact_text`, DLP, the output guard and the MCP gateway kept the value.
+  A flag, `$(DB_PASSWORD)` or a template there stays. **Behaviour change:** a list of option names with a single word
+  after `- --password` loses that word.
+- **Redaction: a password that starts with `;` or `,` in a doubled-quote cell is read** (CSV `Password="";x"";User=al`).
+- `examples/claude-code.policy.yaml`: `install` run by a package manager (`uv run install a .claude/settings.json`, also `poetry`, `pipenv`, `pdm`, `conda`, `mamba` and `bun` with `run`, `npm`, `pnpm`, `yarn` and `bundle` with `exec` or `x`, and `npx -c 'install ...'`) onto a guarded file is refused, as `cp` there was. A manager's own install (`uv run --no-sync pip install -r .devcontainer/requirements.txt`) still runs. **Action:** copy the new `deny_patterns` into your policy.
+- `examples/claude-code.policy.yaml`: a delete, `wget -P` or `curl --output-dir` on a guarded folder named bare is refused for `.cursor`, `.codex`, `.gemini`, `.windsurf`, `.agents` and `.devcontainer` too, not only `.claude`, `.vscode`, `.husky` and `.github`, and when `;`, `&`, `|`, `)` or a closing backtick follows the name directly (`rm -rf .claude;ls` and `` x=`rm -rf .claude` `` ran before). The same ends count for `cp`, `mv` and `ln` onto a guarded file, `install --prefix .vscode`, and `.git` written by a redirect, `tee`, `sed -i` or `dd`. For `curl`, `wget` and `Invoke-WebRequest` such a bare name counts only as the value of an output option, so a `jq` filter (`$(jq -r .cursor page.json)`), a query or JSON data is not refused; that value may hold a substitution, `${...}` or quotes with blanks in them (`wget -P $(git rev-parse --show-toplevel)/.claude` is refused). A backtick ends a copy only when none opened since the copy's name, so `` cp CLAUDE.md `mktemp -d` `` and a commit message that says ``copy `CLAUDE.md` rules`` run. An option may be joined to it (`wget -qP.devcontainer`). A name that only ends like one (`rm assets/pointer.cursor`, `curl -o src/Contoso.Agents/a.json`) is not refused. **Behaviour change:** the agent can no longer run `rm -rf .cursor` or `rm -rf .devcontainer`.
+- `examples/claude-code.policy.yaml`: `curl` and `wget` may read a URL that has a guarded folder in its path (`curl https://raw.githubusercontent.com/o/r/main/.devcontainer/devcontainer.json`), or that ends in one (`curl https://api.github.com/repos/o/r/contents/.cursor`), which was refused as a write. A URL that ends in a guarded file or `.git` (`curl -O https://host/CLAUDE.md`) and `wget -nH` (also in a group, `-nvH`) are refused as before.
+- `examples/claude-code.policy.yaml`: `cp`, `mv`, `ln` or `install` onto a guarded file is refused when redirections follow it, also inside a double-quoted substitution (`x="$(cp a .claude/settings.json 2>/dev/null)"` and the same in backticks ran before, through the hook too; also `bash -c "cp a .claude/settings.json 2>/dev/null"`), and so is a guarded folder named bare with `>` directly after it (`x="$(rm -rf .cursor>/dev/null)"`). The same holds when only part of the path is quoted inside such a substitution (`x="$(cp a "$ROOT"/.claude/settings.json)"`, also with `cp -t` and `>`), and when the path after `>` or `cp -t` starts with a `$(...)` that holds blanks (`echo a > $(git rev-parse --show-toplevel)/.claude/settings.json`). **Action:** copy the new `deny_patterns` into your policy. **Behaviour change:** a guarded folder in a trailing comment of a delete (`rm -f a.txt # keep .cursor`) or as another option's value (`rm -rf build --exclude=.agents`), and `bun run install .agents/x`, are refused; `docs/SANDBOX.md` says so. A read-only command that quotes `cp` or `copy` and ends in a guarded file and a redirection (`grep -rn "copy the" CLAUDE.md 2>/dev/null`) still runs.
 
 ### Fixed
 

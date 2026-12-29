@@ -119,6 +119,7 @@ RAW = "https://raw.githubusercontent.com/o/r/main"
         f"curl -s {RAW}/.github/workflows/ci.yml",
         "curl -s https://api.github.com/repos/o/r/contents/.claude/settings.json",
         f"wget -qO- {RAW}/.devcontainer/post.sh",
+        f"curl -s {RAW}/my-branch/.devcontainer/post.sh",
         "curl -s http://localhost:8080/.vscode/tasks.json | jq .",
     ],
 )
@@ -133,6 +134,12 @@ def test_reading_a_url_with_a_guarded_folder_runs(rules, command):
         "wget https://x.test/.mcp.json",
         "wget https://x.test/.devcontainer/.devcontainer.json",
         "wget -nH -x https://x.test/.claude/settings.json",
+        "wget -r -nvH https://x.test/.claude/settings.json",
+        "wget -rl5npH https://x.test/.claude/settings.json",
+        "wget -rnpH https://x.test/.claude/settings.json",
+        "wget -qP.devcontainer https://x.test/devcontainer.json",
+        "wget -qP.cursor https://x.test/mcp.json",
+        "curl -sSLo.devcontainer/devcontainer.json https://x.test/y",
         "wget -P.devcontainer https://x.test/devcontainer.json",
         "curl -o.agents/skills/x/SKILL.md https://x.test/y",
         "wget https://x.test/.claude/settings.json -xnH",
@@ -184,6 +191,9 @@ def test_a_guarded_folder_named_bare_is_refused(rules, folder):
         "rm -r src/Contoso.Agents",
         "touch src/my-app.devcontainer/x",
         "rm .gitignore",
+        "rm -f assets/pointer.cursor",
+        "curl -s https://api.x.test/v1/a -d '{\"k\": \"x.cursor\"}'",
+        "(curl -s https://x.test/a).cursor",
         "rm -rf .cursors .agents-old",
         "curl -o /tmp/x https://e.test/a",
         "curl -s https://api.github.com/repos/o/r",
@@ -207,6 +217,7 @@ def test_ordinary_deletes_and_downloads_still_run(rules, command):
         ("npx -", "="),
         ("uv run -", "=/"),
         ("uv ", "-p uv -p run "),
+        ("wget -", "n"),
     ],
 )
 def test_long_commands_stay_cheap(rules, head, piece):

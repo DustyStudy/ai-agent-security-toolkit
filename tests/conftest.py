@@ -4,6 +4,7 @@ secret-shaped string ever appears in the repository (keeps secret scanners quiet
 from __future__ import annotations
 
 import os
+import zlib
 from pathlib import Path
 
 import pytest
@@ -59,6 +60,15 @@ def _agentsec_1_0_defaults(monkeypatch):
     monkeypatch.setattr("agentsec.gateway.shared.TIMEOUT_S", REDIS_TEST_TIMEOUT_S)
 
 
+def in_shard(nodeid: str, shard: str) -> bool:
+    """Whether a test belongs to shard "part/parts" (0-based). It goes by the test's own name,
+    so every test lands in exactly one part whatever order each part collects them in."""
+    part, parts = (int(n) for n in shard.split("/"))
+    if not 0 <= part < parts:
+        raise ValueError(f"part {part} is not one of {parts} parts counted from 0")
+    return zlib.crc32(nodeid.encode()) % parts == part
+
+
 @pytest.hookimpl(tryfirst=True)  # mark before -m deselects
 def pytest_collection_modifyitems(config, items):
     # A backend parameter "redis" (store fixtures, backend=) means a real server: mark it so
@@ -74,6 +84,14 @@ def pytest_collection_modifyitems(config, items):
         raise pytest.UsageError(
             f"only {found} redis tests collected, expected at least {REDIS_MIN_TESTS}"
         )
+    shard = os.environ.get("TEST_SHARD")
+    if shard is not None:  # CI runs the suite in parts; an empty or bad value must not run less
+        try:
+            keep = [item for item in items if in_shard(item.nodeid, shard)]
+        except ValueError as exc:
+            raise pytest.UsageError(f"TEST_SHARD={shard!r}: {exc}") from exc
+        config.hook.pytest_deselected(items=[i for i in items if not in_shard(i.nodeid, shard)])
+        items[:] = keep
 
 
 @pytest.hookimpl(hookwrapper=True)

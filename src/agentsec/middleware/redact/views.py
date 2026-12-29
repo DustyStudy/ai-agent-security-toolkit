@@ -88,8 +88,6 @@ def _pct_round(
 # A heredoc's or here-string's opener with its << or quote escaped. The rules read the lines after
 # it, which may hold no escape, so its window goes on to the text's end.
 _PCT_HEREDOC = re.compile(r"(?i)(?:%(?:25)?3c){2}|@%(?:25)?2[27]")
-# An escaped line break or tab (a JSON string's) in front of a letter.
-_PCT_BREAK = re.compile(r"(?P<ws>\\[nrt])(?=[^\W\d_])")
 _ESC_HEREDOC = re.compile(
     r"(?i)(?:&(?:amp;)?(?:lt|#0*+60|#x0*+3c);|\\u003c){2}"
     r"|@(?:&(?:amp;)?(?:quot|apos|#0*+3[49]|#x0*+2[27]);|\\u002[27])[ \t]*+\r?\n"
@@ -125,10 +123,7 @@ def _pct_windows(
             view = _pct_round(*view)
         return view
 
-    views = _windows(text, origin, raw, decode)
-    # Once more with each escaped break as a break: its letter would join the label behind it. On
-    # its own, as a value may hold a backslash and a letter.
-    return views + [_esc_round(*v, _PCT_BREAK) for v in views if _PCT_BREAK.search(v[0])]
+    return _windows(text, origin, raw, decode)
 
 
 def _esc_char(m: re.Match[str]) -> str:
@@ -411,6 +406,19 @@ def _names_label(text: str) -> bool:
     return any(word in low for word in _LINES_LABELS) or _LINES_PIN.search(low) is not None
 
 
+_PCT_WORD = re.compile(r"[\w.%-]+")
+
+
+def _pct_label(text: str) -> bool:
+    """A word with a percent escape, or a doubled one, names a credential once decoded."""
+
+    def once(word: str) -> str:
+        return _PCT.sub(lambda m: chr(int(m[0][1:], 16)), word)
+
+    words = {w for w in _PCT_WORD.findall(text) if "%" in w} if "%" in text else set()
+    return any(_names_label(once(once(w))) for w in words)
+
+
 def _line_strings(text: str) -> Iterator[tuple[int, int]]:
     """The spans in those strings' quotes, and in a '...' (curl -d '{"a": "x\\n"}') also the "..."."""
     for m in _LINES_STRING.finditer(text):
@@ -450,13 +458,15 @@ def _line_views(
     starts: Sequence[int] = range(len(text)) if origin is None else origin
     ends: Sequence[int] | None = None
     for level in range(3):
-        if not _names_label(text):
+        if not _names_label(text) and not _pct_label(text):
             break
         out: list[str] = []
         spans: list[tuple[int, int]] = []
         lines = False
         for a, b in _line_strings(text):
-            if _LINES_BREAK.search(text, a, b) is None or not _names_label(text[a:b]):
+            if _LINES_BREAK.search(text, a, b) is None:
+                continue
+            if not _names_label(text[a:b]) and not _pct_label(text[a:b]):
                 continue
             shown = _esc_text(text[a:b], _LINES_ESC)
             # A window decodes a double escape (&amp;quot;) twice, this view once.
@@ -473,6 +483,9 @@ def _line_views(
         )
         if lines:  # else the breaks are a level deeper: this one reads as the text above it
             views.append((text, starts, ends))
+            if _pct_label(text):  # _pct_windows reads the break's n in front of it (np%61ss...)
+                view = _pct_round(text, starts, ends)
+                views.append(_pct_round(*view) if "%25" in text else view)
         elif level == 0:
             inside.clear()  # no view reads them
     return views, inside

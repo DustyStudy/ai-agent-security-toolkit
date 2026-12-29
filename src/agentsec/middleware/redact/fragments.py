@@ -284,8 +284,9 @@ _ARGV_ITEM = (
     r"(?=\\{0,7}[\"'](?:[^\"'\\\n]|\\(?!\\{0,6}[\"']))*+\\{0,7}[\"']"
     r"\s*(?:\]|,\s*\\{0,7}[\"']))"
 )
-# The blanks after a flag, and before them the marks that close Markdown around it: `--password` x.
-_FLAG_END = _FLAG_MARKS + r"[ \t]++"
+# The blanks after a flag, also over a line end, and before them the marks that close Markdown
+# around it: `--password` x.
+_FLAG_END = _FLAG_MARKS + r"[ \t]++(?:[\\`^]\r?\n[ \t]*+)?+"
 # docker run -p 127.0.0.1:3306:3306 is a port map, not the password of a client named before it.
 _PORT = r"(?:\d{1,5}(?:-\d{1,5})?|\$[A-Z_][A-Z0-9_]{0,63}|\$\{\w{1,64}(?::-\d{1,5})?\})"
 _NOT_PORTS = (

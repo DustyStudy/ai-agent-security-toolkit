@@ -409,6 +409,39 @@ def test_a_time_behind_an_escaped_line_break_stays():
     assert redact_text(text)[0] == text
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        "mysql {}-u root {}-p {}-h db.example shop",
+        "mysql -u root -p {}-h db.example shop",
+        "mysqldump {}-h db {}-u root {}-p {}--single-transaction shop",
+        "mysql {}-u root {}-p {}< dump.sql",
+        "mysqldump {}-u root {}-p {}> a.sql",
+        "mysqldump {}-u root {}-p {}| gzip",
+        "mongosh h {}-u al {}-p {}--authenticationDatabase admin",
+        "ldapsearch -x {}-w {}-b dc=x",
+        "docker login {}-u al {}-p {}--help",
+        "curl x.example/openssl.cnf {}-k {}-o a",
+        f"tool --{PW} {{}}--verbose",
+    ],
+)
+def test_a_flag_that_prompts_stays_before_a_line_end(command):
+    for gap in ("", "\\\n  ", "\\\r\n", "`\n  "):
+        text = command.replace("{}", gap) + "\n"
+        _kept(text)
+        assert DEFAULT_DLP.scan_args({"c": text}, "sh").action is None
+
+
+@pytest.mark.parametrize("value", [S, f"'{S}'", f'"{S}"', "-" + S])
+@pytest.mark.parametrize(
+    "command",
+    ["mysql {}-u root {}-p {}", "docker login {}-p {}", "ldapsearch {}-w {}", f"x --{PW} {{}}"],
+)
+def test_a_value_on_the_line_after_its_flag(command, value):
+    _hidden(command.replace("{}", "\\\n  ") + value + "\n")
+    _hidden(command.replace("{}", "\\\n  ") + value + " \\\n  -v\n")
+
+
 # --- Time -----------------------------------------------------------------------------------------
 
 

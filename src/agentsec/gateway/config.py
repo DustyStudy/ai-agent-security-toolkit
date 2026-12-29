@@ -139,6 +139,9 @@ class GatewayConfig:
     state_url: str = field(default="memory://", repr=False)  # may hold a Redis password
     auth_failures_per_min: int = 60  # failed authentications per client address a minute; 0: off
     audit_fsync: bool = False
+    # None: AGENTSEC_AUDIT_MAX_BYTES and _MAX_TOTAL_BYTES, else no limit
+    audit_max_bytes: int | None = None
+    audit_max_total_bytes: int | None = None
     # agentsec.profiles: fills policy-group mode and tool policy profile where config leaves them
     profile: str = profiles.DEFAULT
     # plugins.allow entries (agentsec.sinks:<name>): audit copies behind the hash-chained file
@@ -326,7 +329,7 @@ _SECTIONS: dict[str, set[str]] = {
         "header_timeout_s",
         "shutdown_timeout_s",
     },
-    "audit": {"file", "log_content", "cef_file", "siem", "fsync"},
+    "audit": {"file", "log_content", "cef_file", "siem", "fsync", "max_bytes", "max_total_bytes"},
     "state": {"url", "allow_plaintext_redis"},
     "risk": {"threshold", "window_s", "action", "max_actors"},
     "siem": {
@@ -1134,6 +1137,12 @@ def load_config(
         state_url=_state_url(data),
         auth_failures_per_min=_auth_failures(listen),
         audit_fsync=_typed(audit.get("fsync", False), bool, "audit.fsync"),
+        audit_max_bytes=None
+        if audit.get("max_bytes") is None
+        else _positive(audit, "max_bytes", None),
+        audit_max_total_bytes=None
+        if audit.get("max_total_bytes") is None
+        else _positive(audit, "max_total_bytes", None),
         profile=profile,
         sink_plugins=tuple(allow),
     )

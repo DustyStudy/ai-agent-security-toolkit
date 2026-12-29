@@ -538,7 +538,7 @@
       "id": 11,
       "type": "timeseries",
       "title": "SIEM delivery backlog and age",
-      "description": "Records written locally but not yet delivered to the secondary (cef_file) sink, and seconds since its last delivery.",
+      "description": "Records written locally but not yet delivered to the SIEM feeds, and seconds since the last delivery.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -567,6 +567,58 @@
           },
           "expr": "agentsec_gateway_siem_last_delivery_age_seconds",
           "legendFormat": "age since last delivery (s)"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 12,
+      "type": "timeseries",
+      "title": "Audit anchor failures and age",
+      "description": "Failed attempts to store a signed checkpoint, and how long records have waited for one in the anchor that is furthest behind. The age normally rises to the anchor interval.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 28,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "increase(agentsec_gateway_audit_anchor_failures_total[$__rate_interval])",
+          "legendFormat": "failures"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "agentsec_gateway_audit_unanchored_seconds",
+          "legendFormat": "unanchored for (s)"
         }
       ],
       "fieldConfig": {

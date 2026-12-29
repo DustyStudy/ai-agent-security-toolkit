@@ -17,6 +17,7 @@ from __future__ import annotations
 import bisect
 import contextlib
 import copy
+import errno
 import functools
 import hashlib
 import hmac
@@ -26,6 +27,8 @@ import logging
 import math
 import os
 import re
+import shutil
+import stat
 import sys
 import threading
 import time
@@ -45,11 +48,15 @@ from collections.abc import (
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import IO, Any, Protocol, TypeVar
+from typing import IO, Any, Protocol, TextIO, TypeVar
 
-from agentsec import _files
+from agentsec import _files, metrics
+from agentsec.middleware.redact import (
+    CREDENTIAL_LABEL as _CREDENTIAL_LABEL,
+)
 from agentsec.middleware.redact import (
     DEFAULT_MAX_SCAN_CHARS,
+    _folded,
     find_sensitive,
     fold,
     redact_text,
@@ -60,6 +67,13 @@ from agentsec.middleware.redact import (
 from agentsec.middleware.redact import (
     Rule as _Rule,
 )
+from agentsec.middleware.redact.fold import _FOLD_RUN, INLINE_TAG, TAG_RUN, _scan_fold_char
+from agentsec.middleware.redact.formats import _URL_QUOTE, HERE_STRING_OP, HEREDOC_OP, HEREDOC_WORD
+from agentsec.middleware.redact.fragments import _ESC_QUOTE
+from agentsec.middleware.redact.rules_context import _READ, _READ_HEREDOC
+from agentsec.middleware.redact.scan import _join_runs
+from agentsec.middleware.redact.views import _ESC, _PCT, _esc_char
+from agentsec.types import REASON_CODE, ranked_by_data
 
 _LOG = logging.getLogger("agentsec.audit")
 _T = TypeVar("_T")
@@ -84,7 +98,8 @@ _REPLICA_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")  # agreed with the 
 # reason_code, remediation, agent_id: longer text is cut and its SHA-256 kept, like a data key.
 TOP_FIELD_CHARS = 512
 # A string is cut to its kept length plus this many chars before it is redacted: the rest is
-# dropped from the record anyway, and a secret across the kept length is still read whole.
+# dropped from the record anyway, and a secret across the kept length is still read whole,
+# unless it is longer than this: _kept ends the kept part before such a one.
 REDACT_LOOKAHEAD = 4096
 # Chars redacted per record (keys, values and argv lines). Redaction CPU grows with chars, so
 # a char budget bounds it where a field count would not (256 fields of 8k chars is 2M). Past
@@ -155,44 +170,278 @@ class StreamSink:
         return self._last
 
 
+ENV_MAX_BYTES = "AGENTSEC_AUDIT_MAX_BYTES"
+ENV_MAX_TOTAL_BYTES = "AGENTSEC_AUDIT_MAX_TOTAL_BYTES"
+MIN_LIMIT_BYTES = 1 << 16  # a smaller limit is a wrong unit ("256"): one file per record
+MIN_FREE_BYTES = 16 << 20  # free space under which check_writable() fails, before writes do
+# The early warning (NIST SP 800-53 AU-5(1)), before the reserve or the total cap is reached.
+LOW_FREE_BYTES = 128 << 20
+LOW_TOTAL_SHARE = 0.8
+MIN_ROOM_BYTES = 1 << 16  # as MIN_FREE_BYTES, under the total cap (a tenth of a smaller one)
+SPACE_CHECK_S = 10.0
+ROTATE_RETRY_S = 1.0
+
+
+def size_limits(
+    max_bytes: int | None = None, max_total_bytes: int | None = None
+) -> tuple[int | None, int | None]:
+    """An audit file's limits, from the environment where not given. ValueError for a bad one:
+    a limit misread as no limit would let the log fill the disk."""
+
+    def limit(value: Any, env: str, key: str) -> int | None:
+        if value is None:
+            value = os.environ.get(env, "").strip()
+            if not value:
+                return None
+            if value.isascii() and value.isdigit() and len(value) <= 18:
+                value = int(value)
+        if type(value) is not int or value < MIN_LIMIT_BYTES:
+            raise ValueError(
+                f"{env} (gateway: audit.{key}) must be a whole number of bytes, "
+                f"{MIN_LIMIT_BYTES} or more, not {str(value)[:40]!r}"
+            )
+        return value
+
+    return (
+        limit(max_bytes, ENV_MAX_BYTES, "max_bytes"),
+        limit(max_total_bytes, ENV_MAX_TOTAL_BYTES, "max_total_bytes"),
+    )
+
+
+@dataclass
+class _Space:
+    """The room left for one audit file. Shared by every sink on it in this process, so that a
+    sink made per call neither looks at the disk each time nor repeats a warning."""
+
+    closed: int = 0  # bytes in closed segments
+    unseen: int = 0  # bytes written since the last look at the disk
+    look_at: float = 0.0  # when to look again (monotonic)
+    low: bool = False
+    rotate_at: float = 0.0  # no rotation before this: the last one was refused
+    to_create: str | None = None  # a rotation renamed the file; its successor's path
+    lock: threading.Lock = field(default_factory=threading.Lock)  # held for each file access
+
+
+_ROOM: dict[str, _Space] = {}
+
+
+def _segments(path: str | Path) -> list[tuple[Path, os.stat_result]]:
+    """The closed files of the log at ``path``, oldest first: ``<file>.seg-<last seq>``.
+
+    Regular files only: a planted FIFO would hang a verifier. What is left out is a gap in the
+    chain, so it is reported."""
+    folder, name = os.path.split(os.path.realpath(path))
+    pattern = re.compile(
+        re.escape(name) + r"\.seg-([0-9]{12,18})", re.IGNORECASE if os.name == "nt" else 0
+    )
+    found = []
+    with contextlib.suppress(FileNotFoundError):
+        for entry in os.listdir(folder):
+            if match := pattern.fullmatch(entry):
+                segment = Path(folder, entry)
+                with contextlib.suppress(FileNotFoundError):  # archived since it was listed
+                    info = segment.stat()
+                    if stat.S_ISREG(info.st_mode):
+                        found.append((int(match[1]), segment, info))
+    return [(segment, info) for _, segment, info in sorted(found, key=lambda f: f[:2])]
+
+
+def log_files(path: str | Path) -> list[Path]:
+    """Every file of the log at ``path`` in chain order: its closed segments, then itself."""
+    return [*(segment for segment, _ in _segments(path)), Path(path)]
+
+
 class FileSink:
-    """Appends JSON lines to a file and resumes the hash chain on restart."""
+    """Appends JSON lines to a file and resumes the hash chain on restart.
+
+    With ``max_bytes`` (``AGENTSEC_AUDIT_MAX_BYTES``) a full file is renamed to
+    ``<file>.seg-<its last seq>`` and the same chain goes on in a new one. With
+    ``max_total_bytes`` (``AGENTSEC_AUDIT_MAX_TOTAL_BYTES``) a record that would take all of them
+    past it is refused. Nothing is ever deleted or overwritten: move closed files away to make
+    room. Neither limit applies to a descriptor such as /dev/stdout."""
 
     def __init__(
-        self, path: str | Path, *, fsync: bool | None = None, mode: int = _files.LOG
+        self,
+        path: str | Path,
+        *,
+        fsync: bool | None = None,
+        mode: int = _files.LOG,
+        max_bytes: int | None = None,
+        max_total_bytes: int | None = None,
     ) -> None:
+        limits = size_limits(max_bytes, max_total_bytes)
         # Absolute now, so a later chdir neither moves the file nor splits its chain key.
         self.path = Path(os.path.abspath(path))
         _files.make_dirs(self.path.parent, 0o750)
         if fsync is None:  # AGENTSEC_AUDIT_FSYNC=1: every record on disk before the call returns
             fsync = os.environ.get(ENV_FSYNC, "").lower() in ("1", "true", "yes")
         self._fsync = fsync
-        self._lock = threading.Lock()
         # An append not known to be whole: (offset, its bytes, its record's hash).
         self._torn: tuple[int, bytes, Any] | None = None
+        self._mode = mode
+        if _files.is_descriptor(self.path):
+            limits = None, None
+        self._max_bytes, self._max_total_bytes = limits
+        self._space = _ROOM.setdefault(str(self.path), _Space())
+        self._lock = self._space.lock
         # Create it 0640 (or ``mode``) whatever the umask: a umask-000 service otherwise made it
-        # world-writable.
-        os.close(os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, mode))
+        # world-writable. Under the lock: not while another sink on this file rotates it.
+        with self._lock:
+            os.close(os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, mode))
 
     def write(self, record: dict[str, Any]) -> None:
         line = (_line(record) + os.linesep).encode()
         with self._lock:
             self._undo(record.get("prev_hash"))  # raises while a failed append cannot be undone
             try:
-                # Unbuffered: a buffer would be flushed again on close, after the undo.
-                with self.path.open("ab", buffering=0) as fh:
-                    if fh.seekable():  # a pipe (a container's stdout) has nothing to undo
-                        self._torn = (fh.seek(0, os.SEEK_END), line, record.get("hash"))
-                    done = 0
-                    while done < len(line):  # a raw write may be short (a full disk, a quota)
-                        done += fh.write(line[done:])
-                    if self._fsync:
-                        os.fsync(fh.fileno())
+                self._create()
+                if not self._append(line, record):
+                    self._append(line, record, full_ok=True)
             except BaseException:
                 with contextlib.suppress(OSError):  # the next write tries again
                     self._undo()
                 raise
             self._torn = None
+
+    def _append(self, line: bytes, record: dict[str, Any], *, full_ok: bool = False) -> bool:
+        """Append ``line``; False (nothing written) after closing a full file instead."""
+        # Unbuffered: a buffer would be flushed again on close, after the undo.
+        with self.path.open("ab", buffering=0) as fh:
+            size, full = 0, False
+            if fh.seekable():  # a pipe (a container's stdout) has nothing to undo or to limit
+                size = fh.seek(0, os.SEEK_END)
+                self._check_room(size, len(line))
+                full = not full_ok and self._full(size, len(line), record)
+                if not full:
+                    self._torn = (size, line, record.get("hash"))
+            if not full:
+                done = 0
+                while done < len(line):  # a raw write may be short (a full disk, a quota)
+                    done += fh.write(line[done:])
+                if self._fsync:
+                    os.fsync(fh.fileno())
+                return True
+            # On disk before a later record is: a crash must not leave a gap between them.
+            os.fsync(fh.fileno())
+        self._rotate(size, len(line), record)  # closed first: Windows cannot rename an open file
+        return False
+
+    def _full(self, size: int, need: int, record: dict[str, Any]) -> bool:
+        limit = self._max_bytes
+        if limit is None or size + need <= limit or not (size and record["seq"]):
+            return False  # nothing in it to close (no record before seq 0)
+        return size + need > 2 * limit or time.monotonic() >= self._space.rotate_at
+
+    def _rotate(self, size: int, need: int, record: dict[str, Any]) -> None:
+        """Rename the full file to ``<file>.seg-<its last seq>`` and start its successor. A
+        refused rename (Windows: a reader has the file open) is retried while appends go on, up
+        to twice the limit; from there the record is refused."""
+        limit, space = self._max_bytes, self._space
+        real = os.path.realpath(self.path)  # not the link: its target is the log
+        target = f"{real}.seg-{record['seq'] - 1:012d}"
+        claimed = False
+        try:
+            if os.name == "posix":
+                # rename replaces what is there, so take the name first. A crash before the rename
+                # leaves an empty segment, which readers skip.
+                os.close(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, self._mode))
+                claimed = True
+            elif os.path.lexists(target):
+                raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), target)
+            os.rename(real, target)
+        except OSError as e:
+            with contextlib.suppress(OSError):
+                # Still empty: a network file system can report an error for a rename it made.
+                if claimed and not os.path.getsize(target):
+                    os.unlink(target)
+            if limit is None or size + need > 2 * limit:
+                raise
+            if not space.rotate_at:
+                _LOG.warning(
+                    "cannot close the full audit log %s (%s): still appending, up to %d bytes; "
+                    "then records are refused",
+                    self.path,
+                    e,
+                    2 * limit,
+                )
+            space.rotate_at = time.monotonic() + ROTATE_RETRY_S
+            return
+        space.to_create = real
+        space.rotate_at = 0.0
+        space.closed += size
+        self._create()
+        if os.name == "posix":  # the rename itself, on disk; some file systems refuse this
+            with contextlib.suppress(OSError):
+                fd = os.open(os.path.dirname(real), os.O_RDONLY)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+
+    def _create(self) -> None:
+        """The successor of a file a rotation renamed, if it is not there yet (a full disk)."""
+        space = self._space  # shared: any sink on this file may be the next to write
+        if space.to_create is not None:
+            # nofollow: whatever link is there now was planted after the rename.
+            os.close(_files.open_fd(space.to_create, self._mode, append=True, nofollow=True))
+            space.to_create = None
+
+    def _check_room(self, size: int, need: int) -> None:
+        """Refuse a record that would pass the total cap; look at the disk now and then."""
+        space, cap = self._space, self._max_total_bytes
+        used = space.closed + size + need
+        space.unseen += need
+        if (
+            time.monotonic() >= space.look_at
+            or space.unseen > MIN_FREE_BYTES
+            or (
+                cap is not None and (used > cap or (used > LOW_TOTAL_SHARE * cap and not space.low))
+            )
+        ):
+            self._look(size + need)
+            used = space.closed + size + need  # closed files may have been archived
+        if cap is not None and used > cap:
+            raise OSError(
+                errno.ENOSPC,
+                f"audit log would pass its total limit of {cap} bytes ({ENV_MAX_TOTAL_BYTES}); "
+                "archive closed segments",
+                str(self.path),
+            )
+
+    def _look(self, size: int) -> int | None:
+        """Recount the closed files, warn once (log and metric) when room gets short, and return
+        the free bytes (None: cannot tell). ``size`` is the active file's."""
+        space, cap = self._space, self._max_total_bytes
+        if cap is not None:  # first: while they cannot be counted, every write looks and is refused
+            space.closed = sum(info.st_size for _, info in _segments(self.path))
+        space.look_at, space.unseen = time.monotonic() + SPACE_CHECK_S, 0
+        free = None
+        with contextlib.suppress(OSError):
+            if self.path.is_file():  # /dev/stdout is on no disk of its own
+                free = shutil.disk_usage(self.path).free
+        used = space.closed + size
+        low = (free is not None and free < LOW_FREE_BYTES) or (
+            cap is not None and used >= LOW_TOTAL_SHARE * cap
+        )
+        if low != space.low:
+            space.low = low
+            metrics.REGISTRY.audit_storage(str(self.path), low)
+            if low:
+                _LOG.warning(
+                    "audit log %s is running out of room (free on its disk: %s bytes; used of "
+                    "its total limit: %s): records are refused once there is none. Archive "
+                    "closed segments or add space",
+                    self.path,
+                    "unknown" if free is None else free,
+                    "no limit" if cap is None else f"{used} of {cap}",
+                )
+        return free
+
+    def storage_low(self) -> bool:
+        """Whether room for the log is getting short (the early warning), looked up now."""
+        with self._lock, contextlib.suppress(OSError):
+            self._look(self.path.stat().st_size)
+        return self._space.low
 
     def _undo(self, prev_hash: Any = None) -> None:
         """Cut what a failed append left in the file. The caller was told the record was not
@@ -210,18 +459,22 @@ class FileSink:
         self._torn = None
 
     def first_record(self) -> dict[str, Any] | None:
-        """The first record, or None (no file, empty, or not a JSON object)."""
-        try:
-            with self.path.open("rb") as fh:
-                rec = _parse(fh.readline())
-        except FileNotFoundError:
-            return None
-        return rec if isinstance(rec, dict) else None
+        """The log's first record (of its oldest file), or None (no file, empty, or not a JSON
+        object)."""
+        for path in log_files(self.path):
+            with contextlib.suppress(FileNotFoundError), path.open("rb") as fh:
+                if line := fh.readline():  # not a segment a crash left empty
+                    rec = _parse(line)
+                    return rec if isinstance(rec, dict) else None
+        return None
 
     def check_writable(self) -> None:
         """Raise OSError if the file cannot be opened for append, or holds a failed append
-        that cannot be undone, so every write is refused (a /readyz probe, no record)."""
+        that cannot be undone, or its disk has under MIN_FREE_BYTES free, or its total limit
+        under MIN_ROOM_BYTES, so writes are refused or soon will be (a /readyz probe, no record).
+        Not by what was refused: one oversize record would keep a replica out of rotation."""
         with self._lock:
+            self._create()
             if self._torn is not None:
                 # Opened as _undo does, but not cut: only a write knows its prev_hash, so
                 # whether another logger has resumed after the record left there.
@@ -229,6 +482,23 @@ class FileSink:
                     pass
             with self.path.open("a", encoding="utf-8"):
                 pass
+            space, cap = self._space, self._max_total_bytes
+            size = self.path.stat().st_size
+            free = self._look(size)
+            if free is not None and free < MIN_FREE_BYTES:
+                raise OSError(
+                    errno.ENOSPC,
+                    f"the audit log's disk has {free} bytes free, under the reserve of "
+                    f"{MIN_FREE_BYTES}",
+                    str(self.path),
+                )
+            if cap is not None and space.closed + size + min(MIN_ROOM_BYTES, cap // 10) > cap:
+                raise OSError(
+                    errno.ENOSPC,
+                    f"audit log has nearly reached its total limit of {cap} bytes "
+                    f"({ENV_MAX_TOTAL_BYTES}); archive closed segments",
+                    str(self.path),
+                )
 
     @property
     def chain_key(self) -> str:
@@ -236,10 +506,12 @@ class FileSink:
         return os.path.normcase(os.path.realpath(self.path))
 
     def last_record(self) -> dict[str, Any] | None:
-        if not self.path.exists():
-            return None
         with self._lock:
-            lines, torn_at = self._tail()
+            path = self.path
+            try:
+                lines, torn_at = self._tail(path)
+            except FileNotFoundError:
+                lines, torn_at = [], None
             if lines and torn_at is not None and _parse(lines[-1]) is _NOT_JSON:
                 # A final line with no newline that is not JSON is a write cut short by a
                 # crash. Refusing here blocked every later session until someone repaired the
@@ -247,10 +519,17 @@ class FileSink:
                 self._set_aside(lines.pop(), torn_at)
                 torn_at = None
             if not lines:
-                return None
-            record = _parse(lines[-1])
+                closed = _segments(path)
+                if not closed:
+                    return None
+                # Stopped between a rotation and the next record: the chain goes on from the
+                # newest closed file. A new one at seq 0 would hide everything before it.
+                path = closed[-1][0]
+                lines, torn_at = self._tail(path)
+            last = lines[-1] if lines else b""
+            record = _parse(last)
             try:
-                valid = _resumable(record, lines[-1])
+                valid = _resumable(record, last) and (torn_at is None or path == self.path)
             except (ValueError, RecursionError):  # Python 3.14 reads nesting it cannot re-encode
                 valid = False
             if valid and torn_at is not None:
@@ -266,19 +545,21 @@ class FileSink:
             # Appending after it would chain onto a guess, so refuse to start; fail closed
             # rather than silently fork the chain.
             raise ValueError(
-                f"last line of audit log {self.path} is not a valid record (torn write?). "
-                "Run `agentsec audit verify` on it, then repair it or start a new file."
+                f"last line of audit log {path} is not a valid record (torn write?). "
+                "Run `agentsec audit verify` on it, then repair it or start a new file (move the "
+                "log and its .seg-* files away)."
             )
         return record
 
-    def _tail(self) -> tuple[list[bytes], int | None]:
+    @staticmethod
+    def _tail(path: Path) -> tuple[list[bytes], int | None]:
         """The last two non-blank lines, and the offset of the last one if it has no newline.
 
         Reads backwards from the end: every hook invocation resumes the chain, and reading
         the whole of a growing log each time made every call slower than the one before.
         """
         block = 1 << 16
-        with self.path.open("rb") as fh:
+        with path.open("rb") as fh:
             size = fh.seek(0, os.SEEK_END)
             while True:
                 start = max(0, size - block)
@@ -382,6 +663,11 @@ class TeeSink:
     def last_record(self) -> dict[str, Any] | None:
         return self._primary.last_record()
 
+    def first_record(self) -> dict[str, Any] | None:
+        """For the check that a log which starts keyed has not been continued unkeyed."""
+        first = getattr(self._primary, "first_record", None)
+        return first() if first else None
+
     @property
     def chain_key(self) -> str | None:
         return getattr(self._primary, "chain_key", None)
@@ -391,19 +677,31 @@ class RetrySink:
     """Delivers records to a secondary sink in order, keeping the ones it could not deliver.
 
     ``write`` never raises. Undelivered records wait in ``backlog`` and go out, oldest first,
-    on the next ``write`` or ``flush``. shortcut: the backlog is in memory and unbounded, so a
-    restart loses it (the local file still has every record); bound it if outages run for hours.
+    on the next ``write`` or ``flush``. Past ``max_backlog`` the oldest are dropped and counted in
+    ``dropped``. The backlog is in memory, so a restart loses it (the local file still has every
+    record): :class:`~agentsec.middleware.siem.BackgroundSink` can resume from that file.
     """
 
-    def __init__(self, sink: AuditSink, clock: Callable[[], float] = time.time) -> None:
+    def __init__(
+        self,
+        sink: AuditSink,
+        clock: Callable[[], float] = time.time,
+        *,
+        max_backlog: int = 100_000,
+    ) -> None:
         self._sink = sink
         self._clock = clock
+        self._max = max_backlog
+        self.dropped = 0
         self._lock = threading.Lock()
         self._pending: deque[dict[str, Any]] = deque()
         self._last_ok = clock()
 
     def write(self, record: dict[str, Any]) -> None:
         with self._lock:
+            if len(self._pending) >= self._max:
+                self._pending.popleft()
+                self.dropped += 1
             self._pending.append(record)
         self.flush()
 
@@ -466,11 +764,181 @@ def rotation_sig(old_key: bytes, seq: Any, prev_hash: Any, old_kid: str, new_kid
     return hmac.new(old_key, _canonical(msg), hashlib.sha256).hexdigest()
 
 
-def _kept(text: str, limit: int, cut: bool) -> str:
-    """The first ``limit`` chars of redacted ``text``. Of a text cut before redaction, also
-    REDACT_LOOKAHEAD fewer than it has: a secret the cut split may not have matched, and a
-    long redaction before it (a key block) would otherwise shift it into the kept part."""
-    return text[: max(min(limit, len(text) - REDACT_LOOKAHEAD), 0) if cut else limit]
+# The end of a cut text that may be the start of a secret no rule matches without its end (a JWT
+# needs its last part, a URL password its "@"): a run of token characters, or a URL password as
+# the url_credentials rule reads one, with any character but a blank, a slash or a quote that
+# closes the URL (so minified JSON after a URL is not one). The user name before it may hold
+# such quotes in pairs (https://"me":...): the JSON after a URL starts with an odd one.
+_RUN_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._~+/=%-"
+_URL_CHAR = r"[^\s/@\"'<>`]|" + _URL_QUOTE
+_USER_RUN = r"[^\s:/@\"'<>`]*+"
+_QUOTED_USER = rf"{_USER_RUN}(?:(?:[\"'`]{_USER_RUN}[\"'`]|<{_USER_RUN}>){_USER_RUN})++"
+_OPEN_URL_PASSWORD = re.compile(
+    rf":(?:\\*+/){{2}}(?:{_QUOTED_USER}|(?:(?!:)(?:{_URL_CHAR}))*+):"
+    rf"((?:{_URL_CHAR})*+(?:@(?:(?![?#])(?:{_URL_CHAR}))*+)*+[\"'<>`]?)\Z"
+)
+
+
+# A \u, \U or \x escape the cut split, with the first half of its surrogate pair if any, or a
+# split terminal colour code.
+_SPLIT_ESCAPE = re.compile(
+    r"(?<!\\)(?:\\++u[dD][89abAB][0-9a-fA-F]{2})?\\++(?:[uU][0-9a-fA-F]{0,7}|x[0-9a-fA-F]?)?\Z"
+    r"|\x1b\[[0-?]{0,64}\Z"
+)
+
+
+def _open_secret(text: str) -> int:
+    """Where a secret that the end of ``text`` may have cut starts (its length: none), in any
+    view the rules read: as written, with its escapes decoded (as _redact_escaped decodes them),
+    and each of those folded."""
+    found = len(text)
+    level = text
+    maps: list[list[int]] = []
+    while True:
+        end = m.start() if (m := _SPLIT_ESCAPE.search(level)) else len(level)
+        head = level[:end]
+        runs = [_FOLD_RUN, *_join_runs(head)]
+        nul_free = head.replace("\x00", "\x01")  # a NUL does not end a token
+        folds = [_folded(nul_free, _scan_fold_char, run) for run in runs]
+        for view, origin in ((head, None), *folds):
+            url = _OPEN_URL_PASSWORD.search(view)
+            at = min(len(view.rstrip(_RUN_CHARS)), url.start(1) if url else len(view))
+            if at == len(view):
+                continue
+            at = at if origin is None else origin[at]
+            for pos in reversed(maps):  # back to where the escape that wrote it starts
+                at = bisect.bisect_left(pos, at)
+            found = min(found, at)
+        decoded = _REPR_ESCAPE.sub(_unescape, level) if len(maps) < 3 else level
+        if decoded == level:
+            return found
+        maps.append(_decode_map(level))
+        level = decoded
+
+
+# A value in quotes that a rule reads over several lines, or as a table's cell, only where its
+# quote closes. How a text may write each quote (as it is, or escaped), and what holds one but
+# closes nothing.
+_QUOTE_FORMS = {
+    "'": re.compile(r"['＇]|\\[uUx]0{0,6}27|&(?:apos|#)"),
+    '"': re.compile(r"[\"＂]|\\[uUx]0{0,6}22|&(?:quot|#)"),
+}
+_INNER_QUOTE = re.compile(r"\"\"|''|\\.")
+# What a rule may want after the closing quote: a table row's other cells (after a "#", which
+# starts a comment for the other rules, those of a table with pipes), or the line's end.
+# shortcut: up to 64 more cells; raise it if exports with wider rows turn up.
+_VALUE_ENDS = ("," * 64 + ";" * 64 + "\t" * 64 + "#" + "|" * 64, "\n")
+
+
+def _closed(raw: str) -> Iterator[tuple[str, str]]:
+    """``raw`` (a cut text) as it would read if a quoted value ended at the cut (its text, what
+    ends it), for each quote that may be open there: it is in ``raw`` and none closes in the last
+    part. Ordinary text rarely has one, so it is not read again."""
+    for quote, written in _QUOTE_FORMS.items():
+        head = raw.rstrip("\\" + quote)  # the cut may split a pair, here and before the tail
+        tail = _INNER_QUOTE.sub("", head[-(REDACT_LOOKAHEAD // 2) :])[1:]
+        if quote not in tail and written.search(raw) and _hinted(_LABEL_HINT, raw):
+            for end in _VALUE_ENDS:
+                yield head, quote + end
+    words = _open_heredocs(raw)
+    if words is None:
+        yield "", ""  # keep nothing
+    elif words:
+        # A \r\n in JSON (or &#13;&#10;, %0D%0A) cut in its second half would leave a \r in a line,
+        # which no rule reads.
+        head = _SPLIT_REF.sub("", _SPLIT_ESCAPE.sub("", raw))
+        yield head, "".join(f"\n{word}" for word in words) + "\n" + _REF_TAIL
+
+
+_HEREDOC_LINES = 256  # what a heredoc rule reads up to the closing word (formats._heredoc)
+# PowerShell's here-string (@" to a line that starts with "@) is one too: its word is "@.
+_HERE_OPEN = r"@([\"'])[ \t]*+\r?\n"
+_HEREDOC_OPEN = f"{HEREDOC_WORD}|{_HERE_OPEN}"
+_HEREDOC_HINT = re.compile(_HEREDOC_OPEN)
+# One under a credential name, as the rules read it. The opener is only looked at, as its word
+# may be the name of the next one (password = <<secret = <<EOT).
+_HEREDOC_SECRET = re.compile(
+    rf"(?:{_CREDENTIAL_LABEL}{_ESC_QUOTE}(?:{HERE_STRING_OP}(?=@)|{HEREDOC_OP})|{_READ}{_CREDENTIAL_LABEL}{_READ_HEREDOC})"
+    f"(?={_HEREDOC_OPEN})"
+)
+# A line that may be the end of one, as formats._HEREDOC reads it.
+_HEREDOC_LAST = re.compile(r"(?m)^[ \t]*+(?:([A-Za-z_]\w{0,63}+)[;,)\"`\]]*+[ \t]*+\r?$|([\"']@))")
+_NOT_BLANK = re.compile(r"(?m)^(?![ \t]*+\r?$)")
+# A percent escape or an HTML character reference (or a double-encoded one) the cut split.
+_SPLIT_REF = re.compile(r"(?:%(?:25)?[0-9A-Fa-f]?|&(?:(?i:amp);)?(?:#?\w{0,8})?)\Z")
+# The rules decode these only near one (views._windows). Written after the closing words, so that
+# the text up to them is read decoded, as it is when the next one is past the cut.
+_REF_TAIL = "&lt;%41"
+
+
+def _pct_char(m: re.Match[str]) -> str:
+    return chr(int(m[0][1:], 16))
+
+
+def _ref_char(m: re.Match[str]) -> str:
+    return _esc_char(m) or m[0]
+
+
+def _ref_views(view: str) -> Iterator[str]:
+    """``view``, and it with its percent escapes, or its JSON escapes and HTML references,
+    decoded once and twice, as views._pct_windows and _esc_windows decode them. The last two also
+    without the inline tags that shows, as scan._tag_view reads them."""
+    yield view
+    if "%" in view and (once := _PCT.sub(_pct_char, view)) != view:
+        yield from (once, _PCT.sub(_pct_char, once))
+    if ("&" in view or "\\" in view) and (once := _ESC.sub(_ref_char, view)) != view:
+        for shown in (once, _ESC.sub(_ref_char, once)):
+            yield shown
+            if INLINE_TAG.search(shown):
+                drawn = _folded(shown, _scan_fold_char, TAG_RUN)[0]
+                yield from (drawn, _ESC.sub(_ref_char, drawn))
+
+
+def _open_heredocs(raw: str) -> list[str] | None:
+    """The word of each heredoc (or here-string) assigned to a credential name in ``raw`` (a cut
+    text) that no line after it closes: the cut may have dropped that line. In the views the
+    rules read: as written, folded, without its control characters or inline HTML tags, each of
+    those as _ref_views decodes it, and all that with its escapes decoded (as _redact_escaped
+    decodes them). In the order to write them after ``raw``, one a line: the one with the most
+    lines first, so that each comes within the lines its rule reads. None if one does not."""
+    found: dict[str, int] = {}  # its lines so far
+    level = raw
+    for _ in range(4):
+        runs = [_FOLD_RUN, *_join_runs(level)]
+        folds = [_folded(level, _scan_fold_char, run)[0] for run in runs]
+        shown = dict.fromkeys((level, *folds))
+        for view in dict.fromkeys(v for text in shown for v in _ref_views(text)):
+            # Most text has none: two cheap tests before the names are looked for.
+            if _HEREDOC_HINT.search(view) is None or _LABEL_HINT.search(view) is None:
+                continue
+            opened = [
+                (m[2], m.end(2)) if m[2] else (m[3] + "@", m.end(3))
+                for m in _HEREDOC_SECRET.finditer(view)
+            ]
+            if not opened:
+                continue
+            closed = {m[1] or m[2]: m.start() for m in _HEREDOC_LAST.finditer(view)}
+            lines = [m.start() for m in _NOT_BLANK.finditer(view)]  # a value starts at one
+            breaks = [i for i, ch in enumerate(view) if ch == "\n"]
+            for word, at in opened:
+                if closed.get(word, -1) >= at:
+                    continue
+                first = bisect.bisect_left(lines, at)
+                size = 0
+                if first < len(lines):
+                    size = len(breaks) - bisect.bisect_left(breaks, lines[first]) + 1
+                # One more: the last line may be the start of the word. Any longer one is not
+                # read to its end in a text that is not cut either.
+                if size <= _HEREDOC_LINES + 1:
+                    found[word] = max(size, found.get(word, 0))
+        decoded = _REPR_ESCAPE.sub(_unescape, level) if "\\" in level else level
+        if decoded == level:
+            break
+        level = decoded
+    words = sorted(found, key=found.__getitem__, reverse=True)
+    if any(found[word] + n > _HEREDOC_LINES for n, word in enumerate(words)):
+        return None
+    return words
 
 
 class _RecordFullError(Exception):
@@ -575,6 +1043,10 @@ def _unique_keys(items: Iterable[tuple[str, Any]]) -> dict[str, Any]:
     return out
 
 
+class _Writer:
+    """One AuditLogger and its bind() copies, which share it: alive while any of them is."""
+
+
 @dataclass
 class _ChainHead:
     seq: int = 0
@@ -584,6 +1056,20 @@ class _ChainHead:
     secret: bytes | None = None
     kid: str | None = None
     ts: Any = None  # the last record's ts: a new process's anchoring cadence starts from it
+    sink: Any = None  # held if _HEADS knows it by id(), which must not be used again meanwhile
+    # Those that hold the head to its key. What only keeps it alive (a retry of a block no anchor
+    # took, the PDP between two requests) does not.
+    writers: weakref.WeakSet[_Writer] = field(default_factory=weakref.WeakSet)
+
+    def checkpoint(self, replica_id: str | None = None) -> dict[str, Any]:
+        with self.lock:
+            cp: dict[str, Any] = {"seq": self.seq - 1, "hash": self.prev_hash}
+            kid = self.kid  # read with seq and hash: a rotation changes all three
+        if replica_id is not None:
+            cp["replica_id"] = replica_id
+        if kid is not None:
+            cp["key_id"] = kid
+        return cp
 
 
 # Chain heads shared by every logger on one file in this process; an entry goes away with
@@ -762,13 +1248,22 @@ def log_unkeyed_start(logger: AuditLogger, component: str) -> None:
         )
 
 
+@functools.lru_cache(maxsize=256)
+def _redacted_code(text: str) -> str:
+    """A reason code through the built-in rules, once per code: every decision's record has one
+    from a small set, and the pass costs about 95 us. The rules read nothing but the text."""
+    return redact_text(text, raw=True)[0]
+
+
 def _blocking(record: Mapping[str, Any]) -> bool:
     """A block or deny that was enforced: anchored at once, not at the next cadence."""
     data = record.get("data")
     data = data if isinstance(data, Mapping) else {}
-    if "block" in (record.get("action"), data.get("action")) or data.get("verdict") == "deny":
+    event = str(record.get("event", ""))
+    action = None if ranked_by_data(event, data) else record.get("action")
+    if "block" in (action, data.get("action")) or data.get("verdict") == "deny":
         return True
-    return str(record.get("event", "")).endswith("_blocked") and data.get("enforced") is not False
+    return event.endswith("_blocked") and data.get("enforced") is not False
 
 
 class AuditLogger:
@@ -848,7 +1343,7 @@ class AuditLogger:
                         str(file_key),
                         "audit log %s is unkeyed (written before 1.0 or with "
                         "AGENTSEC_AUDIT_KEY=none): anyone who can write it can rebuild its "
-                        "chain. Move it aside to start a keyed log",
+                        "chain. Move it aside, with any .seg-* files of it, to start a keyed log",
                         file_key,
                     )
                 else:
@@ -890,18 +1385,17 @@ class AuditLogger:
         # their records interleave into a single chain instead of forking it. A sink with no
         # file behind it (memory, stream, callback) is shared by object: two loggers on one
         # such sink each started at seq 0 and wrote two interleaved chains that never verify.
-        # The id cannot be reused while the head lives, because every logger holding the
-        # head also holds the sink.
-        key = getattr(sink, "chain_key", None) or f"sink-object:{id(sink)}"
+        # The id cannot be reused while the head lives, because the head holds the sink.
+        path_key = getattr(sink, "chain_key", None)
+        key = path_key or f"sink-object:{id(sink)}"
         with _HEADS_LOCK:
             head = _HEADS.get(key)
-            shared = head is not None
             if head is None:
-                head = _ChainHead()
+                head = _ChainHead(sink=None if path_key else sink)
                 _HEADS[key] = head
         with head.lock:
             new_kid = key_id(chain_key) if chain_key is not None else None
-            if shared and head.kid != new_kid:
+            if head.writers and head.kid != new_kid:
                 # Another live logger writes this chain under another key (or none): taking
                 # the head would silently re-key or un-key what that logger writes.
                 raise ValueError(
@@ -917,7 +1411,8 @@ class AuditLogger:
                     # the key: appending unkeyed would carry the downgrade on.
                     raise ValueError(
                         "audit log starts HMAC-keyed but ends unkeyed (a downgrade); run "
-                        "`agentsec audit verify` on it with its key and start a new file"
+                        "`agentsec audit verify` on it with its key and start a new file (move the "
+                        "log and its .seg-* files away)"
                     )
             if last and chain_key is not None and not _keyed(last):
                 # Keying an unkeyed file in place let anyone with write access rewrite its
@@ -926,7 +1421,8 @@ class AuditLogger:
                 raise ValueError(
                     f"audit log {getattr(sink, 'path', '(this sink)')} is unkeyed (written before "
                     "1.0, which keys audit logs by default) and a keyed logger will not append "
-                    "to it: move it aside to start a new keyed log (verify the old one with "
+                    "to it: move it aside, with any .seg-* files of it, to start a new keyed log "
+                    "(verify the old one with "
                     "`agentsec audit verify --allow-unkeyed`), or set AGENTSEC_AUDIT_KEY=none "
                     "to keep logging unkeyed. See the CHANGELOG's 1.0.0 upgrade notes."
                 )
@@ -946,6 +1442,8 @@ class AuditLogger:
             head.ts = last.get("ts") if last else None
             head.secret = chain_key
             head.kid = new_kid
+            self._writer = _Writer()
+            head.writers.add(self._writer)
         self._head = head
 
     # -- public API --------------------------------------------------------
@@ -1052,7 +1550,10 @@ class AuditLogger:
             self.anchoring.observe(self, record, prev_ts=prev_ts)
             if _blocking(record):
                 # Anchored now: a deny is what an intruder most wants to cut from the tail.
-                self.anchoring.anchor(self, wait=True)
+                if hasattr(self.anchoring, "anchor_block"):  # not every stand-in has it
+                    self.anchoring.anchor_block(self)
+                else:
+                    self.anchoring.anchor(self, wait=True)
         if self.observer is not None:
             try:
                 self.observer(self, record)
@@ -1103,16 +1604,22 @@ class AuditLogger:
         cut = len(text) > TOP_FIELD_CHARS + REDACT_LOOKAHEAD
         if cut:  # as _redact_head: the cut tail is dropped and the kept part is short of it
             text = text[: TOP_FIELD_CHARS + REDACT_LOOKAHEAD]
+        raw = text
         if self._redact:
             try:
-                text = self._redact_escaped(_relabel_json(text))
+                if len(text) <= 64 and REASON_CODE.match(
+                    text
+                ):  # nothing in it to relabel or decode
+                    text = self._redact_data(_redacted_code(text))
+                else:
+                    text = self._redact_escaped(_relabel_json(text))
                 text = _redact_spans(text, _named_values(text))
             except RecursionError:
                 return "[REDACTED:too_deep]"
             except _RecordFullError:
                 return RECORD_CAP_MARKER
         if cut:
-            return f"{_kept(text, TOP_FIELD_CHARS, cut)}...sha256:{_sha256(text)}"
+            return f"{self._kept(text, TOP_FIELD_CHARS, raw)}...sha256:{_sha256(text)}"
         if len(text) > TOP_FIELD_CHARS:
             return f"{text[:TOP_FIELD_CHARS]}...sha256:{_sha256(text)}"
         return text
@@ -1156,18 +1663,8 @@ class AuditLogger:
     def checkpoint(self) -> dict[str, Any]:
         """Latest chain head. Anchor this outside the agent host's write reach
         (:mod:`agentsec.middleware.anchor` signs and anchors it automatically)."""
-        with self._head.lock:
-            cp: dict[str, Any] = {
-                "seq": self._head.seq - 1,
-                "hash": self._head.prev_hash,
-                "session_id": self._clean_key(self.session_id),
-            }
-            kid = self._head.kid  # read with seq and hash: a rotation changes all three
-        if self.replica_id is not None:
-            cp["replica_id"] = self._clean_key(self.replica_id)
-        if kid is not None:
-            cp["key_id"] = kid
-        return cp
+        replica = None if self.replica_id is None else self._clean_key(self.replica_id)
+        return {**self._head.checkpoint(replica), "session_id": self._clean_key(self.session_id)}
 
     # -- internals ---------------------------------------------------------
     def _clean_list(self, values: Iterable[Any], keep: bool) -> list[Any]:
@@ -1373,7 +1870,7 @@ class AuditLogger:
             if o is p:
                 out[i] = w
             elif len(w) > cap:
-                out[i] = _kept(o, self._max_field_chars, True)
+                out[i] = self._kept(o, self._max_field_chars, p)
         return out
 
     def _clean_item(self, key: Any, value: Any, keep: bool, labels: Sequence[str] = ()) -> Any:
@@ -1407,6 +1904,7 @@ class AuditLogger:
         cut = len(text) > self._max_field_chars + REDACT_LOOKAHEAD
         if cut:  # as _redact_head: the cut tail is dropped and the kept part is short of it
             text = text[: self._max_field_chars + REDACT_LOOKAHEAD]
+        raw = text
         if self._redact:
             try:
                 _spend(len(text))
@@ -1423,7 +1921,7 @@ class AuditLogger:
         ):
             return f"sha256:{_sha256(text)}"
         if cut:
-            return f"{_kept(text, self._max_field_chars, cut)}...sha256:{_sha256(text)}"
+            return f"{self._kept(text, self._max_field_chars, raw)}...sha256:{_sha256(text)}"
         if len(text) > self._max_field_chars:
             return f"{text[: self._max_field_chars]}...sha256:{_sha256(text)}"
         return text
@@ -1523,10 +2021,11 @@ class AuditLogger:
         out.append(deepest[cursor:])
         return self._redact_data("".join(out))
 
-    def _redact_head(self, text: str, keep_chars: int) -> tuple[str, int, bool]:
+    def _redact_head(self, text: str, keep_chars: int, end: str = "") -> tuple[str, int, bool]:
         """``text`` cut to ``keep_chars`` + REDACT_LOOKAHEAD, then redacted, so a huge string
-        costs what a short one does. Returns (text, its length with the cut tail counted,
-        whether it was cut)."""
+        costs what a short one does. ``end`` is read after it (_closed), but not as JSON: it
+        would close a string that holds the whole text. Returns (text, its length with the cut
+        tail counted, whether it was cut)."""
         size = len(text)
         cut = size > keep_chars + REDACT_LOOKAHEAD
         if cut:
@@ -1534,20 +2033,42 @@ class AuditLogger:
         if self._redact:
             _spend(len(text))
             # Data only: the actor (often an address) goes through _clean_key and stays.
-            text = self._redact_escaped(_relabel_json(text))
+            text = self._redact_escaped(_relabel_json(text) + end)
             # After the label rules, so a value they redact whole is not cut first.
             text = _redact_spans(text, _named_values(text))
         if not cut:
             return text, len(text), False
         return text, len(text) + size - keep_chars - REDACT_LOOKAHEAD, True
 
+    def _kept(self, text: str, limit: int, raw: str) -> str:
+        """The first ``limit`` chars of redacted ``text``, which was ``raw`` (cut), and
+        REDACT_LOOKAHEAD fewer than it has: a secret the cut split may not have matched, and a
+        long redaction before it (a key block) would otherwise shift it into the kept part. One
+        that may be longer than that is left out: only what the text redacted without it, or with
+        its closing quote, begins with too is kept. Found in ``raw``, as redaction may decode an
+        escape in it to a blank."""
+        end = max(min(limit, len(text) - REDACT_LOOKAHEAD), 0)
+        if not self._redact:
+            return text[:end]
+        at = _open_secret(raw)
+        # half: redactions inside it may lengthen it
+        heads = [(raw[:at], "")] if at < len(raw) - REDACT_LOOKAHEAD // 2 else []
+        try:
+            for part, close in itertools.chain(heads, _closed(raw)):
+                head = self._redact_head(part, len(part), close)[0]
+                end = min(end, len(os.path.commonprefix([text, head])))
+        except (_RecordFullError, RecursionError):
+            return ""
+        return text[:end]
+
     def _clean_str(self, text: str, keep: bool = False) -> Any:
+        raw = text[: self._max_field_chars + REDACT_LOOKAHEAD]
         text, length, cut = self._redact_head(text, self._max_field_chars)
         if not self._log_content and not keep and length > self._preview_chars:
             return {"sha256": _sha256(text), "length": length}
         if cut:
             return {
-                "truncated": _kept(text, self._max_field_chars, cut),
+                "truncated": self._kept(text, self._max_field_chars, raw),
                 "sha256": _sha256(text),
                 "length": length,
             }
@@ -2330,8 +2851,9 @@ class VerifyResult:
     records_checked: int
     first_bad_seq: int | None = None
     reason: str = ""
-    # keyed | unkeyed (intact) ; broken | truncated | unknown_key | unkeyed | key_required (failed;
-    # key_required alone means no key was given, a usage error)
+    # keyed | unkeyed (intact) ; broken | truncated | unknown_key | unkeyed | key_required |
+    # checkpoint_required (failed; the last two mean no key, or no checkpoint for start_seq, was
+    # given: usage errors)
     status: str = ""
 
 
@@ -2353,6 +2875,7 @@ def verify_records(
     keys: bytes | Iterable[bytes] | None = None,
     *,
     require_keyed: bool | None = None,
+    start_seq: int | None = None,
 ) -> VerifyResult:
     """Verify the chain. With ``checkpoint`` (from :meth:`AuditLogger.checkpoint`, kept off the
     host), the record at its ``seq`` must carry its ``hash``: a truncated or rebuilt log fails.
@@ -2365,6 +2888,12 @@ def verify_records(
     ``require_keyed`` (default: when ``keys`` are given): an unkeyed record fails with status
     ``unkeyed``, since anyone with write access could have written it. Otherwise ``status`` says
     ``keyed`` when the log ends in keyed records, ``unkeyed`` when anyone could have rebuilt it.
+
+    ``start_seq``: the log's earlier records were archived and it must begin exactly at this seq.
+    Nothing in it proves what came before, so a checkpoint at or after ``start_seq`` is needed
+    (verify its signature first, :func:`agentsec.middleware.anchor.verify_checkpoint`): every
+    record's hash commits to the ones before it, so that one proves the records up to it.
+    Checkpoints of the records left out are not checked.
     """
     ring = _keyring(keys)
     if require_keyed is None:
@@ -2393,13 +2922,25 @@ def verify_records(
             continue
         if wants.setdefault(want_seq, want_hash) != want_hash:
             return fail(want_seq, "two checkpoints disagree on this seq")
+    before: str | None = None  # the checkpoint of the record just before start_seq, if any
+    if start_seq is not None:
+        before = wants.get(start_seq - 1)
+        wants = {seq: digest for seq, digest in wants.items() if seq >= start_seq}
+        if not wants:
+            return fail(None, "no checkpoint at or after the start seq", "checkpoint_required")
     for rec in records:
         if not isinstance(rec, dict):
             return fail(None, "record is not a JSON object")
         seq = rec.get("seq")
         if expected_seq is not None and seq != expected_seq:
             return fail(seq, f"sequence gap: expected {expected_seq}")
+        if not checked and start_seq is not None:
+            if seq != start_seq or isinstance(seq, bool):
+                return fail(seq, f"the log does not begin at the start seq {start_seq}")
+            prev = str(rec.get("prev_hash")) if before is None else before
         if rec.get("prev_hash") != prev:
+            if not checked and start_seq is None and isinstance(seq, int) and seq > 0:
+                return fail(seq, f"the log begins at seq {seq}: an earlier segment is missing")
             return fail(seq, "prev_hash does not match previous record")
         claimed = rec.get("hash")
         body = {k: v for k, v in rec.items() if k != "hash"}
@@ -2416,6 +2957,8 @@ def verify_records(
                 # TAMPERED (exit 1), not a usage error, so alerting on exit 1 sees it.
                 return fail(seq, "no given chain key has this record's key_id", "unknown_key")
             rotated = rec.get("rotation")
+            if not checked and start_seq and isinstance(rotated, dict):
+                cur_kid = str(rotated.get("from"))  # archived with its record; sig checked below
             if (cur_kid is not None and kid != cur_kid) or rotated is not None:
                 # The key changes only by a rotation record the previous key signed.
                 old = ring.get(str(cur_kid))
@@ -2460,34 +3003,108 @@ def read_records(path: str | Path, bad: list[str], *, exact: bool = True) -> Ite
     ``exact``: also stop at a line that is not byte for byte what FileSink writes. The hash
     covers the parsed record, so a repeated key, an escaped character or extra whitespace would
     otherwise verify while grep and first-match readers saw something else.
+
+    The log's closed segments (``<path>.seg-*``) are read first, oldest first.
     """
+    # Opened before the segments are listed: if the logger closes this file meanwhile, it is
+    # still read here as the last one, and it and the newer ones in the list are left out.
+    with _open_active(path) as active:
+        closed: list[Path] = []
+        with contextlib.suppress(OSError):  # a folder that cannot be listed: a gap if any is there
+            closed = _older_segments(path, os.fstat(active.fileno()))
+        for segment in closed:
+            with segment.open(encoding="utf-8", newline="") as fh:
+                yield from _read_lines(fh, bad, exact, f"{segment.name} ")
+            if bad:
+                return
+        yield from _read_lines(active, bad, exact, f"{Path(path).name} " if closed else "")
+
+
+def _older_segments(path: str | Path, active: os.stat_result) -> list[Path]:
+    """The closed segments that come before the open file ``active``, which was at ``path``.
+
+    A list taken during a rotation can miss a segment and hold a newer one. So it counts only if
+    ``active`` is either still at ``path`` and not in the list (nothing was closed meanwhile), or
+    gone from ``path`` and in it. If not, it is taken again: once ``path`` leads elsewhere the
+    rename is done, and the next list has it."""
+    for _ in range(5):
+        listed = _segments(path)
+        try:  # after the list: what is still at ``path`` now was not closed while it was taken
+            moved = not os.path.samestat(os.stat(path), active)
+        except OSError:  # renamed, and the next file is not made yet
+            moved = True
+        at = next((i for i, (_, info) in enumerate(listed) if os.path.samestat(info, active)), None)
+        if moved == (at is not None):
+            listed = listed[:at]
+            break
+        time.sleep(0.01)
+    # Else a hard link (both names lead to one file) or another tool moved it: all are read, so
+    # what is wrong breaks the chain. An empty one is left out, not opened later: it may be the
+    # name _rotate took, which leads to ``active`` itself after the rename.
+    return [segment for segment, info in listed if info.st_size]
+
+
+def _whole_lines(fh: TextIO) -> Iterator[str]:
+    """The lines of ``fh``. One with no newline is the last: it is read again until it has one,
+    as the logger may be writing it (empty if the logger took a failed append back).
+
+    What is added after it is not read: a writer could otherwise make every line a last one to
+    wait for, and hold off the verdict for ever."""
+    for line in fh:
+        if line.endswith(("\n", "\r")):
+            yield line
+            continue
+        start = fh.buffer.tell() - len(line.encode())
+        for _ in range(5):
+            time.sleep(0.01)
+            fh.seek(start)
+            line = fh.readline()  # noqa: PLW2901
+            if not line or line.endswith("\n"):
+                break
+        yield line
+        return
+
+
+def _open_active(path: str | Path) -> TextIO:
+    # newline="": a lone CR still ends a line here but stays on it, so the exact check sees it.
+    # Readers that split on LF would see the records it joins as one line.
+    for _ in range(5):  # a busy logger may be rotating again at the next try
+        try:
+            return Path(path).open(encoding="utf-8", newline="")
+        except (FileNotFoundError, PermissionError) as e:
+            if isinstance(e, FileNotFoundError) and not _segments(path):
+                raise
+            # The logger may be between closing one file and making the next. Windows denies the
+            # open while the file is being renamed.
+            time.sleep(0.01)
+    return Path(path).open(encoding="utf-8", newline="")
+
+
+def _read_lines(fh: TextIO, bad: list[str], exact: bool, where: str) -> Iterator[Any]:
     # One record in memory at a time: a production log can be larger than RAM.
     lineno = 0
     try:
-        # newline="": a lone CR still ends a line here but stays on it, so the exact check sees
-        # it. Readers that split on LF would see the records it joins as one line.
-        with Path(path).open(encoding="utf-8", newline="") as fh:
-            for lineno, line in enumerate(fh, start=1):  # noqa: B007 - read in the except
-                if not line.strip():
-                    continue
-                try:
-                    record = json.loads(line)
-                except (ValueError, RecursionError):  # bad JSON, a huge int, deep nesting
-                    bad.append(f"line {lineno} is not valid JSON")
-                    return
-                text = line[:-2] if line.endswith("\r\n") else line.removesuffix("\n")
-                try:
-                    canonical = _line(record) if exact else text
-                except (ValueError, RecursionError):  # Python 3.14 reads nesting it cannot write
-                    bad.append(f"line {lineno} is not valid JSON")
-                    return
-                if text != canonical:
-                    bad.append(f"line {lineno} is not in the form the audit logger writes")
-                    return
-                yield record
+        for lineno, line in enumerate(_whole_lines(fh), start=1):  # noqa: B007 - read in the except
+            if not line.strip():
+                continue
+            try:
+                record = json.loads(line)
+            except (ValueError, RecursionError):  # bad JSON, a huge int, deep nesting
+                bad.append(f"{where}line {lineno} is not valid JSON")
+                return
+            text = line[:-2] if line.endswith("\r\n") else line.removesuffix("\n")
+            try:
+                canonical = _line(record) if exact else text
+            except (ValueError, RecursionError):  # Python 3.14 reads nesting it cannot write
+                bad.append(f"{where}line {lineno} is not valid JSON")
+                return
+            if text != canonical:
+                bad.append(f"{where}line {lineno} is not in the form the audit logger writes")
+                return
+            yield record
     except UnicodeDecodeError:
         # The logger only writes ASCII-escaped JSON, so invalid UTF-8 was put there by hand.
-        bad.append(f"line {lineno + 1} is not valid UTF-8")
+        bad.append(f"{where}line {lineno + 1} is not valid UTF-8")
 
 
 def verify_file(
@@ -2497,16 +3114,22 @@ def verify_file(
     keys: bytes | Iterable[bytes] | None = None,
     *,
     require_keyed: bool | None = None,
+    start_seq: int | None = None,
 ) -> VerifyResult:
-    """Verify a JSONL audit file. Malformed lines are reported as tampering.
+    """Verify a JSONL audit file and its closed segments (``<path>.seg-*``) as one chain.
+    Malformed lines are reported as tampering.
 
     ``records`` wraps the record stream, so a caller can read the records in the same pass.
-    ``checkpoint``, ``keys``, ``require_keyed``: see :func:`verify_records`.
+    ``checkpoint``, ``keys``, ``require_keyed``, ``start_seq``: see :func:`verify_records`.
     """
     bad: list[str] = []
     stream = read_records(path, bad)
     result = verify_records(
-        records(stream) if records else stream, checkpoint, keys, require_keyed=require_keyed
+        records(stream) if records else stream,
+        checkpoint,
+        keys,
+        require_keyed=require_keyed,
+        start_seq=start_seq,
     )
     if bad:  # the reader stopped there, so name it rather than a checkpoint "truncated"
         return VerifyResult(False, result.records_checked, None, bad[0], "broken")

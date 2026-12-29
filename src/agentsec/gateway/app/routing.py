@@ -9,7 +9,7 @@ from typing import Any
 from agentsec.gateway.app import common  # MAX_CONCURRENT_UPSTREAM: one patch point
 from agentsec.gateway.app.admin import _Admin
 from agentsec.gateway.app.common import HttpError, Receive, Scope, Send
-from agentsec.gateway.app.core import _check_origin_host
+from agentsec.gateway.app.core import _check_framing, _check_origin_host
 from agentsec.gateway.app.forwarding import _Forwarding
 from agentsec.gateway.identity import IdentityMixin
 from agentsec.gateway.identity import client_allowed as _client_allowed
@@ -30,6 +30,7 @@ class Gateway(IdentityMixin, _Admin, _Forwarding):
         request_id = uuid.uuid4().hex
         user, peer = None, _peer(scope)
         try:
+            _check_framing(scope)  # before every route: /healthz keeps the connection too
             path, method = scope["path"], scope["method"]
             if path == "/healthz" and method == "GET":
                 await self._json(send, 200, {"status": "ok"}, request_id)
@@ -56,8 +57,9 @@ class Gateway(IdentityMixin, _Admin, _Forwarding):
             async with self._slot(owner_key(user)):  # one person, every letter case
                 if path == "/v1/models" and method == "GET":
                     self._log_request(
-                        "gateway_models_listed", user, groups, policies, gp, request_id
-                    )
+                        "gateway_models_listed", user, groups, policies, gp, request_id,
+                        {"action": "allow"},
+                    )  # fmt: skip
                     data = [
                         {"id": n, "object": "model", "owned_by": "agentsec"}
                         for n in self.config.upstreams

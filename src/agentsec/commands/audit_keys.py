@@ -8,13 +8,15 @@ read a keyed log.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import shutil
 import sys
 import tempfile
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 from agentsec import _files
 from agentsec.middleware.anchor import (
@@ -31,12 +33,63 @@ from agentsec.middleware.ocsf import to_ocsf
 ORDER = 110
 
 
+@contextlib.contextmanager
+def only_writer(path: str | Path) -> Iterator[None]:
+    """Be the one process that writes the audit log ``path``, or raise OSError: two would fork its
+    chain. An OS lock on ``<path>.lock``, which a crash cannot leave held. ``serve``, ``pdp serve``,
+    ``pdp clear-session`` and ``audit-rotate`` take it. FileSink does not: several in one process
+    may share a file, and the Claude Code hook runs one process per call on one file, under its
+    own lock."""
+    from agentsec.integrations.claude_code import _try_lock
+
+    log = Path(os.path.realpath(path))
+    if _files.is_descriptor(path) or (log.exists() and not log.is_file()):
+        yield  # /dev/stdout, a pipe: no chain to resume
+        return
+    _files.make_dirs(log.parent, 0o750)
+    # Private: any account that can open the file can hold its lock, and keep the server down.
+    flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(f"{log}.lock", flags | os.O_CREAT | os.O_EXCL, _files.PRIVATE)
+        made = True
+    except FileExistsError:
+        fd = os.open(f"{log}.lock", flags)
+        made = False
+    try:
+        # One that root makes goes to the log's owner, or it would stop a service that runs as
+        # another user. Only a new one: a file found there may be a hard link to another.
+        if made and sys.platform != "win32" and os.geteuid() == 0:
+            owner = os.stat(log if log.exists() else log.parent)
+            # Root without CAP_CHOWN (a container that drops all) may not: it keeps the file.
+            with contextlib.suppress(OSError):
+                os.fchown(fd, owner.st_uid, owner.st_gid)
+        if not _try_lock(fd):
+            raise OSError(f"another process writes the audit log {log}: give each its own file")
+        yield
+    finally:
+        os.close(fd)
+
+
 def clean(text: str, limit: int = 300) -> str:
     """Log-derived text for a terminal: no control characters, bounded."""
     return "".join(c if c.isprintable() else "?" for c in text[:limit])
 
 
+def _seq(text: str) -> int:
+    seq = int(text)
+    if seq < 0:
+        raise ValueError
+    return seq
+
+
 def add_verify_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--start-seq",
+        type=_seq,
+        metavar="N",
+        help="the segments before record N were archived: the log must begin exactly at N. Needs "
+        "--pubkey and a --checkpoint at or after N; the earlier records are not checked",
+    )
     parser.add_argument(
         "--key",
         action="append",
@@ -137,6 +190,12 @@ def _verify(
     """Verify ``args.file`` under ``--key``, ``--checkpoint``, ``--pubkey``, ``--require-keyed``:
     the result, or an exit code (1 bad signature, 2 usage error), and the checkpoints."""
     checkpoints: list[dict[str, Any]] = []
+    for name in ("checkpoint", "pubkey"):
+        value = getattr(args, name, None)
+        if value is not None and not str(value).strip():
+            # Read as left out, it would let a cut log or a forged checkpoint pass.
+            print(f"error: --{name} is empty (an unset variable?)", file=sys.stderr)
+            return 2, checkpoints
     try:
         if getattr(args, "checkpoint", None):
             loaded = _load_checkpoints(args.checkpoint)
@@ -152,6 +211,16 @@ def _verify(
                 if not all(verify_checkpoint(cp, public) for cp in checkpoints):
                     print("FAIL: checkpoint signature is missing or invalid", file=sys.stderr)
                     return 1, checkpoints
+            elif getattr(args, "start_seq", None) is not None:
+                print(
+                    "error: --start-seq needs --pubkey: an unsigned checkpoint proves nothing "
+                    "about the records left out",
+                    file=sys.stderr,
+                )
+                return 2, checkpoints
+        elif getattr(args, "start_seq", None) is not None:
+            print("error: --start-seq needs --checkpoint and --pubkey", file=sys.stderr)
+            return 2, checkpoints
         elif getattr(args, "pubkey", None):
             print("error: --pubkey needs --checkpoint", file=sys.stderr)
             return 2, checkpoints
@@ -165,6 +234,7 @@ def _verify(
             checkpoint=checkpoints,
             keys=keys,
             require_keyed=bool(getattr(args, "require_keyed", False) or keyed_cp or explicit_key),
+            start_seq=getattr(args, "start_seq", None),
         )
         if (
             fallback_only
@@ -193,10 +263,13 @@ verify = _verify
 
 
 def failed(result: VerifyResult) -> int | None:
-    """The exit code for a failed verification (2: keyed log and no key given; 1: tampered),
+    """The exit code for a failed verification (2: no key, or no checkpoint it needs; 1: tampered),
     after printing why; None when it passed. Shared by verify, summary and export."""
     if result.status == "key_required":
         print(f"error: {clean(result.reason)}; pass --key", file=sys.stderr)
+        return 2
+    if result.status == "checkpoint_required":
+        print(f"error: {clean(result.reason)}: give --start-seq a later anchor", file=sys.stderr)
         return 2
     if not result.ok:
         _tampered(result)
@@ -212,6 +285,12 @@ def warn_unkeyed(file: Any) -> None:
     )
 
 
+def note_start(args: argparse.Namespace, out: IO[str] | None = None) -> None:
+    """Say which records ``--start-seq`` left out (they were archived), if any."""
+    if start := getattr(args, "start_seq", None):
+        print(f"NOT CHECKED: records 0 to {start - 1} (before --start-seq)", file=out)
+
+
 def run_verify(args: argparse.Namespace) -> int:
     """``agentsec audit verify``: 0 intact, 1 tampered/truncated/policy fail, 2 usage error."""
     result, checkpoints = _verify(args)
@@ -224,13 +303,16 @@ def run_verify(args: argparse.Namespace) -> int:
         print("FAIL: no records to verify; pass --allow-empty if expected", file=sys.stderr)
         return 2
     print(f"OK: {result.records_checked} record(s), chain intact ({result.status})")
+    start = getattr(args, "start_seq", None) or 0
+    note_start(args)
     if result.status == "unkeyed":
         warn_unkeyed(args.file)
+    checkpoints = [cp for cp in checkpoints if int(cp["seq"]) >= start - 1]  # those checked
     if checkpoints:
         # A signature proves who made a checkpoint, not that it is the newest: an older one
         # replayed hides a cut tail. Pass the whole anchor directory, so every anchor is checked.
         newest = max(checkpoints, key=lambda cp: int(cp["seq"]))
-        tail = result.records_checked - 1 - int(newest["seq"])
+        tail = start + result.records_checked - 1 - int(newest["seq"])
         print(
             f"anchored through seq {newest['seq']} ({clean(str(newest.get('ts', '?')))}); "
             f"{tail} record(s) after it are not anchored ({len(checkpoints)} anchor(s) checked)."
@@ -296,12 +378,24 @@ def cmd_export(args: argparse.Namespace) -> int:
         if out is spool:
             spool.seek(0)
             shutil.copyfileobj(spool, sys.stdout)
+    note_start(args, sys.stderr)
     if result.status == "unkeyed" and result.records_checked:
         warn_unkeyed(args.file)
     return 0
 
 
 def cmd_rotate(args: argparse.Namespace) -> int:
+    with contextlib.ExitStack() as held:
+        if Path(args.file).is_file():  # else no log to rotate, which _rotate reports
+            try:
+                held.enter_context(only_writer(args.file))
+            except OSError as exc:
+                print(f"error: {clean(str(exc))}", file=sys.stderr)
+                return 2
+        return _rotate(args)
+
+
+def _rotate(args: argparse.Namespace) -> int:
     """Append a signed key rotation record to a stopped agent's keyed log (one writer per file),
     after the whole log verifies under the given keys. Anchored as the agent would anchor it
     (``AGENTSEC_AUDIT_ANCHOR_*``); exit 1 if that anchor fails."""

@@ -255,3 +255,11 @@ def test_shared_risk_window_checks_a_bounded_number_of_messages():
     again = window.novel("alice", messages)
     cut = 1000 - risk.MAX_SHARED_NOVEL_CHECKS
     assert again[:cut] == [True] * cut and again[cut:] == [False] * risk.MAX_SHARED_NOVEL_CHECKS
+
+    # Runs flagged as joined: one check each, and that many of their trimmed forms in all.
+    store.calls, run = 0, [f"t{i}" for i in range(200)]
+    assert window.novel("alice", [["a", "b", "c"], run], runs=True) == [True, True]
+    assert store.calls == 2 + risk.MAX_SHARED_NOVEL_CHECKS
+    noted = risk.MAX_SHARED_NOVEL_CHECKS - 1  # one went to the first run
+    ends = [["b", "c"], run[noted:], run[noted + 1 :]]
+    assert window.novel("alice", ends, runs=True) == [False, False, True]

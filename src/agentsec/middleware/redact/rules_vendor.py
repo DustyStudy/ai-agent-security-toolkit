@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
+import functools
 import re
 from dataclasses import replace
 
 from agentsec.middleware.redact.fragments import (
     _AUTH_PARAM,
     _AUTH_PARAMS,
+    _CURL_PROXY,
     _CURL_USER,
     _EDGE_END,
     _EDGE_START,
     _ESC_QUOTE,
     _HDR_SEP,
     _REDACTED,
+    _client,
     _mixed,
 )
 from agentsec.middleware.redact.rule import (
@@ -25,8 +28,80 @@ from agentsec.middleware.redact.rule import (
     _in_jwk,
     _Rule,
 )
-from agentsec.middleware.redact.rules_context import _CONTEXT_RULES
+from agentsec.middleware.redact.rules_context import _CONTEXT_RULES, _with_lead
 from agentsec.middleware.redact.values import _list_rule, _not_a_reference
+
+# After a scheme: the marks that close Markdown around it, and those that open the value's own.
+_SCHEME_END = r"[*_`]{0,3}+\s+[*`]{0,3}+"
+# What a token goes on through after a character outside the token set (Laravel Sanctum's
+# "7|<token>"): only while more of it follows, so closing punctuation stays, and not into an
+# HTML reference or the next field (&user=, ,host:).
+_AUTH_TAIL = (
+    r"(?:(?!&#?\w{1,10};|[&,;][\w.-]{1,64}(?::|=[^\s=\"']))"
+    r"[|!$*@#,;()&^?%]++[._~+/=:-]*+[A-Za-z0-9][A-Za-z0-9._~+/=:-]*+)*+"
+)
+
+
+@functools.cache
+def _cookie_to(escapes: int, quote: str, doubled: bool = True) -> re.Pattern[str]:
+    """A cookie header's text in a string that ``quote`` after ``escapes`` backslashes closes
+    ("": in no string, so to the line end). That quote belongs to the value between two word
+    characters (note=it's), as a pair right after the "=" (sid="..."), or written as one in such
+    a string (``doubled``: '' and "" in YAML, SQL and CSV, `" in PowerShell, '\\'' and '"'"' in a
+    shell) with a later one to close it; any other quote always does. A line folded after a ";"
+    goes on."""
+    fold = r"(?<=;)\r?\n[ \t]+(?=[^\s=;,:\"']{1,256}=)"
+    if not quote:
+        return re.compile(r"(?:[^\r\n]|" + fold + ")*+")
+    closer = r"\\" * escapes + quote
+    char = (
+        r"[^\r\n\\"
+        + quote
+        + "]|"
+        # A quote behind more backslashes is one level deeper: content.
+        + (rf"\\{{{escapes + 1},}}+{quote}|\\++(?!{quote})" if escapes else r"\\[^\r\n]?")
+    )
+    if doubled:
+        other = '"' if quote == "'" else "'"
+        inner = rf"(?:\\{{1,7}}{quote}|\\{{0,7}}{other}\\{{0,7}}{quote}\\{{0,7}}{other})?"
+        char += rf"|(?:{closer}{inner}{closer}|(?<=`){closer})(?=(?:{char})*+{closer})"
+    return re.compile(
+        rf"(?:{char}|{fold}|(?<=\w){closer}(?=\w)"
+        rf"|(?<==){closer}(?![\s,;:)}}\]>])(?:{char})*+{closer}(?=[\s,;<)}}\]]|\\{{0,7}}[\"']|\Z))*+"
+    )
+
+
+def _cookie_rest(m: re.Match[str]) -> re.Pattern[str]:
+    """The cookies after the first name. The quote that ends them opened right before them, or is
+    the last one on the line before the header, if it looks like an opening one."""
+    s, start = m.string, m.start()
+    if m[1]:
+        return _cookie_to(len(m[1]) - 1, m[1][-1])
+    floor = max(s.rfind("\n", 0, start) + 1, start - 4096)
+    at = max(s.rfind('"', floor, start), s.rfind("'", floor, start))
+    if at < 0:
+        return _cookie_to(0, "")
+    first = at
+    while first > floor and at - first < 7 and s[first - 1] == "\\":
+        first -= 1
+    opens = first == floor or s[first - 1] in " \t=:([{,>+"
+    if at + 1 == start or (opens and not s[at + 1].isspace()):
+        # A header in a doubled quote ("{""h"": ""Cookie: a=b""}") ends at the next pair.
+        return _cookie_to(at - first, s[at], s[at - 1 : at] != s[at])
+    return _cookie_to(0, "")
+
+
+# A cookie header's opening quote (group 1) and first name (group 2). Blanks may stand before the
+# "=" (RFC 6265 drops them). On both its sides only in Set-Cookie: "cookie: string = x" is code.
+_COOKIE_FIRST = (
+    # A cookie already redacted does not clear the ones after it.
+    r"(?:[rb]{0,2}(\\{0,7}[\"']))?(?:\[REDACTED:[a-z0-9_]+\][;,][ \t]*)*+"
+    + _REDACTED
+    + r"([^\s=;,\"'\\]{1,256}(?:=|[ \t]{1,8}=(?![\s=])))"
+)
+
+# Also right behind an escaped line break or tab of a JSON string, whose n or t is a letter.
+_NUMBER_START = r"(?:(?<![A-Za-z0-9])|(?<=\\[nrt]))"
 
 _VENDOR_RULES: tuple[_Rule, ...] = (
     # smbclient -U user%password.
@@ -35,7 +110,8 @@ _VENDOR_RULES: tuple[_Rule, ...] = (
         "secret",
         re.compile(
             _EDGE_START
-            + r"smbclient\b[^\n]{0,200}?[\s\"'](?:-U|--user)(?:=|[ \t]+)[\"']?[^\s%\"']{1,256}%"
+            + _client("smbclient")
+            + r"[\s\"'](?:-U|--user)(?:=|[ \t]+)[\"']?[^\s%\"']{1,256}%"
             + _REDACTED
             + r"([^\s\"']+)"
         ),
@@ -53,39 +129,26 @@ _VENDOR_RULES: tuple[_Rule, ...] = (
         check=_not_a_reference,
         group=1,
     ),
-    _Rule(
-        "cli_credential",
-        "secret",
-        re.compile(_CURL_USER + r"[^\s:\"']+:" + _REDACTED + r"([^\s\"']+)"),
-        group=1,
-    ),
-    _Rule(
-        "cli_credential",
-        "secret",
-        re.compile(_CURL_USER + r"\"[^\":\n]*:" + _REDACTED + r"((?:[^\"\\\n]|\\.)+)"),
-        group=1,
-    ),
-    _Rule(
-        "cli_credential",
-        "secret",
-        re.compile(_CURL_USER + r"'[^':\n]*:" + _REDACTED + r"([^'\n]+)"),
-        group=1,
-    ),
-    _Rule(
-        "cli_credential",
-        "secret",
-        # In backslash-escaped quotes (a JSON argv array inside a JSON string).
-        re.compile(
-            _CURL_USER + r"\\{1,7}\"[^\"\\\n:]*:" + _REDACTED + r"((?:[^\"\\\n]|\\(?!\\{0,6}\"))+)"
-        ),
-        group=1,
+    *(
+        _Rule("cli_credential", "secret", re.compile(option + user + _REDACTED + value), group=1)
+        for option in (_CURL_USER, _CURL_PROXY)
+        for user, value in (
+            (r"[^\s:\"']+:", r"(?!\$')([^\s\"']+)"),
+            # The quote around both, or the password alone (bob:"x").
+            (r"(?:\"[^\":\n]*:|[^\s:\"']+:\"(?![\s,;)\]]))", r"((?:[^\"\\\n]|\\.)+)"),
+            (r"(?:'[^':\n]*:|[^\s:\"']+:'(?![\s,;)\]]))", r"([^'\n]+)"),
+            # The shell's $'...', which has backslash escapes.
+            (r"(?:\$'[^':\n]*:|[^\s:\"']+:\$')", r"((?:[^'\\\n]|\\.)+)"),
+            # In backslash-escaped quotes (a JSON argv array inside a JSON string).
+            (r"\\{1,7}\"[^\"\\\n:]*:", r"((?:[^\"\\\n]|\\(?!\\{0,6}\"))+)"),
+        )
     ),
     _Rule(
         "authorization_header",
         "secret",
         # -H "Authorization: Bearer X" with a token shorter than the general rules accept.
         re.compile(
-            r"(?:-H|--header)[ \t]*(?:\\{0,7}[\"'])?(?i:(?:proxy-)?authorization):[ \t]*"
+            r"(?:-H|--header)[ \t]*(?:\$(?='))?(?:\\{0,7}[\"'])?(?i:(?:proxy-)?authorization):[ \t]*"
             r"(?:[A-Za-z][A-Za-z0-9-]*[ \t]+)?+"
             + _REDACTED
             + r"("
@@ -109,7 +172,9 @@ _VENDOR_RULES: tuple[_Rule, ...] = (
             + _EDGE_START
             + r"authorization"
             + _HDR_SEP
-            + r"basic\s+([A-Za-z0-9+/]{8,}={0,2})"
+            + "basic"
+            + _SCHEME_END
+            + r"([A-Za-z0-9+/]{8,}={0,2})"
         ),
         group=1,
     ),
@@ -123,11 +188,14 @@ _VENDOR_RULES: tuple[_Rule, ...] = (
             + _EDGE_START
             + r"(?:proxy-)?authorization"
             + _HDR_SEP
-            + r"(?:bearer|token|apikey|api-key|key|dpop|digest|hmac|negotiate|ntlm|sso-key)\s+"
+            + r"(?:bearer|token|apikey|api-key|key|dpop|digest|hmac|negotiate|ntlm|sso-key)"
+            + _SCHEME_END
             + _REDACTED
             + r"(?:\[REDACTED:[a-z0-9_]+\])*+("
             + _AUTH_PARAMS
-            + r"|[A-Za-z0-9._~+/=:-]+)"
+            + r"|[A-Za-z0-9._~+/=:-]+"
+            + _AUTH_TAIL
+            + ")"
         ),
         group=1,
     ),
@@ -140,11 +208,15 @@ _VENDOR_RULES: tuple[_Rule, ...] = (
             + _EDGE_START
             + r"authorization"
             + _HDR_SEP
-            + r"(?:[a-z][a-z0-9-]*\s+)?"
+            + r"(?:[a-z][a-z0-9-]*"
+            + _SCHEME_END
+            + ")?"
             + _REDACTED
             + r"(?:\[REDACTED:[a-z0-9_]+\])*+("
             + _AUTH_PARAMS
-            + r"|[A-Za-z0-9._~+/=:-]{12,})"
+            + r"|[A-Za-z0-9._~+/=:-]{12,}"
+            + _AUTH_TAIL
+            + ")"
         ),
         group=1,
     ),
@@ -419,7 +491,7 @@ _VENDOR_RULES: tuple[_Rule, ...] = (
     _Rule(
         "bearer_token",
         "secret",
-        re.compile(r"(?i)" + _EDGE_START + r"bearer\s+[A-Za-z0-9._~+/=-]{20,}"),
+        re.compile(r"(?i)" + _EDGE_START + r"bearer\s+(?:\d{1,20}\|)?[A-Za-z0-9._~+/=-]{20,}"),
     ),
     _Rule(
         "cookie_header",
@@ -431,24 +503,54 @@ _VENDOR_RULES: tuple[_Rule, ...] = (
             + _EDGE_START
             + r"(?:set-)?cookie"
             + _ESC_QUOTE
-            + r"[ \t]*:[ \t]*(?:[rb]{0,2}\\{0,7}[\"'])?"
-            + _REDACTED
-            + r"([^\s=;,\"'\\]{1,256}=(?:[^\r\n\"'\\]|\\(?!\\{0,6}[\"'])){0,4096})"
+            + r"[ \t]*:[ \t]*"
+            + _COOKIE_FIRST
         ),
-        group=1,
-        rest=_PATTERNS.compile("rest.cookie_header"),
+        group=2,
+        rest=_cookie_rest,
+    ),
+    _Rule(
+        "cookie_header",
+        "secret",
+        re.compile(
+            r"(?i)"
+            + _EDGE_START
+            + r"set-cookie"
+            + _ESC_QUOTE
+            + r"[ \t]*:[ \t]*(\\{0,7}[\"'])?"
+            + _REDACTED
+            + r"([^\s=;,\"'\\]{1,256}[ \t]{1,8}=[ \t]{1,8})(?=[^\s=;,])"
+        ),
+        group=2,
+        rest=_cookie_rest,
+    ),
+    _Rule(
+        "cookie_header",
+        "secret",
+        # The CGI variable: HTTP_COOKIE=sid=..., PHP's [HTTP_COOKIE] => and var_dump, phpinfo(),
+        # Django's debug page.
+        re.compile(
+            r"(?i)"
+            + _EDGE_START
+            + r"http_cookie\\{0,7}[\"']?\]?(?:[ \t]*(?:=>?|:)\s*+"
+            + r"|\s*+</t[dh]>\s*+<td(?:\s[^<>]{0,256})?>\s*+(?:<pre>\s*+)?)"
+            + r"(?:string\(\d{1,9}\)[ \t]*)?"
+            + _COOKIE_FIRST
+        ),
+        group=2,
+        rest=_cookie_rest,
     ),
     _list_rule(
         "cookie_header",
         r"(?i)" + _EDGE_START + r"(?:set-)?cookie" + _ESC_QUOTE + r"[ \t]*:[ \t]*",
-        r"(?=[^\s=;,\"'\\]{1,256}=)",
+        r"(?=[^\s=;,\"'\\]{1,256}[ \t]{0,8}=)",
     ),
     _Rule(
         "us_ssn",
         "pii",
         # 123-45-6789 or 123 45 6789, with the same separator twice.
         re.compile(
-            _EDGE_START + r"(?!000|666|9\d\d)\d{3}([- ])(?!00)\d{2}\1(?!0000)\d{4}" + _EDGE_END
+            _NUMBER_START + r"(?!000|666|9\d\d)\d{3}([- ])(?!00)\d{2}\1(?!0000)\d{4}" + _EDGE_END
         ),
     ),
     _Rule(
@@ -472,11 +574,11 @@ _VENDOR_RULES: tuple[_Rule, ...] = (
         # card ("<card> 2 items") does not make one too-long candidate.
         # shortcut: a 19-digit card written in groups is read as its first 16 digits; widen
         # the search if 19-digit cards in 4-4-4-4-3 form show up in practice.
-        re.compile(_EDGE_START + r"(?:\d[ -]?){12,18}?\d" + _EDGE_END),
+        re.compile(_NUMBER_START + r"(?:\d[ -]?){12,18}?\d" + _EDGE_END),
         check=lambda m: _card_ok(m.group()),
     ),
 )
-_RULES: tuple[_Rule, ...] = (*_CONTEXT_RULES, *_VENDOR_RULES)
+_RULES: tuple[_Rule, ...] = (*_CONTEXT_RULES, *map(_with_lead, _VENDOR_RULES))
 RULES = _RULES
 
 # Not in _RULES: the audit log redacts _RULES everywhere, and an email address is often the
@@ -522,7 +624,14 @@ _PREFIXED_RULES = tuple(
 )
 
 
-_RAW_RULES = tuple(
-    replace(r, pattern=re.compile(r.pattern.pattern, r.pattern.flags & ~re.UNICODE | re.ASCII))
-    for r in _RULES
-)
+@functools.cache
+def _ascii(pattern: re.Pattern[str]) -> re.Pattern[str]:
+    return re.compile(pattern.pattern, pattern.flags & ~re.UNICODE | re.ASCII)
+
+
+@functools.cache  # one object per lead: the scan knows it by its id
+def _ascii_lead(lead: tuple[re.Pattern[str], ...]) -> tuple[re.Pattern[str], ...]:
+    return tuple(map(_ascii, lead))
+
+
+_RAW_RULES = tuple(replace(r, pattern=_ascii(r.pattern), lead=_ascii_lead(r.lead)) for r in _RULES)

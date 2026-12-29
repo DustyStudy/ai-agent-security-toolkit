@@ -24,6 +24,7 @@ from agentsec.gateway.app.upstream import KEY_CHARS as _KEY_CHARS
 from agentsec.gateway.config import ConfigError, GatewayConfig, startup_secret
 from agentsec.gateway.proxy_jwt import ProxyJwtVerifier, TokenRejected
 from agentsec.middleware.audit import AuditLogger
+from agentsec.types import decided
 
 if TYPE_CHECKING:
     from agentsec.gateway.app.limits import AuditBudget as _AuditBudget
@@ -158,7 +159,13 @@ class IdentityMixin:
 
     def _log_auth_failed(self, request_id: str, reason: str, peer: str | None) -> None:
         if self._preauth_audit.allow(peer or ""):
-            self._audit.log("gateway_auth_failed", request_id=request_id, reason=reason, peer=peer)
+            self._audit.log(
+                "gateway_auth_failed",
+                decided("identity.unauthenticated", True),
+                request_id=request_id,
+                reason=reason,
+                peer=peer,
+            )
 
     def use_auth_failure_store(self, store: StateStore) -> None:
         """Where failed authentications are counted per client address (``state.url``)."""

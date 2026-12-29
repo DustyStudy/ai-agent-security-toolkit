@@ -29,6 +29,7 @@ from datetime import datetime
 from typing import IO, Any
 
 from agentsec import __version__
+from agentsec.types import ranked_by_data
 
 CEF_VERSION = 0
 MAX_VALUE_CHARS = 1023  # the CEF-recommended cap for free-text extension values
@@ -89,6 +90,7 @@ _EVENTS: dict[str, str] = {
     "mcp_tool_blocked": "MCP tool call blocked",
     "dlp_match": "Sensitive data detected",
     "audit_key_rotation": "Audit chain key rotated",
+    "pdp_session_clear_started": "PDP session reset started by operator",
     "pdp_session_cleared": "PDP session reset by operator",
 }
 
@@ -127,6 +129,7 @@ _SEVERITY: dict[str, int] = {
     "blocklist_stale": 5,
     "auth_rate_limited": 5,
     "audit_chain_unkeyed": 5,  # AGENTSEC_AUDIT_KEY=none: a deliberate downgrade
+    "audit_anchor_failed": 5,
     "profile_downgrade": 5,  # monitor allowed by --allow-monitor / AGENTSEC_ALLOW_MONITOR
     "approval_answered": 3,
     "injection_signal": 4,
@@ -161,6 +164,7 @@ _SEVERITY: dict[str, int] = {
     "mcp_request": 1,
     "mcp_list": 1,
     "audit_key_rotation": 3,
+    "pdp_session_clear_started": 3,
     "pdp_session_cleared": 3,  # an operator wiped taint: worth seeing, not an attack
 }
 
@@ -222,9 +226,10 @@ def outcome(record: dict[str, Any]) -> dict[str, Any]:
 
 def _record_severity(record: dict[str, Any], event: str, data: dict[str, Any]) -> int:
     """``severity``, raised to 6 for a record whose ``action`` is block or that a stricter
-    profile would have blocked (monitor mode), as the OCSF export ranks it."""
+    profile would have blocked (monitor mode), as the OCSF export ranks it. The records of
+    :func:`~agentsec.types.ranked_by_data` are ranked by their event and data alone."""
     sev = severity(event, data)
-    found = outcome(record)
+    found = outcome({"event": event, "data": data} if ranked_by_data(event, data) else record)
     if found.get("action") == "block" or found.get("would_block"):
         sev = max(sev, 6)
     return sev
@@ -233,10 +238,23 @@ def _record_severity(record: dict[str, Any], event: str, data: dict[str, Any]) -
 record_severity = _record_severity
 
 
+_ACT = {"allow": "allow", "ask": "needs_approval", "block": "deny"}
+
+
+def act(record: dict[str, Any]) -> str | None:
+    """A record's ``action`` (see :func:`outcome`) in the guard's verdict words. ``log`` with
+    ``would_block`` (monitor mode) is ``allow``, since nothing was stopped; any other ``log`` is
+    no decision."""
+    found = outcome(record)
+    if found.get("action") == "log":
+        return "allow" if found.get("would_block") else None
+    return _ACT.get(found.get("action", ""))
+
+
 def _epoch_ms(timestamp: Any) -> int | None:
     try:
         return int(datetime.fromisoformat(str(timestamp)).timestamp() * 1000)
-    except ValueError:
+    except (ValueError, OverflowError, OSError):  # the last two: out of the platform's range
         return None
 
 
@@ -267,12 +285,16 @@ def format_cef(
         fields.append(("suser", record["actor"]))
     if record.get("session_id"):
         fields.append(("deviceExternalId", record["session_id"]))
-    if "verdict" in data:
+    if (word := act(record)) is not None:
+        fields.append(("act", word))
+    elif "verdict" in data:  # a tool_decision from before 0.26, without an action
         fields.append(("act", data["verdict"]))
     if "tool" in data:
         fields += [("cs1", data["tool"]), ("cs1Label", "tool")]
-    if data.get("reasons"):
-        fields += [("cs2", "; ".join(map(str, data["reasons"]))), ("cs2Label", "reasons")]
+    if reasons := data.get("reasons"):
+        if not isinstance(reasons, list | tuple):  # the audit file was edited
+            reasons = [reasons]
+        fields += [("cs2", "; ".join(map(str, reasons))), ("cs2Label", "reasons")]
     if data.get("tool_session"):
         fields += [("cs5", data["tool_session"]), ("cs5Label", "guardSession")]
     if (code := outcome(record).get("reason_code")) is not None:

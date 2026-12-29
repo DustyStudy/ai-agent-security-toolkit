@@ -28,9 +28,16 @@ _TOOL_EVENTS = frozenset(
 
 def _ns(ts: Any) -> int | None:
     try:
-        return int(datetime.fromisoformat(str(ts)).timestamp() * 1_000_000_000)
-    except ValueError:
+        ns = int(datetime.fromisoformat(str(ts)).timestamp() * 1_000_000_000)
+    except (ValueError, OverflowError, OSError):  # the last two: out of the platform's range
         return None
+    return ns if 0 <= ns < 1 << 64 else None  # OTLP's fixed64 holds no other
+
+
+def _utf8(text: str) -> str:
+    """``text`` with each lone surrogate replaced: OTLP's strings are UTF-8, which cannot hold
+    one, and the SDK's exporter would drop every span in the batch with it."""
+    return text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
 
 
 def span_name_and_attributes(record: dict[str, Any]) -> tuple[str, dict[str, Any]]:
@@ -66,9 +73,15 @@ def span_name_and_attributes(record: dict[str, Any]) -> tuple[str, dict[str, Any
     for field in ("reason_code", "risk", "would_block", "replica_id"):
         if fields.get(field) is not None:
             attrs[f"agentsec.{field}"] = fields[field]
-    # OpenTelemetry attributes take only str, bool, int, float.
-    clean = {k: v for k, v in attrs.items() if isinstance(v, str | bool | int | float) and v != ""}
-    return name, clean
+    # OpenTelemetry attributes take only str, bool, int (OTLP: 64 bits), float.
+    clean = {
+        k: _utf8(v) if isinstance(v, str) else v
+        for k, v in attrs.items()
+        if isinstance(v, str | bool | int | float)
+        and v != ""
+        and not (isinstance(v, int) and not -(1 << 63) <= v < 1 << 63)
+    }
+    return _utf8(name), clean
 
 
 class OtelSink:

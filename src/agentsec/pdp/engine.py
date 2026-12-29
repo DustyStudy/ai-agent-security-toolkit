@@ -25,14 +25,18 @@ import json
 import logging
 import os
 import re
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from agentsec import profiles
+from agentsec.flow.check import ValueLabels
+from agentsec.flow.labels import Label
 from agentsec.integrations.claude_code import BLOCK, handle
 from agentsec.integrations.claude_code_git import prompt_secrets
+from agentsec.integrations.mcp import record_view
 from agentsec.middleware.audit import AuditLogger, FileSink
 from agentsec.middleware.classifier import build_scanner
 from agentsec.middleware.injection import InjectionScanner
@@ -89,6 +93,8 @@ def _tool_reason_code(reasons: list[str]) -> str:
         ("sensitive data in arguments", "tool.secret_in_args"),
         ("git commit", "tool.secret_in_args"),
         ("untrusted content", "flow.untrusted_to_sink"),
+        ("(flow.untrusted_to_sink)", "flow.untrusted_to_sink"),  # value labels
+        ("(flow.sensitive_to_sink)", "flow.sensitive_to_sink"),  # arguments nobody could read
         ("repeat sensitive data", "flow.sensitive_to_sink"),
         ("requires human approval", "tool.approval_required"),
     ):
@@ -136,6 +142,34 @@ class _Results(Session):
         self.found.append((source, found, windows, any_sink))
 
 
+class _ResultLabels(ValueLabels):
+    """The same for ``flow.value_labels``: untrusted data only (:class:`_Results` has the
+    sensitive), and none if ``wanted`` is false."""
+
+    def __init__(self, wanted: bool) -> None:
+        super().__init__()
+        self.wanted = wanted
+        self.found: list[tuple[Label, set[bytes] | None, set[bytes], set[bytes] | None]] = []
+
+    def record(
+        self,
+        source: str,
+        value: Any,
+        *,
+        untrusted: bool = True,
+        sensitive: bool = False,
+        strict: bool = False,
+    ) -> None:
+        if untrusted and self.wanted:
+            super().record(source, value, strict=strict)
+
+    def record_fingerprints(
+        self, label: Label, found: set[bytes] | None, windows: set[bytes], urls: set[bytes] | None
+    ) -> None:
+        if found is None or found or windows or urls:
+            self.found.append((label, found, windows, urls))
+
+
 @dataclass(frozen=True)
 class Tenant:
     """One caller's own settings. ``None``: the server's.
@@ -159,6 +193,7 @@ class Rules:
     block_approvals: bool
     output_guard: OutputGuard
     scanner: InjectionScanner
+    label_sinks: frozenset[str]
 
 
 TENANTS_VERSION = 1
@@ -280,6 +315,33 @@ def _warn_v026_sessions(state_dir: Path) -> None:
         )
 
 
+def _label_sinks(policy: Policy, block_approvals: bool) -> frozenset[str]:
+    """The tools ``flow.value_labels`` can refuse a call to that session taint does not refuse as
+    firmly. Only for these are labels kept and read: they cost more than the rest of a check."""
+    if not policy.flow.value_labels:
+        return frozenset()
+    # Taint may only ask where flow.action denies, unless asking blocks here anyway.
+    only_asks = policy.taint.action != "deny" and not block_approvals
+    taint = policy.taint.enabled and not (only_asks and policy.flow.action == "deny")
+    return frozenset(
+        name
+        for name, r in policy.tools.items()
+        if r.allow and (r.public_sink or r.side_effects) and not (r.side_effects and taint)
+    )
+
+
+@contextmanager
+def _own_faults() -> Iterator[None]:
+    """Raise a ValueError that is not the caller's (a damaged audit log or session record) as a
+    RuntimeError: the server answers a ValueError with a 400 that quotes it to the caller."""
+    try:
+        yield
+    except BadRequest:
+        raise
+    except ValueError as exc:
+        raise RuntimeError(f"{type(exc).__name__}: {exc}") from exc
+
+
 class Engine:
     """Answers the four checks for authenticated callers. Thread-safe, and safe across
     processes and replicas that share its state store."""
@@ -313,6 +375,7 @@ class Engine:
         self.sessions = StoreSessions(self.store)
         self.tenants: dict[str, Tenant] = dict(tenants or {})
         self.audit = audit
+        self._chain_head: Any = None
         self.signing_key = signing_key
         self.credential_ttl_s = credential_ttl_s
         self.audience = audience
@@ -348,7 +411,8 @@ class Engine:
             # Enforcing in monitor too: check_output then reports what would have been done.
             guard = self._explicit_guard or OutputGuard.default(profile=profile, report_only=False)
             self._checks[profile] = (guard, build_scanner(profile=profile))
-        return Rules(policy, profile, self._approvals(profile), *self._checks[profile])
+        block = self._approvals(profile)
+        return Rules(policy, profile, block, *self._checks[profile], _label_sinks(policy, block))
 
     def rules(self, caller: str) -> Rules:
         """The policy, profile and approval setting ``caller`` is checked under."""
@@ -372,7 +436,11 @@ class Engine:
         if self.audit:
             # AuditLogger serialises appends to one file within a process; across processes
             # each needs its own audit file.
-            AuditLogger(FileSink(self.audit), actor=caller).log(
+            log = AuditLogger(FileSink(self.audit), actor=caller)
+            # Kept alive between requests: the retry of a block no anchor took waits for it. Not
+            # the logger, which would hold the log to its key after a rotation.
+            self._chain_head = log._head
+            log.log(
                 "pdp_decision",
                 check=check,
                 action=out["action"],
@@ -382,6 +450,7 @@ class Engine:
             )
         return out
 
+    @_own_faults()
     def check_input(
         self, caller: str, body: dict[str, Any], *, session: str | None = None
     ) -> dict[str, Any]:
@@ -416,6 +485,7 @@ class Engine:
         with self.sessions.locked(key):
             self.sessions.taint(key, source)
 
+    @_own_faults()
     def check_tool_call(
         self, caller: str, body: dict[str, Any], *, session: str | None = None
     ) -> dict[str, Any]:
@@ -426,22 +496,26 @@ class Engine:
         if not isinstance(arguments, dict):
             raise BadRequest("'arguments' must be an object")
         rules = self.rules(caller)
+        key = self._session(caller, session)
         event = {
             "hook_event_name": "PreToolUse",
-            "session_id": self._session(caller, session),
+            "session_id": key,
             "tool_name": tool,
             "tool_input": arguments,
             "tool_use_id": _opt_str(body, "call_id") or "",
         }
-        result = handle(
-            event,
-            rules.policy,
-            self.state_dir,
-            audit=self.audit,
-            block_approvals=rules.block_approvals,
-            local_checks=False,
-            sessions=self.sessions,
-        )
+        labeled = tool in rules.label_sinks
+        with self.sessions.labels_turn(key) if labeled else nullcontext():
+            result = handle(
+                event,
+                rules.policy,
+                self.state_dir,
+                audit=self.audit,
+                block_approvals=rules.block_approvals,
+                local_checks=False,
+                sessions=self.sessions.with_labels() if labeled else self.sessions,
+                report_only=not profiles.enforcing(rules.profile),  # as _finish answers
+            )
         if result.exit_code == BLOCK:
             reason = result.stderr.removeprefix("agentsec policy: ")
             reasons = [r for r in reason.split("; ") if r]
@@ -471,6 +545,7 @@ class Engine:
                 out["reasons"] = [f"no credential: {exc}"]
         return self._finish(caller, "tool-call", out)
 
+    @_own_faults()
     def check_tool_result(
         self, caller: str, body: dict[str, Any], *, session: str | None = None
     ) -> dict[str, Any]:
@@ -496,19 +571,36 @@ class Engine:
             profile=rules.profile,
         )
         # Write-back data flow, as ToolGuard.record_result does in process: a later call that
-        # sends this result to a public sink is refused, on any replica. Only the merge holds
-        # the session lease: fingerprinting a large result can outlast it.
-        results = _Results()
-        ToolGuard(rules.policy).record_result(tool, body["result"], results)
-        if results.found:
+        # sends this result to a public sink is refused, on any replica. So are the value labels
+        # of an untrusted one. Only the merge holds the session lease: fingerprinting a large
+        # result can outlast it.
+        fresh = _ResultLabels(bool(rules.label_sinks))
+        results = _Results(flow=fresh)
+        ToolGuard(rules.policy).record_result(tool, record_view(body["result"]), results)
+        # Taint, as the call does when it is let through: the client may not have had it checked,
+        # or the policy may not know the tool (a search the model provider runs).
+        rule = rules.policy.tools.get(tool)
+        untrusted = rule is None or rule.returns_untrusted
+        if untrusted or results.found or fresh.found:
             key = event["session_id"]
-            with self.sessions.locked(key):
-                state = self.sessions.load(key)
-                before = _flow_state(state)
-                for source, found, windows, any_sink in results.found:
-                    state.record_fingerprints(source, found, windows, any_sink=any_sink)
-                if _flow_state(state) != before:
-                    self.sessions.save_flow(key, state)
+            turn = self.sessions.labels_turn(key) if fresh.found else nullcontext()
+            with turn, self.sessions.locked(key):
+                if untrusted:
+                    self.sessions.taint(key, tool)
+                if results.found:
+                    state = self.sessions.load(key)
+                    before = _flow_state(state)
+                    for source, found, windows, any_sink in results.found:
+                        state.record_fingerprints(source, found, windows, any_sink=any_sink)
+                    if _flow_state(state) != before:
+                        self.sessions.save_flow(key, state)
+                if fresh.found:
+                    labels = self.sessions.load_labels(key)
+                    known = labels.state
+                    for one in fresh.found:
+                        labels.record_fingerprints(*one)
+                    if labels.state != known:
+                        self.sessions.save_labels(key, labels)
         if result.stdout:
             context = json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"]
             return self._finish(
@@ -516,6 +608,7 @@ class Engine:
             )
         return self._finish(caller, "tool-result", decision("allow", None, []))
 
+    @_own_faults()
     def check_output(
         self, caller: str, body: dict[str, Any], *, session: str | None = None
     ) -> dict[str, Any]:

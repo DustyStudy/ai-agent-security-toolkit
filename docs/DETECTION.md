@@ -12,7 +12,7 @@ Every check reports one `agentsec.types.Outcome`:
 | `reason_code` | `<area>.<rule>`, dotted lowercase: `injection.pattern`, `injection.classifier`, `honeytoken.triggered`, `egress.not_allowlisted`. Required for anything but `allow`. |
 | `remediation` | One line: what to change if the result is wrong. |
 | `risk` | 0..1. NaN is read as 1. |
-| `would_block` | Set under profile `monitor`, where a `block` or `ask` is recorded as `log`. |
+| `would_block` | Set under profile `monitor`, where a `block` or `ask` is recorded as `log`, and by `AgentMiddleware(block_on_injection=False)`. |
 
 A risk score maps to an action through three tiers, `(0.3, 0.6, 0.85)` by default: below
 0.3 allow, below 0.6 log, below 0.85 ask, else block. A score that is not a number in 0..1 blocks.
@@ -66,7 +66,9 @@ scanner.outcome(text)  # Outcome: injection.pattern or injection.classifier
 - Long text is read in overlapping 1,500-character windows (64 at most; the last always covers
   the end); the highest window probability counts.
 - `score` is the larger of the regex score and the model probability. The text is flagged at
-  `classifier.threshold` (default 0.9) and the result names the signal `ml_classifier`.
+  `classifier.threshold` (default 0.9) and the result names the signal `ml_classifier`. Below it,
+  `AgentMiddleware.screen_input` passes the text and records a score in the `log` tier or above as
+  `log` with `injection.classifier`, without `would_block`: enforcing would pass it too.
 - If the model fails (crash, wrong output length, NaN) the regex result stands and
   `ml_classifier_error` is recorded; with `classifier.fail_closed: true` the text is flagged too
   (`injection.classifier_error`).
@@ -115,9 +117,14 @@ unavailable reader means the attachment was **not** screened. Limits: 20 MiB, 40
 20 pages, 20 frames of an animated or multi-page image, 10 s per OCR call, 20 s per attachment
 and 200,000 characters. `available` is also `False` when a limit left part of the file unread,
 so a GIF of more than 20 frames counts as not screened (`skipped` says why). So does a GIF whose
-own block structure is damaged or holds more frames than Pillow read.
+own block structure is damaged or holds more frames than Pillow read, and a TIFF whose tile or
+strip size is over the pixel limit, repeated or malformed.
 
 An image with transparency is read three times: its colours alone, over white and over black.
+An image with an Exif orientation tag (many phone photos) is read as stored and again turned as
+the tag says, which doubles its OCR calls: a large one can reach the 20 s limit and count as not
+screened. So does an image whose Exif data cannot be read. Text that is turned in the pixels, with
+no tag, or by a PDF page's rotation is not turned back, and tesseract may read nothing in it.
 Only PNG, JPEG, GIF, WebP, BMP, TIFF and JPEG 2000 data is opened, whatever type the caller
 names; any other data (EPS, for one, which Pillow hands to Ghostscript) counts as not screened.
 A 16-bit grey image is read as Pillow converts it and again scaled to 8 bits; grey outside 0-65535,
@@ -179,7 +186,7 @@ OutputGuard.default(egress_allowlist=["docs.yourco.example", "*.github.io"])
 ```
 
 Tested against every URL string in the test suite: whatever the allowlist lets through, the
-markup-based validator finds no external URL in. Punctuation after a URL is trimmed only when the URL has a path, so a bare "(https://ok.com)" in prose is removed (a browser would read "ok.com)" as the host in an href). It costs utility where answers cite the web:
+markup-based validator finds no external URL in. Punctuation after a URL is trimmed only when the URL has a path, so a bare "(https://ok.com)" in prose is removed (a browser would read "ok.com)" as the host in an href). One in inline code (`` `https://ok.com`, ``) passes when a space, or ASCII sentence punctuation and then a space, follows the code. With other text, a dash, a non-ASCII sign or a tag such as `<br>` and more text directly after the code, the host is still cut: end it with a "/" to keep it. It costs utility where answers cite the web:
 list the domains they may cite. Reason code: `egress.not_allowlisted`.
 
 ## Profile settings

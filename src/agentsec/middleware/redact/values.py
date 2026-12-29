@@ -224,6 +224,9 @@ def _holds_value(m: re.Match[str]) -> bool:
     # KEY=\ (or KEY=ab\) at a line end: a continuation, the value is on the next line.
     if re.fullmatch(r"[^\\]{0,3}\\", value) and re.match(r"\r?\n", m.string[m.end(1) :][:2]):
         return True
+    # A prompt that ends a JSON string in a JSON string ("Password:\\n\"): no value.
+    if re.fullmatch(r"(?:\\+[nrt])+\\*", value) and m.string[m.end(1) :][:1] in ('"', "'"):
+        return False
     # One mark repeated is a rule line or a mask: "token" ending a line, then a setext
     # underline or pytest's "=====" banner (two texts joined), or password=********.
     if re.fullmatch(r"([^\w\s])\1*", value):
@@ -275,7 +278,7 @@ def _not_a_closer(m: re.Match[str]) -> bool:
     reference (see _REFERENCE: "$GITHUB_TOKEN", "${var.db_password}")."""
     value = m.group(1)
     return (
-        re.fullmatch(r"[\s)\]};,]*", value) is None
+        re.fullmatch(r"[\s()\[\]{};,]*", value) is None
         and not _REFERENCE.fullmatch(value)
         and _fstring_literal(m, 1)
     )
@@ -333,9 +336,13 @@ def _not_a_reference(m: re.Match[str]) -> bool:
 
 # A literal's prefix before its quote: Python (password=b'x', rb"x", f'x', whose {x} code
 # _fstring_literal vets), Rust raw strings (r#"x"#, br##"x"##, up to 255 #), C# verbatim
-# (@"x"), C/C++ (L"x", u8"x") and Swift raw strings (#"x"#).
+# (@"x"), C/C++ (L"x", u8"x") and Swift raw strings (#"x"#). And the shell's $'x' and $"x"
+# (C#'s too, whose {x} is vetted as an f-string's), if a quote closes it: not a regex that ends in
+# "$" (r'password=$', line).
 _LITERAL_PREFIX = (
     r"(?>(?i:fr|rf|f)(?=[\"'])"
+    r"|\$(?=[\"'](?![\s,;:)\]}|&]|\.[a-z_]++\()"
+    r"(?:(?<=')(?:[^'\\\n]|\\.)++(?:'|\Z)|(?<=\")(?:[^\"\\\n]|\\.)++(?:\"|\Z)))"
     r"|(?i:b?r#{1,255}+|rb|br|u8|[rbul@]|#{1,255}+))?"
 )
 # An escape in a quoted value; a backslash line continuation keeps the value going.

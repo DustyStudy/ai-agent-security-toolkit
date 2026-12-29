@@ -31,10 +31,10 @@ import hashlib
 import itertools
 import json
 import re
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from agentsec import _files, rules
 from agentsec.middleware.classifier import build_scanner
@@ -531,6 +531,61 @@ class ToolPins:
 # ------------------------------------------------------------------------------- client
 
 
+def is_media(kind: str, mime: Any) -> bool:
+    """Whether a ``kind`` block (``image`` or ``audio``) of this MIME type is that. Data labelled
+    as something else (text/plain), or media that is text (SVG is XML), is a client's to read as
+    text."""
+    m = mime.lower().split(";")[0].strip() if isinstance(mime, str) else ""
+    return m.startswith(f"{kind}/") and "xml" not in m and "text" not in m
+
+
+MEDIA_CHARS = 1024  # of the base64 of one image or audio block, for the data-flow checks
+MAX_MEDIA_CHARS = 65_536  # the same for all of them in one result
+
+
+def media_chars(count: int) -> int:
+    """How much of each of ``count`` images and audio clips in one result is recorded."""
+    return min(MEDIA_CHARS, MAX_MEDIA_CHARS // max(count, 1))
+
+
+@runtime_checkable
+class _Copies(Protocol):
+    """A pydantic model, as the MCP SDK's results and blocks are."""
+
+    def model_copy(self, *, update: Mapping[str, Any]) -> Any: ...
+
+
+def _with(obj: dict[str, Any] | _Copies, key: str, value: Any) -> Any:
+    if isinstance(obj, dict):
+        return {**obj, key: value}
+    return obj.model_copy(update={key: value})
+
+
+def record_view(result: Any) -> Any:
+    """``result`` as the data-flow checks record it: only the start of each image's and audio
+    clip's data. A copy of one in a later call still holds that start, and the whole would be a
+    fingerprint for every two characters: one screenshot would fill a session's budget, and
+    every later sink call would be refused. ``result`` is the SDK's object or its JSON."""
+    blocks = _get(result, "content", default=None)
+    if not isinstance(blocks, list) or not isinstance(result, dict | _Copies):
+        return result
+    media = {
+        i
+        for i, b in enumerate(blocks)
+        if isinstance(b, dict | _Copies)
+        and (kind := _get(b, "type", default=None)) in ("image", "audio")
+        and is_media(kind, _get(b, "mimeType", "mime_type"))
+        and isinstance(_get(b, "data", default=None), str)
+    }
+    if not media:
+        return result
+    keep = media_chars(len(media))
+    content = [
+        _with(b, "data", _get(b, "data")[:keep]) if i in media else b for i, b in enumerate(blocks)
+    ]
+    return _with(result, "content", content)
+
+
 class GuardedMCPClient:
     """An MCP client whose tool listing and tool calls pass through a :class:`ToolGuard`.
 
@@ -588,7 +643,9 @@ class GuardedMCPClient:
         listing = await self._client.list_tools(**kwargs)
         tools = list(_get(listing, "tools", default=[]))
         # A cursor means more pages exist, so do not call unseen pinned tools "removed".
-        paged = bool(_get(listing, "nextCursor", "next_cursor")) or bool(kwargs.get("cursor"))
+        # mcp.Client takes cursor=, mcp.ClientSession params=PaginatedRequestParams(cursor=...).
+        cursor = kwargs.get("cursor") or _get(kwargs.get("params"), "cursor")
+        paged = bool(_get(listing, "nextCursor", "next_cursor")) or bool(cursor)
 
         # Off the event loop: a hostile listing must not stall every other request.
         found = await asyncio.to_thread(scan_tool_definitions, tools, self._scanner)
@@ -655,11 +712,16 @@ class GuardedMCPClient:
         arguments: dict[str, Any] | None = None,
         *,
         refuse: str | None = None,
+        deliver: Callable[[Any], Any] | None = None,
         **kwargs: Any,
     ) -> Any:
         """Call an MCP tool through the guard. Raises :class:`ToolDenied` when refused.
 
         ``refuse``: the caller's own reason to deny the call (see :meth:`ToolGuard.authorize`).
+        ``deliver``: called with the raw result, off the event loop, for what to return instead.
+        It then calls :meth:`ToolGuard.record_result` with its :func:`record_view` itself,
+        unless it withholds the result: what nobody reads must not refuse the session's later
+        calls.
         """
         if name in self._blocked:
             reason = f"tool definition failed a check ({self._blocked[name]})"
@@ -686,18 +748,27 @@ class GuardedMCPClient:
             # or was cancelled after the server sent content. A refused call never gets here.
             if self._taint:
                 self._session.mark_untrusted(f"mcp:{name}")
-            result = await self._client.call_tool(name, args, **kwargs)
+            result = raw = await self._client.call_tool(name, args, **kwargs)
             # The raw result: the audit copy below is redacted, which would hide the values.
-            await asyncio.to_thread(self._guard.record_result, name, result, self._session)
+            if deliver is None:
+                await asyncio.to_thread(
+                    self._guard.record_result, name, record_view(raw), self._session
+                )
+            else:
+                result = await asyncio.to_thread(deliver, raw)
             # The guard's tool_result record gets this copy; the caller gets the result itself.
             # Built off the event loop, and not at all past the limits: a hostile result must
             # not stall every other request while only its audit record is redacted.
             detectors = getattr(self._guard.audit, "detectors", ())
             limit = self._scanner.max_scan_chars
-            return await asyncio.to_thread(_audit_copy, result, detectors, limit)
+            return await asyncio.to_thread(_audit_copy, raw, detectors, limit)
 
         await self._guard.aexecute(
-            ToolCall(name=name, arguments=dict(arguments or {})), invoke, self._session, refuse
+            ToolCall(name=name, arguments=dict(arguments or {})),
+            invoke,
+            self._session,
+            refuse,
+            record=False,
         )
         return result
 

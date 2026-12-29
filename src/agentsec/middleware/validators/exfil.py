@@ -53,6 +53,26 @@ def _host_detail(key: bytes | None, host: str | None) -> dict[str, Any] | None:
     return None if key is None else {"host_hmac": redact_hmac(key, host)}
 
 
+# Controls that end a URL in the patterns here but not in every client: CommonMark reads U+0000 as
+# U+FFFD, and GFM's bare URL and Python-Markdown's definition end only at whitespace.
+_CONTROL = re.compile(r"[\x00-\x08\x0e-\x1f\x7f]")
+_WORD = re.compile(r"[^\t-\r ]+")
+
+
+def _controls_read(text: str) -> str:
+    """``text`` with each control character that can be in a URL's userinfo as U+FFFD, so
+    "https://ok.com\\x00@evil" is read whole. Only one with an "@", or what can decode to one,
+    after it in its word: "https://ok.com\\x1b[0m" (terminal colour) stays the host ok.com."""
+    if not _CONTROL.search(text):
+        return text
+
+    def read(m: re.Match[str]) -> str:
+        at = max(map(m[0].rfind, "@&\\%")) + 1
+        return _CONTROL.sub("\ufffd", m[0][:at]) + m[0][at:]
+
+    return _WORD.sub(read, text)
+
+
 class ExfilLinkValidator:
     """Flags URLs that could smuggle data out when a client renders or fetches them.
 
@@ -81,6 +101,16 @@ class ExfilLinkValidator:
         self.links_action = links_action or action
         self._redact_key = redact_key(fingerprint_key)  # host_hmac in details; none without
         self.markdown_renderer = _check_renderer(markdown_renderer)
+
+    def _found_urls(self, text: str) -> tuple[list[str], list[str]]:
+        """_external_urls of ``text`` cut at control characters and read past them (see
+        _controls_read): a client may do either."""
+        images, links = self._external_urls(text)
+        if (whole := _controls_read(text)) != text:
+            more = self._external_urls(whole)
+            images = list(dict.fromkeys(images + more[0]))
+            links = list(dict.fromkeys(links + more[1]))
+        return images, links
 
     def _external_urls(self, text: str) -> tuple[list[str], list[str]]:
         images = _fetched_urls(
@@ -188,6 +218,14 @@ class ExfilLinkValidator:
         except ValueError:  # e.g. a malformed "[...]" host
             return True, None
 
+    def refuses_target(self, url: str) -> bool:
+        """Whether ``url``, a bare URL reference (a response header's target, no markup around
+        it), names a host outside ``allowed_hosts``: "//host" and any scheme with a host too."""
+        url = re.sub(r"[\t\n\r]", "", url.strip(_URL_TRIM))
+        # A browser takes any number of slashes after ws:, wss: and ftp:, as after https:.
+        url = re.sub(r"(?i)^(?:(?:wss?|ftp):|[a-z][a-z0-9+.-]*:[\\/]{2})", "https://", url)
+        return not self._host_less(url) and bool(self._bad_hosts(url))
+
     def _link_action(self, url: str) -> Action:
         # The decoded reading too: pa%73sword=hunter2 is password=hunter2 to the server.
         if self.links_action == Action.WARN and (
@@ -199,7 +237,7 @@ class ExfilLinkValidator:
         return self.links_action
 
     def check(self, text: str) -> list[Violation]:
-        images, links = self._external_urls(text)
+        images, links = self._found_urls(text)
 
         # Messages reach the audit log: the host is withheld output (a canary or key can sit in
         # it), so the record carries only its fingerprint.
@@ -212,14 +250,19 @@ class ExfilLinkValidator:
         return out
 
     def sanitize(self, text: str) -> str:
-        images, links = self._external_urls(text)
-        for u in sorted(set(images), key=len, reverse=True):
+        # As check reads them: a URL refused only where a control character cuts it goes too.
+        images, links = (
+            {written for u in urls for written in (u, _CONTROL.sub("\ufffd", u))}
+            for urls in self._found_urls(text)
+        )
+        text = _controls_read(text)  # what is left, every client reads the same way
+        for u in sorted(images, key=len, reverse=True):
             # A scheme or "//" with no host ("https:", "//") has nothing to remove, and
             # replacing it would rewrite every link in the answer. Left alone it is still a
             # violation: OutputGuard's re-check then blocks the answer.
             if not self._host_less(u):
                 text = text.replace(u, "[removed-external-url]")
-        for u in sorted(set(links), key=len, reverse=True):
+        for u in sorted(links, key=len, reverse=True):
             if self._link_action(u) == Action.REDACT:
                 text = text.replace(u, "[removed-external-url]")
         return text
@@ -239,6 +282,23 @@ _SCHEME_SLASHES = _RULES.compile("scheme_slashes")
 def _has_path(url: str) -> bool:
     rest = url[_SCHEME_SLASHES.match(url).end() :]  # type: ignore[union-attr]  # always matches
     return any(c in rest for c in "/\\?#")
+
+
+# Where a URL can start in the text after a "]" (linkify reads "//host" too).
+_NEXT_URL = re.compile(r"(?i)https?:[/\\]*|//|(?=www\.)")
+
+
+def _shown_urls(url: str) -> list[str]:
+    """``url``, read where code marks are gone (`https://ok.com`), without the text after them,
+    and the URLs in that text ("[https://ok.com](https://ok.com/a)"). No host ends in this
+    punctuation or holds a "]", which is only userinfo before an "@"."""
+    urls = [url]
+    if not any(c in part.partition("]")[2] for part in url.split("/") for c in "@&"):
+        head, *rest = url.split("]")
+        rest += [after for text in rest for after in text.split(")")[1:]]  # past a link's end
+        starts = ((text, _NEXT_URL.search(text)) for text in rest)
+        urls = [head, *("https://" + text[m.end() :] for text, m in starts if m)]
+    return [u.rstrip(_PROSE_TAIL + _EMPHASIS_TAIL + "|") for u in urls]
 
 
 class _FromProfile:
@@ -286,9 +346,11 @@ class EgressAllowlistValidator(ExfilLinkValidator):
         # "(see https://ok.com/docs)." in prose: the ")." is not part of the link. Trimmed
         # only after a path, where it cannot reach the host: "https://ok.com)" in an href goes
         # to the host "ok.com)", so a host-final tail is never trimmed (fails closed: a bare
-        # "(https://ok.com)" in prose is removed too).
+        # "(https://ok.com)" in prose is removed too), but for a closing code mark, in no host.
         trimmed = url.rstrip(_PROSE_TAIL + _EMPHASIS_TAIL)
-        if bad and trimmed != url and _has_path(trimmed) and not super()._bad_hosts(trimmed):
+        if not _has_path(trimmed):
+            trimmed = trimmed.rstrip("`") if trimmed.endswith("`") else url
+        if bad and trimmed != url and not super()._bad_hosts(trimmed):
             return []
         return bad
 
@@ -300,10 +362,28 @@ class EgressAllowlistValidator(ExfilLinkValidator):
                 links += [
                     u
                     for u in dict.fromkeys(_ANY_URL.findall(reading))
-                    if u not in seen and self._bad_hosts(u)
+                    if u not in seen
+                    and self._bad_hosts(u)
+                    # Raw, sanitize can cut it; found only decoded, it withholds the answer.
+                    and (reading is text or any(map(self._bad_hosts, _shown_urls(u))))
                 ]
                 seen.update(links)
         return images, links
+
+    def sanitize(self, text: str) -> str:
+        text = super().sanitize(text)
+        # Read rendered, "`https://ok.com`<br>EU" joins the host to the next word. Cutting the hosts
+        # that code marks end leaves the rest of the answer; what else is found still withholds it.
+        if self.links_action == Action.REDACT and self.check(text):
+            text = _ANY_URL.sub(
+                lambda m: (
+                    "[removed-external-url]"
+                    if text.startswith("`", m.end()) and not _has_path(m[0])
+                    else m[0]
+                ),
+                text,
+            )
+        return text
 
     def check(self, text: str) -> list[Violation]:
         return [
@@ -439,7 +519,7 @@ class BlocklistLinkValidator(ExfilLinkValidator):
         return hits
 
     def check(self, text: str) -> list[Violation]:
-        images, links = self._external_urls(text)
+        images, links = self._found_urls(text)
 
         def found(host: str | None) -> Violation:
             what = "blocklisted URL" if host else "URL with unreadable host"

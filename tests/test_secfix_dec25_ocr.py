@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import io
+import struct
 import sys
 import types
+import zlib
 from typing import Any
 
 import pytest
@@ -96,6 +98,79 @@ def test_a_later_frame_that_fails_keeps_the_text_before_it(monkeypatch) -> None:
     _libs(monkeypatch, img)
     assert _read() == ("first", [f"image: more than {ocr.MAX_PIXELS} pixels"])
     assert img.loaded == [0]  # the size is checked before the frame is decoded
+
+
+# --- TIFF: a tile's declared size sets the decoder's buffer, not the image's --------------------
+
+
+def _tiff(
+    *tile_tags: tuple[int, int, int], order: str = "<", big: bool = False, width: int = 16
+) -> bytes:
+    """A grey deflate TIFF, 16 high, with these (tag, type, value) entries for its block size."""
+    entry, base = (order + ("HHQ8s" if big else "HHL4s")), {256: width, 257: 16, 258: 8, 259: 8}
+    packed = zlib.compress(bytes(256 * 256))
+    tags = [(t, 4, v) for t, v in base.items()] + [(262, 3, 1), (277, 3, 1), *tile_tags]
+    count = len(tags) + 2
+    start = 16 if big else 8
+    offset = start + (8 if big else 2) + count * struct.calcsize(entry) + (8 if big else 4)
+    tags += [(324, 4, offset), (325, 4, len(packed))]
+    kinds = {3: "H", 4: "L", 11: "f", 18: "Q"}
+    ifd = b"".join(
+        struct.pack(entry, tag, kind, 1, struct.pack(order + kinds[kind], value))
+        for tag, kind, value in tags
+    )
+    head = b"II" if order == "<" else b"MM"
+    if big:
+        head += struct.pack(order + "HHHQQ", 43, 8, 0, start, count)
+        return head + ifd + bytes(8) + packed
+    return head + struct.pack(order + "HLH", 42, start, count) + ifd + bytes(4) + packed
+
+
+_TILE_SKIPPED = [f"image: a TIFF tile or strip unreadable or over {ocr.MAX_PIXELS} pixels"]
+_TILES = [
+    (((322, 4, 256), (323, 4, 256)), []),
+    (((322, 3, 256), (323, 3, 256)), []),
+    (((322, 4, 8192), (323, 4, 8192)), _TILE_SKIPPED),
+    # libtiff takes the first of two; a Pillow before 13 the last.
+    (((322, 4, 8192), (322, 4, 256), (323, 4, 8192), (323, 4, 256)), _TILE_SKIPPED),
+    # Read by libtiff, not an int for Pillow.
+    (((322, 11, 8192), (323, 11, 8192)), _TILE_SKIPPED),
+    (((322, 4, 256),), _TILE_SKIPPED),
+]
+
+
+@pytest.mark.parametrize(("order", "big"), [("<", False), (">", False), ("<", True), (">", True)])
+@pytest.mark.parametrize(("tags", "expected"), _TILES)
+def test_a_tiff_tile_over_the_pixel_cap_is_not_decoded(
+    monkeypatch, tags: Any, expected: list[str], order: str, big: bool
+) -> None:
+    img = _Img(["text"])
+    img.tag_v2 = types.SimpleNamespace(offset=16 if big else 8)  # type: ignore[attr-defined]
+    _libs(monkeypatch, img)
+    assert _read(_tiff(*tags, order=order, big=big)) == ("" if expected else "text", expected)
+    assert img.loaded == ([] if expected else [0])
+
+
+@pytest.mark.parametrize(
+    ("tags", "width", "too_big"),
+    [
+        ((), 16, False),
+        (((278, 3, 16),), 16, False),
+        (((278, 4, 0xFFFFFFFF),), 16, False),  # the default: all rows in one strip
+        (((278, 4, 16_000_000),), 16, True),
+        (((278, 4, 0xFFFFFFFE),), 16, True),
+        (((278, 4, 16), (278, 4, 16_000_000)), 16, True),
+        (((278, 11, 16_000_000),), 16, True),
+        (((256, 4, 16),), 16, True),  # a second width
+        # As wide as the image, not the tile, in the buffer of a YCbCr file.
+        (((322, 4, 16), (323, 4, 44_000)), 6000, True),
+        (((322, 4, 256), (323, 4, 256)), 6000, False),
+    ],
+)
+def test_a_tiff_strip_or_wide_row_over_the_pixel_cap_is_too_big(
+    tags: Any, width: int, too_big: bool
+) -> None:
+    assert ocr._block_too_big(_tiff(*tags, width=width), 8) is too_big
 
 
 # --- GIF: Pillow stops at an empty extension block as if the file ended ---------------------------
@@ -234,6 +309,16 @@ def test_a_grey_range_with_no_one_picture_is_not_called_screened(
 def test_a_transparent_16_bit_grey_is_not_called_screened(image) -> None:
     data = _saved(image.new("I;16", (20, 20), 65535), "PNG", transparency=65535)
     assert _read(data)[1] != []
+
+
+@pytest.mark.parametrize(("tags", "expected"), _TILES)
+def test_a_real_tiff_with_an_oversized_tile_is_not_decoded(
+    image, tags: Any, expected: list[str]
+) -> None:
+    text, skipped = _read(_tiff(*tags))
+    assert text == ("" if expected else "flat")
+    # Pillow may refuse the odd tags itself, on open.
+    assert skipped == expected or (expected and skipped)
 
 
 def test_an_eps_file_named_png_is_not_opened(image, monkeypatch) -> None:

@@ -16,25 +16,28 @@ slow client times out after ``io_timeout_s``, more than ``max_concurrent`` conne
 authentication: more than ``caller_concurrent`` checks in flight, or ``requests_per_minute``
 in a minute, are 429 with ``Retry-After``; a tenant entry may set its own. Quotas are counted
 in the engine's state store, so replicas sharing it share them. Larger checks also wait their
-turn, one per caller at a time (:data:`HEAVY_BYTES`). Every failure is a non-200 answer, which
-every agentsec client reads as ``block``.
+turn, one per caller at a time (:data:`HEAVY_BYTES`). On the Envoy path all of these count per
+identity: every client behind one Envoy is the same caller. Every failure is a non-200 answer,
+which every agentsec client reads as ``block``.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import re
 import ssl
 import sys
 import threading
 import time
 from collections import Counter
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 from agentsec import metrics
+from agentsec._aws import AwsError
 from agentsec._httpserve import (
     DRAIN_S,
     CappedServer,
@@ -66,6 +69,14 @@ _LOG_ESCAPES = {c: f"\\x{c:02x}" for c in (*range(0x20), *range(0x7F, 0xA0), ord
 _BODYLESS = frozenset({"GET", "HEAD", "DELETE", "OPTIONS"})
 _RPC_KEYS = frozenset({"jsonrpc", "id", "method", "params", "result", "error"})
 _CALL_KEYS = frozenset({"name", "arguments", "_meta", "task"})
+# What an Envoy body may call itself. The upstream decodes it as the client's Content-Type says,
+# so any other charset, a second one, or a type that is not JSON can make the upstream read
+# another message than the one checked here (UTF-7 hides a tools/call in a tools/list).
+_JSON_TYPE = re.compile(
+    r"application/(?:json|json-rpc|jsonrequest|[a-z0-9!#$&^_.-]+\+json)"
+    r"(?:[ \t]*;[ \t]*charset=(\"?)utf-?8\1)?",
+    re.IGNORECASE | re.ASCII,
+)
 
 
 def _folds_to(method: str, target: str = "tools/call") -> bool:
@@ -82,6 +93,7 @@ def _folds_to(method: str, target: str = "tools/call") -> bool:
 # flooding at once the rest slow down; run checks in a process pool if that is not enough.
 HEAVY_BYTES = 2048
 HEAVY_BYTES_CLASSIFIER = 32 * 1024  # for a scan that mostly waits for its classifier
+LABEL_BYTES = 128 * 1024  # value labels a small check reads: a few ms, up to 0.1 s for 3 MB
 HEAVY_SLOTS = 2
 HEAVY_WAIT_S = 30.0
 
@@ -103,7 +115,8 @@ class _HeavyChecks:
         # sending one check at a time would then always go before one with several in flight.
         self._served: dict[str, float] = {}
         self._turns = 0
-        self._here = threading.local()  # .caller: whose slot this thread runs in, if any
+        # .caller: whose slot this thread runs in, if any. .client: whose check it runs.
+        self._here = threading.local()
 
     def _next(self) -> str | None:
         if len(self._running) >= HEAVY_SLOTS:
@@ -142,6 +155,7 @@ class _HeavyChecks:
     def slot(self, caller: str, size: int, limit: int = HEAVY_BYTES) -> Iterator[bool]:
         """Whether ``caller`` may run a check of ``size`` bytes now; over ``limit``, in its turn.
         Never ask for a slot under a session's lease: the wait can outlast it."""
+        self._here.client = caller
         if size <= limit:
             yield True
             return
@@ -151,6 +165,19 @@ class _HeavyChecks:
         finally:
             if mine and self._here.caller is not None:  # None: idle() got no slot back
                 self._leave(caller)
+
+    @contextmanager
+    def turn(self, size: int) -> Iterator[None]:
+        """A slot for a check whose body was small but which reads ``size`` bytes of value labels,
+        unless this thread has one (:class:`_NoSlot` if none comes). Never under a lease."""
+        client = getattr(self._here, "client", None)
+        if client is None or getattr(self._here, "caller", None) is not None:
+            yield
+            return
+        with self.slot(client, size, LABEL_BYTES) as mine:
+            if not mine:
+                raise _NoSlot("no slot for a check that reads many labels")
+            yield
 
     @contextmanager
     def idle(self) -> Iterator[bool]:
@@ -210,6 +237,7 @@ class PdpServer(CappedServer):
         self.requests_per_minute = requests_per_minute
         self.heavy = _HeavyChecks()
         engine.sessions.idle = self.heavy.idle
+        engine.sessions.turn = self.heavy.turn
         super().__init__(address, _Handler, max_concurrent=max_concurrent)
 
     def get_request(self) -> tuple[Any, Any]:
@@ -236,19 +264,35 @@ class PdpServer(CappedServer):
         digest = hashlib.sha256(caller.encode()).hexdigest()[:32]  # names stay out of the store
         return ":".join([f"quota.{kind}", digest, *map(str, rest)])
 
-    def admit(self, caller: str) -> int | None:
-        """Count a check against ``caller``'s quotas: None if admitted (then :meth:`release`),
-        else the seconds to wait. Raises StateError when the store cannot answer."""
+    def per_minute(self, caller: str) -> int | None:
+        """How many checks a minute ``caller`` may ask for (None: no limit)."""
+        tenant = self.engine.tenants.get(caller)
+        return (tenant and tenant.requests_per_minute) or self.requests_per_minute
+
+    def charge(self, caller: str, client: str | None = None, calls: int = 1) -> int | None:
+        """Count ``calls`` checks against the minute alone, as :meth:`admit` does one."""
+        per_minute = self.per_minute(caller)
+        if per_minute is None:
+            return None
+        now = time.time()
+        key = self._quota_key("rate", client or caller, int(now // 60))
+        if self.engine.store.incr(key, calls, ttl=120) > per_minute:
+            return max(1, 60 - int(now % 60))
+        return None
+
+    def admit(self, caller: str, client: str | None = None) -> int | None:
+        """Count one check against ``caller``'s quotas: None if admitted (then :meth:`release`),
+        else the seconds to wait. Raises StateError when the store cannot answer. ``client``:
+        count for this client of the caller alone, under the caller's limits; release that name
+        then."""
+        wait = self.charge(caller, client)
+        if wait is not None:
+            return wait
         tenant = self.engine.tenants.get(caller)
         concurrent = (tenant and tenant.max_concurrent) or self.caller_concurrent
-        per_minute = (tenant and tenant.requests_per_minute) or self.requests_per_minute
+        counted = client or caller
         store = self.engine.store
-        if per_minute is not None:
-            now = time.time()
-            minute = int(now // 60)
-            if store.incr(self._quota_key("rate", caller, minute), ttl=120) > per_minute:
-                return max(1, 60 - int(now % 60))
-        active = self._quota_key("active", caller)
+        active = self._quota_key("active", counted)
         if store.incr(active, ttl=ACTIVE_TTL_S) > concurrent:
             store.incr(active, -1, ttl=ACTIVE_TTL_S)
             return 1
@@ -376,9 +420,21 @@ class _Handler(DeadlineHandler):
         except Exception as exc:  # noqa: BLE001 - any failure must answer, and deny
             self.log_message("error %s: %s", type(exc).__name__, exc)
             try:
-                self._fail(500, "pdp.error", "internal error")
+                self._fail(self._fault(500), "pdp.error", "internal error")
             except OSError:
                 pass
+
+    def send_error(self, code: int, message: str | None = None, explain: str | None = None) -> None:
+        # http.server's own 501, to a method with no do_* below: see _fault.
+        if code == 501 and self._fault(code) != code:
+            self._fail(403, "pdp.bad_request", "HTTP method not supported")
+        else:
+            super().send_error(code, message, explain)
+
+    def _fault(self, status: int) -> int:
+        """The answer to a fault of the PDP's own: ``status`` (a 5xx), but 403 on the Envoy path.
+        Envoy with failure_mode_allow lets a request through on a 5xx, not on a 403."""
+        return 403 if self.path.startswith(ENVOY_PREFIX) else status
 
     do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = do_OPTIONS = _dispatch
 
@@ -392,7 +448,7 @@ class _Handler(DeadlineHandler):
         raw = self._body()
         if raw is None:
             return
-        if not self._admitted(caller):
+        if not self._within_quota(self.server.admit, caller):
             return
         try:
             scans = method in ("check_input", "check_tool_result")
@@ -409,6 +465,8 @@ class _Handler(DeadlineHandler):
                 started = time.monotonic()
                 out = getattr(self.server.engine, method)(caller, body, session=session)
                 _count(out, started)
+        except AwsError:  # a ValueError, but ours (the audit key): _dispatch logs it, answers 500
+            raise
         except (BadRequest, ValueError) as exc:
             self._send(400, decision("block", "pdp.bad_request", [str(exc)]))
             return
@@ -430,12 +488,13 @@ class _Handler(DeadlineHandler):
             {"Content-Type": "text/plain; version=0.0.4; charset=utf-8"},
         )
 
-    def _admitted(self, caller: str) -> bool:
-        """Take a quota slot for ``caller``, or answer 429 (or 503) and return False."""
+    def _within_quota(self, take: Callable[..., int | None], *args: Any) -> bool:
+        """``take`` (:meth:`PdpServer.admit` or :meth:`PdpServer.charge`) from a quota, or answer
+        429 (or the 503 of a store that is down) and return False."""
         try:
-            wait = self.server.admit(caller)
+            wait = take(*args)
         except StateError:
-            self._fail(503, "pdp.unavailable", "state store unavailable")
+            self._fail(self._fault(503), "pdp.unavailable", "state store unavailable")
             return False
         if wait is not None:
             self._busy("caller quota reached", wait)
@@ -477,10 +536,16 @@ class _Handler(DeadlineHandler):
                 decision("block", "pdp.no_body", ["no body: set with_request_body in ext_authz"]),
             )
             return
-        try:
-            message = json.loads(raw, object_pairs_hook=_unique_keys)
-        except ValueError:
-            self._send(403, decision("block", "pdp.bad_request", ["body is not JSON"]))
+        if not _JSON_TYPE.fullmatch((self._one("Content-Type") or "").strip(" \t")):
+            why = (
+                "needs one JSON Content-Type with no parameter but charset=utf-8; if the client "
+                "sent that, add content-type and content-encoding to ext_authz's allowed_headers"
+            )
+            self._send(403, decision("block", "pdp.bad_request", [why]))
+            return
+        encodings = self.headers.get_all("Content-Encoding") or ["identity"]
+        if [v.strip().lower() for v in encodings] != ["identity"]:  # the upstream would decode it
+            self._send(403, decision("block", "pdp.bad_request", ["body has a Content-Encoding"]))
             return
         # The session is the identity Envoy authenticated, never the client's mcp-session-id:
         # a client that picks a fresh session id would start with no taint and fresh limits.
@@ -493,22 +558,39 @@ class _Handler(DeadlineHandler):
             why = f"no single {header} header"
             self._send(403, decision("block", "pdp.no_identity", [why]))
             return
-        if not self._admitted(caller):
+        # Everyone behind one Envoy shares its token: one client's share is its identity's.
+        client = caller if session is None else f"{caller}\0{session}"
+        # Before the parse, which takes CPU from every other client: 1 MB of {} costs 0.1 s.
+        if not self._within_quota(self.server.admit, caller, client):
             return
         try:
-            # Everyone behind one Envoy shares its token: one client's share is its identity's.
-            with self.server.heavy.slot(f"{caller}\0{session}", len(raw)) as mine:
+            with self.server.heavy.slot(client, len(raw)) as mine:
                 if mine:
-                    self._envoy_calls(caller, message, session)
+                    self._envoy_calls(caller, client, session, raw)
                 else:
                     self._busy()
         except _NoSlot:
             self._busy()
         finally:
-            self.server.release(caller)
+            self.server.release(client)
 
-    def _envoy_calls(self, caller: str, message: Any, session: str | None) -> None:
+    def _envoy_calls(self, caller: str, client: str, session: str | None, raw: bytes) -> None:
+        try:
+            # Decoded first: json.loads would also read UTF-16 and UTF-32 bytes.
+            message = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_keys)
+        except ValueError:
+            self._send(403, decision("block", "pdp.bad_request", ["body is not UTF-8 JSON"]))
+            return
         messages = message if isinstance(message, list) else [message]
+        calls = sum(isinstance(m, dict) and m.get("method") == "tools/call" for m in messages)
+        limit = self.server.per_minute(caller)
+        if limit is not None and calls > limit:  # no wait would let it in
+            why = f"a batch of {calls} tools/call is over the limit of {limit} a minute"
+            self._send(403, decision("block", "pdp.rate_limited", [why]))
+            return
+        # The request itself was counted as one.
+        if calls > 1 and not self._within_quota(self.server.charge, caller, client, calls - 1):
+            return
         verdicts = []
         for m in messages:
             # Exact key names only: Go's encoding/json (mcp-go and others) also matches "Method"
@@ -544,6 +626,8 @@ class _Handler(DeadlineHandler):
                     },
                     session=session,  # authenticated by Envoy: it binds the session
                 )
+            except AwsError:  # as in _check
+                raise
             except (BadRequest, ValueError) as exc:
                 self._send(403, decision("block", "pdp.bad_request", [str(exc)]))
                 return
@@ -569,7 +653,7 @@ def tls_context(cert: str, key: str, client_ca: str | None = None) -> ssl.SSLCon
     ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_3
     ctx.load_cert_chain(cert, key)
-    if client_ca:
+    if client_ca is not None:  # "" (an unset variable) fails here, not serves without mTLS
         ctx.load_verify_locations(client_ca)
         ctx.verify_mode = ssl.CERT_REQUIRED
     return ctx

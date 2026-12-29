@@ -69,7 +69,7 @@ from agentsec.sandbox.guard import Decision, Verdict
 from agentsec.sandbox.policy import ArgRule, dns_check_enabled
 from agentsec.sandbox.validators import Resolver, check_arg
 from agentsec.sandbox.validators import default_resolver as _default_resolver
-from agentsec.types import ToolCall
+from agentsec.types import ToolCall, decided
 
 BLOCK = 2  # the only exit code Claude Code treats as "do not run the tool"
 # Events that name a tool but have nothing left to gate: the tool has already run. A
@@ -84,12 +84,27 @@ _OVERLAP = 2_000  # characters shared by neighbouring pieces, so an order across
 SHELL_TOOLS = frozenset({"Bash", "PowerShell"})  # their git commits are checked for secrets
 
 
-def unquoted(command: str, comments: bool = False) -> str:
+# A redirection and its file, which may stand anywhere in a command: >x, 2>/dev/null, &>>x, 2>&1,
+# {fd}>x, <<<'', > >(cmd), 2>$(cmd), and the operator of a here-doc. Not >(cmd) alone. The parts
+# of the file exclude each other, so an open quote or ( is not tried in many ways.
+_GROUP = r"\((?:[^()]|\([^()]*\))*+\)"
+_REDIRECTION = re.compile(
+    r"(?:\{\w+(?:\[[^\s{\]]*\])?\}|(?<![^\s;&|()<>`])\d+)?"
+    r"(?:&>>?|[<>]&|<<<|<<-?|<>|>>|>\||<|>)[ \t]*"
+    rf"(?:[<>]{_GROUP}|(?:\\.|'[^']*'|\"(?:\\.|\$\([^()]*\)|[^\"\\])*+\"|\${_GROUP}|`[^`]*`"
+    r"|[^\s;&|()<>`'\"\\])++)",
+    re.DOTALL,
+)
+
+
+def unquoted(command: str, comments: bool = False, redirections: bool = True) -> str:
     """``command`` with bash's quotes and backslash escapes removed, as the program sees its
     words: ``ma''in`` is ``main``, ``"git"`` is ``git``, ``\\rm`` is ``rm``. Blanks and
-    operators inside quotes become ``_``, so a quoted message cannot start a command here.
+    operators inside quotes, and an escaped blank, become ``_``, so a quoted message cannot
+    start a command here.
     ``comments``: a ``#`` that starts a word runs to the end of its line, quotes and all, so
     the apostrophe in ``# don't`` does not quote the next line.
+    ``redirections``: False makes each a blank.
 
     shortcut: no expansion ($'\\x41', variables, globs); the raw command is checked as well.
     """
@@ -103,8 +118,13 @@ def unquoted(command: str, comments: bool = False) -> str:
             out.append(command[i:end])
             i = end
             continue
+        if not redirections and c in "<>&{0123456789" and (m := _REDIRECTION.match(command, i)):
+            out.append(" ")
+            i = m.end()
+            continue
         if c == "\\":
-            out.append(command[i + 1 : i + 2])
+            ch = command[i + 1 : i + 2]
+            out.append("_" if ch in (" ", "\t") else ch)  # a\ b is one word
             i += 2
             continue
         ansi = command.startswith("$'", i)
@@ -135,7 +155,10 @@ def _other_readings(policy: Policy, name: str, raw: str, joined: str) -> list[st
       whole text, with comments skipped, and line by line, so an apostrophe in a comment or a
       here-doc cannot make the lines after it look quoted. Where all three can be wrong (a
       here-doc, a quote that is open at a line's end) also with only the quote characters and
-      backslashes dropped, which no quote state changes.
+      backslashes dropped, which no quote state changes. So is a command with ``eval``
+      or ``watch``, which run their quoted text. And one with an escaped blank read as a blank, since
+      ``env -S git\\ push`` splits it.
+    * Each of those also without its redirections (``>x git push``): ``deny_patterns``.
     """
     rule = policy.tools.get(name)
     arg = rule.args.get("command") if rule is not None else None
@@ -147,20 +170,37 @@ def _other_readings(policy: Policy, name: str, raw: str, joined: str) -> list[st
     errors = [f"{e} (with a line break kept)" for v in views for e in _rule_errors(v, arg)]
     if name == "Bash":
         texts = dict.fromkeys([joined, *views])
-        plain = dict.fromkeys(
-            p
-            for t in texts
-            for p in (unquoted(t), unquoted(t, True), "\n".join(map(unquoted, t.split("\n"))))
+        split = dict.fromkeys(re.sub(r"(\\\\)|\\(?=[ \t])", r"\1", t) for t in texts)
+        plain, bare = (
+            dict.fromkeys(
+                p
+                for t in texts | split
+                for p in (
+                    unquoted(t, False, kept),
+                    unquoted(t, True, kept),
+                    "\n".join(unquoted(x, False, kept) for x in t.split("\n")),
+                )
+            )
+            for kept in (True, False)
         )
-        plain |= dict.fromkeys(
-            re.sub(r"\$(?=['\"])|['\"\\]", "", t)
+        loose = dict.fromkeys(
+            dropped
             for t in texts
-            if "<<" in t or any(x.count("'") % 2 or x.count('"') % 2 for x in t.split("\n"))
+            for dropped in [re.sub(r"\$(?=['\"])|['\"\\]", "", t)]
+            if "<<" in t
+            or re.search(r"\b(?:eval|watch)\b", dropped)
+            or any(x.count("'") % 2 or x.count('"') % 2 for x in t.split("\n"))
         )
+        plain |= loose
+        bare |= dict.fromkeys(_REDIRECTION.sub(" ", p) for p in loose)
         errors += [
-            f"{e} (quotes removed)"
-            for p in plain
-            if p not in texts
+            f"{e} ({what} removed)"
+            for what, ways, read in (
+                ("quotes", plain, texts),
+                ("redirections", bare, texts | plain),
+            )
+            for p in ways
+            if p not in read
             for e in _rule_errors(p, arg)
             if e.startswith("matches denied pattern")
         ]
@@ -497,6 +537,65 @@ def mark_taint(state_dir: str | Path, session_id: str, source: str) -> None:
         raise
 
 
+@contextmanager
+def pending_scan(state_dir: str | Path, session_id: str, limit_s: float) -> Iterator[None]:
+    """Mark a tool result as being scanned: a hook killed in the block (Claude Code's own hook
+    timeout, while a regex keeps the watchdog from running) cannot taint the session itself.
+
+    One file per scan, locked while its process lives and dated when it should be done, so
+    :func:`_scan_died` can tell a dead or late scan from one a parallel hook is still running.
+    Made and removed under the state lock, which its readers hold, so none sees it half made.
+    Left in place, as taint, if the block raises.
+    """
+    state_dir = Path(state_dir)
+    path = _state_file(state_dir, session_id).with_suffix(f".{uuid.uuid4().hex}.pending")
+    lock = state_dir / ".lock"
+    with _locked(lock):
+        fh = open_write(path, PRIVATE, exclusive=True, binary=True)
+        _try_lock(fh.fileno())
+        due = time.time() + limit_s
+        os.utime(path, (due, due))
+    with fh:
+        yield
+        with _locked(lock):
+            fh.close()  # first: Windows does not delete an open file
+            path.unlink()
+
+
+def _try_lock(fd: int) -> bool:
+    """Lock ``fd`` without waiting; False if another process holds the lock."""
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (BlockingIOError, PermissionError):
+        return False
+    return True
+
+
+def _scan_died(state_dir: Path, session_id: str) -> bool:
+    """Whether a scan of ``session_id`` ended before it was done, or is past its deadline.
+    Called under the state lock. A mark that cannot be read counts."""
+    for path in state_dir.glob(f"{_state_file(state_dir, session_id).stem}.*.pending"):
+        try:
+            if path.lstat().st_mtime < time.time():
+                return True
+            fd = os.open(path, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
+        except OSError:
+            return True
+        try:
+            if _try_lock(fd):
+                return True
+        finally:
+            os.close(fd)
+    return False
+
+
 def _tell_taint(client: Any, session_id: str, source: str) -> bool:
     """Taint ``session_id`` at the PDP; whether the PDP answered (and so recorded it)."""
     answer = client.check(
@@ -648,6 +747,7 @@ def handle(
     local_checks: bool = True,
     sessions: SessionBackend | None = None,
     profile: str | None = None,
+    report_only: bool = False,
 ) -> HookResult:
     """Decide one hook event. Raises on malformed input; the caller must turn that into BLOCK.
 
@@ -663,6 +763,9 @@ def handle(
     store); not with ``own_remote``, whose starting git state is file-only.
 
     ``profile``: picks the classifier setting for a tool-result scan (default: the policy's).
+
+    ``report_only``: the caller lets a refused call go on (a PDP under the monitor profile). The
+    answer is the same; the audit record says ``log`` with ``would_block``, not ``block``.
     """
     if sessions is not None and own_remote:
         raise ValueError("own_remote needs file sessions")
@@ -690,7 +793,7 @@ def handle(
         if sessions is not None:
             return sessions.load(sid)
         session = load_session(path, sid)
-        if os.path.lexists(_taint_marker(path.parent, sid)):
+        if os.path.lexists(_taint_marker(state_dir, sid)) or _scan_died(state_dir, sid):
             session.mark_untrusted("a tool result that was not checked")
         return session
 
@@ -763,9 +866,17 @@ def handle(
             guard._audit("tool_request", session, tool=name, arguments=guard.logged_arguments(call))
             reason = f"hook event {event_name!r} is not PreToolUse"
             decision = Decision(Verdict.DENY, name, (reason,))
+        code = str(decision.reason_code)
+        if decision.verdict == Verdict.ALLOW:
+            top = {"action": "allow"}
+        elif decision.verdict == Verdict.APPROVE and not (block_approvals or report_only):
+            top = {"action": "ask", "reason_code": code}
+        else:
+            top = decided(code, not report_only)
         guard._audit(
             "tool_decision",
             session,
+            top,
             tool=name,
             verdict=decision.verdict.value,
             reasons=list(decision.reasons),

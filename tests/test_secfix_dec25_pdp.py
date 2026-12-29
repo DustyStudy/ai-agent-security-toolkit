@@ -446,7 +446,9 @@ def _large_call(srv, via: str) -> tuple[threading.Thread, list]:
         path, headers = "/v1/check/tool-call", CI
         body: dict = {"tool": "fetch", "session_id": "s", "arguments": args}
     else:
-        path, headers = "/envoy/ext_authz/mcp", {"x-agentsec-pdp-token": "t" * 40, "x-user": "ann"}
+        path = "/envoy/ext_authz/mcp"
+        headers = {"x-agentsec-pdp-token": "t" * 40, "x-user": "ann"}
+        headers["Content-Type"] = "application/json"
         params = {"name": "fetch", "arguments": args}
         body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}
     got: list = []
@@ -472,7 +474,8 @@ def test_a_slow_lookup_holds_no_slot(one_slot, slow_dns, monkeypatch, via, fails
     status, _headers, body = got[0]
     assert json.loads(body)["action"] == ("block" if fails else "allow")
     assert status == (403 if fails and via == "envoy" else 200)
-    assert not one_slot.heavy._running and not one_slot.heavy._served
+    # The Envoy route frees the slot just after it sends the reply.
+    _until(lambda: not one_slot.heavy._running and not one_slot.heavy._served)
 
 
 @pytest.mark.parametrize("via", ["check", "envoy"])

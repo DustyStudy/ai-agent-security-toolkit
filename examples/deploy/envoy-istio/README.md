@@ -8,9 +8,10 @@ and `src/agentsec/pdp/openapi.yaml`; this example follows it exactly:
 
 | Item | Value |
 |---|---|
-| Endpoint | `POST /envoy/ext_authz/<original path>` (any method; body-less GET/HEAD/DELETE/OPTIONS are allowed) |
+| Endpoint | `POST /envoy/ext_authz/<original path>` (or GET, HEAD, PUT, PATCH, DELETE, OPTIONS; body-less GET/HEAD/DELETE/OPTIONS are allowed, any other method is 403) |
 | Caller token | header `x-agentsec-pdp-token`, set by Envoy's `headers_to_add` (not `Authorization`) |
 | Identity | header named by `--envoy-identity-header` (here `x-agentsec-identity`); a `tools/call` is 403 without it |
+| Content type | the client's `content-type`, forwarded: 403 unless it is JSON with no charset or `utf-8`. `content-encoding`: 403 when set |
 | Allow | 200, `{"action":"allow",...}`; `x-agentsec-decision` (and `x-agentsec-credential` with a signing key) go upstream |
 | Deny | 403 with the PDP's JSON (`action`, `reason_code`, `reasons`); `ask` is 403 too, Envoy has nobody to ask |
 | Failure | PDP unreachable or slow: `failure_mode_allow: false` denies |

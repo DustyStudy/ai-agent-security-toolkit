@@ -27,9 +27,6 @@ from agentsec.configscan.infra.shell import (
     command_lines as _command_lines,
 )
 from agentsec.configscan.infra.shell import (
-    docker_options as _docker_options,
-)
-from agentsec.configscan.infra.shell import (
     docker_parse as _docker_parse,
 )
 from agentsec.configscan.infra.shell import (
@@ -277,6 +274,13 @@ def _published(options: list[tuple[str, str]]) -> list[str]:
     return published + [""] * any(o == "--publish-all" for o, _ in options)
 
 
+class _TooMany(Exception):
+    """A docker line has more places its ``run`` may stand than :data:`_MAX_DOCKER_RUNS`."""
+
+
+_MAX_DOCKER_RUNS = 16
+
+
 def _llama_args(words: list[str]) -> tuple[list[str], list[str] | None, list[str]] | None:
     """(llama-server's arguments, docker -p specs, words not worked out) when the line runs
     llama-server: directly (specs None) or as a llama.cpp server image in ``docker run`` /
@@ -291,10 +295,13 @@ def _llama_args(words: list[str]) -> tuple[list[str], list[str] | None, list[str
         if named or _llama_signs(assigns, words[1:]):
             return words[1:], None, [words[0]]
     if words and _program(words[0]) in ("docker", "podman"):
-        for run in _docker_runs(words):
+        runs = _docker_runs(words)
+        for run in runs[:_MAX_DOCKER_RUNS]:  # each reads the rest of the line again
             found = _docker_run_args(words, run)
             if found is not None:
                 return found
+        if len(runs) > _MAX_DOCKER_RUNS:
+            raise _TooMany
     return None
 
 
@@ -346,8 +353,8 @@ def _docker_run_args(
     for k, (name, value, index) in enumerate(parsed):
         if name:
             continue
-        options = [(o, v) for o, v, _ in parsed[:k]]
         if _LLAMA_IMAGE.fullmatch(value):
+            options = [(o, v) for o, v, _ in parsed[:k]]
             unread += [v for o, v in options if not o and _opaque(v)]
             return words[run + index + 1 :], _published(options), list(dict.fromkeys(unread))
         if _opaque(value):
@@ -359,7 +366,7 @@ def _docker_run_args(
         if not option.startswith("--") or given or option in _DOCKER_SWITCHES:
             break
     # The image is not worked out (docker run -p 8080:8080 $IMG): fail closed if published.
-    options = _docker_options(words[run:])
+    options = [(o, v) for o, v, _ in parsed]
     if unread and _published(options):
         return [], _published(options), unread
     return None
@@ -439,7 +446,8 @@ def _llama_findings(
     opts, unknown, odd = _llama_opts(args, env, unknown_valued=False)
     other_opts, _, other_odd = _llama_opts(args, env, unknown_valued=True)
     # Reported when no reading of the unknown options makes the word a value.
-    unread = [*unread, *(w for w in odd if w in other_odd)]
+    both = set(other_odd)
+    unread = [*unread, *(w for w in odd if w in both)]
     if unread:
         yield (
             f"llama-server line holds {show(' '.join(dict.fromkeys(unread)), 60)}: an escape, "
@@ -536,6 +544,31 @@ def _merge(*envs: Mapping[str, list[str]]) -> _Env:
     return {n: list(dict.fromkeys(values)) for n, values in merged.items()}
 
 
+# What one file's llama-server lines may spend on settings they share with other lines, which
+# every such line is checked with: the file's and the entry's environment, an earlier `export`
+# and the variables before a shell launcher. See _cost.
+_SHARED_BUDGET = 2_000_000
+
+
+class _FileState:
+    """The file's ``env`` settings llama-server reads, and what is left of its budget."""
+
+    def __init__(self, file_env: Any) -> None:
+        env: _Env = {}
+        _env_values(file_env if isinstance(file_env, Mapping) else {}, env)
+        self.env = _llama_env(env)
+        self.left = _SHARED_BUDGET
+
+
+def _cost(values: Iterable[str]) -> int:
+    """Characters, and more for each item of a list: every address in it is parsed."""
+    return sum(10 + len(v) + 10 * v.count(",") for v in values)
+
+
+def _llama_env(env: Mapping[str, list[str]]) -> _Env:
+    return {n: list(dict.fromkeys(env[n])) for n in _LLAMA_ENV_NAMES if n in env}
+
+
 def _check_model_servers(scan: ConfigScan, item: str, keyed: Any, file_env: Any) -> None:
     """Flag a llama-server that listens beyond loopback, takes no API key, downloads its model
     at start or logs prompts in full, and an Ollama listening beyond loopback or open to every
@@ -543,23 +576,46 @@ def _check_model_servers(scan: ConfigScan, item: str, keyed: Any, file_env: Any)
     env: _Env = {}
     _env_values(keyed, env)
     # Claude Code's settings "env" also reaches the commands its hooks start.
-    shared: _Env = {k: list(v) for k, v in env.items()}
-    _env_values(file_env if isinstance(file_env, Mapping) else {}, shared)
+    if scan._servers is None:
+        scan._servers = _FileState(file_env)
+    file: _FileState = scan._servers
+    llama_own = _llama_env(env)  # before the lines below add to env
+    llama_shared: _Env | None = None  # merged with the file's at the first server line
+    cost = 0
     details: dict[str, None] = {}
     # A carried assignment (export X=1) holds for the entry's later lines; X=1 cmd for cmd
     # only. Every value that may hold is checked (a subshell's export can't hide an outer one):
     # each carried value once, at the next server line, plus the latest, so this stays linear.
     latest: dict[str, str] = {}
     pending: _Env = {}
-    llama_shared = {n: v for n, v in shared.items() if n in _LLAMA_ENV_NAMES}
     for words, scope in _command_lines(keyed):
         own, carried = _assignments(words, env)
         for n, values in carried.items():
             if n in _LLAMA_ENV_NAMES:
                 pending.setdefault(n, []).extend(values)
                 latest[n] = values[-1]
-        found = _llama_args(words)
+        try:
+            found = _llama_args(words)
+        except _TooMany:
+            details[
+                f"docker line can be read in over {_MAX_DOCKER_RUNS} ways (options agentsec does "
+                "not know before run): not checked for a llama-server. Write it plainly"
+            ] = None
+            continue
         if found is not None:
+            if llama_shared is None and file.left >= 0:
+                cost = _cost(v for e in (llama_own, file.env) for vs in e.values() for v in vs)
+            if file.left >= 0:
+                file.left -= cost + _cost(latest.values())
+                file.left -= _cost(v for n in _LLAMA_ENV_NAMES for v in scope.get(n, []))
+            if file.left < 0:
+                details[
+                    "llama-server lines and the LLAMA_* settings they share are too many to "
+                    "check together: the rest of this file's lines are not checked"
+                ] = None
+                continue
+            if llama_shared is None:
+                llama_shared = _merge(llama_own, file.env)
             args, published, unread = found
             if published is None:  # every NAME=value before llama-server, whatever wraps it
                 before = words[: len(words) - len(args) - 1]

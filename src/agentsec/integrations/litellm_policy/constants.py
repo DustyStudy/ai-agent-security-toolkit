@@ -35,6 +35,20 @@ KEEP_FIELDS = frozenset(
         chunks kept dropped
     """.split()
 )
+# Blocked.code -> the audit record's top-level reason_code (the gateway's codes where it makes
+# the same check), where the call to _block names no other.
+INPUT_CODES = {
+    "assistant_prefill": "input.assistant_prefill",
+    "attachment": "input.attachment",
+    "dlp_input": "dlp.outbound",
+    "injection": "injection.pattern",
+    "too_many_parts": "input.too_many_parts",
+    "tool_choice": "tool.choice",
+    "tool_definition": "tool.definition",
+    "unscannable_file": "input.unscannable",
+    "unsupported_param": "input.unsupported_param",
+    "unsupported_route": "input.unsupported_route",
+}
 _PLAIN_KEY = re.compile(r"[\w-]{1,32}")
 _KEYS = frozenset(
     """

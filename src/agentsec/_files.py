@@ -15,6 +15,7 @@ import errno
 import os
 import re
 import stat
+import time
 import uuid
 from pathlib import Path
 from typing import IO, Any
@@ -29,6 +30,11 @@ _BINARY = getattr(os, "O_BINARY", 0)  # Windows: no CRLF translation below Pytho
 
 # Not all of /dev: /dev/shm is an ordinary writable folder, and a build may check out there.
 _DESCRIPTOR = re.compile(r"/dev/(?:stdout|stderr|fd/\d+)|/proc/(?:self|thread-self|\d+)/fd/\d+")
+
+
+def is_descriptor(path: str | os.PathLike[str]) -> bool:
+    """Whether ``path`` names an open file of the process (/dev/stdout), not a file of its own."""
+    return _DESCRIPTOR.fullmatch(os.path.abspath(path)) is not None
 
 
 def make_dirs(path: str | os.PathLike[str], mode: int = PRIVATE_DIR) -> None:
@@ -103,7 +109,7 @@ def write_file(
     A link at ``path`` is replaced, not followed: a scanned repository can commit
     ``config.sarif`` as a link to a file outside it. A link to an open file of the process
     (/dev/stdout) is followed, and so is a linked folder on the way to ``path``."""
-    descriptor = _DESCRIPTOR.fullmatch(os.path.abspath(path)) is not None
+    descriptor = is_descriptor(path)
     link = not descriptor and os.path.islink(path)
     if link:
         os.unlink(path)
@@ -150,7 +156,8 @@ def create_key_pair(out: str | os.PathLike[str], private: bytes, public: bytes) 
 
 def write_atomic(path: str | os.PathLike[str], data: str, mode: int) -> None:
     """Write a new file with ``mode`` beside ``path``, sync it, then rename it into place: a
-    crash leaves the old content or the new, and an old file's wider mode is not kept."""
+    crash leaves the old content or the new, and an old file's wider mode is not kept. Windows
+    refuses the rename while another process has ``path`` open: tried again for a second."""
     path = Path(path)
     tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     try:
@@ -158,7 +165,15 @@ def write_atomic(path: str | os.PathLike[str], data: str, mode: int) -> None:
             fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp, path)
+        deadline = time.monotonic() + 1
+        while True:
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:
+                if os.name != "nt" or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.02)
     except BaseException:
         with contextlib.suppress(OSError):  # the write error is the one to report
             tmp.unlink()

@@ -18,7 +18,8 @@ _RULES = rules.load("detection", "validators")
 # A destination ends where CommonMark ends it, or the host is judged from a prefix: a pointy
 # one ("<...>", group 1) holds spaces and ends at the first unescaped ">"; a bare one (group
 # 2) ends only at an ASCII space or control, so NBSP and U+3000 are part of it, and a
-# backslash escape ("\)", "\@", "\>") is a character, not an end.
+# backslash escape ("\)", "\@", "\>") is a character, not an end. markdown-it reads any
+# character but a space after a backslash so, a tab or line end too (_ESCAPED).
 # Reads must not overlap, or one per "]" is quadratic (a long run of "![]("). So the scheme
 # part and the path stop at a bracket (escaped or not), and only the authority, from the
 # first "/" to the next unescaped "/", "?", "#" or ")", reads through brackets: there a "]"
@@ -27,7 +28,8 @@ _RULES = rules.load("detection", "validators")
 # A bare destination also holds balanced parentheses, nested up to 32 deep as in cmark and
 # markdown-it, so "https://ok.com:(a)@evil.com" is read whole. When a "(" is left open
 # (unbalanced, or a bracket inside the pair), _md_dest reads again with _MD_DEST_LOOSE, which
-# runs to the first ")" as before.
+# runs to the first ")". That can be a prefix, so _paren_dests also reads every destination
+# with a pair in it whole.
 def _parens(atom: str, depth: int = 32) -> str:
     """Any run of ``atom`` (which matches no parenthesis) and balanced pairs around such runs."""
     inner = atom
@@ -39,26 +41,31 @@ def _parens(atom: str, depth: int = 32) -> str:
 parens = _parens
 
 
-_MD_POINTY = r"\(\s*(?:<((?:\\.|[^<>\n\\])*)>"
+# After an escaped line end, the quote markers and indent of the next line are not in the URL.
+_ESCAPED_EOL = r"(?:\r\n|[\r\n])[ \t>]*+"
+_ESCAPED = rf"\\(?:{_ESCAPED_EOL}|[^ \r\n])"
+_ESCAPED_NO_BRACKET = rf"\\(?:{_ESCAPED_EOL}|[^ \r\n\[\]])"
+_MD_POINTY = rf"\(\s*(?:<((?:\\(?:{_ESCAPED_EOL}|[^\r\n])|[^<>\n\\])*)>"
 _MD_DEST = re.compile(
     rf"{_MD_POINTY}|<?("
-    + _parens(r"\\[^\x00-\x20\x7f\[\]]|[^()\x00-\x20\x7f\[\]/\\]")
+    + _parens(_ESCAPED_NO_BRACKET + r"|[^()\x00-\x20\x7f\[\]/\\]")
     + "(?:/+"
-    + _parens(r"\\[^\x00-\x20\x7f]|[^()/?#\x00-\x20\x7f\\]")
+    + _parens(_ESCAPED + r"|[^()/?#\x00-\x20\x7f\\]")
     + ")?"
-    + _parens(r"\\[^\x00-\x20\x7f\[\]]|[^()\x00-\x20\x7f\[\]\\]")
+    + _parens(_ESCAPED_NO_BRACKET + r"|[^()\x00-\x20\x7f\[\]\\]")
     + "))"
 )
 _MD_DEST_LOOSE = re.compile(
-    rf"{_MD_POINTY}|<?((?:\\[^\x00-\x20\x7f\[\]]|[^)\x00-\x20\x7f\[\]/\\])*"
-    r"(?:/+(?:\\[^\x00-\x20\x7f]|[^/?#)\x00-\x20\x7f\\])*)?"
-    r"(?:\\[^\x00-\x20\x7f\[\]]|[^)\x00-\x20\x7f\[\]\\])*))"
+    rf"{_MD_POINTY}|<?((?:{_ESCAPED_NO_BRACKET}|[^)\x00-\x20\x7f\[\]/\\])*"
+    rf"(?:/+(?:{_ESCAPED}|[^/?#)\x00-\x20\x7f\\])*)?"
+    rf"(?:{_ESCAPED_NO_BRACKET}|[^)\x00-\x20\x7f\[\]\\])*))"
 )
 # A link shows its text: "[text](destination title)" (group 2), "[text][label]" (group 3),
 # "[text][]" or "[text]" when the label is defined. An image ("![alt](...)") shows its alt
-# text at most (nothing once loaded, or a pixel), so its "!" goes too.
+# text at most (nothing once loaded, or a pixel), so its "!" goes too. A definition of a web
+# address shows nothing: matched first, with no group, so "[the token]: https://x" stays as is.
 _MD_LINK = re.compile(
-    r"!?\[([^\[\]]*+)\](?:(\(\s*+(?:<[^<>\n]*+>|"
+    r"(?m:^)[ \t>]*+\[[^\[\]]*+\]:[ \t]*+<?(?i:https?)://|!?\[([^\[\]]*+)\](?:(\(\s*+(?:<[^<>\n]*+>|"
     + _parens(r"\\[^\x00-\x20\x7f]|[^()\\\x00-\x20\x7f]")
     + r""")(?:\s++(?:"[^"\n]*+"|'[^'\n]*+'|\([^()\n]*+\)))?\s*+\))|\[([^\[\]]*+)\])?"""
 )
@@ -71,6 +78,8 @@ def _link_texts(text: str, alt: bool = True) -> str:
     labels = {" ".join(m[1].split()).casefold() for m in _MD_DEFINED.finditer(text)}
 
     def shown(m: re.Match[str]) -> str:
+        if m[1] is None:
+            return m[0]
         label = m[3] or m[1]
         if not (m[2] or " ".join(label.split()).casefold() in labels):
             return m[0]
@@ -136,6 +145,17 @@ def _md_urls(dest: str | None) -> list[str]:
     plain = _MD_ESCAPE.sub(r"\1", dest)
     rendered = _MD_UNESCAPE.sub(lambda m: m[1] or _unescape(m[0]), dest)
     return list(dict.fromkeys((dest, plain, rendered)))
+
+
+def _definitions(text: str) -> list[tuple[str, list[str]]]:
+    """(label, URLs) of each reference definition. Older markdown-it reads a bare destination
+    on past an escaped line end. Followed from every line that would be quadratic, so the
+    pattern stops there, and a "[" stands for the rest: unless a "/" ended it before, the
+    host is unreadable (fails closed), as with a destination cut at a bracket."""
+    return [
+        (label, _md_urls(pointy or bare + "[" * bare.endswith(("\r", "\n"))))
+        for label, pointy, bare in _MD_REF_DEF.findall(text)
+    ]
 
 
 _ESCAPED_OR_PAREN = re.compile(r"\\.|[()]", re.DOTALL)
@@ -443,14 +463,18 @@ def _code_spans(text: str, renderer: str = "python-markdown") -> list[tuple[int,
     reference label after "]", or a definition after "]:" (``[x](https://ok/`)``). Rather than
     mirror each renderer, a paragraph where a backtick run is escaped or sits between a "<" and
     a ">", or where a span opens after a line starting "<" (also in a quote or list item) or
-    after a "](", "][" or "]:", gets no code spans: it fails closed. After a line starting
+    after a "](", "][" or "]:", gets no code spans: it fails closed. Nor does one where a span
+    opens inside a bare URL (``https://ok/a` ``): GFM runs that on to a space or "<", backtick
+    included. After a line starting
     "<pre", "<script", "<style", "<textarea", "<!" or "<?" (an HTML block that may run past a
     blank line) no span counts. An HTML block (a line starting "<div" or "<x-y>") keeps backticks literal
     and runs to the blank line, so an unclosed tag after it ("<div>\n`<form a=b `") is live.
 
     Nor does a paragraph where math opened before a span closes inside it (``$`$ <form> ` ``):
     a client that renders math takes the span's first backtick as part of the formula. A "$"
-    alone, or two around whole spans, takes none. Nor one where a pair runs on past a heading
+    alone, or two around whole spans, takes none. Nor one with a "[" before a span and a run
+    with no partner after it: looking for the "]", markdown-it reads to that run, and then
+    takes the span's backticks as text. Nor one where a pair runs on past a heading
     or an indented code line (_ONE_LINE_BLOCK), and no span opens in a fenced block: only
     blocks _fence_bodies_blanked left are here, and one in a list item ends with the item.
 
@@ -494,6 +518,9 @@ def _code_spans(text: str, renderer: str = "python-markdown") -> list[tuple[int,
         if not m[2]:
             break
     links = [m.start() for m in re.finditer(r"\][(\[:]", text)]
+    brackets = _positions(text, r"\[")
+    bare = [m.start() for m in re.finditer(r"www\.|://", text, re.IGNORECASE)]
+    bare_ends = [m.end() for m in re.finditer(r"[\t-\r <]", text)]
     math = [
         ([m.end() - 1 for m in o.finditer(text)], [m.start() for m in c.finditer(text)])
         for o, c in _MATH
@@ -527,11 +554,14 @@ def _code_spans(text: str, renderer: str = "python-markdown") -> list[tuple[int,
             unsure.add(here)
     found_spans, k = [], 0
     outside, in_math = (-1, 0), [False] * len(_MATH)  # (paragraph, end of the last span in it)
+    bracketed = -1  # the last paragraph with a "[" (not in a span) before a span
     while k < len(runs):
         j = following[k]
         if j is None:
             # An unmatched run is literal backticks, but not to Python-Markdown.
-            if renderer == "python-markdown" and paragraphs[k : k + 2].count(paragraphs[k]) == 2:
+            if bracketed == paragraphs[k] or (
+                renderer == "python-markdown" and paragraphs[k : k + 2].count(paragraphs[k]) == 2
+            ):
                 unsure.add(paragraphs[k])
             k += 1
         else:
@@ -543,6 +573,11 @@ def _code_spans(text: str, renderer: str = "python-markdown") -> list[tuple[int,
                 in_math[i] |= between(openers, outside[1], runs[k][0])
                 if in_math[i] and between(closers, runs[k][1], runs[j][0]):
                     unsure.add(here)
+            if between(brackets, outside[1], runs[k][0]):
+                bracketed = here
+            word = bisect.bisect_right(bare_ends, runs[k][0])
+            if between(bare, max(outside[1], bare_ends[word - 1] if word else 0), runs[k][0]):
+                unsure.add(here)
             outside = (here, runs[j][1])
             # Only an opener is checked here: "`![a](//x)`" closes after a "](" of its own.
             first = breaks[here - 1] if here else 0
@@ -579,18 +614,62 @@ def _code_spans(text: str, renderer: str = "python-markdown") -> list[tuple[int,
 code_spans = _code_spans
 
 
-def _md_dests(text: str, pos: int, pm: dict[int, list[str]]) -> list[str]:
-    """The inline destination whose "(" is at ``pos``, as CommonMark reads it and as Python-
-    Markdown does (``pm``, from _pm_dests; empty for a CommonMark client)."""
+# A "(" (after a "]", with the space before the destination), ")", space or escape.
+_PAREN_TOKEN = re.compile(rf"(?<=\])\([\t-\r ]*+|{_ESCAPED}|[()\t-\r ]")
+
+
+def _paren_dests(text: str) -> dict[int, list[str]]:
+    """Each bare destination that holds a pair of parentheses, whole, by the index of its "(".
+    _MD_DEST can stop short in one: at a bracket ("//ok.com:()([@evil)"), or past the depth
+    cmark reads (commonmark.js and older marked pair any depth).
+    Linear: one pass, and past the budget of _pm_dests the rest read as one external URL."""
+    found: dict[int, list[str]] = {}
+    if text.count("(") < 2:
+        return found
+    budget = 8 * len(text) + 20_000
+    # Each open "(": its index, where the destination after it starts (0: none), if it holds one.
+    stack: list[list[int]] = []
+    for m in _PAREN_TOKEN.finditer(text):
+        piece, pos = m[0], m.start()
+        if piece[0] == "\\":
+            continue
+        if piece[0] == "(":
+            if len(piece) > 1:
+                stack.clear()
+            stack.append([pos, m.end() if text[pos - 1 : pos] == "]" else 0, 0])
+            continue
+        if stack:
+            at, start, holds = stack.pop()
+            if stack:
+                stack[-1][2] = 1
+            if start and holds:
+                budget -= pos - start
+                found[at] = _md_urls(text[start:pos]) if budget >= 0 else [_UNREAD_DEST]
+        if piece != ")":  # a space ends a destination
+            stack.clear()
+    return found
+
+
+def _inline_dests(text: str, renderer: str) -> dict[int, list[str]]:
+    """What _MD_DEST may not read: _paren_dests and, for that renderer, _pm_dests."""
+    found = _paren_dests(text)
+    for at, dests in (_pm_dests(text) if renderer == "python-markdown" else {}).items():
+        found[at] = found.get(at, []) + dests
+    return found
+
+
+def _md_dests(text: str, pos: int, more: dict[int, list[str]]) -> list[str]:
+    """The inline destination whose "(" is at ``pos``, as CommonMark reads it and as other
+    clients do (``more``, from _inline_dests)."""
     m = _MD_DEST.match(text, pos)
-    return list(dict.fromkeys((_md_urls(_md_dest(m)) if m else []) + pm.get(pos, [])))
+    return list(dict.fromkeys((_md_urls(_md_dest(m)) if m else []) + more.get(pos, [])))
 
 
 def _md_target(
-    text: str, pos: int, dests: list[str], refs: list[str], pm: dict[int, list[str]]
+    text: str, pos: int, dests: list[str], refs: list[str], more: dict[int, list[str]]
 ) -> bool:
     """Record the inline destination or reference label that starts at ``pos``, if any."""
-    if found := _md_dests(text, pos, pm):
+    if found := _md_dests(text, pos, more):
         dests += found
     elif (m := _MD_LABEL.match(text, pos)) and m[1]:
         refs.append(m[1])
@@ -621,7 +700,7 @@ def _md_images(text: str, renderer: str = "python-markdown") -> tuple[list[str],
     seen_image = suspect = False  # suspect: an image closed early, see the docstring
     if "![" not in text:
         return dests, refs
-    pm = _pm_dests(text) if renderer == "python-markdown" else {}
+    more = _inline_dests(text, renderer)
     spans = _code_spans(text, renderer)
     breaks = [m.start() for m in _BLANK_LINE.finditer(text)]
     s = paragraph = 0
@@ -645,12 +724,12 @@ def _md_images(text: str, renderer: str = "python-markdown") -> tuple[list[str],
             seen_image |= image
         elif not stack:
             if seen_image:  # an unmatched "]" after an image: alt with hidden brackets
-                _md_target(text, t.end(), dests, refs, pm)
+                _md_target(text, t.end(), dests, refs, more)
         else:
             start, image = stack.pop()
             images_open -= image
             if not image and (images_open or suspect):  # a "[...](" inside an open alt
-                _md_target(text, t.end(), dests, refs, pm)
+                _md_target(text, t.end(), dests, refs, more)
                 # Its title or destination can hide the alt's "]": ``![[a](x "](//ok)")y](//evil)``.
                 suspect |= images_open > 0
             if image:
@@ -661,7 +740,7 @@ def _md_images(text: str, renderer: str = "python-markdown") -> tuple[list[str],
                 # which also keeps nested alts from costing N^2.
                 # So does ![alt](...) when cmark finds no valid destination in the "(...)"
                 # ("![r](not a link)"): the label is added after any "(", which fails closed.
-                if not (target := _md_target(text, end, dests, refs, pm)):
+                if not (target := _md_target(text, end, dests, refs, more)):
                     suspect = True
                     # Python-Markdown takes the label after one space or line end: "![a] [r]".
                     gap = 2 if text.startswith("\r\n", end) else 1  # read as one "\n"
@@ -851,13 +930,19 @@ _LIST_ATTR = re.compile(
 )
 
 
+def list_lines(text: str) -> str:
+    """``text`` with the line ends inside its tags and comments blanked (same length): a line of
+    it holds an attribute list whole."""
+    return _LIST_HTML.sub(lambda m: re.sub(r"[\r\n]", " ", m[0]), text)
+
+
 def _list_attrs(text: str) -> Iterator[tuple[str, str, int, int]]:
     """(name, value, start, end) of each attribute an attribute list may set: "{: name=value }"
     or "{ name=value }", which Python-Markdown's attr_list extension (part of "extra") puts on
     the element before it. Any on a line between a "{" and a "}": a superset."""
     if "{" not in text:
         return
-    flat = _LIST_HTML.sub(lambda m: re.sub(r"[\r\n]", " ", m[0]), text)
+    flat = list_lines(text)
     for line in _LINE.finditer(flat):
         start, stop = line[1].find("{"), line[1].rfind("}")
         if 0 <= start < stop:

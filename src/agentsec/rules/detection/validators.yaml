@@ -4,7 +4,7 @@
 # whenever one changes. Single-quoted where the pattern is printable ASCII; double-quoted
 # (with \x/\u escapes) only where it holds control or non-ASCII characters.
 schema_version: 1
-ruleset_version: "1.2.0"
+ruleset_version: "1.4.0"
 rules:
   - id: num_ref
     pattern: '&#(?:([xX])0*([0-9a-fA-F]+)|0*([0-9]+))'
@@ -55,7 +55,7 @@ rules:
   - id: span_break
     pattern: '(?:\r\n|\r(?!\n)|\n)[ \t]*(?=[<>#=_~+*-]|```|\d{1,9}[.)]|\[\^)|\|'
   - id: md_ref_def
-    pattern: '(?:^|(?<=\r))(?=\ufeff?(?:[ \t]*(?:>|[-+*:][ \t]|\d{1,9}[.)][ \t]|\[\^(?:\\[\s\S]|[^\[\]\\])++\]:))*[ \t]*\[((?:\\[\s\S]|[^\[\]\\])*+)\]:[ \t]*(?:(?:\r\n|\r|\n)[ \t>]*)?(?:<((?:\\.|[^<>\n\\])*)>|<*+([^\x00-\x20\x7f]+)))'
+    pattern: '(?:^|(?<=\r))(?=\ufeff?(?:[ \t]*(?:>|[-+*:][ \t]|\d{1,9}[.)][ \t]|\[\^(?:\\[\s\S]|[^\[\]\\])++\]:))*[ \t]*\[((?:\\[\s\S]|[^\[\]\\])*+)\]:[ \t]*(?:(?:\r\n|\r|\n)[ \t>]*)?(?:<((?:\\(?:(?:\r\n|[\r\n])[ \t>]*+|[^\r\n])|[^<>\n\\])*)>|<*+[\x00-\x08\x0e-\x1f\x7f]*+(?=[^\x00-\x20\x7f])((?:\\[^ \r\n]|[^\x00-\x20\x7f\\])*+(?:\\[\r\n]?+)?+)))'
     flags: [MULTILINE]
   - id: foreign_markup
     pattern: '<!--(?:-?>|[\s\S]*?(?:--!?>|\Z))|<!\[CDATA\[|\]\]>|<[^<>]*>'
@@ -107,11 +107,13 @@ rules:
   - id: autolink
     pattern: '<([a-z][a-z0-9+.-]{1,31}:[^\x00-\x20<>]*)>'
     flags: [IGNORECASE]
+  # GFM links www. after a run of "_" (emphasis). One after a letter (foo_www.bar) is a name;
+  # a lookbehind has a fixed width, so three or more count whatever is before them.
   - id: www
-    pattern: '(?<![\w.@/-])www\.[^\x00-\x20<>\"'')\]]+'
+    pattern: '(?=w)(?:(?<![\w.@/-])|(?<=(?<![\w/])_)|(?<=(?<![\w/])__)|(?<=___))www\.[^\x00-\x20<>\"'')\]]+'
     flags: [IGNORECASE]
   - id: bare_authority
-    pattern: '(?:https?://|(?<![\w.@/-])www\.)([^\x00-\x20<>/?#]*)(?:[/?#][^\x00-\x20<>\"'')\]]*)?'
+    pattern: '(?:https?://|(?=w)(?:(?<![\w.@/-])|(?<=(?<![\w/])_)|(?<=(?<![\w/])__)|(?<=___))www\.)([^\x00-\x20<>/?#]*)(?:[/?#][^\x00-\x20<>\"'')\]]*)?'
     flags: [IGNORECASE]
   - id: data_url
     pattern: 'data:([^,]*),'

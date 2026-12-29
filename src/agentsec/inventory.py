@@ -21,14 +21,18 @@ import json
 import os
 import re
 import stat
-import tomllib
 from dataclasses import asdict, dataclass, field
+from operator import itemgetter
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+import yaml
+
 from agentsec import __version__
 from agentsec.configscan import ConfigFinding, scan_config, show, through_link, walk
+from agentsec.configscan._base import BoundedYamlLoader
+from agentsec.configscan.loaders import _load_toml
 from agentsec.sarif import INFORMATION_URI, SARIF_SCHEMA, clean
 from agentsec.workflowscan import AGENT as _AGENT
 from agentsec.workflowscan import scan_workflows
@@ -328,6 +332,10 @@ def _pypi(name: str) -> str | None:
     return norm if norm in _PYPI or norm.startswith(_PYPI_PREFIXES) else None
 
 
+def _table(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
 def _npm(name: str) -> bool:
     return name in _NPM or name.startswith(_NPM_PREFIXES)
 
@@ -340,18 +348,63 @@ def _credential(token: str) -> bool:
 MAX_LINE_LOOKUPS = 1000
 
 
+def _agent_steps(text: str, lines: list[str]) -> list[tuple[str, str, int]]:
+    """(``uses`` or ``run``, what it holds, its line) for each one in a workflow that names an
+    agent, however YAML writes it. In a value of several lines, the first line that does."""
+    # Only an escape in a double-quoted value can spell a name the text does not show.
+    if not _AGENT.search(text) and not ("\\" in text and '"' in text):
+        return []
+    try:
+        root = yaml.compose(text, Loader=BoundedYamlLoader)
+    except (ValueError, RecursionError, yaml.YAMLError):  # read what can be, line by line
+        steps = ((i, _WORKFLOW_STEP.match(s)) for i, s in enumerate(lines, 1))
+        return [(m[1], m[2], i) for i, m in steps if m and _AGENT.search(m[2])]
+    found = []
+    seen = set()  # an alias is the node it names
+    left = [root]
+    while left:
+        node = left.pop()
+        if id(node) in seen or not isinstance(node, yaml.MappingNode | yaml.SequenceNode):
+            continue
+        seen.add(id(node))
+        if isinstance(node, yaml.SequenceNode):
+            left += node.value
+            continue
+        for key, value in node.value:
+            left.append(value)
+            if key.value not in ("uses", "run") or not isinstance(value, yaml.ScalarNode):
+                continue
+            if id(value) in seen or not (named := _AGENT.search(value.value)):
+                continue
+            seen.add(id(value))
+            first, last = value.start_mark.line, value.end_mark.line
+            below = value.style in ("|", ">")  # the marker's line holds no script
+            at, name = first, value.value
+            if first != last:  # many steps can share one line: it is not searched again for each
+                raw = "\n".join(lines[first + below : last + 1])
+                if m := _AGENT.search(raw):
+                    at = first + below + raw.count("\n", 0, m.start())
+                # A name split over lines or written with an escape is on no line of its own.
+                whole = m and "\n" not in m[0]
+                name = lines[at] if whole else " ".join(name[named.start() :].split())
+            found.append((key.value, name[:300], at + 1))
+    return found
+
+
 class _Collector:
     def __init__(self) -> None:
         self.entries: dict[tuple[str, str, str, int | None], InventoryEntry] = {}
         self.findings: list[ConfigFinding] = []
 
     def _lines_of(self, lines: list[str], needles: list[str], rel: str) -> list[int | None]:
-        """The first line holding each needle, in any case; None where there is none."""
+        """The first line holding each needle, in any case and not as part of a longer name;
+        None where there is none."""
         text = "\n".join(lines).casefold()
         found: list[int | None] = []
         for needle in needles[:MAX_LINE_LOOKUPS]:
-            at = text.find(needle.casefold())
-            found.append(None if at < 0 else text.count("\n", 0, at) + 1)
+            word = re.escape(needle.casefold())  # first in the pattern: re then skips to it fast
+            m = re.search(rf"{word}(?<![\w-]{word})(?![\w-])", text)
+            found.append(None if m is None else text.count("\n", 0, m.start()) + 1)
         if len(needles) > MAX_LINE_LOOKUPS:
             detail = f"over {MAX_LINE_LOOKUPS} AI dependencies: the rest are listed with no line"
             self.findings.append(ConfigFinding(rel, "oversized", detail))
@@ -409,14 +462,16 @@ class _Collector:
         if modelfile:
             src = next((m.group(1) for s in lines if (m := _FROM_LINE.match(s))), "")
             self.add("model_server", "ollama Modelfile", rel, None, f"FROM {show(src, 120)}")
+        for key, held, i in (
+            sorted(_agent_steps(text, lines), key=itemgetter(2)) if workflow else ()
+        ):
+            self.add("agent_workflow", show(held.strip(), 120), rel, i, key)
         image = _IMAGE_LINE if yaml_file else _FROM_LINE if docker else None
         for i, s in enumerate(lines, 1):
             m = image.match(s) if image else None
             if m and (server := _SERVER_IMAGE.search(m.group(1))):
                 kind = "image" if yaml_file else "base image"
                 self.add("model_server", show(m.group(1), 120), rel, i, f"{server.group(1)} {kind}")
-            if workflow and (step := _WORKFLOW_STEP.match(s)) and _AGENT.search(step.group(2)):
-                self.add("agent_workflow", show(step.group(2).strip(), 120), rel, i, step.group(1))
             if yaml_file or docker or name in _ENV_EXAMPLES:
                 for token in _ENV_TOKEN.findall(s):
                     if _credential(token):
@@ -433,10 +488,11 @@ class _Collector:
 
     def _pyproject(self, text: str, lines: list[str], rel: str) -> None:
         try:
-            project = tomllib.loads(text).get("project", {})
+            doc = _load_toml(text)
         except (ValueError, RecursionError):
             self.findings.append(ConfigFinding(rel, "unparsed", "not valid TOML"))
             return
+        project = doc.get("project", {})
         if not isinstance(project, dict):
             self.findings.append(ConfigFinding(rel, "unparsed", "project is not a table"))
             return
@@ -444,12 +500,22 @@ class _Collector:
         optional = project.get("optional-dependencies")
         if isinstance(optional, dict):
             groups += [(f"optional-dependencies.{k}", v) for k, v in sorted(optional.items())]
+        named = _table(doc.get("dependency-groups"))
+        groups += [(f"dependency-groups.{k}", v) for k, v in sorted(named.items())]
         deps = []
         for group, reqs in groups:
             for req in reqs if isinstance(reqs, list) else []:
                 m = _REQUIREMENT.match(req) if isinstance(req, str) else None
                 if m and (dep := _pypi(m.group(1))):
                     deps.append((dep, req, group))
+        poetry = _table(_table(doc.get("tool")).get("poetry"))
+        tables = [(k, poetry.get(k)) for k in ("dependencies", "dev-dependencies")]
+        for name, held in sorted(_table(poetry.get("group")).items()):
+            tables.append((f"group.{name}.dependencies", _table(held).get("dependencies")))
+        for group, table in tables:
+            for key in _table(table):
+                if dep := _pypi(key):  # Poetry writes `name = `; no line for another spelling
+                    deps.append((dep, f"{key} =", f"tool.poetry.{group}"))
         at = self._lines_of(lines, [req for _, req, _ in deps], rel)
         for (dep, _, group), line in zip(deps, at, strict=True):
             self.add("dependency", dep, rel, line, f"pypi {show(group, 80)}")

@@ -15,6 +15,14 @@ AgentSec_CL
 | summarize Refusals = count() by Tool, ReasonCode
 | order by Refusals desc
 
+// Refused requests at the gateway or the LiteLLM guardrail, by reason. One request can write
+// several Denied records, so this counts request ids. Monitor mode is Observed, not Denied.
+AgentSec_CL
+| where Action == "Denied" and (Activity startswith "gateway_" or Activity startswith "litellm_")
+| extend Request = iff(isnotempty(Data.request_id), tostring(Data.request_id), SessionId)
+| summarize Requests = dcount(Request) by Activity, ReasonCode
+| order by Requests desc
+
 // Sessions with several refusals in ten minutes: an agent probing the policy.
 AgentSec_CL
 | where Activity == "tool_decision" and Action == "Denied"

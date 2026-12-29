@@ -76,7 +76,8 @@ _MAX_REF_PARTS = 255
 
 def _reads_through(context: tuple[str, ...], parts: tuple[str, ...]) -> bool:
     """Would an agent read settings through this directory: an agent directory, one under it,
-    ``.vscode``, ``.github/hooks`` or ``.github`` (whose ``hooks`` it reads)."""
+    ``.vscode``, ``.github/hooks`` or ``.github`` (whose ``hooks`` and Copilot folders it
+    reads)."""
     path = (*context, *parts)
     return any(_classify((*path, *probe)) for probe in (("settings.json",), ("hooks", "x.json")))
 
@@ -92,8 +93,7 @@ def _imports(text: str) -> set[str]:
 
     Read wide on purpose, since a file wrongly taken for an import is only pinned: code spans and
     blocks are not skipped (the two agents skip them by different Markdown rules), and each path
-    is also tried without a ``#fragment`` and without trailing punctuation. ``@~/x`` joins to a
-    ``~`` folder that is not there, so a file in the user's home is not followed.
+    is also tried without a ``#fragment`` and without trailing punctuation.
     """
     found = {m[1].replace("\\ ", " ") for m in _CLAUDE_IMPORT.finditer(text)}
     found |= {m[1] for m in _GEMINI_IMPORT.finditer(text)}
@@ -116,6 +116,24 @@ def _join(base: Path, ref: str) -> Path:
     """``base / ref``, but a UNC ref stays one on every platform, as a Windows agent reads it."""
     # POSIX keeps exactly two leading slashes ("///host" would collapse to "/host", local).
     return Path("//" + ref.replace("\\", "/").lstrip("/")) if _remote(ref) else base / ref
+
+
+def _joined(base: Path, ref: str) -> list[Path]:
+    """The files ``ref`` may name from ``base``: for ``~/x`` (and ``~user/x``, which Aider
+    expands too) the one in that home folder as well as ``base/~/x``, which an agent that does
+    not expand ``~`` reads."""
+    paths = [_join(base, ref)]
+    if re.match(r"~(?:$|[^/\\]*[/\\])", ref):
+        try:
+            home = os.path.expanduser(ref)
+        except ValueError:  # a user name no lookup takes (a NUL in it)
+            home = ref
+        if home != ref:
+            paths.append(Path(home))
+        elif ref[1:2] in ("", "/", os.sep):
+            # No home folder is known here. As a share, it is reported and never looked up.
+            paths.append(Path("//" + ref))
+    return paths
 
 
 # Files an agent's own config file makes it load as instructions, relative to the config's
@@ -407,6 +425,16 @@ def _other_drive(base: Path, path: Path) -> bool:
     return False
 
 
+def _no_lookup(base: Path, path: Path) -> bool:
+    """Whether to look ``path`` up could connect to a host the repo chose: a share, or another
+    drive. The home folder of the user running the scan may stand on another drive."""
+    if _remote(str(path)):
+        return True
+    return _other_drive(base, path) and not _within(
+        (os.path.expanduser("~"),), os.path.abspath(path)
+    )
+
+
 other_drive = _other_drive
 remote = _remote
 
@@ -542,9 +570,10 @@ def _expand(scan: ConfigScan, origin: str, base: Path, refs: list[str]) -> list[
         elif outside:
             # Decided before any lookup, as _follow does: a UNC path or another drive is not
             # stat-ed. _follow reports a file outside the root.
-            path = _join(base, ref)
-            if _remote(ref) or _other_drive(base, path) or not os.path.isdir(path):
-                out.append(path)
+            paths = _joined(base, ref)
+            folders = [p for p in paths if not _no_lookup(base, p) and os.path.isdir(p)]
+            out += [p for p in paths if p not in folders]
+            if not folders:
                 continue
             detail = f"loads {show(ref)}, a folder outside {show(str(base))}: not followed"
         elif _through_link(base, ref):
@@ -646,11 +675,12 @@ def _settings_refs(
     folder = parts[-2].casefold()
     if folder == ".vscode":
         files = [
-            (_join(path.parent.parent, member["file"]), rel)
+            (file, rel)
             for key, value in data.items()
             if str(key).casefold().endswith("instructions") and isinstance(value, list)
             for member in value
             if isinstance(member, Mapping) and isinstance(member.get("file"), str)
+            for file in _joined(path.parent.parent, member["file"])
         ]
         return files, set()
     if folder in (".gemini", ".qwen"):
@@ -691,15 +721,10 @@ def _follow(
         if key in done:
             continue
         done.add(key)
-        try:
-            inside = os.path.commonpath([os.path.normcase(top), key]) == os.path.normcase(top)
-            local = not _remote(full)
-        except ValueError:  # another drive
-            inside = local = False
-        if not inside:
+        if not _within((top,), full):
             # Decided before any lookup: stat-ing a UNC path, or another drive that may be a
             # network share, connects to the host it names. A local one is reported if it exists.
-            if not local or os.path.isfile(full):
+            if _no_lookup(Path(top), Path(full)) or os.path.isfile(full):
                 detail = f"loads {show(full)}, outside the scanned root: not pinned or scanned"
                 scan.findings.append(ConfigFinding(origin, "unparsed", detail))
             continue
@@ -735,7 +760,7 @@ def _follow(
             detail = f"over {MAX_IMPORTS} @ references: imports not followed"
             scan.findings.append(ConfigFinding(rel, "unparsed", detail))
             continue
-        queue += [(_join(Path(full).parent, ref), rel) for ref in sorted(refs)]
+        queue += [(p, rel) for ref in sorted(refs) for p in _joined(Path(full).parent, ref)]
 
 
 def scan_config(root: str | Path, scanner: InjectionScanner | None = None) -> ConfigScan:

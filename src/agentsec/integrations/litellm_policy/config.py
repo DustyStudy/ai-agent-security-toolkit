@@ -11,7 +11,7 @@ from collections.abc import (
     Iterable,
     Mapping,
 )
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -175,6 +175,8 @@ class PluginConfig:
     reject_prefill: bool = True  # refuse a request whose last turn is the assistant's
     retrieval: RetrievalPolicy | None = None  # vector-store context: ACL, caps, fences
     profile: str = profiles.DEFAULT
+    # policy name ("default", "team:<id>") -> its file's revision, in the gateway's format.
+    policy_revs: Mapping[str, str] = field(default_factory=dict)
 
     @classmethod
     def from_params(cls, params: Mapping[str, Any]) -> PluginConfig:
@@ -197,6 +199,7 @@ class PluginConfig:
             audit.log(
                 "litellm_start",
                 mode=kw["mode"],
+                policy_rev=kw["policy_revs"]["default"],
                 files=files,
                 warnings=[
                     *policy.lint(),
@@ -328,9 +331,12 @@ def check_params(params: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, s
 
     files: dict[str, str] = {}
     policy = _policy(params["agentsec_policy"], "agentsec_policy", files, profile)
-    team_policies = {
-        t: _policy(p, f"agentsec_team_policies.{t}", files, profile) for t, p in teams.items()
-    }
+    # As the gateway's: short enough that log_content: false never cuts it.
+    policy_revs = {"default": f"sha256:{files[params['agentsec_policy']][:32]}"}
+    team_policies = {}
+    for t, p in teams.items():
+        team_policies[t] = _policy(p, f"agentsec_team_policies.{t}", files, profile)
+        policy_revs[f"team:{t}"] = f"sha256:{files[p][:32]}"
     # A monitor profile makes the tool policies allow every call, so an explicit enforce would
     # withhold nothing while claiming to: refuse the contradiction rather than guess (G-M4).
     if params.get("agentsec_mode") == "enforce":
@@ -386,6 +392,7 @@ def check_params(params: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, s
         "reject_prefill": flags["agentsec_reject_assistant_prefill"],
         "retrieval": retrieval,
         "profile": profile,
+        "policy_revs": policy_revs,
     }
     _require_allowed(kw, None)
     return kw, files, flags["agentsec_log_content"]

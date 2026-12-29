@@ -7,7 +7,10 @@ Design and limits: docs/design/GATEWAY.md.
 from __future__ import annotations
 
 import asyncio
+import logging
+import socket
 import ssl
+import sys
 import threading
 import time
 from typing import Any
@@ -15,19 +18,82 @@ from typing import Any
 from agentsec.gateway.app import Gateway, HttpError, UpstreamError, http_transport
 from agentsec.gateway.config import ConfigError, GatewayConfig, Upstream, load_config
 
+_LOG = logging.getLogger(__name__)
+_WRITE_PIECE = 65536  # an answer body goes to the transport in pieces of this size
 
-def header_timeout_protocol(timeout_s: float) -> type[asyncio.Protocol]:
+
+if sys.platform == "win32":
+
+    def windows_loop() -> asyncio.AbstractEventLoop:
+        """asyncio's proactor event loop, whose listeners survive a failed accept.
+
+        The stock accept loop closes the listening socket on any error, and a client that resets
+        its connection before it is accepted causes one: every later connection is refused while
+        the process stays up. A selector loop does not have that bug but dies at 512 sockets.
+        """
+
+        class Proactor(asyncio.IocpProactor):
+            def accept(self, listener: socket.socket) -> asyncio.Future[Any]:
+                return asyncio.get_running_loop().create_task(self._accept_one(listener))
+
+            async def _accept_one(self, listener: socket.socket) -> Any:
+                while True:
+                    pause = 0.0
+                    try:
+                        accepting = super().accept(listener)
+                    except OSError as e:
+                        if listener.fileno() == -1:
+                            raise
+                        if not isinstance(e, ConnectionError):
+                            # Out of sockets, say: wait, as asyncio's selector loop does.
+                            _LOG.warning("cannot accept connections, retrying: %s", e)
+                            pause = 1.0
+                    else:
+                        try:
+                            return await accepting
+                        except OSError:  # this connection failed, not the listener
+                            if listener.fileno() == -1:
+                                raise
+                    await asyncio.sleep(pause)
+
+        def on_error(loop: asyncio.AbstractEventLoop, context: dict[str, Any]) -> None:
+            # asyncio's helper task repeats an accept error handled above: a traceback per reset.
+            task = context.get("future")
+            coro = task.get_coro() if isinstance(task, asyncio.Task) else None
+            if getattr(coro, "__name__", "") != "accept_coro":
+                loop.default_exception_handler(context)
+
+        loop = asyncio.ProactorEventLoop(Proactor())
+        loop.set_exception_handler(on_error)
+        return loop
+
+
+def header_timeout_protocol(
+    timeout_s: float, write_timeout_s: float = 120.0
+) -> type[asyncio.Protocol]:
     """uvicorn's h11 protocol, closing a connection that does not send a request head in time.
 
     uvicorn only times out a connection that is idle after a response. One that never sends
     a request, or sends a request head a byte at a time, stays open for ever and counts
     towards ``limits.max_connections``: enough of them get everyone else a 503. The body is
     not covered here; ``limits.body_timeout_s`` bounds that once the head has arrived.
+
+    Nor does uvicorn time out a client that does not read its answers. Its connection is
+    dropped once it has read nothing for ``write_timeout_s`` to twice that.
+    shortcut: progress shows only when the kernel takes more of the answer, on macOS in
+    bursts of up to 1 MB, so a client below about 10 KB/s can be dropped at 120 s; ask the
+    kernel for its unsent bytes if such clients matter.
+
+    A folded header line (one that starts with a blank) gets 400: h11 joins it to the header
+    before it, which a proxy in front may have written itself (the user's groups).
     """
+    import h11
     from uvicorn.protocols.http.h11_impl import H11Protocol
 
     class HeaderTimeoutProtocol(H11Protocol):
         _head_timer: asyncio.TimerHandle | None = None
+        _write_timer: asyncio.TimerHandle | None = None
+        _stuck = False
 
         def _in_flight(self) -> bool:
             return self.cycle is not None and not self.cycle.response_complete
@@ -47,21 +113,59 @@ def header_timeout_protocol(timeout_s: float) -> type[asyncio.Protocol]:
             if not self._in_flight() and not self.transport.is_closing():
                 self.transport.close()
 
+        def _check_writes(self) -> None:
+            if self._stuck:  # since the last check, with nothing read in between
+                self.transport.abort()  # close() would wait for the client to read the rest
+                return
+            # A closing connection is still open, and counted, until the client read the rest.
+            self._stuck = self.flow.write_paused or self.transport.is_closing()
+            self._write_timer = self.loop.call_later(write_timeout_s, self._check_writes)
+
+        def resume_writing(self) -> None:
+            self._stuck = False
+            super().resume_writing()
+
         def connection_made(self, transport: Any) -> None:
             super().connection_made(transport)
             self._arm()
+            self._check_writes()
+            # Private to h11, which shows no folded line once it has joined it. A version without
+            # this fails every connection and test_a_folded_header_line_is_refused.
+            buffer = self.conn._receive_buffer
+            extract = buffer.maybe_extract_lines
+
+            def unfolded() -> list[bytearray] | None:
+                lines = extract()
+                if any(line.startswith((b" ", b"\t")) for line in lines or ()):
+                    raise h11.RemoteProtocolError("folded header line")
+                return lines
+
+            buffer.maybe_extract_lines = unfolded  # type: ignore[method-assign]
+            # The default without TLS. With it asyncio buffers 512 KiB, and shows progress as rarely.
+            transport.set_write_buffer_limits(high=_WRITE_PIECE)
             tls = transport.get_extra_info("ssl_object")
-            if tls is not None:
-                # uvicorn passes no TLS details to the app: hand it the verified client
-                # certificate's CN (ASGI's "tls" extension), for identity mode mtls.
-                cn = client_cert_cn(tls.getpeercert())
-                inner = self.app
+            # uvicorn passes no TLS details to the app: hand it the verified client
+            # certificate's CN (ASGI's "tls" extension), for identity mode mtls.
+            cn = client_cert_cn(tls.getpeercert()) if tls is not None else None
+            inner = self.app
 
-                async def app(scope: Any, receive: Any, send: Any) -> None:
+            async def app(scope: Any, receive: Any, send: Any) -> None:
+                if tls is not None:
                     scope.setdefault("extensions", {})["tls"] = {"client_cert_cn": cn}
-                    await inner(scope, receive, send)
 
-                self.app = app
+                async def send_pieces(message: Any) -> None:
+                    # Written whole, a big answer shows no progress until all of it is read, and
+                    # a slow reader looks like one that stopped. send waits between the pieces.
+                    body = message.get("body", b"")
+                    last = max(0, len(body) - 1) // _WRITE_PIECE * _WRITE_PIECE
+                    for i in range(0, last, _WRITE_PIECE):
+                        piece = body[i : i + _WRITE_PIECE]
+                        await send({"type": message["type"], "body": piece, "more_body": True})
+                    await send(message | {"body": body[last:]} if last else message)
+
+                await inner(scope, receive, send_pieces)
+
+            self.app = app
 
         def data_received(self, data: bytes) -> None:
             super().data_received(data)
@@ -79,6 +183,8 @@ def header_timeout_protocol(timeout_s: float) -> type[asyncio.Protocol]:
 
         def connection_lost(self, exc: Exception | None) -> None:
             self._disarm()
+            if self._write_timer is not None:
+                self._write_timer.cancel()
             super().connection_lost(exc)
 
     return HeaderTimeoutProtocol
@@ -104,6 +210,11 @@ def serve(config: GatewayConfig) -> None:
         raise SystemExit(
             'agentsec serve needs the gateway extra: pip install "ai-agent-security-toolkit[gateway]"'
         ) from e
+    loop = "auto"
+    if sys.platform == "win32":
+        if not hasattr(uvicorn.Config, "get_loop_factory"):
+            raise SystemExit("agentsec serve on Windows needs uvicorn 0.36 or later")
+        loop = "agentsec.gateway:windows_loop"
     from agentsec.gateway.identity import check_identity
 
     check_identity(config)  # 1.0: header identity mode without header_secret refuses to start
@@ -117,6 +228,7 @@ def serve(config: GatewayConfig) -> None:
                 interface="asgi3",  # a bound method: uvicorn would guess ASGI2 and fail
                 proxy_headers=False,
                 server_header=False,
+                loop=loop,
                 http="h11",
                 ws="none",
                 lifespan="off",
@@ -149,9 +261,10 @@ def serve(config: GatewayConfig) -> None:
             # would replace it with a client-supplied X-Forwarded-For and defeat that check.
             proxy_headers=False,
             server_header=False,
-            # The strict pure-Python h11 parser (ambiguous framing is rejected), with a
-            # deadline for the request head.
-            http=header_timeout_protocol(config.header_timeout_s),
+            loop=loop,
+            # The strict pure-Python h11 parser, with a deadline for the request head and for a
+            # client that stops reading. Gateway refuses the CL+TE requests h11 accepts.
+            http=header_timeout_protocol(config.header_timeout_s, config.upstream_timeout_s),
             # The gateway serves no websockets. Left on, uvicorn hands an upgrade request to
             # another protocol object, outside the head deadline and the rest of this setup.
             ws="none",

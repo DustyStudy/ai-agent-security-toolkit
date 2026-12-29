@@ -9,8 +9,13 @@ INSTALL = 'pip install "ai-agent-security-toolkit[scan]"'
 
 
 def have_scan() -> bool:
-    """True when agentsec-scan is installed (or this is a source checkout)."""
-    return importlib.util.find_spec("agentsec.workflowscan") is not None
+    """True when agentsec-scan is installed (or this is a source checkout).
+
+    All of it: with only some modules, inventory would report no model-server findings.
+    """
+    from agentsec import configscan
+
+    return configscan.INFRA and importlib.util.find_spec("agentsec.workflowscan") is not None
 
 
 def need_scan(what: str) -> bool:

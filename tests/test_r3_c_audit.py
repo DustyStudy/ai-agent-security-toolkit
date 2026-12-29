@@ -196,6 +196,7 @@ def test_cli_rotate_refuses_an_unanchored_rotation(tmp_path, monkeypatch, capsys
 @pytest.mark.parametrize(
     "text",
     [
+        "Q3 revenue",  # a tool argument: every rule ran on a text under 24 characters
         "word " * 19,  # 95 characters: below the old 96-character prefilter floor
         "The quick brown fox jumps over the lazy dog, again and again.",
         "\u05e9\u05dc\u05d5\u05dd <b>world</b> 12-34 &amp; *x* " * 3,

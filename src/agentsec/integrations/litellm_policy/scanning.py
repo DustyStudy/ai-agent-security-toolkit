@@ -35,6 +35,7 @@ from agentsec.integrations.litellm_policy.constants import (
     _DATA_URI,
     _MEDIA,
     CHECK_S_PER_CHAR,
+    INPUT_CODES,
     MAX_CHECK_S,
     MEMO_ENTRIES,
     Path_,
@@ -60,6 +61,7 @@ from agentsec.middleware.validators import (
 )
 from agentsec.sandbox.guard import Session, ToolGuard
 from agentsec.sandbox.policy import Policy
+from agentsec.types import decided
 
 # Text the final-body check scans before it refuses, and the longest one string either layer
 # reads (past the detectors' scan limit, in overlapping windows) before it refuses it unread.
@@ -171,14 +173,20 @@ _SCHEMA_VALUES = frozenset({"default", "const", "enum", "examples", "input_examp
 _FIELD_MAPS = frozenset({"properties", "patternProperties", "$defs", "definitions"})
 
 
-def _keyed(dlp: DlpPolicy, node: Any) -> list[str] | None:
+# Top-level keys whose list holds an embeddings request's documents (OpenAI; Hugging Face,
+# SageMaker, watsonx; Cohere).
+_DOCS = ("input", "inputs", "texts")
+
+
+def _keyed(dlp: DlpPolicy, node: Any, docs: bool = False) -> list[str] | None:
     """:meth:`DlpPolicy.keyed_texts` of ``node`` (a whole body) without the scalars under
     :data:`_UNKEYED` in its tool and response schemas, so a schema with a ``password``
     property is no credential; its ``default``, ``const``, ``enum`` and ``examples`` still
     are. A top-level ``prompt_cache_key`` is an id despite its name. A JSON string (OpenAI
     ``function.arguments``) is read decoded, its keys labelling its values. Only texts a key
-    labelled: a plain string scanned in place may still be redacted there. None: too deep
-    (fail closed)."""
+    labelled: a plain string scanned in place may still be redacted there. ``docs``: an
+    embeddings body, whose :data:`_DOCS` strings are separate texts: each is read alone, so
+    one ending in "password:" does not label the next. None: too deep (fail closed)."""
     plain: set[str] = set()
 
     def drop(v: Any, depth: int, schema: bool, names: bool = False, json_depth: int = 0) -> Any:
@@ -213,8 +221,19 @@ def _keyed(dlp: DlpPolicy, node: Any) -> list[str] | None:
             plain.add(json.dumps(v))
         return v
 
-    texts = dlp.keyed_texts(drop(node, 0, False))
-    return None if texts is None else [t for t in texts if t not in plain]
+    parts = [node]
+    if docs and isinstance(node, Mapping):
+        lists = {k: v for k in _DOCS if isinstance(v := node.get(k), list)}
+        rest = {k: [d for d in v if not isinstance(d, str)] for k, v in lists.items()}
+        alone = ({k: [d]} for k, v in lists.items() for d in v if isinstance(d, str))
+        parts = [{**node, **rest}, *alone]
+    found: list[str] = []
+    for part in parts:
+        texts = dlp.keyed_texts(drop(part, 0, False))
+        if texts is None:
+            return None
+        found += texts
+    return [t for t in found if t not in plain]
 
 
 keyed = _keyed
@@ -481,7 +500,7 @@ class _CheckerBase:
         log = self._logger(data, who)
         cfg = self.config
         policy, name = self._policy(who)
-        guard = ToolGuard(policy, audit=log, dlp=cfg.dlp)
+        guard = ToolGuard(policy, audit=log, dlp=cfg.dlp, report_only=not self.enforce)
         mw = AgentMiddleware(
             guard=guard,
             output_guard=cfg.output_guard,
@@ -489,6 +508,7 @@ class _CheckerBase:
             audit=log,
             block_on_injection=cfg.block_on_injection,
             spotlight_untrusted=False,
+            report_only=not self.enforce,
         )
         return _Ctx(log, mw, guard, Session(id=log.session_id), name)
 
@@ -498,7 +518,25 @@ class _CheckerBase:
             return self.config.team_policies[team], f"team:{team}"
         return self.config.policy, "default"
 
-    def _block(self, c: _Ctx, code: str, message: str, status: int = 400, **data: Any) -> None:
-        c.log.log("litellm_input_blocked", code=code, enforced=self.enforce, **data)
+    def _policy_rev(self, who: Mapping[str, Any]) -> str | None:
+        """The revision of the policy file that decides for ``who``, as the gateway writes it."""
+        return self.config.policy_revs.get(self._policy(who)[1])
+
+    def _block(
+        self,
+        c: _Ctx,
+        code: str,
+        message: str,
+        status: int = 400,
+        reason_code: str | None = None,
+        **data: Any,
+    ) -> None:
+        """``code`` is what the client sees; ``reason_code``, where it says less than the audit
+        record should (``injection`` for a text too long to scan)."""
+        top = decided(reason_code or INPUT_CODES.get(code, "input.blocked"), self.enforce)
+        rev = self.config.policy_revs.get(c.policy_name)
+        c.log.log(
+            "litellm_input_blocked", top, code=code, policy_rev=rev, enforced=self.enforce, **data
+        )
         if self.enforce:
             raise Blocked(code, message, status=status)

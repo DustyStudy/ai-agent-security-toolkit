@@ -21,9 +21,11 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from agentsec.middleware.rag import Chunk, RetrievalPolicy, fence, label_chunks, new_nonce, select
+from agentsec.types import decided
 
 PREFIX = "Context:\n\n"  # LiteLLM's VectorStorePreCallHook.CONTENT_PREFIX_STRING
 _STATE = "_agentsec_retrieval"
+_DROPPED = "retrieval.chunk_dropped"
 
 Record = Callable[..., None]
 
@@ -146,7 +148,10 @@ def fence_retrieved(
         setattr(call, _STATE, plan)
         kept = sum(r["decision"] == "kept" for r in rows)
         dropped = len(rows) - kept
-        record("litellm_retrieval", chunks=rows, kept=kept, dropped=dropped, enforced=enforce)
+        top = decided(_DROPPED, enforce) if dropped else {"action": "allow"}
+        record(
+            "litellm_retrieval", top=top, chunks=rows, kept=kept, dropped=dropped, enforced=enforce
+        )
         joined = plan.joined
     out: list[Any] = []
     for message in messages:
@@ -156,7 +161,8 @@ def fence_retrieved(
             text = content if isinstance(content, str) else repr(content)
             digest = hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()
             row = {"doc": None, "sha256": digest, "decision": "unmatched"}
-            record("litellm_retrieval", chunks=[row], kept=0, dropped=1, enforced=enforce)
+            top = decided(_DROPPED, enforce)
+            record("litellm_retrieval", top=top, chunks=[row], kept=0, dropped=1, enforced=enforce)
             continue
         new = queue.pop(0)
         if new is not None:

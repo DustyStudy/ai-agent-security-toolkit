@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 import stat
-import tomllib
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
@@ -26,10 +25,11 @@ from agentsec.configscan._base import (
     _sha256,
     show,
 )
-from agentsec.configscan.hooks import _check_agentsec_hook, _entries
+from agentsec.configscan.hooks import MAX_ENTRIES, _check_agentsec_hook, _entries
 from agentsec.configscan.loaders import (
     _load_env,
     _load_jsonc,
+    _load_toml,
     _withhold_secrets,
 )
 from agentsec.integrations.mcp import strings as _strings
@@ -127,7 +127,7 @@ def _scan_file(scan: ConfigScan, path: Path, rel: str, kind: str, scanner: Injec
         if dotenv:
             data = _load_env(strict, scan._digests)
         elif path.suffix.lower() == ".toml":
-            data = tomllib.loads(strict)
+            data = _load_toml(strict)
         elif path.suffix.lower() in _YAML_SUFFIXES:
             data = _load_yaml(strict)
         elif path.name.casefold().endswith(_JSONC_SUFFIXES):
@@ -135,9 +135,14 @@ def _scan_file(scan: ConfigScan, path: Path, rel: str, kind: str, scanner: Injec
         else:
             data = json.loads(strict, object_pairs_hook=_no_duplicates)
         _check_agentsec_hook(scan, rel, data)
+        if len(_entries(rel, data)) > MAX_ENTRIES:
+            detail = f"over {MAX_ENTRIES} entries: not scanned"
+            scan.findings.append(ConfigFinding(rel, "oversized", detail))
+            return None
         # Read before secrets are withheld: an empty API key must not read as a digest. The
         # details print host values only, never a key.
         file_env = data.get("env") if isinstance(data, Mapping) else None
+        scan._servers = None
         for item_id, _, raw in _entries(rel, data):
             for check in ENTRY_CHECKS:
                 check(scan, item_id, raw, file_env)

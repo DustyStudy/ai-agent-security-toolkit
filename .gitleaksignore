@@ -115,3 +115,19 @@ f64e3663df2bdbd595e9d937b4d77044e2431fab:tests/test_secure_defaults_approvers.py
 951301a7c62df20bd3c147768d832864e0633680:tests/upgrade/test_upgrade_from_0_26_0.py:generic-api-key:113
 951301a7c62df20bd3c147768d832864e0633680:tests/upgrade/test_upgrade_from_0_26_0.py:generic-api-key:125
 951301a7c62df20bd3c147768d832864e0633680:src/agentsec/middleware/redact/fragments.py:curl-auth-user:517
+# Made-up passwords in redaction tests on the December 26 review branch (a variant of the xkcd
+# passphrase and a random word). Later commits build them at run time. Reviewed: not secrets.
+b9b5e2f0a884fc01253a56280a85d024eb793cc1:tests/test_secfix_dec26_integration.py:generic-api-key:96
+6b0359199bf35f0c64364884652de1fd112298ad:tests/test_litellm_policy.py:generic-api-key:4453
+6b0359199bf35f0c64364884652de1fd112298ad:tests/test_litellm_policy.py:generic-api-key:4454
+# A curl template in a redaction test on the December 27 review branch. Its values are variables built
+# at run time, and a later commit splits the line. Reviewed: not a secret.
+7899375268647542b639e04c16c29419c23e81b6:tests/test_secfix_dec27_C.py:curl-auth-user:337
+# The same template in the squash merge of #398. Reviewed: not a secret.
+defbda69838288b1009a454c06d75500ba2b1bf4:tests/test_secfix_dec27_C.py:curl-auth-user:348
+# The same kind of curl template on the December 27 round 4 branch, and a comment that names the
+# option. Values are built at run time and a later commit rewords the lines. Reviewed: not secrets.
+f5d5a21d346cdf3ee4234e5100a15bbfffaf79c5:tests/test_secfix_dec27_r4_C.py:curl-auth-user:211
+f5d5a21d346cdf3ee4234e5100a15bbfffaf79c5:tests/test_secfix_dec27_r4_C.py:curl-auth-user:220
+1f3c2b8ba6af4ada8d0b3a1a3cdf3adcd2be2fe1:src/agentsec/middleware/redact/fragments.py:curl-auth-user:631
+ecfcd91e5e2b9142855a484863cadadaede094e2:tests/test_secfix_dec27_r4_C.py:curl-auth-user:32

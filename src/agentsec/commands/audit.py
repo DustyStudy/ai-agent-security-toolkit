@@ -12,6 +12,7 @@ from typing import Any
 
 from agentsec.commands import audit_keys
 from agentsec.middleware.audit import read_records
+from agentsec.middleware.cef import act
 from agentsec.sarif import clean
 
 ORDER = 30
@@ -36,11 +37,14 @@ def _iso(text: str) -> datetime:
 _PDP_VERDICTS = {"allow": "allow", "log": "allow", "ask": "needs_approval", "block": "deny"}
 
 
-def _decision(event: Any, data: dict[str, Any]) -> str | None:
-    """The decision a record carries: the guard's ``verdict``, the PDP's ``action``, or the MCP
+def _decision(record: dict[str, Any], data: dict[str, Any]) -> str | None:
+    """The decision a record carries: the PDP's ``action``, or a record's top-level ``action``
+    in the guard's words, else (a record without one) the guard's ``verdict`` or the MCP
     gateway's ``allowed``."""
-    if event == "pdp_decision":
+    if record.get("event") == "pdp_decision":
         return _PDP_VERDICTS.get(str(data.get("action")))
+    if record.get("action") is not None:
+        return act(record)
     verdict, allowed = data.get("verdict"), data.get("allowed")
     if isinstance(verdict, str):
         return verdict
@@ -94,7 +98,7 @@ def _audit_summary(args: argparse.Namespace) -> int:
             data = rec.get("data")
             if not isinstance(data, dict):
                 continue
-            decision = _decision(rec.get("event"), data)
+            decision = _decision(rec, data)
             if decision is None:
                 continue
             tool = clean(data["tool"]) if isinstance(data.get("tool"), str) else None
@@ -109,7 +113,9 @@ def _audit_summary(args: argparse.Namespace) -> int:
                 guarded.append((clean(decision), actor, tool))
             count(clean(decision), actor, tool)
 
-    if args.no_verify and (args.checkpoint or args.pubkey or args.require_keyed):
+    if args.no_verify and (
+        args.checkpoint or args.pubkey or args.require_keyed or args.start_seq is not None
+    ):
         print("error: --no-verify cannot be combined with verify options", file=sys.stderr)
         return 2
     chain: str | None = None  # keyed | unkeyed once verified
@@ -120,7 +126,7 @@ def _audit_summary(args: argparse.Namespace) -> int:
         if bad:
             print(f"warning: stopped reading: {bad[0]}", file=sys.stderr)
     else:
-        # The same checks as `audit verify`: --key, --checkpoint, --pubkey, --require-keyed.
+        # The same checks as `audit verify`, with the same options.
         result, _ = audit_keys._verify(args, tally)
         code = result if isinstance(result, int) else audit_keys.failed(result)
         if not isinstance(result, int):
@@ -135,6 +141,7 @@ def _audit_summary(args: argparse.Namespace) -> int:
         if not total and not args.allow_empty:  # as `audit verify`: an emptied log has none
             print("FAIL: no records to verify; pass --allow-empty if expected", file=sys.stderr)
             return 2
+        audit_keys.note_start(args, sys.stderr)
 
     sections = {
         "events": dict(events.most_common()),
@@ -151,6 +158,8 @@ def _audit_summary(args: argparse.Namespace) -> int:
             "records": total,
             "matched": matched,
         }
+        if args.start_seq:
+            summary["start_seq"] = args.start_seq  # the records before it were not checked
         print(json.dumps({**summary, **sections}, indent=2))
         return 0
     status = "UNVERIFIED (--no-verify)" if args.no_verify else f"OK: chain intact ({chain})"
@@ -171,7 +180,7 @@ def register(sub: Any) -> None:
     a = sub.add_parser("audit", help="Audit-log utilities.")
     a_sub = a.add_subparsers(dest="action", required=True)
     av = a_sub.add_parser("verify", help="Verify a hash-chained JSONL audit log.")
-    av.add_argument("file")
+    av.add_argument("file", help="the log; its closed segments (<file>.seg-*) are read with it")
     av.add_argument(
         "--allow-empty",
         action="store_true",

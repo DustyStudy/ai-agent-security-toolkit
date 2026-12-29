@@ -40,6 +40,11 @@ tools_node = ToolNode([search, send_email], wrap_tool_call=hooks.wrap, awrap_too
 
 Policy names are the tool names. The hook covers every tool the node runs, including tools with injected arguments (`InjectedState`, `InjectedToolCallId`). `ToolNode` adds those after the hook runs, so the policy only has to list what the model sends. A refused call comes back as a `ToolMessage` with `status="error"`. It needs langgraph-prebuilt 1.0 or later. On older versions, use `agentsec.integrations.langchain.guard_tools`.
 
+A tool may answer with a `Command`, or a list of them. What the guard records of it depends on the tool's policy:
+
+- **`returns_sensitive` or `returns_untrusted`:** the whole `Command`, other state in its `update` included. Let such a tool put only its own result there: a copy of the conversation counts as data the tool returned, and state the guard cannot read (a lock, a generator) or more than 100,000 values (embeddings) make it refuse later `public_sink` calls, and with `dataflow.dlp_results` or value labels `side_effects` calls too, for the rest of the session.
+- **Any other tool:** only the `ToolMessage` that answers the call, which `dataflow.dlp_results` checks. So a hand-off tool may copy the conversation into its `Command`. Personal data or keys that such a tool puts in other messages or state are not recorded: mark it `returns_sensitive`.
+
 ## OpenAI Agents SDK
 
 ```python
@@ -128,7 +133,7 @@ mw = AgentMiddleware(scanner=..., output_guard=..., plugins=plugins.allow_list(c
 
 | Group | The object must provide | Used by |
 |---|---|---|
-| `agentsec.scanners` | `scan(text)`, returning an object with `flagged`, `score` and `signals` | `AgentMiddleware.screen_input` (any flag blocks) |
+| `agentsec.scanners` | `scan(text)`, returning an object with `flagged`, `score` and `signals`, and optionally `truncated` (true when only part of the text was read) | `AgentMiddleware.screen_input` (any flag or `truncated` blocks) |
 | `agentsec.validators` | `name`, `check(text)` and `sanitize(text)`, as in `OutputValidator` | `AgentMiddleware.screen_output` |
 | `agentsec.redactors` | `redact(text) -> str`, or a plain function | `AgentMiddleware.screen_output` |
 | `agentsec.sinks`, `agentsec.targets`, `agentsec.approvers` | see the audit, fuzzer and approval docs | those components |

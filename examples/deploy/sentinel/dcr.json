@@ -14,6 +14,7 @@
           {"name": "actor", "type": "dynamic"},
           {"name": "resources", "type": "dynamic"},
           {"name": "metadata", "type": "dynamic"},
+          {"name": "policy", "type": "dynamic"},
           {"name": "unmapped", "type": "dynamic"}
         ]
       }
@@ -30,7 +31,7 @@
       {
         "streams": ["Custom-AgentSec_CL"],
         "destinations": ["sentinelWorkspace"],
-        "transformKql": "source | extend TimeGenerated = unixtime_milliseconds_todatetime(time), Activity = activity_name, Action = action, Severity = severity_id, Actor = tostring(actor.user.name), SessionId = tostring(actor.session.uid), Tool = tostring(resources[0].name), ReasonCode = tostring(unmapped.data.reason_code), Seq = tolong(unmapped.seq), RecordHash = tostring(metadata.uid), PrevHash = tostring(unmapped.prev_hash), Data = unmapped.data | project TimeGenerated, Activity, Action, Severity, Actor, SessionId, Tool, ReasonCode, Seq, RecordHash, PrevHash, Data",
+        "transformKql": "source | extend TimeGenerated = unixtime_milliseconds_todatetime(time), Activity = activity_name, Action = action, Severity = severity_id, Actor = tostring(actor.user.name), SessionId = tostring(actor.session.uid), Tool = tostring(resources[0].name), ReasonCode = iff(isnotempty(policy.uid), tostring(policy.uid), tostring(unmapped.data.reason_code)), Seq = tolong(unmapped.seq), RecordHash = tostring(metadata.uid), PrevHash = tostring(unmapped.prev_hash), Data = unmapped.data | project TimeGenerated, Activity, Action, Severity, Actor, SessionId, Tool, ReasonCode, Seq, RecordHash, PrevHash, Data",
         "outputStream": "Custom-AgentSec_CL"
       }
     ]

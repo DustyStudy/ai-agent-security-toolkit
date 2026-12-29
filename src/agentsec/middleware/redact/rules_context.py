@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import dataclasses
 import re
 from collections.abc import Callable
 
 from agentsec.middleware.redact.formats import (
     _CLOSE_TAGS,
+    _CONN_PASSWORD,
     _EXPR_VALUE,
+    _HERE_STRING,
+    _HEREDOC,
     _KEY_PATH,
     _LINE_START,
     _LINE_VALUE,
@@ -21,16 +25,23 @@ from agentsec.middleware.redact.formats import (
     _NVU_VALUE_KEY,
     _OPEN_TAGS,
     _QUALIFIER,
+    _SPLIT_RUNS,
     _SPLIT_VALUE,
     _STR_PREFIX,
     _URL_QUOTE,
     _YAML_BLOCK,
     _YAML_INLINE,
     _YAML_NV_BLOCK,
+    HERE_STRING_OP,
+    HEREDOC_OP,
     _assignment_rules,
+    _heredoc,
     _line_rest,
+    _multi_line_rules,
     _not_scheme_reference,
     _nvu_name,
+    _split_argument,
+    _split_password,
     _yaml_name_first,
     _yaml_rest,
     _yaml_value_first,
@@ -43,16 +54,21 @@ from agentsec.middleware.redact.fragments import (
     _CLI_FLAG,
     _CREDENTIAL_FIELD,
     _CREDENTIAL_NAME,
+    _CURL_PROXY,
+    _CURL_USER,
     _EDGE_END,
     _EDGE_START,
     _ESC_QUOTE,
     _FETCH_MODE,
+    _FLAG_GAP,
     _KEY_START,
+    _LINE_ON,
     _LINE_OP,
     _LINE_REST,
     _MARKUP,
     _NOT_LITERAL,
     _NOT_NUMBER,
+    _PS_GAP,
     _PS_PARAM,
     _PS_SECURE,
     _PW_KEY,
@@ -61,6 +77,7 @@ from agentsec.middleware.redact.fragments import (
     _RMAN_CLAUSE,
     _TAG_REST,
     _ps_literal,
+    _ps_set_literal,
     _rman_context,
 )
 from agentsec.middleware.redact.rule import (
@@ -74,11 +91,168 @@ from agentsec.middleware.redact.rule import (
 )
 from agentsec.middleware.redact.values import (
     _REFERENCE,
+    _fstring_literal,
     _holds_value,
     _not_a_reference,
     _not_mysql_client,
 )
 
+# A <value> element, on one line or more, and its text (the group). Cut at the cap, the text
+# runs on to the next tag or line end.
+# What may stand between two tags: blanks, a line break also escaped (the file in a JSON string),
+# comments.
+_XML_BREAK = r"(?:\s|\\{1,7}[nrt]|<!--(?:[^-]|-(?!->)){0,2048}+-->)*+"
+_XML_OPEN = r"(?i:<(?:param-)?value(?:\s[^<>]{0,128})?>)" + _XML_BREAK
+_CDATA = r"<!\[CDATA\[(?:[^\]]|\](?!\]>)){1,4096}+\]\]>"
+_XML_VALUE = (
+    "(" + _CDATA + "|"
+    r"[^<\s](?:(?:[^<\n]{0,4094}[^<\s])?(?=\s*+(?i:</(?:param-)?value>))|[^<\n]{4095}+(?=[^<\n])))"
+)
+# The same with no <value> around it: up to the end tag of the element that names it.
+_XML_TEXT = _XML_VALUE.replace("(?:param-)?value", "(?:property|prop|setting)")
+# One word with a digit, in the formats that hold a program's labels too (.resx and Java's
+# properties XML: <data name="Password"><value>Kennwort</value>; plist).
+_XML_WORD = (
+    r"((?:<!\[CDATA\[)?(?=[^\s<\]]{6})[^\s<\d]*+\d[^\s<]*+)"
+    r"(?=\s*+(?i:</(?:value|entry|data|string)>))"
+)
+
+
+def _xml_named(tags: str, name: str, value: str) -> re.Pattern[str]:
+    """An element whose name= or key= attribute names a credential, and its text (group 2)."""
+    return re.compile(
+        "(?i:<(?:"
+        + tags
+        + r"))\s(?:[^<>]{0,256}?\s)??(?i:name|key)=(\\{0,7}[\"'])[^\"'<>\s]{0,128}?"
+        + name
+        + r"\1[^<>]{0,256}(?<!/)>"
+        + _XML_BREAK
+        + value
+    )
+
+
+# A tag with name="password" (or id=, key=) or type="password", and its value= before or after
+# that, whatever attributes and line breaks (also escaped) stand between. Not a button or a
+# checkbox, whose value is a label. A ">" ends the tag unless it is an arrow's (onChange={() => x}).
+# A quoted or braced attribute value is one unit (x-show="step > 1", id="<%= id %>"). It holds no
+# "<" and a letter: a scan from one "<a" ends at the next, which keeps many open tags linear.
+# An ERB, JSP or PHP tag (<%= x ? "a" : "b" %>) is a unit too, in a value or on its own.
+# It ends at its first %>: with a choice of ends, n tags have 2^n readings.
+_TEMPLATE_TAG = r"<[%?](?:[^<%?]|[%?](?!>)){0,1024}+[%?]>"
+_BRACES = r"\{[^<{}]{0,1024}+\}"
+for _ in range(2):  # braces in it: onChange={(e) => { if (n > 3) { go(e) } }}
+    _BRACES = r"\{(?:[^<{}]|" + _BRACES + r"){0,1024}+\}"
+_ATTR_VALUE = (
+    r"=[ \t]{0,8}+(?:\\{0,7}(?:\"(?:"
+    + _TEMPLATE_TAG
+    + r"|[^<\"]|<(?![A-Za-z])){0,1024}+\"|'(?:"
+    + _TEMPLATE_TAG
+    + r"|[^<']|<(?![A-Za-z])){0,1024}+')|"
+    + _BRACES
+    + ")"
+)
+_IN_TAG = (
+    r"(?:"
+    + _ATTR_VALUE
+    + "|"
+    + _TEMPLATE_TAG
+    + r"|(?!"
+    + _ATTR_VALUE
+    + r")(?:[^<>]|(?<==)>)){0,2048}?(?:\s|\\{1,7}[nrt])"
+)
+
+
+def _field_tag(name: str, value: str) -> re.Pattern[str]:
+    return re.compile(
+        r"<[A-Za-z][\w:.-]{0,64}+(?="
+        + _IN_TAG
+        + r"(?:(?i:name|id|key)=\\{0,7}[\"']?[^\s\"'<>]{0,128}?"
+        + name
+        + r"|(?i:type)=\\{0,7}[\"']?(?i:password))(?:\\{0,7}[\"']|[\s/>]))(?!"
+        + _IN_TAG
+        + r"(?i:type)=\\{0,7}[\"']?(?i:submit|button|reset|checkbox|radio)\b)"
+        + _IN_TAG
+        + r"(?i:(?:default)?value)=\{?"
+        + value
+    )
+
+
+# print("password:", "x"), "password=" + user + salt + "x", log.info("password: %s", "x"): the end of
+# the label's string, up to 3 names, then a string of one word (group 3). Strings are joined with
+# "+", "." (PHP), "&" (VB), "<<" (C++), "%" (Python) or a blank (password:"" is an empty value). It may
+# stand in a JSON string, its quotes and line breaks escaped.
+_CODE_GAP = r"(?:\\{1,7}(?:\r?\n|[nrt])|\s)*+"
+_CODE_JOIN = _CODE_GAP + "(?:[,+.&%]|<<)" + _CODE_GAP
+_LABEL_THEN_STRING = (
+    r"[ \t]*+[:=][ \t]*+(?:%[sdqv]|\{\w{0,32}+\})?(?:\\{1,7}n)?(\\{0,7}[\"'`])(?:"
+    + _CODE_JOIN
+    + r"(?:\$?\w{1,64}+(?:(?:\.|->)\w{1,64}+){0,8}+(?:\(\))?"
+    + _CODE_JOIN
+    + "){0,3}+|"
+    + _CODE_GAP
+    + r"(?<![\"'`]))(?:[bfruBFRU]{1,2}(?=\\{0,7}[\"']))?(\\{0,7}[\"'`])"
+    + _REDACTED
+    + r"((?:(?!\2)[^\s\"'\\]){8,256}+)(?=\2)"
+)
+# Words with a number (api_key2, col-md-12, loginForm1, https://example.org/a1, #login-1>input,
+# @db1.example.org:5432/app), and what follows the value in a URL or connection string (&page=1,
+# ;Port=5432, /v1/items?x=1), a date, a tag, pattern, selector (input[name=pw1]) or format.
+_NOT_A_SECRET_WORD = re.compile(
+    r"[#.@]?L*+\d{0,4}+L*+(?:[._/:>-]L*+\d{0,4}+L*+)*+(?:[,;?&](?:amp;)?[\w.-]++=.*)?"
+    r"|\d{4}-\d\d-\d\d[\dTZ:.+-]*+"
+    r"|(?:<[^<>]*+>)++|(?:[\w:-]+-)?\[[^\]]*+\].*|(?://)?[a-z]++\[(?:\d++|[\w-]++[*^$~|]?=[^\]]*+)\].*"
+    r"|(?:%[-\d.]*+[a-z][^\w%]*+)++".replace("L", r"[^\W\d_]"),
+    re.I,
+)
+# {{user1.pw}}, ${user1.pw}, {0}: what is left of the string without them may still be a secret.
+_TEMPLATE_FIELD = re.compile(r"\{\{[^{}]*+\}\}|\$\{[\w.]*+\}|\{\d*+\}")
+
+# "a": "password:", "customfield_10021": "x": after a comma, a string before a ":" is the next key.
+_KEY_END = re.compile(_CODE_GAP + "(?::|=>)")
+
+
+def _secret_word(m: re.Match[str]) -> bool:
+    """The string after a label's looks like a secret: it has a letter and a digit, and is none
+    of _NOT_A_SECRET_WORD, nor an object's next key."""
+    if "," in m.string[m.end(1) : m.start(2)] and _KEY_END.match(m.string, m.end(3) + len(m[2])):
+        return False
+    value = _TEMPLATE_FIELD.sub("", m[3])
+    return (
+        re.search(r"\d", value) is not None
+        and re.search(r"[A-Za-z]", value) is not None
+        and _NOT_A_SECRET_WORD.fullmatch(value) is None
+        and _fstring_literal(m, 3)
+    )
+
+
+# The shell's read, up to the name of the variable it sets.
+_READ = r"(?<![\w-])(?:read|mapfile|readarray)[ \t](?:[^\n;|&<>]{0,128}?[^\w\n;|&<>])??\w{0,64}?"
+_READ_MORE = r"(?:[ \t]++[A-Za-z_]\w{0,63}+){0,8}+"  # the names after it
+_READ_HEREDOC = _READ_MORE + r"[ \t]*+(?!<<<)"
+# Not a here-string of variables only, in small letters too: "$x", "$@", "$user:$pw",
+# "${line#*=}", "${creds[0]}", `pass show db`, "$(echo "$x" | base64 -d)", "${x:-$y}". ${x:-y},
+# `echo y` and $(cat <<< y) hold a literal.
+_BRACED = r"\$\{!?\w++(?:\[[^\]\n]{0,64}\])?"
+_PARAMETER = r"(?:\$(?:\w++|[@*])|" + _BRACED + r"(?:(?::[\d?]|[#%/^,])[^}\n]{0,64})?\})"
+# What echo, printf or <<< passes on, to the end of its command: options, a format, parameters.
+_NO_LITERAL = (
+    r"(?:" + _PARAMETER + r"|(?<=[ \t])-[neE]{1,3}(?=[ \t])|%[-\d.]*+[sbqd]|\\{1,8}[nrt0]"
+    r"|\\{0,7}(?:\"|'(?!\$))|[ \t:,/@-])*+(?:2?>|[|;&)`<\n]|\Z)"
+)
+_COMMAND_CHAR = r"(?!(?:\b(?:echo|printf)\b|<<<?)(?!" + _NO_LITERAL + "))[^()]"
+_COMMAND = f"(?:{_COMMAND_CHAR}){{0,1024}}+"
+for _ in range(2):  # parentheses in it: awk '{print($1)}', jq 'map(select(.a))'
+    _COMMAND = rf"(?:{_COMMAND_CHAR}|\({_COMMAND}\)){{0,1024}}+"
+# A command's text up to its closing bracket, with brackets in it.
+_ANY_COMMAND = r"[^()\n]{0,1024}+"
+for _ in range(2):
+    _ANY_COMMAND = rf"(?:[^()\n]|\({_ANY_COMMAND}\)){{0,1024}}+"
+_VARIABLE = rf"(?:{_PARAMETER}|`(?:(?!`){_COMMAND_CHAR}){{1,256}}+`|\$\({_COMMAND}\))"
+_VARIABLES = rf"(?:{_VARIABLE}|{_BRACED}:?[-=+](?:{_VARIABLE})?\}}|[ \t:;,/@|-](?=[$`]))++"
+_NOT_VARIABLES = (
+    rf"(?!\\{{0,7}}\"{_VARIABLES}(?:\\{{0,7}}\"|\Z)|{_VARIABLES}(?:[\s)]|\\{{1,7}}[nr]|\Z))"
+)
+_NOT_DONE = r"(?!\[REDACTED:[a-z0-9_]+\][\"'])"  # a string that is our own placeholder, whole
 _NVU_UNIT = r"[^\s,;}\]\"']"  # one character of an unquoted name=value value
 
 
@@ -103,6 +277,42 @@ def _run_then(
 
     return ok
 
+
+# A call's quoted first argument: setHeader("...
+_CALL_QUOTE = r"[\w$]\(\s*(\\{0,7}[\"'])(?!-)"
+
+# PowerShell's Set-Variable, New-Variable or Set-Item Env: with a credential's name, up to the value:
+# -Name and -Value may be left out, other parameters stand on either side of the name.
+_PS_TO = r"(?::[ \t]*+|" + _PS_GAP + ")"  # -Name x, -Name:x
+_PS_WORD = r"(?:\"[^\"\n]{0,256}+\"|'[^'\n]{0,256}+'|\$?\w{1,32}+)"
+_PS_OPTIONS = (
+    r"(?:-(?!(?i:name|value|(?:literal)?path)(?![A-Za-z]))[A-Za-z]{1,16}+"
+    + _PS_TO
+    + "(?:"
+    + _PS_WORD
+    + r"(?:[ \t]*+,[ \t]*+"
+    + _PS_WORD
+    + "){0,4}+"
+    + _PS_GAP
+    + r"|(?=-))){0,3}+"
+)
+_PS_SET = (
+    r"(?<![\w-])(?i:(?:set|new)-(?:variable|item))"
+    + _PS_GAP
+    + _PS_OPTIONS
+    + r"(?:-(?i:name|(?:literal)?path)"
+    + _PS_TO
+    + r")?[\"']?(?:(?i:env|variable):[\\/]?)?[\w.]{0,64}?(?:"
+    + _PW_NAME
+    + "|"
+    + _CREDENTIAL_NAME
+    + r")[\"']?"
+    + _PS_GAP
+    + _PS_OPTIONS
+    + r"(?:-(?i:value)"
+    + _PS_TO
+    + "|(?!-))"
+)
 
 _CONTEXT_RULES: tuple[_Rule, ...] = (
     _Rule(
@@ -165,6 +375,61 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
     # strings). A lookbehind, not \b: "_" before PASSWORD is a word character.
     *_assignment_rules("password_assignment", _PW_KEY, _holds_value),
     *_assignment_rules("secret_assignment", _CREDENTIAL_FIELD, _holds_value),
+    *_multi_line_rules("password_assignment", _PW_KEY),
+    *_multi_line_rules("secret_assignment", _CREDENTIAL_FIELD),
+    *(
+        _Rule(
+            kind, "secret", re.compile(before + name + "=" + value), check=check, group=1, rest=rest
+        )
+        for kind, name in (
+            ("password_assignment", _PW_NAME),
+            ("secret_assignment", _CREDENTIAL_NAME),
+        )
+        for before, (value, rest), check in _SPLIT_RUNS
+    ),
+    _Rule(
+        "password_assignment",
+        "secret",
+        re.compile(_CONN_PASSWORD),
+        check=_split_password,
+        group=1,
+    ),
+    # A NAME=value argument is one word: kubectl's --from-literal=password=a,b runs to a blank,
+    # a quoted one (-var 'db_password=a b') to its closing quote. So does a quoted environment
+    # entry, whose name is in capitals ("Env": ["DB_PASSWORD=a b"], - "DB_PASSWORD=a b").
+    *(
+        _Rule(kind, "secret", re.compile(pattern), check=check, group=group, rest=rest)
+        for kind, name in (
+            ("password_assignment", _PW_NAME),
+            ("secret_assignment", _CREDENTIAL_NAME),
+        )
+        for pattern, check, group, rest in (
+            (
+                r"--from-literal(?:=|[ \t]+)[\w.-]{0,64}?"
+                + name
+                + "="
+                + _REDACTED
+                + r"([^\s\"'\\]{4,}+)",
+                _holds_value,
+                1,
+                None,
+            ),
+            *(
+                (
+                    start + name + "=" + _REDACTED + _capped(_json_unit(r"\1"), r"\1"),
+                    _split_argument,
+                    2,
+                    _rest_to(_json_unit, 1),
+                )
+                for start in (
+                    r"(?<![\w-])--?[A-Za-z][\w-]{0,32}"
+                    + _FLAG_GAP
+                    + r"\$?(\\{0,7}[\"'])[\w.-]{0,64}?",
+                    r"(?<![\w\\])(\\{0,7}[\"'])(?=[A-Z][A-Z0-9_]{0,64}=)[A-Z0-9_]{0,64}?",
+                )
+            ),
+        )
+    ),
     # credentials: include, S / include<TAB>S: the rule above takes the mode word only; what
     # follows a blank or a comma is the rest of the value when it is secret-shaped (a digit, a
     # capital after a small letter, or 12+ characters) and not another mode word, so prose
@@ -187,7 +452,7 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
         ),
         group=1,
     ),
-    *_assignment_rules("cli_credential", _CLI_FLAG, None),
+    *_assignment_rules("cli_credential", _CLI_FLAG, None, comma=True),
     # Value read 128 at most before the context check, the rest only once it passes: a long
     # line of clauses with no rman on it would otherwise read to its end for every clause.
     _Rule(
@@ -203,8 +468,13 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
         "cli_credential",
         "secret",
         re.compile(
-            _EDGE_START + r"ssh-keygen\b[^\n;&|]{0,200}[\s\"']-[NP][ \t]++[\"']?"
-            r"((?<=[\"'])[^\"'\n]{1,256}|(?<![\"'])[^\s\"';&|]{1,256})"
+            _EDGE_START
+            # From the last on its line: one read per line.
+            + r"ssh-keygen\b(?![^\n]*?[^A-Za-z0-9\n]ssh-keygen\b)(?:[^\n;&|]{0,200}"
+            + _LINE_ON
+            + r"){0,8}[^\n;&|]{0,200}[\s\"']-[NP][*_`]{0,3}+[ \t]++[*_`]{0,3}+[\"']?"
+            + _REDACTED
+            + r"((?<=[\"'])[^\"'\n]{1,256}|(?<![\"'])[^\s\"';&|]{1,256})"
         ),
         group=1,
     ),
@@ -230,6 +500,17 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
     ),
     *_assignment_rules("cli_credential", _PS_PARAM, _ps_literal),
     *_assignment_rules("cli_credential", _PS_SECURE, _ps_literal),
+    *(
+        _Rule(
+            "cli_credential",
+            "secret",
+            _heredoc(before + r"\(?[ \t]*+", _HERE_STRING),
+            check=lambda m: not _REFERENCE.fullmatch(m.group(3).strip()),
+            group=3,
+        )
+        for before in (_PS_PARAM, _PS_SECURE, _PS_SET)
+    ),
+    *_assignment_rules("cli_credential", _PS_SET, _ps_set_literal),
     # "x" | ConvertTo-SecureString -AsPlainText
     *(
         _Rule(
@@ -284,7 +565,7 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
                 + _MARKUP
                 + r"?"
                 + _QUALIFIER
-                + r"[ \t]*:?[ \t]*\|[ \t]*"
+                + r"[ \t]*+:?[ \t]*+\|[ \t]*"
                 r"(?:[*_`]{1,3})?"
                 + _REDACTED
                 + r"(?!(?i:required|optional|yes|no|none|n/a)(?:[*_`]{1,3})?[ \t]*(?:\||$))"
@@ -384,32 +665,72 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
             (_yaml_value_first(name, _YAML_NV_BLOCK), 5, _LINE_REST),
             (  # Hadoop/Hive *-site.xml: <property><name>x.password</name><value>v</value>
                 re.compile(
-                    r"(?i:<name>)[ \t]*[^<\s]{0,128}?"
+                    r"(?i:<(?:param-)?name>)[ \t]*[^<\s]{0,128}?"
                     + name
-                    + r"[ \t]*(?i:</name>)\s*(?:(?i:<description>)[^<]{0,1024}"
-                    r"(?i:</description>)\s*)?(?i:<value>)[ \t]*"
+                    + r"[ \t]*(?i:</(?:param-)?name>)"
+                    + _XML_BREAK
+                    + r"(?:(?i:<description>)[^<]{0,1024}(?i:</description>)"
+                    + _XML_BREAK
+                    + ")?"
+                    + _XML_OPEN
                     + _REDACTED
-                    # Cut at the cap, the value runs on to the next tag or line end.
-                    + r"([^<\s](?:(?:[^<\n]{0,4094}[^<\s])?(?=[ \t]*(?i:</value>))"
-                    r"|[^<\n]{4095}+(?=[^<\n])))"
+                    + _XML_VALUE
+                ),
+                1,
+                _TAG_REST,
+            ),
+            # .NET applicationSettings: <setting name="Password" serializeAs="String"><value>, and
+            # Spring's <property name="password"><value>.
+            (
+                _xml_named("setting|property|prop", name, _XML_OPEN + _REDACTED + _XML_VALUE),
+                2,
+                _TAG_REST,
+            ),
+            # Spring's <prop key="password"> and Hibernate's <property name="connection.password">.
+            (_xml_named("setting|property|prop", name, _REDACTED + _XML_TEXT), 2, _TAG_REST),
+            # Java's <entry key="password"> and .resx <data name="Password"><value>.
+            (
+                _xml_named("entry|data", name, f"(?:{_XML_OPEN})?" + _REDACTED + _XML_WORD),
+                2,
+                _TAG_REST,
+            ),
+            (  # Apple's plist: <key>password</key><string>x</string>
+                re.compile(
+                    r"(?i:<key>)\s*+[^<\s]{0,128}?"
+                    + name
+                    + r"\s*+(?i:</key>)"
+                    + _XML_BREAK
+                    + "(?i:<string>)"
+                    + _XML_BREAK
+                    + _REDACTED
+                    + _XML_WORD
                 ),
                 1,
                 _TAG_REST,
             ),
             (  # The same with the value first: <value>v</value><name>x.password</name>
                 re.compile(
-                    r"(?i:<value>)[ \t]*"
+                    _XML_OPEN
                     + _REDACTED
-                    + r"([^<\s](?:[^<\n]{0,4094}[^<\s])?)(?=[ \t]*(?i:</value>)\s*"
-                    r"(?:(?i:<description>)[^<]{0,1024}(?i:</description>)\s*)?"
-                    r"(?i:<name>)[ \t]*[^<\s]{0,128}?" + name + r"[ \t]*(?i:</name>))"
+                    + "("
+                    + _CDATA
+                    + r"|[^<\s](?:[^<\n]{0,4094}[^<\s])?)(?="
+                    + _XML_BREAK
+                    + "(?i:</(?:param-)?value>)"
+                    + _XML_BREAK
+                    + r"(?:(?i:<description>)[^<]{0,1024}(?i:</description>)"
+                    + _XML_BREAK
+                    + r")?(?i:<(?:param-)?name>)[ \t]*[^<\s]{0,128}?"
+                    + name
+                    + r"[ \t]*(?i:</(?:param-)?name>))"
                 ),
                 1,
                 _TAG_REST,
             ),
             (  # Adjacent literals in a call: define('DB_PASSWORD', 'x'), Header.Set("Authorization", "x")
                 re.compile(
-                    r"[\w$]\(\s*(\\{0,7}[\"'])(?!-)[\w.:/-]{0,64}?"
+                    _CALL_QUOTE
+                    + r"[\w.:/-]{0,64}?"
                     + name
                     + r"\1\s*,\s*(\\{0,7}[\"'])"
                     + _REDACTED
@@ -425,6 +746,22 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
                 3,
                 _rest_to(_call_unit, 2),
             ),
+        )
+    ),
+    *(
+        _Rule(kind, "secret", _field_tag(name, value), check=check, group=group, rest=rest)
+        for kind, name in (
+            ("password_assignment", _PW_NAME),
+            ("secret_assignment", _CREDENTIAL_NAME),
+        )
+        for value, check, group, rest in (
+            (
+                r"(\\{0,7}[\"'`])(?!\[REDACTED:[a-z0-9_]+\]\1)" + _capped(_json_unit(r"\1"), r"\1"),
+                _not_scheme_reference(2),
+                2,
+                _rest_to(_json_unit, 1),
+            ),
+            (_REDACTED + r"([^\s\"'`<>{}\\]{4,4096}+)", _holds_value, 1, None),
         )
     ),
     # The same pairs with unquoted keys and "=" (see _NVU_FIELD), in either order.
@@ -446,9 +783,15 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
         # Opening quote, one character, closing quote. The first 4096 characters are the group;
         # the lookahead reads the rest to the closer (one parse each, so linear).
         for start, unit, close, check in (
-            (_STR_PREFIX + '"', r"[^\"\\\n]|\\.", '"', _not_scheme_reference(1)),
-            (_STR_PREFIX + "'", r"[^'\\\n]|\\.", "'", _not_scheme_reference(1)),
-            (r"(?!" + _STR_PREFIX + r"[\"'])", _NVU_UNIT, "", _holds_value),
+            (_STR_PREFIX + '"' + _NOT_DONE, r"[^\"\\\n]|\\.", '"', _not_scheme_reference(1)),
+            (_STR_PREFIX + "'" + _NOT_DONE, r"[^'\\\n]|\\.", "'", _not_scheme_reference(1)),
+            # Not JSX's value={pw}.
+            (
+                r"(?!" + _STR_PREFIX + r"[\"']|\{[A-Za-z_.]{1,64}\}[\s/>])",
+                _NVU_UNIT,
+                "",
+                _holds_value,
+            ),
         )
         for group in (start + "((?:" + unit + "){1,4096}+)",)
         for value in (group + "(?=(?:" + unit + ")*+" + close,)
@@ -465,10 +808,66 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
     # A YAML block scalar (password: |, >-, |2) holds the value on the indented lines after it;
     # the value runs while lines keep the first line's indent.
     *(
-        _Rule(kind, "secret", re.compile(name + _ESC_QUOTE + _YAML_BLOCK), group=2)
+        rule
         for kind, name in (
             ("password_assignment", _PW_NAME),
             ("secret_assignment", _CREDENTIAL_NAME),
+        )
+        for rule in (
+            _Rule(kind, "secret", re.compile(name + _ESC_QUOTE + _YAML_BLOCK), group=2),
+            _Rule(
+                kind,
+                "secret",
+                re.compile(name + _LABEL_THEN_STRING),
+                check=_secret_word,
+                group=3,
+            ),
+            # A command with a literal in it: read NAME <<< $(echo x), "$(cat <<< "x")".
+            *(
+                _Rule(
+                    kind,
+                    "secret",
+                    re.compile(
+                        _READ
+                        + name
+                        + _READ_MORE
+                        + r"[ \t]*+<<<[ \t]*+"
+                        + _NOT_VARIABLES
+                        + r"\\{0,7}\"?"
+                        + command
+                    ),
+                    group=1,
+                )
+                for command in (r"\$\((" + _ANY_COMMAND + r")\)", r"`([^`\n]{1,1024}+)`")
+            ),
+            # The shell's here-string: read NAME <<< x, NAME=$(base64 -d <<< x).
+            *_assignment_rules(
+                kind,
+                f"(?:{_READ}{name}{_READ_MORE}|{name}={_ESC_QUOTE}"
+                r"(?:\$\(|`)[^()`<\n]{0,128}+"
+                # Not <<< `grep x f` as rendered, without its marks: a command and its argument.
+                r"(?!<<<[ \t]*+[a-z-]{2,16}+[ \t]+[A-Za-z$/.]))[ \t]*+<<<[ \t]*+"
+                + _NOT_VARIABLES
+                # The rule above reads a command, whole.
+                + r"(?!\$\(|`)",
+                _holds_value,
+                comma=True,
+            ),
+            *(
+                _Rule(
+                    kind,
+                    "secret",
+                    _heredoc(before, form),
+                    check=lambda m: not _REFERENCE.fullmatch(m.group(3).strip()),
+                    group=3,
+                )
+                for before, form in (
+                    (name + _ESC_QUOTE + HEREDOC_OP, _HEREDOC),
+                    (name + _ESC_QUOTE + HERE_STRING_OP, _HERE_STRING),
+                    # The shell's read NAME <<EOF, mapfile NAME <<EOF.
+                    (_READ + name + _READ_HEREDOC, _HEREDOC),
+                )
+            ),
         )
     ),
     # Plain on-disk credential formats with no "=" or ":" after the key: a YAML list under the
@@ -499,12 +898,14 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
                 re.compile(
                     r"<([\w.:-]{0,64}?"
                     + name
-                    + r")(?:[ \t][^<>\n]{0,256})?>[ \t]*"
+                    + r")(?:[ \t][^<>\n]{0,256})?>"
+                    + _XML_BREAK
                     + _NOT_LITERAL
                     + _REDACTED
-                    # Cut at the cap, a value runs on to the end of its CDATA, or to the next
-                    # tag or line end.
-                    + r"((?:<!\[CDATA\[[^\]]{1,4096}\]\]>|[^<\s][^<\n]{3,4095}?)(?=[ \t]*</\1>)"
+                    # A one-token value may have line breaks around it. Cut at the cap, a value
+                    # runs on to the end of its CDATA, or to the next tag or line end.
+                    + r"((?:<!\[CDATA\[[^\]]{1,4096}+\]\]>|[^\s<]{4,4096}+)(?=\s*+</\1>)"
+                    r"|[^<\s][^<\n]{3,4095}?(?=[ \t]*</\1>)"
                     r"|<!\[CDATA\[[^\]]{4096}+(?=[^\]])|[^<\s][^<\n]{4095}+(?=[^<\n]))"
                 ),
                 2,
@@ -545,12 +946,17 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
         ),
         group=1,
     ),
-    # A .pgpass line: host:port:database:user:password.
+    # A .pgpass line: host:port:database:user:password. Not a MAC address, a fingerprint or an
+    # IPv6 address, told by its own shape: a host, database and user may be hex letters (db).
+    # A line of openssl's hex ends in a colon, and the last one may hold 5 pairs.
     _Rule(
         "password_assignment",
         "secret",
         re.compile(
-            r"(?m:^)[ \t]*[^\s:#]{1,256}:(?:\d{1,5}|\*):[^\s:]{1,256}:[^\s:]{1,256}:"
+            r"(?m:^)[ \t]*+(?!\[?(?:(?:[0-9A-Fa-f]{2}:){4,63}[0-9A-Fa-f]{2}"
+            r"|(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}"
+            r"|(?:[0-9A-Fa-f]{1,4}:){3,6}[0-9A-Fa-f]{1,4}::[0-9A-Fa-f:]{0,20}+):?+(?![0-9A-Za-z:]))"
+            r"[^\s:#]{1,256}:(?:\d{1,5}|\*):[^\s:]{1,256}:[^\s:]{1,256}:"
             + _REDACTED
             + r"(\S[^\r\n]{0,4095})"
         ),
@@ -617,3 +1023,52 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
         )
     ),
 )
+
+
+def _alternatives(source: str) -> list[str]:
+    """The patterns of which one matches wherever ``source`` does: for ``(?:a|b)c``, ac and bc.
+    Each has literals of its own, so on most texts the search for most of them is skipped."""
+    out = [""]
+    depth = 1
+    for m in re.finditer(r"\\.|\[\^?\]?(?:\\.|[^\]\\])*\]|.", source[3:], re.S):
+        depth += (m[0] == "(") - (m[0] == ")")
+        if not depth:
+            rest = source[3 + m.end() :]
+            break
+        if m[0] == "|" and depth == 1:
+            out.append("")
+        else:
+            out[-1] += m[0]
+    if not source.startswith("(?:") or rest[:1] in tuple("?*+{|"):
+        return [source]
+    return [y for x in out for y in (_alternatives(x + rest) if len(out) > 1 else [x + rest])]
+
+
+# The starts that many rules share, the longer first: found once per text (see _Rule.lead).
+_LEADS = tuple(
+    (x, tuple(map(re.compile, _alternatives(x) if x is _CLI_FLAG else [x])))
+    for x in (
+        _CLI_FLAG,
+        _CURL_PROXY,
+        _CURL_USER,
+        _PS_SET,
+        _CALL_QUOTE,
+        _PW_KEY,
+        _CREDENTIAL_FIELD,
+        _PW_NAME,
+        _CREDENTIAL_NAME,
+    )
+)
+
+
+def _with_lead(rule: _Rule) -> _Rule:
+    source = rule.pattern.pattern
+    for start, lead in _LEADS:
+        rest = source[len(start) :]
+        # A repeat or "|" next would make the start optional.
+        if source.startswith(start) and rest[:1] not in tuple("?*+{|"):
+            return dataclasses.replace(rule, lead=lead)
+    return rule
+
+
+_CONTEXT_RULES = tuple(map(_with_lead, _CONTEXT_RULES))

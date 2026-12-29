@@ -231,6 +231,9 @@ def test_taint_from_one_upstream_blocks_side_effects_on_another(gateway):
         r for r in sink.records if r["event"] == "gateway_mcp_call" and not r["data"]["allowed"]
     )
     assert denial["actor"] == "alice"
+    assert (denial["action"], denial["reason_code"]) == ("block", "taint.side_effects")
+    actions = [r["action"] for r in sink.records if r["event"] == "gateway_mcp_call"]
+    assert actions == ["allow", "block"]
 
 
 def test_arguments_are_checked_against_the_policy(gateway):
@@ -290,8 +293,9 @@ def test_the_dlp_section_reaches_the_mcp_path(tmp_path):
     assert upstreams.servers["mail"].sent == []
 
 
-def test_a_tool_must_pass_a_listing_before_it_is_called(gateway):
-    url, upstreams, _, _ = gateway
+def test_a_tool_is_checked_in_a_listing_before_it_is_called(gateway):
+    """A call that comes first makes the gateway list the upstreams itself."""
+    url, _, sink, _ = gateway
 
     # Raw JSON-RPC: the SDK client lists tools by itself before a first call.
 
@@ -305,13 +309,13 @@ def test_a_tool_must_pass_a_listing_before_it_is_called(gateway):
             }
             note = {"jsonrpc": "2.0", "method": "notifications/initialized"}
             await http.post(url, json=note, headers=hdrs)
-            params = {"name": "mail__send", "arguments": {"to": "bob@corp.example"}}
+            params = {"name": "docs__poisoned", "arguments": {}}
             body = {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": params}
             return (await http.post(url, json=body, headers=hdrs)).json()
 
     result = run(main())["result"]
-    assert result["isError"] and "listing" in result["content"][0]["text"]
-    assert upstreams.servers["mail"].sent == []
+    assert result["isError"] and "failed a check" in result["content"][0]["text"]
+    assert "tool_request" not in events(sink)
 
 
 def test_unknown_and_unnamespaced_tools_are_refused(gateway):
@@ -747,7 +751,11 @@ def test_evicting_state_keeps_session_owners(tmp_path, monkeypatch):
     gw._owners["sid-1"] = ("alice", gw._clock())
     monkeypatch.setattr(gwmcp, "MAX_STATES", 0)
     gw._states["alice"] = SimpleNamespace(
-        last_used=0.0, close=lambda: None, session=SimpleNamespace(tainted=False)
+        last_used=0.0,
+        close=lambda: None,
+        busy=0,
+        parked=False,
+        session=SimpleNamespace(tainted=False),
     )
     gw._sweep()
     assert gw._owners["sid-1"][0] == "alice"
@@ -858,11 +866,12 @@ def test_a_connect_stuck_before_it_yields_is_cancelled():
 def test_capacity_eviction_never_resets_taint(tmp_path, monkeypatch):
     gw, cfg = direct(tmp_path, Upstreams())
     monkeypatch.setattr(gwmcp, "MAX_STATES", 1)
-    for user in ("alice", "bob", "carol"):
-        gw._caller(ctx(cfg, OPEN, user=user))
+    for n, user in enumerate(("alice", "bob", "carol")):
+        gw._caller(ctx(cfg, OPEN, user=user))[1].last_used += n
     gw._states["alice"].session.mark_untrusted("mcp:docs__search")
     gw._sweep()
-    assert set(gw._states) == {"alice"}  # the clean ones go; the tainted one stays
+    # The least recent clean one goes; the tainted one stays and takes no clean user's room.
+    assert set(gw._states) == {"alice", "carol"}
     assert gw._states["alice"].session.tainted
 
 

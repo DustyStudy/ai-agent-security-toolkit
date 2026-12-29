@@ -46,7 +46,7 @@ The gateway sees every prompt, holds upstream credentials and decides policy, so
 | **Auth bypass** (missing/forged identity, `alg: none`, HS256 signed with the RSA public key, wrong `iss`/`aud`, expired assertion) | Every route except `GET /healthz` requires authentication. In `proxy_jwt` mode only an allowlist of asymmetric algorithms is accepted (RS256, ES256 by default); `iss`, `aud`, `exp` and `iat` are required, with at most 300 s of clock skew. The JWKS comes only from the configured URL (https), at most one fetch a minute, and at most 8 verifications run at once. |
 | **Identity header spoofing** (client sends `X-Forwarded-User` itself) | `header` is the default `identity.mode`. The headers count only when the TCP peer is loopback, which means a proxy sidecar in the same pod, host or network namespace; any other peer gets 401. With `mtls`, only a connection whose client certificate (from the configured CA) has one CN on `allowed_cns` may send them. A request with the header repeated is rejected. With `proxy_jwt`, plain identity headers are ignored and are a config error. The modes are exclusive: there is one identity source per listener. |
 | **Fail-open auth, public-route confusion** (the bug classes behind the 2026 AI-gateway CVEs: a rejected credential or a failing verifier treated as anonymous, `/mcp?.well-known` or `/healthz/../mcp` matched as a public route) | Identity is established before routing and every failure raises: there is no anonymous identity. Routes are matched as exact paths, and only `GET /healthz` is public. Pinned by `tests/test_gateway_bypass_regressions.py`. |
-| **Request smuggling / desync** (CL+TE, duplicate `Content-Length`, obs-fold) | One strict HTTP/1.1 parser (h11 via the ASGI server), with ambiguous framing rejected. The gateway never forwards raw bytes: it parses the JSON body and **builds a new upstream request** from an allowlist of fields, and drops hop-by-hop headers and the client's `Authorization`. |
+| **Request smuggling / desync** (CL+TE, duplicate `Content-Length`) | One strict HTTP/1.1 parser (h11 via the ASGI server), which refuses differing `Content-Length` values and repeated `Transfer-Encoding`. A request with both `Transfer-Encoding` and `Content-Length` gets 400 and the connection is closed, before any route. A folded header line (obs-fold) gets 400 too, on the main listener: h11 would join it to the header before it, which may be the proxy's own identity header. The admin listener, which reads no identity, joins it. The gateway never forwards raw bytes: it parses the JSON body and **builds a new upstream request** from an allowlist of fields, and drops hop-by-hop headers and the client's `Authorization`. |
 | **SSRF through the gateway** (client-chosen upstream) | The `model` field selects an entry from `upstreams` by exact name. No URL or host from the client is ever used. An unknown model returns 404. |
 | **Sensitive data at rest in logs** | `log_content: false` by default (unlike the library default), so long prompt and response fields are stored as SHA-256 and length. `redact: true` always on. Audit storage gets its own access controls; it holds sensitive data either way. |
 | **Log injection into SIEM** | Existing `CefSink` escaping and bounds. |
@@ -105,7 +105,7 @@ Content has two modes, set per policy (`stream_mode` accepts only `buffer` and `
 | Mode | Behaviour | Guarantee | Cost |
 |---|---|---|---|
 | `buffer` (**default**) | Collect the whole response, validate, then send it as SSE chunks | Same as non-streaming | Time to first token equals the full generation time |
-| `holdback` | Release text only once it is more than `holdback_chars` (default 256) behind the generation head. Also hold everything after an unclosed `[`, `![`, `<` or a code fence. Run validators over the held window plus the released tail on each chunk | Secrets and links shorter than the window are redacted before release | Adds ~window of latency; validators run repeatedly (bounded by window size) |
+| `holdback` | Release text only once it is more than `holdback_chars` (default 256) behind the generation head. Also hold everything after an unclosed `[`, `![`, `<`, backtick or code fence. Run validators over the held window plus the released tail on each chunk | Secrets and links shorter than the window are redacted before release | Adds ~window of latency; validators run repeatedly (bounded by window size) |
 
 What happens to a secret mid-stream:
 
@@ -165,7 +165,7 @@ CLI: `agentsec serve --config gateway.yaml [--check]`, `agentsec bundle sign|ver
 
 - **User key** = the `user_claim` value (default `email`) in `proxy_jwt` mode, or the `user_header` value in `header` and `mtls` modes. `iss` is not part of it. It goes in every audit record as `actor`, along with `groups`, `policy_rev`, `request_id` and `mode`. The gateway keeps no user store and issues nothing: removing a user is done at the proxy or IdP.
 - **Model path**: per-user limits (in memory, or in Redis with `shared_state`), plus a per-request `Session` for taint.
-- **MCP path**: taint and listing state are kept per user, shared by all that user's sessions and upstreams, until the user has been idle for `limits.mcp_session_idle_s` (default 1 h). Per-session taint was the first design; it is per user because a client could open a new session to drop it. A session id works only for the user who opened it.
+- **MCP path**: taint, data-flow records, call counts and listing state are kept per user, shared by all that user's sessions and upstreams. After `limits.mcp_session_idle_s` (default 1 h) without a tool listing or call, the call counts start again and a clean user's state is dropped; taint and data-flow records stay. Per-session taint was the first design; it is per user because a client could open a new session to drop it. A session id works only for the user who opened it.
 - **Multiple replicas** (0.26.0): with `shared_state` (Redis), `requests_per_min`, `concurrent_requests` and `tokens_per_user_per_day` are counted across replicas; user names are hashed in the keys; a Redis outage fails closed with 503. Each replica writes its **own** audit chain file (`{replica_id}` in `audit.file`), because `AuditLogger` forbids several processes appending to one file, and claims its replica id with a Redis lease so two live replicas cannot share one. Each replica runs a single worker process. Still per process: MCP sessions, taint and listings (route a user's MCP client to one replica) and the cross-request risk window. Without `shared_state`, rate limits are per replica (N replicas allow N times the limit). The Helm chart (`deploy/helm/agentsec-gateway`) runs replicas as a StatefulSet, so each pod keeps its name, its replica id, its audit chain and its volume.
 
 ## Policy distribution
@@ -186,7 +186,8 @@ CLI: `agentsec serve --config gateway.yaml [--check]`, `agentsec bundle sign|ver
 | Replica id lease lost | `/readyz` 503 `replica_lease_lost` | Two chains must not share one file |
 | Unknown `kid` | One rate-limited refresh, then 401 | Stops key-confusion floods |
 | Primary audit sink write fails | 503, request not forwarded | An unaudited model call is a gap in evidence |
-| SIEM (secondary) down | Continue; logged; metric | Existing `TeeSink` semantics |
+| SIEM (secondary) down | Continue; logged; metric; resumed from the audit file, also after a restart | The file is the record, the SIEM a copy |
+| Audit anchor failing | Continue; logged, audited, metric, `audit_anchor: failing`; `/readyz` 503 `audit_unanchored` after three intervals with no checkpoint stored in any anchor (Rekor stores only a hash and does not count) | A short S3 outage, or a long one of a second anchor, must not stop traffic; no provable log for long must |
 | Scanner/validator raises | Request denied / response withheld | Fail closed |
 | Upstream model down or timeout | 502/504; no automatic fallback to another model | Fallback could change policy context |
 | Client disconnects mid-stream | Holdback: close the upstream connection at the next chunk and audit `gateway_client_disconnected`. Buffer: the upstream call is not cancelled | Avoid wasted compute and orphaned streams where it can be done |
@@ -203,7 +204,7 @@ From PRODUCTION.md: about 1.3 ms to scan 10 KB, about 1 ms for `OutputGuard` on 
 
 - Non-streaming with 32 KB in and 4 KB out: p50 added latency under 15 ms, p99 under 50 ms. There is no scan cache, so the whole history is rescanned each turn and a long multi-turn history costs more.
 - `holdback` streaming: under 50 ms added to time to first token beyond the window, and under 2 ms per chunk.
-- Audit writes are synchronous for the primary sink, because evidence comes first. SIEM shipping goes through a bounded queue.
+- Audit writes are synchronous for the primary sink, because evidence comes first. SIEM shipping goes through a small bounded queue; what does not fit is read back from the audit file.
 - Planned, not implemented: `scripts/bench_overhead.py` has no gateway rows and no CI job gates on these targets, so no release has been measured or blocked against them.
 
 ## Security decisions and rationale

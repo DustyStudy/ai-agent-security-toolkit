@@ -12,6 +12,13 @@ index=agentsec sourcetype=agentsec:ocsf activity_name=tool_decision action=Denie
 | stats count by "resources{}.name", unmapped.data.reason_code
 | sort - count
 
+// Refused requests at the gateway or the LiteLLM guardrail, by reason. One request can write
+// several Denied records, so this counts request ids. Monitor mode is Observed, not Denied.
+index=agentsec sourcetype=agentsec:ocsf action=Denied (activity_name=gateway_* OR activity_name=litellm_*)
+| eval request=coalesce('unmapped.data.request_id', session_id)
+| stats dc(request) AS requests by activity_name, reason_code
+| sort - requests
+
 // Allow-to-deny ratio per agent actor.
 index=agentsec sourcetype=agentsec:ocsf activity_name=tool_decision
 | stats count(eval(action="Allowed")) AS allowed, count(eval(action="Denied")) AS denied by user

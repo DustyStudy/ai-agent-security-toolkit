@@ -6,6 +6,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Fixed
 
+- GitHub Action: `bedrock:` targets work. For them the action now installs boto3 from a hash-pinned lock (`requirements/requirements-bedrock.txt`); before, boto3 was missing and the job failed. The job still supplies the AWS credentials.
 - The Envoy example (`examples/deploy/envoy-istio`) starts again: its PDP exited because it could not write its audit chain key to a read-only home. The example now runs Envoy 1.40.
 
 ## [1.3.0] - 2026-12-29

@@ -41,7 +41,7 @@ pip install "ai-agent-security-toolkit[litellm]"     # optional: LiteLLM guardra
 pip install -e ".[dev]"                              # from a clone, for development
 ```
 
-Python 3.11+. Runtime dependencies: `PyYAML`, `jsonschema`. The import name is `agentsec`. Extras that need heavy or cloud packages (`classifier`, `audit`, `redis`, `bedrock`) are imported lazily and are not hash-locked here. The `saml` extra was removed in 0.26.0. A source checkout (`pip install -e .`) includes the fuzzer. Without the `fuzz` extra, `agentsec fuzz*` commands print the install hint.
+Python 3.11+. Runtime dependencies: `PyYAML`, `jsonschema`. The import name is `agentsec`. Extras that need heavy or cloud packages (`classifier`, `audit`, `redis`, `bedrock`) are imported lazily; hash-pinned locks are under `requirements/` for some of them. The `saml` extra was removed in 0.26.0. A source checkout (`pip install -e .`) includes the fuzzer. Without the `fuzz` extra, `agentsec fuzz*` commands print the install hint.
 
 ## 1. Fuzz an agent
 

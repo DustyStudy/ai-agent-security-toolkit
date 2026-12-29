@@ -77,12 +77,15 @@ runs:
       env:
         ACTION_PATH: ${{ github.action_path }}
         PYTHONSAFEPATH: "1" # for the Pythons that venv and pip start themselves
+        TARGET: ${{ inputs.target }}
       run: |
         python -I -m venv "$RUNNER_TEMP/agentsec-venv"
         venv="$RUNNER_TEMP/agentsec-venv"
         bin="$venv/bin"; [ -d "$bin" ] || bin="$venv/Scripts"
+        lock=runtime
+        case "$TARGET" in *bedrock:*) lock=bedrock ;; esac # runtime plus boto3
         "$bin/python" -I -m pip install --quiet --require-hashes \
-          -r "$ACTION_PATH/requirements/requirements-runtime.txt" \
+          -r "$ACTION_PATH/requirements/requirements-$lock.txt" \
           -r "$ACTION_PATH/requirements/requirements-build.txt"
         # Editable: the main wheel leaves out agentsec.fuzzer (shipped as agentsec-fuzz), and the
         # action needs it; the source tree it runs from has it.

@@ -228,11 +228,18 @@ def _mixed(chars: str) -> str:
     return "".join(rf"(?=[{chars}]{{0,256}}?[{c}])" for c in ("0-9", "A-Z", "a-z"))
 
 
-# What stands between a command and its password's option: at most 200 characters of a line, and up
-# to 8 more lines behind a backslash, backtick (PowerShell) or caret (cmd) that ends the one before.
-_LINE_ON = r"(?:(?<=[\\`^])|(?<=[\\`^]\r))\n"
-_CMD_GAP = r"[^\n]{0,200}?(?:" + _LINE_ON + r"[^\n]{0,200}?){0,8}?"
-_CMD_GAP_ONE = _CMD_GAP.replace(r"[^\n]", r"[^\n;&|]")  # not past the command's end
+# What stands between a command and its password's option: at most 200 characters of its line, or up
+# to 8 lines behind a backslash, backtick (PowerShell, after a blank: `x` ends Markdown's code) or
+# caret (cmd) that ends the one before. Lines that go on end at the command's end: a ";", "&" or
+# "|" after a blank (a URL and a header hold them too) or at a line's end (Dockerfile's "; \").
+# shortcut: " | " in a quoted argument ends it too; follow the quotes if such a command turns up.
+_LINE_ON = r"(?:(?<=[\\^])|(?<=[\\^]\r)|(?<=[ \t]`)|(?<=[ \t]`\r))\n"
+_CMD_LINE = r"(?:[^\n;&|]|(?<!\s)[;&|](?![ \t]*[\\`^]?\r?\n)){0,200}"
+_CMD_LINES = "(?:" + _CMD_LINE + "+" + _LINE_ON + ")"
+_CMD_OWN = _CMD_LINES + "{0,8}?" + _CMD_LINE + "?"
+_CMD_GAP = r"(?:[^\n]{0,200}?|" + _CMD_LINES + "{1,8}?" + _CMD_LINE + "?)"
+# Not past any of the three.
+_CMD_GAP_ONE = r"[^\n;&|]{0,200}?(?:" + _LINE_ON + r"[^\n;&|]{0,200}?){0,8}?"
 _ARG_GAP = r"[ \t]+(?:[\\`^]\r?\n[ \t]*+)?"  # between two words, also over such a line end
 
 # Command lines give the secret after a space, with no "=" or ":" for the rules above to key
@@ -279,8 +286,29 @@ _ARGV_ITEM = (
 )
 # The blanks after a flag, and before them the marks that close Markdown around it: `--password` x.
 _FLAG_END = _FLAG_MARKS + r"[ \t]++"
+# docker run -p 127.0.0.1:3306:3306 is a port map, not the password of a client named before it.
+_PORT = r"(?:\d{1,5}(?:-\d{1,5})?|\$[A-Z_][A-Z0-9_]{0,63}|\$\{\w{1,64}(?::-\d{1,5})?\})"
+_NOT_PORTS = (
+    r"(?!\\{0,7}[\"']?(?:(?:\d{1,3}\.){3}\d{1,3}:)?"
+    + _PORT
+    + ":"
+    + _PORT
+    + r"(?:/(?:tcp|udp))?(?![^\s\"'`\\,;)\]]))"
+)
 # -p then the value: a JSON item after it, or attached or after blanks (but not the item's end).
-_P_VALUE = r"-p(?:" + _ARGV_SEP + "|(?:" + _FLAG_END + ")?+(?!" + _ARGV_END + "))"
+_P_VALUE = (
+    "-p(?:"
+    + _ARGV_SEP
+    + _NOT_PORTS
+    + "|"
+    + _FLAG_END
+    + _NOT_PORTS
+    + r"|(?!"
+    + _FLAG_END
+    + "|"
+    + _ARGV_END
+    + "))"
+)
 # A blank, or "=" (--value=x), before a value.
 _FLAG_GAP = "(?:=|" + _FLAG_END + "|" + _ARGV_SEP + ")"
 # A secret store's entry named like a credential, then its value, in either order: aws ssm
@@ -417,6 +445,7 @@ _CLI_FLAG = (
     + r"|"
     + _ARGV_SEP
     + r")"
+    + _NOT_PORTS
     # keytool -storepass/-keypass (and -srcstorepass, -destkeypass ...), redis-cli -a.
     + r"|(?<![\w-])-(?:src|dest|new)?(?:store|key)pass(?:"
     + _FLAG_END
@@ -445,7 +474,9 @@ _CLI_FLAG = (
     + _FLAG_END
     + r"|"
     + _ARGV_SEP
-    + r")|"
+    + r")"
+    + _NOT_PORTS
+    + "|"
     # ldapsearch -w and ipmitool -P also take the value attached (-wX, -PX).
     + _EDGE_START
     + r"(?:ldap(?:search|modify|add|delete|whoami|passwd|compare|modrdn|exop)\b"
@@ -665,16 +696,26 @@ def _ps_set_literal(m: re.Match[str]) -> bool:
 _PS_NOT_A_VALUE = _PATTERNS.compile("named.ps_not_a_value")
 
 
-# curl -u user:PASSWORD - the user name stays for context. -u may end a cluster of flags that
-# take no value (-sSu); after one that takes a value (-o, -H) the u is that value's.
+# curl -u user:PASSWORD, and -U for its proxy: the user name stays for context. -u may end a cluster
+# of flags that take no value (-sSu); after one that takes a value (-o, -H) the u is that value's.
+# Not a variable or a placeholder that DLP's check of a reference does not know ("${!U}:${!P}",
+# ${U:-al}:${P:-}, $env:U:$env:P, <user>:<pw>, {user}:{pw}), nor the URL of -sU http://h.
+_CURL_FLAGS = r"[\s\"'](?:-[aBfGgIijJkLlMNnOpqRSsvZ#0-46]{0,16}+"
+_CURL_VALUE = (
+    "(?:" + _ARGV_SEP + r"|[ \t]*)(?!\\{0,7}[\"']?(?:https?://"
+    r"|(?:\$\{\w{1,64}:[^}\"'\n]{0,64}\}|\$env:\w{1,64}|[^\s:\"']{1,128}+):"
+    r"(?:\$\{!\w{1,64}\}|\$\{\w{1,64}:?[-?]\}|\$env:\w{1,64}|<[A-Za-z_ -]{1,64}>|\{[a-z_]{1,64}\})"
+    r"(?:[\s\"'\\]|\Z)))"
+)
 _CURL_USER = (
     _EDGE_START
-    + r"curl\b"
-    + _CMD_GAP
-    + r"[\s\"'](?:-[aBfGgIijJkLlMNnOpqRSsvZ#0-46]{0,16}+u|--user)(?:"
-    + _ARGV_SEP
-    + r"|[ \t]*)"
+    + r"curl\b(?:"
+    + _CMD_OWN
+    + _CURL_FLAGS
+    + r"u|--user)|[^\n]{0,200}?[\s\"'](?:-u|--user))"
+    + _CURL_VALUE
 )
+_CURL_PROXY = _EDGE_START + r"curl\b" + _CMD_OWN + _CURL_FLAGS + "U|--proxy-user)" + _CURL_VALUE
 # An Authorization credential written as auth-params (Digest, OAuth 1.0): name=value or
 # name="value", comma separated on one line, with optional blanks around "=" (RFC 7235 BWS).
 # A quoted value may be in backslash-escaped quotes (JSON inside a JSON string). A cut-off quoted

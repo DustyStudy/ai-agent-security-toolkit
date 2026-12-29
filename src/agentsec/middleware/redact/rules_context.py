@@ -54,6 +54,7 @@ from agentsec.middleware.redact.fragments import (
     _CLI_FLAG,
     _CREDENTIAL_FIELD,
     _CREDENTIAL_NAME,
+    _CURL_PROXY,
     _CURL_USER,
     _EDGE_END,
     _EDGE_START,
@@ -1047,6 +1048,7 @@ _LEADS = tuple(
     (x, tuple(map(re.compile, _alternatives(x) if x is _CLI_FLAG else [x])))
     for x in (
         _CLI_FLAG,
+        _CURL_PROXY,
         _CURL_USER,
         _PS_SET,
         _CALL_QUOTE,

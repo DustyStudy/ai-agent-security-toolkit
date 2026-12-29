@@ -10,6 +10,7 @@ from agentsec.middleware.redact.fragments import (
     _AUTH_PARAM,
     _AUTH_PARAMS,
     _CMD_GAP,
+    _CURL_PROXY,
     _CURL_USER,
     _EDGE_END,
     _EDGE_START,
@@ -129,49 +130,19 @@ _VENDOR_RULES: tuple[_Rule, ...] = (
         check=_not_a_reference,
         group=1,
     ),
-    _Rule(
-        "cli_credential",
-        "secret",
-        re.compile(_CURL_USER + r"[^\s:\"']+:" + _REDACTED + r"(?!\$')([^\s\"']+)"),
-        group=1,
-    ),
-    _Rule(
-        "cli_credential",
-        "secret",
-        re.compile(
+    *(
+        _Rule("cli_credential", "secret", re.compile(option + user + _REDACTED + value), group=1)
+        for option in (_CURL_USER, _CURL_PROXY)
+        for user, value in (
+            (r"[^\s:\"']+:", r"(?!\$')([^\s\"']+)"),
             # The quote around both, or the password alone (bob:"x").
-            _CURL_USER
-            + r"(?:\"[^\":\n]*:|[^\s:\"']+:\"(?![\s,;)\]]))"
-            + _REDACTED
-            + r"((?:[^\"\\\n]|\\.)+)"
-        ),
-        group=1,
-    ),
-    _Rule(
-        "cli_credential",
-        "secret",
-        re.compile(
-            _CURL_USER + r"(?:'[^':\n]*:|[^\s:\"']+:'(?![\s,;)\]]))" + _REDACTED + r"([^'\n]+)"
-        ),
-        group=1,
-    ),
-    _Rule(
-        "cli_credential",
-        "secret",
-        # The shell's $'...', which has backslash escapes.
-        re.compile(
-            _CURL_USER + r"(?:\$'[^':\n]*:|[^\s:\"']+:\$')" + _REDACTED + r"((?:[^'\\\n]|\\.)+)"
-        ),
-        group=1,
-    ),
-    _Rule(
-        "cli_credential",
-        "secret",
-        # In backslash-escaped quotes (a JSON argv array inside a JSON string).
-        re.compile(
-            _CURL_USER + r"\\{1,7}\"[^\"\\\n:]*:" + _REDACTED + r"((?:[^\"\\\n]|\\(?!\\{0,6}\"))+)"
-        ),
-        group=1,
+            (r"(?:\"[^\":\n]*:|[^\s:\"']+:\"(?![\s,;)\]]))", r"((?:[^\"\\\n]|\\.)+)"),
+            (r"(?:'[^':\n]*:|[^\s:\"']+:'(?![\s,;)\]]))", r"([^'\n]+)"),
+            # The shell's $'...', which has backslash escapes.
+            (r"(?:\$'[^':\n]*:|[^\s:\"']+:\$')", r"((?:[^'\\\n]|\\.)+)"),
+            # In backslash-escaped quotes (a JSON argv array inside a JSON string).
+            (r"\\{1,7}\"[^\"\\\n:]*:", r"((?:[^\"\\\n]|\\(?!\\{0,6}\"))+)"),
+        )
     ),
     _Rule(
         "authorization_header",

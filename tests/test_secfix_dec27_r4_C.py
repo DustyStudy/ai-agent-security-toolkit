@@ -144,6 +144,87 @@ def test_a_line_that_is_not_continued_is_another_command():
         assert redact_text(text)[0] == text
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "docker run --name some-mysql \\\n  -e X=1 \\\n  -p 3306:3306 \\\n  mysql:8\n",
+        "docker run -d --name mongo \\\n  -v ~/mongo:/data/db \\\n  -p 127.0.0.1:27017:27017 mongo:7\n",
+        'docker run --name mysql \\\n  -p "${PORT:-3306}:3306/tcp" \\\n  mysql:8\n',
+        "docker run -d --name mysql -p 3306:3306 mysql:8\n",
+        "RUN apt-get install -y default-mysql-client \\\n && mkdir -p /srv/app/data \\\n && ls\n",
+        "RUN apt-get install -y default-mysql-client; \\\n  mkdir -p /srv/app/data; \\\n  ls\n",
+        "RUN apt-get install -y mysql-client && \\\n  mkdir -p /srv/app/data\n",
+        "RUN apk add curl openssl \\\n && curl -k x.example/y\n",
+        "RUN apt-get install redis-cli \\\n && cp -a /src/app /dst\n",
+        "RUN curl -fsSL x.example -o a \\\n && install -u app:app99 x\n",
+        "1. Sign in with `docker login`\n2. Start it: `docker run -p 8080:80 nginx`\n",
+        "- `openssl`\n- `kubectl apply -k overlays/prod`\n",
+        "- `mysql`\n- `mkdir -p data/mysql`\n",
+        "- `sqlcmd`\n- `grep -P '^abcd' x`\n",
+        "- `ssh-keygen`\n- `ssh -N host99`\n",
+        "Use `gh secret set`\nand `git checkout -b feature`\n",
+        "curl -s x.example | docker run -iu 1000:1000 y\n",
+        "curl -s x.example && docker exec -iu 1000:1000 y sh\n",
+    ],
+)
+def test_an_option_of_another_command_stays(text):
+    _kept(text)
+    assert DEFAULT_DLP.scan_args({"c": text}, "sh").action is None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        f"curl 'http://x/y?a=1&b=2' {{}}-u al:{S}",
+        f"curl 'http://x/y?a=1&b=2' -sSu al:{S}",
+        f"curl -H 'Accept: a/b;q=1, c/d; q=0' {{}}-sSu al:{S} http://x",
+        f"docker run -it mysql:8 {{}}mysql -h db {{}}-p{S}",
+        f"mysql -u root {{}}-p 3306:{S}",
+        f"mysql -u root {{}}-p3306:3306{S}",
+    ],
+)
+def test_a_separator_or_a_port_in_an_argument_does_not_hide_a_password(command):
+    _hidden(command.replace("{}", "\\\n  ") + "\n")
+
+
+@pytest.mark.parametrize(
+    "who",
+    [
+        '"${!U}:${!P}"',
+        "al:${!P}",
+        '"${U:-al}:${P:-}"',
+        '"$env:U:$env:P"',
+        "<user>:<pw>",
+        "'{user}:{pw}'",
+    ],
+)
+def test_a_reference_after_curl_user_stays(who):
+    for gap in (" ", " \\\n  "):
+        text = f"curl -s{gap}-u {who}{gap}x.example/y\n"
+        _kept(text)
+        assert DEFAULT_DLP.scan_args({"c": text}, "sh").action is None
+
+
+@pytest.mark.parametrize("user", ["${!U}", "${U:-al}", "$env:U", "<user>", "{user}"])
+def test_a_password_beside_a_reference_is_read(user):
+    for password in (S, f"${{P:-{S}}}", f"{{{S}}}", f"${{!P}}{S}"):
+        _hidden(f'curl -u "{user}:{password}" http://x/y\n')
+
+
+@pytest.mark.parametrize("flag", ["-U", "-sSU", "--proxy-user", "{}-U", "{}--proxy-user"])
+def test_curl_proxy_user(flag):
+    for who in (f"al:{S}", f"'al:{S}'", f'"al:{S}"', f"$'al:{S}'"):
+        text = f"curl -x http://p:3128 {flag} {who} http://x/y\n".replace("{}", "\\\n  ")
+        _hidden(text)
+        assert S not in redact_text(json.dumps({"o": text}))[0]
+    _hidden(json.dumps(["curl", flag.replace("{}", ""), f"al:{S}", "http://x/y"]))
+
+
+def test_curl_user_and_proxy_user_in_one_command():
+    _hidden(f"curl -U al:{S} -u bo:{T} http://x/y\n")
+    _hidden(f"curl -u al:{S} --proxy-user bo:{T} http://x/y\n")
+
+
 def test_another_curl_option_that_ends_in_u_stays():
     text = "curl -omenu http://h:8080/x\ncurl -Tmenu ftp://h:21/x\ncurl -sU http://h/x\n"
     assert redact_text(text)[0] == text
@@ -340,6 +421,9 @@ def test_a_time_behind_an_escaped_line_break_stays():
         "mysql " * 33 + "\\\n",
         "--value x \\\n",
         "curl -sSsS",
+        "curl a & b;c|d ",
+        "curl a;b&c|d \\\n",
+        "curl -U a: \\\n",
         " -sSsSsSs",
         "exp \\t",
         ":1:a:a",

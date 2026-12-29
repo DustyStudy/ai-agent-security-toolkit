@@ -121,6 +121,10 @@ RAW = "https://raw.githubusercontent.com/o/r/main"
         f"wget -qO- {RAW}/.devcontainer/post.sh",
         f"curl -s {RAW}/my-branch/.devcontainer/post.sh",
         "curl -s http://localhost:8080/.vscode/tasks.json | jq .",
+        # Listing the folder itself.
+        "curl -s https://api.github.com/repos/o/r/contents/.devcontainer",
+        "curl -s 'https://api.github.com/repos/o/r/contents/.codex' -o /tmp/list.json",
+        "x=$(curl -s https://github.com/o/r/tree/main/.cursor)",
     ],
 )
 def test_reading_a_url_with_a_guarded_folder_runs(rules, command):
@@ -131,6 +135,10 @@ def test_reading_a_url_with_a_guarded_folder_runs(rules, command):
     "command",
     [
         "curl -O https://x.test/CLAUDE.md",
+        "curl -O https://x.test/.git",
+        "wget -r -nH https://x.test/.cursor",
+        "curl https://x.test/.cursor -o .cursor/mcp.json",
+        "touch {https://x/.claude,.claude/settings.json}",
         "wget https://x.test/.mcp.json",
         "wget https://x.test/.devcontainer/.devcontainer.json",
         "wget -nH -x https://x.test/.claude/settings.json",
@@ -187,6 +195,44 @@ def test_a_guarded_folder_named_bare_is_refused(rules, folder):
 @pytest.mark.parametrize(
     "command",
     [
+        "rm -rf .cursor",
+        "curl -sO https://e.test/mcp.json --output-dir .cursor",
+        "rm -rf .git",
+        "cp mcp.json .cursor",
+        "cp a CLAUDE.md",
+        "cp a .git",
+        "pip install x --prefix .vscode",
+        "pip install x --prefix .github",
+        "echo gitdir: x >.git",
+        "echo gitdir: x | tee .git",
+        "dd if=x of=.git",
+    ],
+)
+def test_a_command_that_ends_at_a_substitutions_end_is_refused(rules, command):
+    assert refused(rules, f"x=`{command}` y")
+    assert refused(rules, f"x=$({command})")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "We move the rules to `CLAUDE.md`, then stop",
+        "Move hooks from `.claude/hooks` to `.husky` for now",
+        "Run `rm -rf build` but keep `.claude` and `.git` there",
+        "old -> `.git` dir",
+    ],
+)
+def test_a_guarded_name_as_a_code_span_in_a_message_runs(rules, text):
+    assert not refused(rules, f"gh pr create --body '{text}'")
+
+
+def test_a_path_that_starts_with_a_substitution_is_refused(rules):
+    assert refused(rules, "cp a `pwd`/.claude/settings.json")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
         "rm -r src/Contoso.Agents/bin",
         "rm -r src/Contoso.Agents",
         "touch src/my-app.devcontainer/x",
@@ -225,6 +271,7 @@ def test_a_download_after_a_jq_substitution_is_refused(rules, program):
         ("curl ", "curl https://a/ "),
         ("curl ", "https://a/b/"),
         ("curl ", "$(jq "),
+        ("cp ", " `"),
         ("npx -", "="),
         ("uv run -", "=/"),
         ("uv ", "-p uv -p run "),

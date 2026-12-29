@@ -27,7 +27,7 @@ docker compose down -v
 ```
 
 * `envoy.yaml` validates with
-  `docker run --rm -e AGENTSEC_PDP_TOKEN=x -v ./envoy.yaml:/etc/envoy/envoy.yaml:ro envoyproxy/envoy:v1.39-latest@sha256:1fde8efee875e4e4f6a39a90fe49d9338e1caacce5762034ef9fb4bbb9ad6aed --mode validate -c /etc/envoy/envoy.yaml`.
+  `docker run --rm -e AGENTSEC_PDP_TOKEN=x -v ./envoy.yaml:/etc/envoy/envoy.yaml:ro envoyproxy/envoy:v1.40-latest@sha256:8de97e654644827d62afdbf7e1d3dc9fee01a8690d410dd1c63a30dc6b6cecbb --mode validate -c /etc/envoy/envoy.yaml`.
 * `VERIFIED.md` is the transcript of an actual run: config validation, an allowed `tools/call`,
   four refusals (undeclared tool, approval needed, argument over its limit, not JSON-RPC), and the
   PDP's 401 without the token. It predates the digest-pinned images.

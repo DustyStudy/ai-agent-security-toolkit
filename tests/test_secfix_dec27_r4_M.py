@@ -330,6 +330,34 @@ def test_a_download_after_a_jq_substitution_is_refused(rules, program):
     assert refused(rules, command)
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        "curl -sSLo src/Microsoft.Agents/README.md https://x.test/a",
+        "wget -P src/Contoso.Agents https://x.test/a.nupkg",
+        "curl -sSL https://x.test/a -o samples/Contoso.Agents/a.json",
+        "curl -o assets/pointer.cursor https://x.test/a",
+        "curl -oassets/pointer.cursor https://x.test/a",
+        "curl -o my-app.devcontainer https://x.test/a",
+        "curl --output-dir 'src/Contoso.Agents' -O https://x.test/a",
+        'curl -o "$(mktemp -d)/x.codex" https://x.test/a',
+        "iwr https://x.test/a -OutFile src/Contoso.Agents",
+    ],
+)
+def test_a_download_onto_a_name_that_only_ends_like_a_folder_runs(hook_refuses, command):
+    assert not hook_refuses(command)
+
+
+@pytest.mark.parametrize(
+    "option",
+    ["-P", "-qP", "-pP", "-o", "-sSLo", "-O", "-P ./", "-P a/", '-P "$ROOT"/', "-P '", "-o a\\"],
+)
+def test_a_download_into_a_folder_glued_to_the_option_is_refused(rules, option):
+    for name in (".cursor", ".agents"):
+        quote = "'" if option.endswith("'") else ""
+        assert refused(rules, f"wget {option}{name}{quote} https://x.test/a"), name
+
+
 # ------------------------------------------------------------- r4b-A1: blanks in the option's value
 
 

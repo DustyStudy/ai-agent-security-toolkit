@@ -53,6 +53,7 @@ def test_install_run_by_a_package_manager_is_a_copy(rules, runner):
 @pytest.mark.parametrize(
     "command",
     [
+        "uv run /usr/bin/install a .claude/x",
         "npm exec -c 'install a .claude/x'",
         "npm exec --call='install a .agents/x'",
         "npx -c 'install a .claude/settings.json'",
@@ -111,7 +112,9 @@ def test_reading_a_url_with_a_guarded_folder_runs(rules, command):
         "curl -O https://x.test/CLAUDE.md",
         "wget https://x.test/.mcp.json",
         "wget https://x.test/.devcontainer/.devcontainer.json",
-        "wget -x -nH https://x.test/.claude/settings.json",
+        "wget -nH -x https://x.test/.claude/settings.json",
+        "wget -P.devcontainer https://x.test/devcontainer.json",
+        "curl -o.agents/skills/x/SKILL.md https://x.test/y",
         "wget https://x.test/.claude/settings.json -xnH",
         "wget -r --no-host-directories https://x.test/.claude/settings.json",
         "wget -x -e add_hostdir=off https://x.test/.claude/settings.json",
@@ -174,8 +177,8 @@ def test_ordinary_deletes_and_downloads_still_run(rules, command):
 # ------------------------------------------------------------- cost
 
 
-@pytest.mark.parametrize("piece", ["npm exec -a b ", "npm -a ", "curl https://a/ ", "https://a/b/"])
+@pytest.mark.parametrize("piece", ["npm exec -a b ", "npx -c ", "curl https://a/ ", "https://a/b/"])
 def test_long_commands_stay_cheap(rules, piece):
     start = time.perf_counter()
-    refused(rules, "curl " + (piece * 8000)[:7900])
-    assert time.perf_counter() - start < 10
+    refused(rules, "curl " + (piece * 8000)[:7900] + " install x")
+    assert time.perf_counter() - start < 5

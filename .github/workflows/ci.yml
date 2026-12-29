@@ -17,14 +17,22 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  # The suite runs in this many parts side by side: in one job it took 42 to 63 minutes
+  # (Dec 2026). Each `part` list below must count from 0 to one less than this. The required
+  # jobs fail if a part is missing, and tests/conftest.py refuses a part that is out of range.
+  TEST_PARTS: "5"
+
 jobs:
-  lint-and-test:
+  linux-tests:
+    name: Linux tests (${{ matrix.python-version }}, part ${{ matrix.part }})
     runs-on: ubuntu-latest
-    timeout-minutes: 90  # the suite takes 45 to 60 min on a hosted runner (3.12, Dec 2026)
+    timeout-minutes: 40  # a part should take about 15 min
     strategy:
       fail-fast: false
       matrix:
         python-version: ["3.11", "3.12", "3.13", "3.14"]
+        part: [0, 1, 2, 3, 4]
 
     steps:
       - name: Harden Runner
@@ -49,6 +57,7 @@ jobs:
 
       # Ruff lint and format check, mypy: the same part the Claude Stop hook runs.
       - name: Lint and type check (scripts/check.sh lint)
+        if: matrix.part == 0  # once per Python version is enough
         run: bash scripts/check.sh lint
 
       # Ubuntu 24.04's AppArmor blocks unprivileged user namespaces, which would skip the
@@ -62,17 +71,84 @@ jobs:
       - name: Pytest
         env:
           AGENTSEC_REQUIRE_NETNS: "1"  # fail, not skip, the isolation tests if setup is missing
-        run: >
-          pytest -v --cov=agentsec --cov-report=term-missing --cov-fail-under=92
-          --junitxml=reports/junit.xml --cov-report=xml:reports/coverage.xml
-          --cov-report=html:reports/htmlcov
+          TEST_SHARD: ${{ matrix.part }}/${{ env.TEST_PARTS }}
+        run: pytest -v --cov=agentsec --cov-report= --junitxml=reports/junit.xml
+
+      - name: Record the pass and the coverage data
+        run: |
+          mv .coverage reports/coverage.data  # upload-artifact leaves out hidden files
+          touch reports/passed
+
+      - name: Upload this part's results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: part-linux-${{ matrix.python-version }}-${{ matrix.part }}
+          path: reports/
+          if-no-files-found: ignore
+          overwrite: true  # a re-run replaces its own result
+          retention-days: 7
+
+  # Required check. It always runs, because a skipped required check counts as passed, and
+  # passes only if every part passed and their combined coverage is 92% or more.
+  lint-and-test:
+    needs: linux-tests
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
+
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: audit
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Download the parts' results
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: part-linux-${{ matrix.python-version }}-*
+          path: parts/
+
+      - name: Every part passed
+        env:
+          RESULT: ${{ needs.linux-tests.result }}
+        run: |
+          passed=$(find parts -name passed | wc -l)
+          echo "linux-tests: $RESULT; parts passed for this Python version: $passed of $TEST_PARTS"
+          [[ "$RESULT" == "success" && "$passed" -eq "$TEST_PARTS" ]]
+
+      - name: Combined coverage is 92% or more
+        run: |
+          python -m pip install --require-hashes -r requirements/requirements-dev.txt
+          python -m coverage combine parts/*/coverage.data
+          python -m coverage xml -o reports/coverage.xml
+          python -m coverage html -d reports/htmlcov
+          python -m coverage report --show-missing --fail-under=92
 
       - name: Test report (job summary and artifact)
-        # The Pytest step above is the gate; this only renders what it wrote, so it never
+        # The steps above are the gate; this only renders what the parts wrote, so it never
         # fails the job itself.
         if: always()
         run: |
-          python scripts/evidence_report.py --junit reports/junit.xml --coverage reports/coverage.xml \
+          mkdir -p reports
+          inputs=()
+          for f in parts/*/junit.xml; do inputs+=(--junit "$f"); done
+          if [ -f reports/coverage.xml ]; then inputs+=(--coverage reports/coverage.xml); fi
+          python scripts/evidence_report.py "${inputs[@]}" \
             --title "Tests on Python ${PY_VERSION}" --md reports/summary.md --html reports/report.html || true
           if [ -f reports/summary.md ]; then cat reports/summary.md >> "$GITHUB_STEP_SUMMARY"; fi
         env:
@@ -87,18 +163,19 @@ jobs:
           if-no-files-found: ignore
           retention-days: 30
 
-  cross-platform:
+  cross-platform-tests:
     # The path-confinement and subprocess guards depend on OS path and process
     # semantics, and the package claims Windows and macOS support, so run the
-    # suite there too. Kept separate from lint-and-test so that job's required
-    # check names stay stable.
+    # suite there too.
+    name: ${{ matrix.os }} tests (${{ matrix.python-version }}, part ${{ matrix.part }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90  # runs the same suite as lint-and-test
+    timeout-minutes: 40  # runs the same parts as linux-tests
     strategy:
       fail-fast: false
       matrix:
         os: [windows-latest, macos-latest]
         python-version: ["3.11", "3.12"]
+        part: [0, 1, 2, 3, 4]
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -116,7 +193,58 @@ jobs:
           python -m pip install --no-deps --no-build-isolation -e .
 
       - name: Pytest
+        env:
+          TEST_SHARD: ${{ matrix.part }}/${{ env.TEST_PARTS }}
         run: pytest -v
+
+      - name: Record the pass
+        shell: bash
+        run: touch passed
+
+      - name: Upload the pass
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: part-${{ matrix.os }}-${{ matrix.python-version }}-${{ matrix.part }}
+          path: passed
+          if-no-files-found: error
+          overwrite: true  # a re-run replaces its own result
+          retention-days: 7
+
+  # Required check, named after the system it speaks for. It always runs, because a skipped
+  # required check counts as passed, and passes only if every part passed.
+  cross-platform:
+    needs: cross-platform-tests
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+        python-version: ["3.11", "3.12"]
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: block
+          # Only the parts' artifacts are read: no checkout, no installs.
+          allowed-endpoints: >
+            *.actions.githubusercontent.com:443
+            *.blob.core.windows.net:443
+
+      - name: Download the parts' results
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: part-${{ matrix.os }}-${{ matrix.python-version }}-*
+          path: parts/
+
+      - name: Every part passed
+        env:
+          RESULT: ${{ needs.cross-platform-tests.result }}
+        run: |
+          passed=$(find parts -name passed | wc -l)
+          echo "cross-platform-tests: $RESULT; parts passed for this system: $passed of $TEST_PARTS"
+          [[ "$RESULT" == "success" && "$passed" -eq "$TEST_PARTS" ]]
 
   package:
     # Catch packaging mistakes (missing data files, bad metadata) on every PR

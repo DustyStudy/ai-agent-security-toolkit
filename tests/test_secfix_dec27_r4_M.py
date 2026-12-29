@@ -310,6 +310,48 @@ def test_a_download_after_a_jq_substitution_is_refused(rules, program):
     assert refused(rules, command)
 
 
+# ------------------------------------------------------------- r4b-A1: blanks in the option's value
+
+
+@pytest.mark.parametrize("folder", ["claude", "vscode", "cursor"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        "wget -P $(git rev-parse --show-toplevel)/.X https://x.test/a.json",
+        "wget -P$(git rev-parse --show-toplevel)/.X https://x.test/a.json",
+        "curl -O --output-dir $(git rev-parse --show-toplevel)/.X https://x.test/a.json",
+        "curl -sSLO --output-dir=$(git rev-parse --show-toplevel)/.X https://x.test/a.json",
+        "wget -P `git rev-parse --show-toplevel`/.X https://x.test/a.json",
+        "wget -P ~/src/`basename $PWD x`/.X https://x.test/a.json",
+        "wget -q -P $(dirname $(dirname $(pwd -P)))/.X https://x.test/a.json",
+        "wget -P ${ROOT:-/home/me/my app}/.X https://x.test/a.json",
+        r"wget -P /c/My\ Projects/app/.X https://x.test/a.json",
+        "wget -P $(realpath .X) https://x.test/a.json",
+        'x="$(wget -P "$ROOT"/.X https://x.test/a.json)"',
+        'x="$(wget -P "$(git rev-parse --show-toplevel)/.X" https://x.test/a.json)"',
+        'x="$(wget -P "$(dirname "$PWD")/.X" https://x.test/a.json)"',
+        'x="$(wget -P "/c/My Projects/app/.X" https://x.test/a.json)"',
+    ],
+)
+def test_a_blank_or_quote_in_the_output_options_value_does_not_hide_it(rules, command, folder):
+    assert refused(rules, command.replace(".X", "." + folder))
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        'curl -o "$(mktemp -d)/x.json" https://x.test/a -d "$(jq -r .cursor p.json)"',
+        'curl -o $(mktemp) -d "$(jq .agents c.json)" https://x.test/a',
+        'curl -o "$OUT" "https://x.test/a?c=$(jq -r .cursor p.json)"',
+        'x="$(curl -s https://x.test/a -o f)" && ls ".claude"',
+        "echo `curl https://x.test/a -o f` .claude",
+        "gh pr create --body 'Run `curl -o f` and keep `.claude`'",
+    ],
+)
+def test_the_output_options_value_ends_where_the_shell_ends_it(rules, command):
+    assert not refused(rules, command)
+
+
 # ------------------------------------------------------------- r4b-M1: a redirection at the end
 
 
@@ -377,6 +419,9 @@ def test_a_folder_in_html_code_tags_runs(rules):
         ("curl ", "curl https://a/ "),
         ("curl ", "https://a/b/"),
         ("curl ", "$(jq "),
+        ("", "(curl -o $("),
+        ("curl -o ", "$(a)"),
+        ("curl -o ", "$(("),
         ("cp ", " `"),
         ("npx -", "="),
         ("uv run -", "=/"),

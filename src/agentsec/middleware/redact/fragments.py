@@ -296,7 +296,7 @@ _ARGV_ITEM = (
 # around it: `--password` x.
 _FLAG_END = _FLAG_MARKS + r"[ \t]++(?:[\\`^]\r?\n[ \t]*+)?+"
 # docker run -p 127.0.0.1:3306:3306 is a port map, not the password of a client named before it.
-_VAR = r"\$(?:[A-Z_][A-Z0-9_]{0,63}|[a-z_]{1,64})\b|\$\{\w{1,64}(?::-[\w.]{1,64})?\}|\$\(\w{1,64}\)|%\w{1,64}%"
+_VAR = r"\$(?:[A-Z_][A-Z0-9_]{0,63}|[a-z_]{1,64})\b|\$\{\w{1,64}(?::-[\d.]{1,15})?\}|\$\(\w{1,64}\)|%\w{1,64}%"
 _PORT = r"(?:\d{1,5}(?:-\d{1,5})?|" + _VAR + ")"
 _NOT_PORTS = (
     r"(?!\\{0,7}[\"']?(?:(?:(?:\d{1,3}\.){3}\d{1,3}|localhost|\[[\da-fA-F:.]{2,45}\]|"
@@ -378,16 +378,28 @@ _MYSQLADMIN_CMD = (
     _CMD_PREFIX + r"(?:[\"'][^\"'\n]{0,256}[/\\]mysqladmin(?:\.exe)?[\"'][ \t]+password[ \t]+"
     r"|(?:[^\s\"'`;&|()$<>]{0,256}[/\\])?" + _MYSQLADMIN_BARE + ")"
 )
-_CLI_FLAG = (
-    r"(?:(?:(?<![\w-])--(?i:(?:[a-z0-9]+[-_])*(?:password|passwd|passphrase|pass|pw|token|secret"
+_FLAG_NAME = (
+    r"--(?i:(?:[a-z0-9]+[-_])*(?:password|passwd|passphrase|pass|pw|token|secret"
     r"|secret[-_]string|(?:secret|access)[-_]key|api[-_]?key))"
+)
+_CLI_FLAG = (
+    r"(?:(?:(?<![\w-])"
+    + _FLAG_NAME
     # A blank, an argv item, or a shell-quoted flag and value ('--password' 'x').
-    r"(?:"
+    + r"(?:"
     + _FLAG_END
     + r"|"
     + _ARGV_SEP
     + _ARGV_ITEM
     + r"|\\{0,7}[\"'][ \t]+(?=\\{0,7}[\"']))"
+    # Two items of a YAML list (- --password, then - X): X is one word, or quoted, and not a
+    # variable ($(DB_PASSWORD)) or a template.
+    + r"|(?:(?<=- )|(?<=- [\"']))"
+    + _FLAG_NAME
+    + r"[\"']?[ \t]*+\r?\n[ \t]*+-[ \t]++(?![\"']?(?:"
+    + _VAR
+    + r"|\{\{[^\n]{0,256}\}\})[\"']?[ \t]*+(?:\r?\n|\Z))"
+    r"(?=(?:\"[^\"\n]{1,4096}\"|'[^'\n]{1,4096}'|[^\s\"']{1,4096}+)[ \t]*+(?:\r?\n|\Z))"
     + r"|(?<![\w-])--name(?:=|[ \t]+)"
     + _CRED_ENTRY
     + _OTHER_ARGS

@@ -533,6 +533,35 @@ def test_a_password_that_starts_with_a_mark_in_a_doubled_quote_cell(mark):
     _hidden(f'1,"{P}=""{mark}{S}"";User=al"\n')
 
 
+@pytest.mark.parametrize("value", [S, f"'{S}'", f'"{S}"', "-" + S])
+@pytest.mark.parametrize("flag", [f"--{PW}", f'"--{PW}"', "'--api-key'", "--db-token"])
+def test_a_flag_and_its_value_as_items_of_a_yaml_list(tmp_path, flag, value):
+    for indent in ("", "    "):
+        text = "".join(f"{indent}- {x}\n" for x in ("tool", flag, value, "-v"))
+        _delivered("command:\n" + text)
+        assert S not in redact_text(json.dumps({"o": "command:\n" + text}))[0]
+    _gateway_delivers(tmp_path, f"args:\n- {flag}\n- {value}\n")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"- --{PW}\n- --verbose\n",
+        f"- --{PW}\n- -v\n",
+        f"- --{PW}\n- The one to log in with\n",
+        f"- --{PW}\n- $(DB_PW)\n",
+        f'- --{PW}\n- "${{DB_PW}}"\n',
+        f"- --{PW}\n- $DB_PW\n",
+        f'- --{PW}\n- "{{{{ .Values.db }}}}"\n',
+        f"- --{PW}\n- name: db\n",
+        f"- --{PW}\n\n- Restart99\n",
+        f"- `--{PW}`\n- `--user`\n",
+    ],
+)
+def test_a_yaml_list_without_a_value_stays(text):
+    _kept(text)
+
+
 # --- Time -----------------------------------------------------------------------------------------
 
 
@@ -542,6 +571,8 @@ def test_a_password_that_starts_with_a_mark_in_a_doubled_quote_cell(mark):
         "curl -s http://x/y\\n",
         "curl \\\n",
         "curl " * 39 + "\\\n",
+        "ssh-keygen " * 18 + "\\\n",
+        f"- --{PW}\n",
         "mysql " * 33 + "\\\n",
         "--value x \\\n",
         "curl -sSsS",

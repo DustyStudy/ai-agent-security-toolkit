@@ -44,6 +44,12 @@ def refused(rules, command: str) -> bool:
         "npm --silent exec -y --",
         "cd x && uv run",
         "sudo uv.exe run",
+        "uv run --no-sync",
+        "uv run --with 'x>1' -q",
+        'conda run --live-stream -n "my env"',
+        "yarn workspace web exec",
+        "yarn workspaces foreach -A exec",
+        "bun x",
     ],
 )
 def test_install_run_by_a_package_manager_is_a_copy(rules, runner):
@@ -58,6 +64,9 @@ def test_install_run_by_a_package_manager_is_a_copy(rules, runner):
         "npm exec --call='install a .agents/x'",
         "npx -c 'install a .claude/settings.json'",
         'npx --call "install a .devcontainer/x"',
+        "npx -p 'foo' -c 'install a .claude/settings.json'",
+        "npx.cmd -yc 'install a .claude/settings.json'",
+        "poetry run '/usr/bin/install' a .claude/x",
     ],
 )
 def test_install_in_a_call_string_is_a_copy(rules, command):
@@ -76,6 +85,17 @@ def test_install_in_a_call_string_is_a_copy(rules, command):
         "npx playwright install --with-deps .agents/x",
         "poetry run pre-commit install",
         "npm run install",
+        # An option that takes no value, `--` included, does not take the program's name.
+        "uv run --no-sync pip install -r .devcontainer/requirements.txt",
+        "uv run -q pip install -r .devcontainer/requirements.txt",
+        "uv run --isolated -- pip install -r .devcontainer/requirements.txt",
+        "conda run -n base --live-stream pip install -r .devcontainer/requirements.txt",
+        "pdm run -v pip install -r .devcontainer/requirements.txt",
+        "npx -y husky install .husky",
+        "npm exec -- husky install .husky",
+        "npm exec -- npm install ./.agents/plugin",
+        # npm runs a package.json script of that name.
+        "npm run --silent install .agents/plugin",
         "grep -rn 'run install ' .agents/",
         "echo run install .agents/x",
         "uv run install -m 644 a build/x",
@@ -177,8 +197,19 @@ def test_ordinary_deletes_and_downloads_still_run(rules, command):
 # ------------------------------------------------------------- cost
 
 
-@pytest.mark.parametrize("piece", ["npm exec -a b ", "npx -c ", "curl https://a/ ", "https://a/b/"])
-def test_long_commands_stay_cheap(rules, piece):
+@pytest.mark.parametrize(
+    ("head", "piece"),
+    [
+        ("curl ", "npm exec -a b "),
+        ("curl ", "npx -c "),
+        ("curl ", "curl https://a/ "),
+        ("curl ", "https://a/b/"),
+        ("npx -", "="),
+        ("uv run -", "=/"),
+        ("uv ", "-p uv -p run "),
+    ],
+)
+def test_long_commands_stay_cheap(rules, head, piece):
     start = time.perf_counter()
-    refused(rules, "curl " + (piece * 8000)[:7900] + " install x")
+    refused(rules, head + (piece * 8000)[:7900] + " p q install x")
     assert time.perf_counter() - start < 5

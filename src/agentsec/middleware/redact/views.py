@@ -410,11 +410,12 @@ _LINES_LABELS = (
     *("sudo", "ftp"),
 )
 # "pin:", not "mapping"; words that are common alone, with what follows them in a command:
-# connect u/X, exp u/X, net use, Connection(server, dn, X); a .pgpass line (:5432:db:user:).
+# connect u/X, exp u/X, net use, Connection(server, dn, X); a .pgpass line (:5432:db:user:),
+# not a MAC or IPv6 address.
 _LINES_PLACE = re.compile(
     "pin" + _AUTH_SEP + r"|(?:conn(?:ect)?|exp|imp)(?:\.exe)?(?:[ \t]|\\t)++[^\s/]{1,128}+/"
     r"|net(?:\.exe)?(?:[ \t]|\\t)++use|connection[ \t]*+\("
-    r"|:(?:\d{1,5}|\*):[^\s:]{1,256}+:[^\s:]{1,256}+:"
+    r"|:(?!(?:[0-9a-f]{1,4}:){3})(?:\d{1,5}|\*):[^\s:]{1,256}+:[^\s:]{1,256}+:"
 )
 _LINES_EDGE = _PCT_REACH + 256  # how far _windows reads past an escape
 _LINES_ESC = re.compile(r"(?P<ws>\\[nrt'])|" + _ESC.pattern)

@@ -146,7 +146,13 @@ jobs:
         run: |
           mkdir -p reports
           inputs=()
-          for f in parts/*/junit.xml; do inputs+=(--junit "$f"); done
+          for part in $(seq 0 $((TEST_PARTS - 1))); do
+            junit="parts/part-linux-${PY_VERSION}-${part}/junit.xml"
+            if [ -f "$junit" ]; then
+              cp "$junit" "reports/junit-${part}.xml"
+              inputs+=(--junit "reports/junit-${part}.xml")
+            fi
+          done
           if [ -f reports/coverage.xml ]; then inputs+=(--coverage reports/coverage.xml); fi
           python scripts/evidence_report.py "${inputs[@]}" \
             --title "Tests on Python ${PY_VERSION}" --md reports/summary.md --html reports/report.html || true

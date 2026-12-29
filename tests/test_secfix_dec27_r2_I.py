@@ -383,7 +383,11 @@ def test_a_small_check_that_reads_many_labels_waits_for_its_turn(
         assert ask("comment", "alice") == 200
     assert ask("comment") == 200
     assert ask("comment", pad="x" * 3000) == 200  # has a turn for its body: does not ask again
-    assert not srv.heavy._running and not srv.heavy._waiting
+    # The reply can arrive before the server's thread has given its slot back.
+    with srv.heavy._changed:
+        assert srv.heavy._changed.wait_for(
+            lambda: not srv.heavy._running and not srv.heavy._waiting, 10
+        )
 
 
 def test_an_untrusted_result_taints_without_a_checked_call(store, tmp_path):

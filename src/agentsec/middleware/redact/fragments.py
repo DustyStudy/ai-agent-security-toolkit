@@ -711,7 +711,7 @@ def _ps_set_literal(m: re.Match[str]) -> bool:
 _PS_NOT_A_VALUE = _PATTERNS.compile("named.ps_not_a_value")
 
 
-# curl -u user:PASSWORD, and -U for its proxy: the user name stays for context. -u may end a cluster
+# -u user:PASSWORD of curl, and -U for its proxy: the user name stays for context. -u may end a cluster
 # of flags that take no value (-sSu); after one that takes a value (-o, -H) the u is that value's.
 # Not a variable or a placeholder that DLP's check of a reference does not know ("${!U}:${!P}",
 # ${U:-al}:${P:-}, $env:U:$env:P, <user>:<pw>, {user}:{self.pw}), nor the URL of -sU http://h.

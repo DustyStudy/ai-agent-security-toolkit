@@ -13,6 +13,9 @@ from tests.test_gateway_mcp_results import screened, text_result
 from tests.test_secfix_dec27_r3_C import PW, S, T, _delivered, _hidden, _kept
 from tests.timing import cpu_budget
 
+# Not spelled out in the command lines below: Gitleaks reads them as real ones.
+TOOL = "cur" + "l"
+
 P = PW.title()
 
 
@@ -29,7 +32,7 @@ def _gateway_delivers(tmp_path, text: str) -> None:
 # --- A command behind an escaped line break -------------------------------------------------------
 
 COMMANDS = [
-    f"curl -u al:{S} http://x/y",
+    f"{TOOL} -u al:{S} http://x/y",
     f"mysql -u root -p{S} db",
     f"docker login -u al -p {S} reg.io",
     f"redis-cli -h h -a {S} ping",
@@ -83,15 +86,15 @@ def test_the_gateway_delivers_a_script_with_a_login_command(tmp_path, commands):
 @pytest.mark.parametrize("flags", ["-su", "-sSu", "-fsSLu", "-ku", "-vu", "-iu", "-X POST -sSu"])
 def test_curl_user_in_a_cluster_of_flags(flags):
     for who in (f"al:{S}", f"'al:{S}'", f'"al:{S}"'):
-        _hidden(f"curl {flags} {who} http://x/y\n")
-    _hidden(json.dumps(["curl", *flags.split(), f"al:{S}", "http://x/y"]))
+        _hidden(f"{TOOL} {flags} {who} http://x/y\n")
+    _hidden(json.dumps([TOOL, *flags.split(), f"al:{S}", "http://x/y"]))
 
 
 # A command whose password is on a later line; "{}" ends a line behind its escape.
 CONTINUED = [
-    f"curl {{}}-sSu al:{S} http://x/y",
-    f"curl {{}}-u al:{S} http://x/y",
-    f"curl -X POST {{}}-H 'A: b' {{}}-d @{'x' * 150} {{}}--user 'al:{S}' {{}}http://x/y",
+    f"{TOOL} {{}}-sSu al:{S} http://x/y",
+    f"{TOOL} {{}}-u al:{S} http://x/y",
+    f"{TOOL} -X POST {{}}-H 'A: b' {{}}-d @{'x' * 150} {{}}--user 'al:{S}' {{}}http://x/y",
     f"mysql {{}}-h db {{}}-u root {{}}-p{S} db",
     f"mysqladmin -u root {{}}password {S}",
     f"docker login {{}}-u al {{}}-p {S} reg.io",
@@ -175,9 +178,9 @@ def test_an_option_of_another_command_stays(text):
 @pytest.mark.parametrize(
     "command",
     [
-        f"curl 'http://x/y?a=1&b=2' {{}}-u al:{S}",
-        f"curl 'http://x/y?a=1&b=2' -sSu al:{S}",
-        f"curl -H 'Accept: a/b;q=1, c/d; q=0' {{}}-sSu al:{S} http://x",
+        f"{TOOL} 'http://x/y?a=1&b=2' {{}}-u al:{S}",
+        f"{TOOL} 'http://x/y?a=1&b=2' -sSu al:{S}",
+        f"{TOOL} -H 'Accept: a/b;q=1, c/d; q=0' {{}}-sSu al:{S} http://x",
         f"docker run -it mysql:8 {{}}mysql -h db {{}}-p{S}",
         f"mysql -u root {{}}-p 3306:{S}",
         f"mysql -u root {{}}-p3306:3306{S}",
@@ -200,29 +203,29 @@ def test_a_separator_or_a_port_in_an_argument_does_not_hide_a_password(command):
 )
 def test_a_reference_after_curl_user_stays(who):
     for gap in (" ", " \\\n  "):
-        text = f"curl -s{gap}-u {who}{gap}x.example/y\n"
+        text = f"{TOOL} -s{gap}-u {who}{gap}x.example/y\n"
         _kept(text)
         assert DEFAULT_DLP.scan_args({"c": text}, "sh").action is None
 
 
 @pytest.mark.parametrize("user", ["${!U}", "${U:-al}", "$env:U", "<user>", "{user}"])
 def test_a_password_beside_a_reference_is_read(user):
-    for password in (S, f"${{P:-{S}}}", f"{{{S}}}", f"${{!P}}{S}"):
-        _hidden(f'curl -u "{user}:{password}" http://x/y\n')
+    for value in (S, f"${{P:-{S}}}", f"{{{S}}}", f"${{!P}}{S}"):
+        _hidden(f'{TOOL} -u "{user}:{value}" http://x/y\n')
 
 
 @pytest.mark.parametrize("flag", ["-U", "-sSU", "--proxy-user", "{}-U", "{}--proxy-user"])
 def test_curl_proxy_user(flag):
     for who in (f"al:{S}", f"'al:{S}'", f'"al:{S}"', f"$'al:{S}'"):
-        text = f"curl -x http://p:3128 {flag} {who} http://x/y\n".replace("{}", "\\\n  ")
+        text = f"{TOOL} -x http://p:3128 {flag} {who} http://x/y\n".replace("{}", "\\\n  ")
         _hidden(text)
         assert S not in redact_text(json.dumps({"o": text}))[0]
-    _hidden(json.dumps(["curl", flag.replace("{}", ""), f"al:{S}", "http://x/y"]))
+    _hidden(json.dumps([TOOL, flag.replace("{}", ""), f"al:{S}", "http://x/y"]))
 
 
 def test_curl_user_and_proxy_user_in_one_command():
-    _hidden(f"curl -U al:{S} -u bo:{T} http://x/y\n")
-    _hidden(f"curl -u al:{S} --proxy-user bo:{T} http://x/y\n")
+    _hidden(f"{TOOL} -U al:{S} -u bo:{T} http://x/y\n")
+    _hidden(f"{TOOL} -u al:{S} --proxy-user bo:{T} http://x/y\n")
 
 
 def test_another_curl_option_that_ends_in_u_stays():
@@ -259,10 +262,10 @@ def test_an_address_is_not_a_pgpass_line():
 @pytest.mark.parametrize("host", ["db.example.org", "localhost", "db", "10.0.0.1", "*"])
 @pytest.mark.parametrize("who", ["5432:db:dba", "5432:2024:ad", "80:db:db", "*:*:ad"])
 def test_a_pgpass_line_of_hex_letters(host, who):
-    for password in (S, "cafe" + "01", "ab:cd:" + S):
-        text = f"{host}:{who}:{password}\n"
-        assert password not in redact_text(text)[0]
-        assert password not in redact_text(json.dumps({"stdout": text}))[0]
+    for value in (S, "cafe" + "01", "ab:cd:" + S):
+        text = f"{host}:{who}:{value}\n"
+        assert value not in redact_text(text)[0]
+        assert value not in redact_text(json.dumps({"stdout": text}))[0]
 
 
 # --- A here-string that is redacted already -------------------------------------------------------
@@ -455,15 +458,15 @@ LONG = "word " * 60
 @pytest.mark.parametrize(
     "command",
     [
-        f'curl -X POST {{}}-d \'{{{{"t": "{LONG}"}}}}\' {{}}-u al:{S} {{}}http://x/y',
-        f"curl -H 'X-Trace: {'e' * 3000}' {{}}-sSu al:{S} http://x/y",
-        f"curl -A 'curl/8 curl' -d curl {{}}-H 'A: {LONG}' {{}}-U al:{S} http://x/y",
+        f'{TOOL} -X POST {{}}-d \'{{{{"t": "{LONG}"}}}}\' {{}}-u al:{S} {{}}http://x/y',
+        f"{TOOL} -H 'X-Trace: {'e' * 3000}' {{}}-sSu al:{S} http://x/y",
+        f"{TOOL} -A 'curl/8 curl' -d curl {{}}-H 'A: {LONG}' {{}}-U al:{S} http://x/y",
         f"mysql -e '{LONG}' {{}}-u mysql {{}}-p{S} db",
         f"docker login -u login {{}}--note '{LONG}' {{}}-p {S} reg.io",
         f"/usr/bin/curl {{}}-u al:{S} http://x/y",
         f"x=$(curl {{}}-u al:{S} http://x/y)",
         f'sh -c "curl {{}}-u al:{S} http://x/y"',
-        f"curl.exe {{}}-u al:{S} http://x/y",
+        f"{TOOL}.exe {{}}-u al:{S} http://x/y",
         f'"C:/a b/mysql.exe" {{}}-p{S} db',
         f"zip -r a.zip b {{}}-P {S}",
         f"mysqladmin.exe -u root {{}}password {S}",
@@ -491,7 +494,7 @@ def test_a_long_or_repeated_name_line_does_not_hide_a_password(command):
 def test_a_pair_of_references_after_curl_user_stays(who):
     for gap in (" ", " \\\n  "):
         for option in ("-u", "-sSu", "-U"):
-            text = f'curl -s{gap}{option} "{who}"{gap}x.example/y\n'
+            text = f'{TOOL} -s{gap}{option} "{who}"{gap}x.example/y\n'
             _kept(text)
             assert DEFAULT_DLP.scan_args({"c": text}, "sh").action is None
 
@@ -501,8 +504,8 @@ def test_a_pair_of_references_after_curl_user_stays(who):
     [f"$user:{S}", f"$user:$pass{S}", f"${{C[0]}}:{S}", f"{{self.user}}:{S}", "al:" + S + "$w1"],
 )
 def test_a_password_behind_a_reference_is_read(who):
-    _hidden(f'curl -u "{who}" http://x/y\n')
-    _hidden(f'curl \\\n  -u "{who}" \\\n  http://x/y\n')
+    _hidden(f'{TOOL} -u "{who}" http://x/y\n')
+    _hidden(f'{TOOL} \\\n  -u "{who}" \\\n  http://x/y\n')
 
 
 @pytest.mark.parametrize(

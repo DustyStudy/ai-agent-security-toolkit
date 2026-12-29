@@ -526,6 +526,13 @@ def test_another_tool_that_names_a_client_stays(command):
     assert DEFAULT_DLP.scan_args({"c": text}, "sh").action is None
 
 
+@pytest.mark.parametrize("mark", list(";,.#/"))
+def test_a_password_that_starts_with_a_mark_in_a_doubled_quote_cell(mark):
+    _hidden(f'1,"tool --{PW} ""{mark}{S}"" -y"\n')
+    _hidden(f"values ('tool --{PW} ''{mark}{S}'' -y')\n")
+    _hidden(f'1,"{P}=""{mark}{S}"";User=al"\n')
+
+
 # --- Time -----------------------------------------------------------------------------------------
 
 

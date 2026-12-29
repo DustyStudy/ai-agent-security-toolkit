@@ -939,12 +939,16 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
         ),
         group=1,
     ),
-    # A .pgpass line: host:port:database:user:password.
+    # A .pgpass line: host:port:database:user:password. Not a MAC address, a fingerprint or an
+    # IPv6 address, told by its own shape: a host, database and user may be hex letters (db).
     _Rule(
         "password_assignment",
         "secret",
         re.compile(
-            r"(?m:^)[ \t]*[^\s:#]{1,256}:(?:\d{1,5}|\*):[^\s:]{1,256}:[^\s:]{1,256}:"
+            r"(?m:^)[ \t]*+(?!(?:(?:[0-9A-Fa-f]{2}:){5,63}[0-9A-Fa-f]{2}"
+            r"|(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}"
+            r"|(?:[0-9A-Fa-f]{1,4}:){3,6}[0-9A-Fa-f]{1,4}::[0-9A-Fa-f:]{0,20}+)(?:[\s,;/%]|\Z))"
+            r"[^\s:#]{1,256}:(?:\d{1,5}|\*):[^\s:]{1,256}:[^\s:]{1,256}:"
             + _REDACTED
             + r"(\S[^\r\n]{0,4095})"
         ),

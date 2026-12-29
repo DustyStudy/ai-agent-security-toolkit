@@ -62,6 +62,7 @@ COMMANDS = [
     f'c = Connection(server, "cn=al,dc=x", "{S}")',
     f'l.simple_bind_s("cn=al,dc=x", "{S}")',
     f"db.example.org:5432:app:al:{S}",
+    f"db:5432:db:dba:{S}",
 ]
 
 
@@ -82,8 +83,31 @@ def test_the_gateway_delivers_a_script_with_a_login_command(tmp_path, commands):
 def test_a_command_without_a_credential_stays():
     _kept(json.dumps({"stdout": "set -e\ncurl -s x.json\ndocker login\nmysql -u root\n"}))
     _kept(json.dumps({"o": "a\nconnect input/output here\nexp a/b\nnet use\n"}))
-    addresses = json.dumps({"o": "a\n00:11:22:33:44:55\n2001:470:10:20::1\n"})
-    assert redact_text(addresses)[0] == addresses
+
+
+ADDRESSES = [
+    "00:11:22:33:44:55",
+    "aa:11:bb:cc:dd:ee,printer",
+    "AA:11:BB:CC:DD:EE:FF:00:12:34 cert",
+    "2001:470:10:20::1",
+    "2001:470:10:20::/64",
+    "2001:4700:1234:5678:9abc:1:2:3",
+]
+
+
+def test_an_address_is_not_a_pgpass_line():
+    text = "a\n" + "\n".join(ADDRESSES) + "\n"
+    for shown in (text, json.dumps({"o": text})):
+        assert redact_text(shown)[0] == shown
+
+
+@pytest.mark.parametrize("host", ["db.example.org", "localhost", "db", "10.0.0.1", "*"])
+@pytest.mark.parametrize("who", ["5432:db:dba", "5432:2024:ad", "80:db:db", "*:*:ad"])
+def test_a_pgpass_line_of_hex_letters(host, who):
+    for password in (S, "cafe" + "01", "ab:cd:" + S):
+        text = f"{host}:{who}:{password}\n"
+        assert password not in redact_text(text)[0]
+        assert password not in redact_text(json.dumps({"stdout": text}))[0]
 
 
 # --- A here-string that is redacted already -------------------------------------------------------

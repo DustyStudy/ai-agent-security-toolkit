@@ -230,3 +230,9 @@ def test_time_stays_linear(unit):
     text = '{"o": "<input ' + unit * (50_000 // len(unit)) + '"}'
     with cpu_budget(2):
         find_sensitive(text, max_scan_chars=len(text))
+
+
+@pytest.mark.parametrize("unit", ['<% %> a="%>" ', "<? ?> a='?>' b='?>' ", '<%= f %> title="9 %>" '])
+def test_a_template_tag_has_one_end(unit):
+    with cpu_budget(2):  # 2 or more readings of each unit take minutes
+        find_sensitive("<input " + unit * 24 + 'value="x">')

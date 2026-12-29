@@ -133,7 +133,8 @@ def _xml_named(tags: str, name: str, value: str) -> re.Pattern[str]:
 # A quoted or braced attribute value is one unit (x-show="step > 1", id="<%= id %>"). It holds no
 # "<" and a letter: a scan from one "<a" ends at the next, which keeps many open tags linear.
 # An ERB, JSP or PHP tag (<%= x ? "a" : "b" %>) is a unit too, in a value or on its own.
-_TEMPLATE_TAG = r"<[%?][^<]{0,1024}?[%?]>"
+# It ends at its first %>: with a choice of ends, n tags have 2^n readings.
+_TEMPLATE_TAG = r"<[%?](?:[^<%?]|[%?](?!>)){0,1024}+[%?]>"
 _BRACES = r"\{[^<{}]{0,1024}+\}"
 for _ in range(2):  # braces in it: onChange={(e) => { if (n > 3) { go(e) } }}
     _BRACES = r"\{(?:[^<{}]|" + _BRACES + r"){0,1024}+\}"

@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from agentsec.integrations.claude_code import BLOCK, handle
 from agentsec.sandbox import Policy
 from agentsec.sandbox.validators import check_arg
 
@@ -22,6 +23,25 @@ def rules():
 
 def refused(rules, command: str) -> bool:
     return bool(check_arg(command, rules["Bash"].args["command"]))
+
+
+@pytest.fixture
+def hook_refuses(tmp_path):
+    """The whole hook: it also checks a view of the command without its redirections."""
+    text = (ROOT / "examples" / "claude-code.policy.yaml").read_text("utf-8")
+    policy = Policy.from_dict(yaml.safe_load(text.replace("/home/me/project", tmp_path.as_posix())))
+
+    def run(command: str) -> bool:
+        event = {
+            "hook_event_name": "PreToolUse",
+            "session_id": "r4",
+            "cwd": str(tmp_path),
+            "tool_name": "Bash",
+            "tool_input": {"command": command},
+        }
+        return handle(event, policy, tmp_path / "state").exit_code == BLOCK
+
+    return run
 
 
 # ------------------------------------------------------------- M1: a program a package manager runs
@@ -359,6 +379,7 @@ def test_the_output_options_value_ends_where_the_shell_ends_it(rules, command):
     "command",
     [
         "cp a .claude/settings.json 2>/dev/null",
+        "bash -c 'cp a .claude/settings.json 2>/dev/null'",
         "cp a .claude/settings.json > /dev/null 2>&1",
         "cp a CLAUDE.md </dev/null 2>> err.txt",
         "cp a CLAUDE.md 2>|err.txt",
@@ -376,16 +397,34 @@ def test_the_output_options_value_ends_where_the_shell_ends_it(rules, command):
         "dd if=x of=.git>/dev/null",
     ],
 )
-def test_a_redirection_after_a_guarded_file_does_not_hide_it(rules, command):
-    # In double quotes the hook's view without redirections does not see it either.
+def test_a_redirection_after_a_guarded_file_does_not_hide_it(hook_refuses, command):
     for text in (
         command,
         f"x=$({command})",
         f"x=`{command}`",
         f'x="$({command})"',
         f'x="`{command}`" y',
+        f'x="$({command}; echo $(date))"',
+        f'x="`{command}; date`"',
     ):
-        assert refused(rules, text), text
+        assert hook_refuses(text), text
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        'grep -rn "cp " .github/workflows 2>/dev/null',
+        'grep -rn "cp -r" .claude/hooks 2>/dev/null | head',
+        'grep -rnE "cp|mv" .claude/ 2>/dev/null',
+        'grep -rn "copy the" CLAUDE.md 2>/dev/null',
+        'git log -S "copy rules" --oneline -- .claude/ 2>&1 | head',
+        'gh pr create --title "Copy the button" --body-file .agents/pr.md 2>&1 | tail -1',
+        'gh pr create --title "Copy the button" --body "see CLAUDE.md" 2>&1 | tail -1',
+        "grep -rn 'mv ' .claude/ 2>/dev/null | grep \"(x)\"",
+    ],
+)
+def test_a_quoted_copy_word_with_a_redirection_at_the_end_runs(hook_refuses, command):
+    assert not hook_refuses(command)
 
 
 @pytest.mark.parametrize(
@@ -430,6 +469,7 @@ def test_a_folder_in_html_code_tags_runs(rules):
         ("cp ", " CLAUDE.md >a"),
         ("cp a CLAUDE.md", " >>a"),
         ("cp a CLAUDE.md ", ">"),
+        ("", ';cp a CLAUDE.md >a "'),
     ],
 )
 def test_long_commands_stay_cheap(rules, head, piece):

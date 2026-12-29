@@ -442,6 +442,32 @@ def test_a_value_on_the_line_after_its_flag(command, value):
     _hidden(command.replace("{}", "\\\n  ") + value + " \\\n  -v\n")
 
 
+# Longer than the 200 characters a line of its own is read for.
+LONG = "word " * 60
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        f'curl -X POST {{}}-d \'{{{{"t": "{LONG}"}}}}\' {{}}-u al:{S} {{}}http://x/y',
+        f"curl -H 'X-Trace: {'e' * 3000}' {{}}-sSu al:{S} http://x/y",
+        f"curl -A 'curl/8 curl' -d curl {{}}-H 'A: {LONG}' {{}}-U al:{S} http://x/y",
+        f"mysql -e '{LONG}' {{}}-u mysql {{}}-p{S} db",
+        f"docker login -u login {{}}--note '{LONG}' {{}}-p {S} reg.io",
+        f"/usr/bin/curl {{}}-u al:{S} http://x/y",
+        f"x=$(curl {{}}-u al:{S} http://x/y)",
+        f'sh -c "curl {{}}-u al:{S} http://x/y"',
+        f"curl.exe {{}}-u al:{S} http://x/y",
+        f'"C:/a b/mysql.exe" {{}}-p{S} db',
+        f"zip -r a.zip b {{}}-P {S}",
+        f"mysqladmin.exe -u root {{}}password {S}",
+        f"sqlldr control=x.ctl {{}}userid=al/{S}",
+    ],
+)
+def test_a_long_or_repeated_name_line_does_not_hide_a_password(command):
+    _hidden(command.replace("{{", "{").replace("}}", "}").replace("{}", "\\\n  ") + "\n")
+
+
 # --- Time -----------------------------------------------------------------------------------------
 
 

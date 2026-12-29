@@ -9,7 +9,6 @@ from dataclasses import replace
 from agentsec.middleware.redact.fragments import (
     _AUTH_PARAM,
     _AUTH_PARAMS,
-    _CMD_GAP,
     _CURL_PROXY,
     _CURL_USER,
     _EDGE_END,
@@ -17,6 +16,7 @@ from agentsec.middleware.redact.fragments import (
     _ESC_QUOTE,
     _HDR_SEP,
     _REDACTED,
+    _client,
     _mixed,
 )
 from agentsec.middleware.redact.rule import (
@@ -110,8 +110,7 @@ _VENDOR_RULES: tuple[_Rule, ...] = (
         "secret",
         re.compile(
             _EDGE_START
-            + r"smbclient\b"
-            + _CMD_GAP
+            + _client("smbclient")
             + r"[\s\"'](?:-U|--user)(?:=|[ \t]+)[\"']?[^\s%\"']{1,256}%"
             + _REDACTED
             + r"([^\s\"']+)"

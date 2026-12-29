@@ -87,3 +87,7 @@ the non-JSON-RPC body write none. The last record, in full:
 ## Rerun with the hardened docker-compose.yml (2026-12-20)
 
 Re-run after read_only, cap_drop ALL, no-new-privileges and tmpfs were added to the pdp and upstream services. `docker compose up --build -d` then `bash verify.sh`: all seven requests gave the same results as above (lookup 200, tools/list 200, rm_rf 403 tool.undeclared, deploy 403 tool.approval_required, long argument 403 tool.args_denied, non-JSON-RPC 403 pdp.bad_request, PDP without token 401). Containers removed afterwards.
+
+## Rerun on Envoy 1.40 (2026-12-29)
+
+Re-run on `envoyproxy/envoy:v1.40-latest` at the digest in `docker-compose.yml`, which reported `1.40.2/Clean/RELEASE/BoringSSL`, with the PDP built from this checkout. The config validates and all seven requests gave the same results as above. The PDP had stopped starting because it could not write its audit chain key to the read-only home; `AGENTSEC_STATE_DIR` now points at the state tmpfs. Containers removed afterwards.

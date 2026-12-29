@@ -4,6 +4,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Fixed
+
+- The Envoy example (`examples/deploy/envoy-istio`) starts again: its PDP exited because it could not write its audit chain key to a read-only home. The example now runs Envoy 1.40.
+
 ## [1.3.0] - 2026-12-29
 
 Fixes from four rounds of attacks on the guards, each checked against the round before. Read the lines marked **Action** or **Behaviour change** before upgrading.

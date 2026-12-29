@@ -1,0 +1,199 @@
+"""Redaction after round 4 of the Dec 27 review: commands and numbers behind an escaped line break,
+redacted here-strings, tags with < or > in an attribute, PowerShell's Set-Variable."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from agentsec.middleware.dlp import DEFAULT_DLP
+from agentsec.middleware.redact import find_sensitive, redact_text
+from tests.test_gateway_mcp_results import screened, text_result
+from tests.test_secfix_dec27_r3_C import PW, S, T, _delivered, _kept
+from tests.timing import cpu_budget
+
+P = PW.title()
+
+
+def _gateway_delivers(tmp_path, text: str) -> None:
+    out = screened(tmp_path, text_result(text))
+    out = out[0] if isinstance(out, tuple) else out
+    shown = "".join(getattr(c, "text", "") for c in out.content)
+    assert "withheld by policy" not in shown, shown
+    assert "[REDACTED:" in shown
+    assert S not in shown
+    assert T not in shown
+
+
+# --- A command behind an escaped line break -------------------------------------------------------
+
+COMMANDS = [
+    f"curl -u al:{S} http://x/y",
+    f"mysql -u root -p{S} db",
+    f"docker login -u al -p {S} reg.io",
+    f"redis-cli -h h -a {S} ping",
+    f"sqlcmd -S h -U sa -P {S} -Q x",
+    f"bcp t out f -U sa -P {S}",
+    f"ldapsearch -x -D cn=al -w {S} -b dc=x",
+    f"mongosh h -u al -p {S}",
+    f"psexec -u al -p {S} cmd",
+    f"xfreerdp /u:al /p:{S} /v:h",
+    f"sqlplus al/{S}@db",
+    f"expdp al/{S}@db",
+    f"rman target al/{S}@db",
+    f"SQL> connect al/{S}@db",
+    f"unzip -P {S} a.zip",
+    f"7z x -p{S} a.7z",
+    f"openssl enc -d -k {S} -in a",
+    f"ipmitool -H h -U al -P {S} power on",
+    f"smbclient -U al%{S} //h/s",
+    f"net use Z: \\\\srv\\share {S}",
+    f"rabbitmqctl add_user al {S}",
+    f"echo {S} | sudo -S id",
+    f'ftplib.FTP("h", "al", "{S}")',
+    f'redis.Redis("h", 6379, 0, "{S}")',
+    f'oracledb.connect("al", "{S}", "db")',
+]
+
+
+@pytest.mark.parametrize("command", COMMANDS)
+def test_a_command_on_a_later_line_of_a_json_string(command):
+    text = json.dumps({"stdout": f"set -e\n{command}\necho done\n"})
+    assert S not in redact_text(text)[0]
+    assert S not in DEFAULT_DLP.scan(text, "output").text
+
+
+def test_the_gateway_delivers_a_script_with_a_login_command(tmp_path):
+    text = "set -e\n" + "\n".join(COMMANDS[:4]) + "\necho done\n"
+    _delivered(json.dumps({"stdout": text}))
+    _gateway_delivers(tmp_path, text)
+
+
+def test_a_command_without_a_credential_stays():
+    _kept(json.dumps({"stdout": "set -e\ncurl -s x.json\ndocker login\nmysql -u root\n"}))
+
+
+# --- A here-string that is redacted already -------------------------------------------------------
+
+
+@pytest.mark.parametrize("quote", ["'", '"'])
+@pytest.mark.parametrize("before", [f"${PW} = ", f"Connect-X -{P} "])
+def test_the_gateway_delivers_a_redacted_here_string(tmp_path, before, quote):
+    text = f"echo a\n{before}@{quote}\n{S}\n{T}\n{quote}@\necho b\n"
+    _delivered(text)
+    _gateway_delivers(tmp_path, text)
+
+
+@pytest.mark.parametrize("quote", ["'", '"'])
+@pytest.mark.parametrize("gap", ["", " ", "\\n"])
+def test_a_value_that_starts_with_a_placeholder_is_read(quote, gap):
+    text = f"{PW} = {quote}{gap}[REDACTED:x]{gap}{S}{quote}"
+    assert S not in redact_text(text)[0]
+
+
+# --- A password field with < or > in another attribute --------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "attribute",
+    [
+        'x-show="step > 1"',
+        "data-x='a>b'",
+        'id="<%= id %>"',
+        'id="<?= $id ?>"',
+        "disabled={n > 0}",
+        'x-on:input="() => go()"',
+    ],
+)
+def test_a_password_field_with_an_angle_bracket_in_an_attribute(attribute):
+    for tag in (
+        f'<input type="{PW}" {attribute} value="{S}">\n',
+        f'<input value="{S}" {attribute} type="{PW}">\n',
+    ):
+        _delivered(tag)
+        assert S not in redact_text(json.dumps({"o": tag}))[0]
+
+
+def test_a_tag_without_a_password_value_stays():
+    _kept(f'<input type="{PW}" x-show="step > 1" value="">\n<input type="text" value="Oslo">\n')
+    _kept(f'<input type="{PW}" x-show="a > 1" placeholder="set value=Berlin99 here">\n')
+
+
+# --- PowerShell cmdlets that set a variable -------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        f"Set-Variable -Name {PW} -Value '{S}'",
+        f"Set-Variable {PW} {S}",
+        f'New-Variable -Name "db{P}" -Value "{S}" -Scope Script',
+        f"New-Variable -Name {PW} -Scope Script -Force -Value '{S}'",
+        f"Set-Item -Path Env:DB_{PW.upper()} -Value '{S}'",
+        f"Set-Item Env:\\API_KEY '{S}'",
+        f"Set-Variable -Scope Script -Name client_secret -Value '{S}'",
+        f"Set-Item Env:DB_{PW.upper()} -Value @'\n{S}\n{T}\n'@",
+    ],
+)
+def test_powershell_sets_a_credential(line):
+    _delivered(line + "\n")
+    assert S not in redact_text(json.dumps({"o": f"cd x\n{line}\n"}))[0]
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        f"Set-Variable -Name {PW} -Value $env:X",
+        f"Set-Variable -Name {PW} -Value (Get-Secret db)",
+        f"Set-Variable {PW} $x",
+        f"Set-Variable -Name {PW} -Scope Script",
+        f"New-Item -Path {PW}s -ItemType Directory",
+        "Set-Variable -Name city -Value 'Oslo'",
+    ],
+)
+def test_powershell_without_a_literal_stays(line):
+    _kept(line + "\n")
+
+
+# --- A number behind an escaped line break --------------------------------------------------------
+
+SSN = "-".join(("219", "09", "9812"))
+CARD = " ".join(("4539", "1488", "0343", "6467"))  # DLP allows the well-known test numbers
+
+
+@pytest.mark.parametrize("number", [SSN, CARD])
+@pytest.mark.parametrize("gap", ["\n", "\t", "\r"])
+def test_a_number_behind_an_escaped_line_break(number, gap):
+    text = json.dumps({"stdout": f"id{gap}{number}\n"})
+    for shown in (text, json.dumps(text)):
+        assert number not in redact_text(shown)[0]
+        assert number not in DEFAULT_DLP.scan(shown, "output").text
+
+
+def test_a_time_behind_an_escaped_line_break_stays():
+    text = json.dumps({"o": "t\n1764547200\n1764547200123\n2026-12-01 10:00:00\n"})
+    assert redact_text(text)[0] == text
+
+
+# --- Time -----------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "unit",
+    [
+        "curl -s http://x/y\\n",
+        "<a ",
+        '<a b="',
+        "<a b={",
+        f'b="> {PW}" ',
+        f"Set-Variable {PW} ",
+        f"Set-Variable {PW} -Scope ",
+        "\\n219-09-98",
+        f"{PW}='" + "\\n" * 50,
+    ],
+)
+def test_time_stays_linear(unit):
+    text = '{"o": "<input ' + unit * (50_000 // len(unit)) + '"}'
+    with cpu_budget(2):
+        find_sensitive(text, max_scan_chars=len(text))

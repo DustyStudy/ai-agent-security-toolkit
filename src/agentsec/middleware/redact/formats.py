@@ -87,6 +87,10 @@ def _call_goes_on(text: str, start: int) -> bool:
     return False
 
 
+# Our own placeholder up to the closing quote; in a here-string it stands on a line of its own.
+_DONE_STRING = r"(?:\\{1,7}[nrt]|[ \t])*+\[REDACTED:[a-z_]+\](?:\\{1,7}[nrt]|[ \t])*+"
+
+
 def _quoted_value(quote: str, unit: str) -> dict[str, Any]:
     """The check and rest of a quoted value. In print('password:'[REDACTED:x] the quote closed the
     label and the redaction took the rest of the line, so that placeholder is ours. After a
@@ -189,7 +193,9 @@ def _assignment_rules(
             re.compile(
                 key
                 + _LITERAL_PREFIX
-                + r"\"(?!\"\"|\[REDACTED:[a-z_]+\]\")((?:[^\"\\\n]|"
+                + r"\"(?!\"\"|"
+                + _DONE_STRING
+                + r"\")((?:[^\"\\\n]|"
                 + _ESCAPE
                 + "|"
                 + _DOUBLED_DQ
@@ -205,7 +211,9 @@ def _assignment_rules(
                 key
                 + _LITERAL_PREFIX
                 # Not on Python's three quotes: they have their own rule.
-                + r"'(?!''|\[REDACTED:[a-z_]+\]')((?:[^'\\\n]|"
+                + r"'(?!''|"
+                + _DONE_STRING
+                + r"')((?:[^'\\\n]|"
                 + _ESCAPE
                 + "|"
                 + _DOUBLED

@@ -129,7 +129,19 @@ def _xml_named(tags: str, name: str, value: str) -> re.Pattern[str]:
 # A tag with name="password" (or id=, key=) or type="password", and its value= before or after
 # that, whatever attributes and line breaks (also escaped) stand between. Not a button or a
 # checkbox, whose value is a label. A ">" ends the tag unless it is an arrow's (onChange={() => x}).
-_IN_TAG = r"(?:[^<>]|(?<==)>){0,2048}?(?:\s|\\{1,7}[nrt])"
+# A quoted or braced attribute value is one unit (x-show="step > 1", id="<%= id %>"). It holds no
+# "<" and a letter: a scan from one "<a" ends at the next, which keeps many open tags linear.
+_ATTR_VALUE = (
+    r"=\\{0,7}(?:\"(?:[^<\"]|<(?![A-Za-z])){0,1024}+\"|'(?:[^<']|<(?![A-Za-z])){0,1024}+')"
+    r"|=\{[^<{}]{0,1024}+\}"
+)
+_IN_TAG = (
+    r"(?:"
+    + _ATTR_VALUE
+    + r"|(?!"
+    + _ATTR_VALUE
+    + r")(?:[^<>]|(?<==)>)){0,2048}?(?:\s|\\{1,7}[nrt])"
+)
 
 
 def _field_tag(name: str, value: str) -> re.Pattern[str]:
@@ -250,6 +262,21 @@ def _run_then(
 
 # A call's quoted first argument: setHeader("...
 _CALL_QUOTE = r"[\w$]\(\s*(\\{0,7}[\"'])(?!-)"
+
+# PowerShell's Set-Variable, New-Variable or Set-Item Env: with a credential's name, up to the value:
+# -Name and -Value may be left out, other parameters stand on either side of the name.
+_PS_OPTIONS = r"(?:-(?!(?i:name|value|(?:literal)?path)[ \t])[A-Za-z]{1,16}+[ \t]++(?:\w{1,32}+[ \t]++|(?=-))){0,3}+"
+_PS_SET = (
+    r"(?<![\w-])(?i:(?:set|new)-(?:variable|item))[ \t]++"
+    + _PS_OPTIONS
+    + r"(?:-(?i:name|(?:literal)?path)[ \t]++)?[\"']?(?:(?i:env|variable):[\\/]?)?[\w.]{0,64}?(?:"
+    + _PW_NAME
+    + "|"
+    + _CREDENTIAL_NAME
+    + r")[\"']?[ \t]++"
+    + _PS_OPTIONS
+    + r"(?:-(?i:value)[ \t]++|(?!-))"
+)
 
 _CONTEXT_RULES: tuple[_Rule, ...] = (
     _Rule(
@@ -442,8 +469,9 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
             check=lambda m: not _REFERENCE.fullmatch(m.group(3).strip()),
             group=3,
         )
-        for before in (_PS_PARAM, _PS_SECURE)
+        for before in (_PS_PARAM, _PS_SECURE, _PS_SET)
     ),
+    *_assignment_rules("cli_credential", _PS_SET, _ps_literal),
     # "x" | ConvertTo-SecureString -AsPlainText
     *(
         _Rule(
@@ -975,7 +1003,15 @@ def _alternatives(source: str) -> list[str]:
 # The starts that many rules share, the longer first: found once per text (see _Rule.lead).
 _LEADS = tuple(
     (x, tuple(map(re.compile, _alternatives(x) if x is _CLI_FLAG else [x])))
-    for x in (_CLI_FLAG, _CALL_QUOTE, _PW_KEY, _CREDENTIAL_FIELD, _PW_NAME, _CREDENTIAL_NAME)
+    for x in (
+        _CLI_FLAG,
+        _PS_SET,
+        _CALL_QUOTE,
+        _PW_KEY,
+        _CREDENTIAL_FIELD,
+        _PW_NAME,
+        _CREDENTIAL_NAME,
+    )
 )
 
 

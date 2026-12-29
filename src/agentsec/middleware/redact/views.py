@@ -415,7 +415,7 @@ _LINES_LABELS = (
 _LINES_PLACE = re.compile(
     "pin" + _AUTH_SEP + r"|(?:conn(?:ect)?|exp|imp)(?:\.exe)?(?:[ \t]|\\t)++[^\s/]{1,128}+/"
     r"|net(?:\.exe)?(?:[ \t]|\\t)++use|connection[ \t]*+\("
-    r"|:(?!(?:[0-9a-f]{1,4}:){3})(?:\d{1,5}|\*):[^\s:]{1,256}+:[^\s:]{1,256}+:"
+    r"|:(?!(?:[0-9a-f]{1,4}:){3})(?:\d{1,5}|\*):[^\s:\\]{1,256}+:[^\s:\\]{1,256}+:"
 )
 _LINES_EDGE = _PCT_REACH + 256  # how far _windows reads past an escape
 _LINES_ESC = re.compile(r"(?P<ws>\\[nrt'])|" + _ESC.pattern)

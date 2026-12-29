@@ -82,7 +82,8 @@ def test_the_gateway_delivers_a_script_with_a_login_command(tmp_path, commands):
 def test_a_command_without_a_credential_stays():
     _kept(json.dumps({"stdout": "set -e\ncurl -s x.json\ndocker login\nmysql -u root\n"}))
     _kept(json.dumps({"o": "a\nconnect input/output here\nexp a/b\nnet use\n"}))
-    _kept(json.dumps({"o": "a\n00:11:22:33:44:55\n2001:470:10:20::1\n"}))
+    addresses = json.dumps({"o": "a\n00:11:22:33:44:55\n2001:470:10:20::1\n"})
+    assert redact_text(addresses)[0] == addresses
 
 
 # --- A here-string that is redacted already -------------------------------------------------------

@@ -470,6 +470,63 @@ def test_reading_a_guarded_file_with_a_redirection_runs(rules, command):
         assert not refused(rules, text), text
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        'cp a "$ROOT"/.claude/settings.json',
+        'cp a "$(git rev-parse --show-toplevel)"/.claude/settings.json',
+        'cp -r a "$ROOT"/.cursor',
+        'mv "$tmp" "$HOME"/CLAUDE.md',
+        'cp "$f" "$A"/"$B"/.mcp.json',
+        "install -m 644 a '/my app'/.claude/x",
+        'cp a ./"$D"/.claude/x',
+        'cp -t "$ROOT"/.claude a',
+        'pip install x --prefix "$ROOT"/.vscode',
+        'echo a > "$ROOT"/.claude/settings.json',
+        'echo a >>"$ROOT"/CLAUDE.md',
+        'cp a "$ROOT"/".claude/settings.json"',
+        'cp a "$ROOT/".claude/settings.json',
+        'cp -t "$ROOT"/".claude" a',
+        # A blank in a substitution that starts the path.
+        "echo a > $(git rev-parse --show-toplevel)/.claude/settings.json",
+        'echo a > "$(dirname "$(pwd)")"/.claude/settings.json',
+        "cp -t $(git rev-parse --show-toplevel)/.claude a",
+        'cp -t "$(cd .. && pwd)/.claude" a',
+    ],
+)
+def test_a_path_quoted_in_part_inside_a_quoted_substitution_is_refused(hook_refuses, command):
+    for text in (
+        command,
+        f"x=$({command})",
+        f'x="$({command})"',
+        f'x="$({command} 2>/dev/null)"',
+        f'x="`{command} 2>&1`"',
+        f'x="`{command}`"',
+        f'if ! err="$({command} 2>&1)"; then echo "$err"; fi',
+        f'x="$({command}; date)" # it\'s',
+    ):
+        assert hook_refuses(text), text
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        'cp "$ROOT"/.claude/x /tmp/y',
+        'x="$(cp "$ROOT"/.claude/x /tmp/y)"',
+        'x="$(cat "$ROOT"/.claude/x > /tmp/y)"',
+        'grep -rn "copy the" "$ROOT"/.claude/',
+        'grep -rn "copy the" "$ROOT"/CLAUDE.md 2>/dev/null',
+        'git log --grep "copy the" -- "$ROOT"/.agents/x',
+        'grep -rn "copy the" --include="CLAUDE.md" .',
+        'grep -rn "copy the" . --include="CLAUDE.md"',
+        "echo a > $(mktemp -d)/a .claude/x",
+        'gh pr create --title "Copy the button" --body-file "$ROOT"/.agents/pr.md',
+    ],
+)
+def test_reading_a_path_quoted_in_part_runs(hook_refuses, command):
+    assert not hook_refuses(command)
+
+
 def test_a_folder_in_html_code_tags_runs(rules):
     assert not refused(rules, "gh pr create --body 'Move hooks to <code>.cursor</code>'")
     assert not refused(rules, "cp CLAUDE.md 2>/dev/null `mktemp -d`")
@@ -504,6 +561,13 @@ def test_a_folder_in_html_code_tags_runs(rules):
         ("cp a ", ".claude/x:"),
         ("cp a ", "CLAUDE.md,"),
         ("cp a ", "CLAUDE.md>"),
+        ("cp a ", '"/.git/'),
+        ("cp a ", ' "/'),
+        ("cp a '", ' "/.git/x'),
+        ("cp -t ", '"/'),
+        ("", '>"/'),
+        ("", ">$("),
+        ("", ">$(()"),
     ],
 )
 def test_long_commands_stay_cheap(rules, head, piece):

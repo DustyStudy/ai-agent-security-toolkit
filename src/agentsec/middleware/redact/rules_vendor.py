@@ -9,6 +9,7 @@ from dataclasses import replace
 from agentsec.middleware.redact.fragments import (
     _AUTH_PARAM,
     _AUTH_PARAMS,
+    _CMD_GAP,
     _CURL_USER,
     _EDGE_END,
     _EDGE_START,
@@ -26,7 +27,7 @@ from agentsec.middleware.redact.rule import (
     _in_jwk,
     _Rule,
 )
-from agentsec.middleware.redact.rules_context import _CONTEXT_RULES
+from agentsec.middleware.redact.rules_context import _CONTEXT_RULES, _with_lead
 from agentsec.middleware.redact.values import _list_rule, _not_a_reference
 
 # After a scheme: the marks that close Markdown around it, and those that open the value's own.
@@ -108,7 +109,9 @@ _VENDOR_RULES: tuple[_Rule, ...] = (
         "secret",
         re.compile(
             _EDGE_START
-            + r"smbclient\b[^\n]{0,200}?[\s\"'](?:-U|--user)(?:=|[ \t]+)[\"']?[^\s%\"']{1,256}%"
+            + r"smbclient\b"
+            + _CMD_GAP
+            + r"[\s\"'](?:-U|--user)(?:=|[ \t]+)[\"']?[^\s%\"']{1,256}%"
             + _REDACTED
             + r"([^\s\"']+)"
         ),
@@ -605,7 +608,7 @@ _VENDOR_RULES: tuple[_Rule, ...] = (
         check=lambda m: _card_ok(m.group()),
     ),
 )
-_RULES: tuple[_Rule, ...] = (*_CONTEXT_RULES, *_VENDOR_RULES)
+_RULES: tuple[_Rule, ...] = (*_CONTEXT_RULES, *map(_with_lead, _VENDOR_RULES))
 RULES = _RULES
 
 # Not in _RULES: the audit log redacts _RULES everywhere, and an email address is often the

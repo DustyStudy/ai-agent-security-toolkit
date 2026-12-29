@@ -54,12 +54,14 @@ from agentsec.middleware.redact.fragments import (
     _CLI_FLAG,
     _CREDENTIAL_FIELD,
     _CREDENTIAL_NAME,
+    _CURL_USER,
     _EDGE_END,
     _EDGE_START,
     _ESC_QUOTE,
     _FETCH_MODE,
     _FLAG_GAP,
     _KEY_START,
+    _LINE_ON,
     _LINE_OP,
     _LINE_REST,
     _MARKUP,
@@ -466,7 +468,9 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
         "secret",
         re.compile(
             _EDGE_START
-            + r"ssh-keygen\b[^\n;&|]{0,200}[\s\"']-[NP][*_`]{0,3}+[ \t]++[*_`]{0,3}+[\"']?"
+            + r"ssh-keygen\b(?:[^\n;&|]{0,200}"
+            + _LINE_ON
+            + r"){0,8}[^\n;&|]{0,200}[\s\"']-[NP][*_`]{0,3}+[ \t]++[*_`]{0,3}+[\"']?"
             + _REDACTED
             + r"((?<=[\"'])[^\"'\n]{1,256}|(?<![\"'])[^\s\"';&|]{1,256})"
         ),
@@ -1043,6 +1047,7 @@ _LEADS = tuple(
     (x, tuple(map(re.compile, _alternatives(x) if x is _CLI_FLAG else [x])))
     for x in (
         _CLI_FLAG,
+        _CURL_USER,
         _PS_SET,
         _CALL_QUOTE,
         _PW_KEY,

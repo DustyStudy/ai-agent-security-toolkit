@@ -228,6 +228,13 @@ def _mixed(chars: str) -> str:
     return "".join(rf"(?=[{chars}]{{0,256}}?[{c}])" for c in ("0-9", "A-Z", "a-z"))
 
 
+# What stands between a command and its password's option: at most 200 characters of a line, and up
+# to 8 more lines behind a backslash, backtick (PowerShell) or caret (cmd) that ends the one before.
+_LINE_ON = r"(?:(?<=[\\`^])|(?<=[\\`^]\r))\n"
+_CMD_GAP = r"[^\n]{0,200}?(?:" + _LINE_ON + r"[^\n]{0,200}?){0,8}?"
+_CMD_GAP_ONE = _CMD_GAP.replace(r"[^\n]", r"[^\n;&|]")  # not past the command's end
+_ARG_GAP = r"[ \t]+(?:[\\`^]\r?\n[ \t]*+)?"  # between two words, also over such a line end
+
 # Command lines give the secret after a space, with no "=" or ":" for the rules above to key
 # on: --password X, sshpass -p X, mysql -pX, docker login -p X. "-p" stays case-sensitive
 # (mysql -P is the port), and a following "-" is the next flag, not a value. The gap after
@@ -237,7 +244,7 @@ def _mixed(chars: str) -> str:
 # _ARGV_SEP leaves the value's opening quote to the value rules: a quoted value, not the next
 # flag (an unquoted one is code: ["--password", pw]). Pretty-printed JSON breaks lines there.
 _ARGV_END = r"\\{0,7}[\"']\s*,"
-_ARGV_GAP = r"(?:[ \t]+|" + _ARGV_END + r"\s*\\{0,7}[\"'])"
+_ARGV_GAP = "(?:" + _ARG_GAP + "|" + _ARGV_END + r"\s*\\{0,7}[\"'])"
 # The next flag: a dash word with no digits (-v, --verbose). Any other dash token (-Xq7v...)
 # is the value itself. Markdown marks may stand around it (`-p`), and the end of a sentence after it.
 _FLAG_MARKS = r"[*_`]{0,3}+"
@@ -285,7 +292,7 @@ _CRED_ENTRY = (
     r"[\"']?[^\s\"']{0,128}?(?:" + _PW_NAME + "|" + _CREDENTIAL_NAME + r")[\"']?(?=\s|\Z)"
 )
 _VALUE_FLAG = r"--(?:value|body|secret-string)"
-_OTHER_ARGS = r"(?:[ \t]+\S{1,256}+){0,8}?[ \t]+"
+_OTHER_ARGS = r"(?:" + _ARG_GAP + r"\S{1,256}+){0,8}?" + _ARG_GAP
 # mysqladmin password, then the gap before NEW (a blank, or the next argv item).
 _MYSQLADMIN_BARE = r"mysqladmin(?:\.exe)?" + _ARGV_GAP + r"password(?:[ \t]+|" + _ARGV_END + r"\s*)"
 # NEW's optional quote, and not a placeholder (<new>, NEW_PASSWORD) or a word ending a sentence.
@@ -357,20 +364,28 @@ _CLI_FLAG = (
     # whatever it is named.
     + r"|"
     + _EDGE_START
-    + r"(?:gh[ \t]+secret[ \t]+set\b[^\n]{0,200}?[ \t](?:--body|-b)"
-    + r"|az[ \t]+keyvault[ \t]+secret[ \t]+set\b[^\n]{0,200}?[ \t]--value)"
+    + r"(?:gh[ \t]+secret[ \t]+set\b"
+    + _CMD_GAP
+    + r"\s(?:--body|-b)"
+    + r"|az[ \t]+keyvault[ \t]+secret[ \t]+set\b"
+    + _CMD_GAP
+    + r"\s--value)"
     + _FLAG_GAP
     # sqlcmd, bcp: -P is the password.
     + r"|"
     + _EDGE_START
-    + r"(?:sqlcmd|bcp|osql|isql)\b[^\n;&|]{0,200}?[\s\"']-P(?:"
+    + r"(?:sqlcmd|bcp|osql|isql)\b"
+    + _CMD_GAP_ONE
+    + r"[\s\"']-P(?:"
     + _FLAG_END
     + r"|"
     + _ARGV_SEP
     + r")"
     + r"|"
     + _EDGE_START
-    + r"ssh-keygen\b[^\n;&|]{0,200}?[\s\"']-[NP](?:"
+    + r"ssh-keygen\b"
+    + _CMD_GAP_ONE
+    + r"[\s\"']-[NP](?:"
     + _FLAG_END
     + r"|"
     + _ARGV_SEP
@@ -382,7 +397,9 @@ _CLI_FLAG = (
     + _P_VALUE
     + r"|"
     + _EDGE_START
-    + r"mysql(?:dump|admin)?\b[^\n]{0,200}?[\s\"']"
+    + r"mysql(?:dump|admin)?\b"
+    + _CMD_GAP
+    + r"[\s\"']"
     + _P_VALUE
     # A bare -p then a blank prompts: "password" after it is mysqladmin's command (or a
     # database name), so the mysqladmin password NEW branch below reads NEW.
@@ -393,7 +410,9 @@ _CLI_FLAG = (
     + _ARGV_GAP
     + r"registry)"
     + _ARGV_GAP
-    + r"login\b[^\n]{0,200}?[\s\"']-p(?:"
+    + r"login\b"
+    + _CMD_GAP
+    + r"[\s\"']-p(?:"
     + _FLAG_END
     + r"|"
     + _ARGV_SEP
@@ -405,7 +424,9 @@ _CLI_FLAG = (
     + _ARGV_SEP
     + r")|"
     + _EDGE_START
-    + r"redis-cli\b[^\n]{0,200}?[\s\"']-a(?:"
+    + r"redis-cli\b"
+    + _CMD_GAP
+    + r"[\s\"']-a(?:"
     + _FLAG_END
     + r"|"
     + _ARGV_SEP
@@ -414,25 +435,37 @@ _CLI_FLAG = (
     # openssl enc -k, zip/unzip -P, xfreerdp /p:, 7z -pX.
     + r"|"
     + _EDGE_START
-    + r"(?:(?:mongosh|mongo|psexec(?:64)?)(?:\.exe)?\b[^\n]{0,200}?[\s\"']-p"
-    r"|(?:un)?zip\b[^\n]{0,200}?[\s\"']-P"
-    r"|openssl\b[^\n]{0,200}?[\s\"']-k)(?:"
+    + r"(?:(?:mongosh|mongo|psexec(?:64)?)(?:\.exe)?\b"
+    + _CMD_GAP
+    + r"[\s\"']-p"
+    r"|(?:un)?zip\b" + _CMD_GAP + r"[\s\"']-P"
+    r"|openssl\b"
+    + _CMD_GAP
+    + r"[\s\"']-k)(?:"
     + _FLAG_END
     + r"|"
     + _ARGV_SEP
     + r")|"
     # ldapsearch -w and ipmitool -P also take the value attached (-wX, -PX).
     + _EDGE_START
-    + r"(?:ldap(?:search|modify|add|delete|whoami|passwd|compare|modrdn|exop)\b[^\n]{0,200}?[\s\"']-[A-Za-z]{0,8}?w"
-    r"|ipmitool\b[^\n]{0,200}?[\s\"']-P)(?:"
+    + r"(?:ldap(?:search|modify|add|delete|whoami|passwd|compare|modrdn|exop)\b"
+    + _CMD_GAP
+    + r"[\s\"']-[A-Za-z]{0,8}?w"
+    r"|ipmitool\b"
+    + _CMD_GAP
+    + r"[\s\"']-P)(?:"
     + _FLAG_END
     + r"|"
     + _ARGV_SEP
     # Attached, also quoted: -wX, -xwX, -w"X", -P'X'.
     + r"|(?=[^\s\"']|\\{0,7}[\"'][^\s\"',]))|"
     + _EDGE_START
-    + r"(?:(?:xfreerdp|wlfreerdp|sdl-freerdp)\b[^\n]{0,200}?[\s\"']/p:"
-    r"|7z[ar]?(?:\.exe)?\b[^\n]{0,200}?[\s\"']-p(?=[^\s\"']))"
+    + r"(?:(?:xfreerdp|wlfreerdp|sdl-freerdp)\b"
+    + _CMD_GAP
+    + r"[\s\"']/p:"
+    r"|7z[ar]?(?:\.exe)?\b"
+    + _CMD_GAP
+    + r"[\s\"']-p(?=[^\s\"']))"
     # Positional: sqlplus user/X@db, net use \\srv\share X, rabbitmqctl add_user u X,
     # htpasswd -b FILE USER X (-nb USER X), echo X | sudo -S, echo user:X | chpasswd.
     + r"|"
@@ -440,13 +473,15 @@ _CLI_FLAG = (
     + r"(?:(?i:sqlplus|expdp|impdp|sqlldr|dgmgrl)(?:\.exe)?(?:[ \t]++-[A-Za-z]{1,8})*+[ \t]++"
     r"(?i:userid=)?\\{0,7}[\"']?[^\s/@\"']{1,128}+/"
     # userid= after other arguments: sqlldr control=x.ctl userid=u/X.
-    r"|(?i:sqlplus|expdp|impdp|sqlldr)(?:\.exe)?[ \t][^\n]{0,200}?[ \t](?i:userid)=\\{0,7}[\"']?"
+    r"|(?i:sqlplus|expdp|impdp|sqlldr)(?:\.exe)?[ \t]"
+    + _CMD_GAP
+    + r"[ \t](?i:userid)=\\{0,7}[\"']?"
     r"[^\s/@\"']{1,128}+/"
     # exp/imp u/X only as a command (line start or after ; & | ( or a $ prompt), not prose.
     r"|(?:(?m:^)|(?<=[;&|(]))[ \t]*+(?:\$[ \t]++)?(?i:exp|imp)(?:\.exe)?[ \t]++[^\s/@\"'-][^\s/@\"']{0,127}+/"
     r"(?=[^\s/@\"'])"
     # Oracle: rman target|auxiliary|catalog u/X@db, and SQL*Plus CONNECT u/X as a statement.
-    r"|(?i:rman)\b[^\n]{0,200}?[ \t](?i:target|auxiliary|catalog)(?:[ \t]*+=[ \t]*+|[ \t]++)"
+    r"|(?i:rman)\b" + _CMD_GAP + r"[ \t](?i:target|auxiliary|catalog)(?:[ \t]*+=[ \t]*+|[ \t]++)"
     r"\\{0,7}[\"']?[^\s/@\"']{1,128}+/"
     # After SQL> any u/X counts; elsewhere (line start, echo '...' | sqlplus) only u/X@db or
     # u/X as sysdba, so "connect input/output" stays prose. "connect a/b@c" still counts.
@@ -464,7 +499,7 @@ _CLI_FLAG = (
     r"|(?i:net(?:\.exe)?[ \t]++user)(?:[ \t]++/(?i:add|domain))?[ \t]++"
     r"(?:\"[^\"\n]{1,256}\"|[^\s/\"]{1,256}+)[ \t]++"
     r"(?=[^\s/*][^\s]{0,255}+(?:[ \t]++/|[ \t]*+(?:\r?\n|\Z|[;&|\"'])))"
-    r"|rabbitmqctl\b[^\n]{0,200}?[ \t](?:change_password|add_user)[ \t]++[^\s]{1,256}+[ \t]++"
+    r"|rabbitmqctl\b" + _CMD_GAP + r"[ \t](?:change_password|add_user)[ \t]++[^\s]{1,256}+[ \t]++"
     r"|htpasswd(?:[ \t]++-[A-Za-z]{1,8}+){0,6}?[ \t]++-(?![A-Za-z]{0,8}n)[A-Za-z]{0,8}b[A-Za-z]{0,8}+"
     r"(?:[ \t]++-[A-Za-z]{1,8}+)*+(?:[ \t]++[^\s-][^\s]{0,255}+){2}[ \t]++"
     r"|htpasswd(?:[ \t]++-[A-Za-z]{1,8}+){0,6}?[ \t]++-(?=[A-Za-z]{0,8}n)[A-Za-z]{0,8}b[A-Za-z]{0,8}+"
@@ -532,7 +567,9 @@ _CLI_FLAG = (
     + _EDGE_START
     + r"mysqladmin(?:\.exe)?(?:[ \t]+-|"
     + _ARGV_END
-    + r")[^\n]{0,200}?[\s\"']password(?:[ \t]+|"
+    + r")"
+    + _CMD_GAP
+    + r"[\s\"']password(?:[ \t]+|"
     + _ARGV_END
     + r"\s*(?=\\{0,7}[\"']))"
     # Bare mysqladmin password NEW (see _MYSQLADMIN_NEW): the last word only where mysqladmin
@@ -632,7 +669,9 @@ _PS_NOT_A_VALUE = _PATTERNS.compile("named.ps_not_a_value")
 # take no value (-sSu); after one that takes a value (-o, -H) the u is that value's.
 _CURL_USER = (
     _EDGE_START
-    + r"curl\b[^\n]{0,200}?[\s\"'](?:-[aBfGgIijJkLlMNnOpqRSsvZ#0-46]{0,16}+u|--user)(?:"
+    + r"curl\b"
+    + _CMD_GAP
+    + r"[\s\"'](?:-[aBfGgIijJkLlMNnOpqRSsvZ#0-46]{0,16}+u|--user)(?:"
     + _ARGV_SEP
     + r"|[ \t]*)"
 )

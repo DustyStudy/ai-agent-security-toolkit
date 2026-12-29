@@ -87,6 +87,57 @@ def test_curl_user_in_a_cluster_of_flags(flags):
     _hidden(json.dumps(["curl", *flags.split(), f"al:{S}", "http://x/y"]))
 
 
+# A command whose password is on a later line; "{}" ends a line behind its escape.
+CONTINUED = [
+    f"curl {{}}-sSu al:{S} http://x/y",
+    f"curl {{}}-u al:{S} http://x/y",
+    f"curl -X POST {{}}-H 'A: b' {{}}-d @{'x' * 150} {{}}--user 'al:{S}' {{}}http://x/y",
+    f"mysql {{}}-h db {{}}-u root {{}}-p{S} db",
+    f"mysqladmin -u root {{}}password {S}",
+    f"docker login {{}}-u al {{}}-p {S} reg.io",
+    f"docker {{}}login {{}}-p {S} reg.io",
+    f"sshpass {{}}-p {S} {{}}ssh al@h",
+    f"redis-cli -h h {{}}-a {S} ping",
+    f"sqlcmd -S h {{}}-U sa {{}}-P {S} {{}}-Q x",
+    f"ssh-keygen -t rsa {{}}-P {S} {{}}-N {T}",
+    f"ldapsearch -x {{}}-D cn=al {{}}-w {S} -b dc=x",
+    f"mongosh h {{}}-u al {{}}-p {S}",
+    f"xfreerdp /u:al {{}}/p:{S} {{}}/v:h",
+    f"openssl enc -d {{}}-k {S} {{}}-in a",
+    f"ipmitool -H h {{}}-U al {{}}-P {S} power on",
+    f"smbclient //h/s {{}}-U al%{S}",
+    f"gh secret set X {{}}--body {S}",
+    f"az keyvault secret set {{}}--vault-name v {{}}--name n {{}}--value {S}",
+    f"aws ssm put-parameter {{}}--name /prod/db/{PW} {{}}--type String {{}}--value {S}",
+    f"aws ssm put-parameter {{}}--value {S} {{}}--name /prod/db/{PW}",
+]
+
+
+@pytest.mark.parametrize("command", CONTINUED)
+def test_a_password_on_a_continued_line(command):
+    for end in ("\\\n  ", "\\\n", "\\\r\n", "`\n\t", "^\r\n  "):
+        text = f"set -e\n{command.replace('{}', end)}\necho done\n"
+        _hidden(text)
+        shown = json.dumps({"stdout": text})
+        for reader in (shown, json.dumps(shown)):
+            out = redact_text(reader)[0]
+            assert S not in out
+            assert T not in out
+
+
+def test_the_gateway_delivers_a_continued_command(tmp_path):
+    text = "\n".join(c.replace("{}", "\\\n  ") for c in CONTINUED[3:7])
+    _gateway_delivers(tmp_path, f"set -e\n{text}\n")
+
+
+def test_a_line_that_is_not_continued_is_another_command():
+    for text in (
+        "curl http://x/y\n  tool -u al:Oslo99x\n",
+        "curl \\\n  http://x/y\n  tool -u al:Oslo99x\n",
+    ):
+        assert redact_text(text)[0] == text
+
+
 def test_another_curl_option_that_ends_in_u_stays():
     text = "curl -omenu http://h:8080/x\ncurl -Tmenu ftp://h:21/x\ncurl -sU http://h/x\n"
     assert redact_text(text)[0] == text
@@ -278,6 +329,10 @@ def test_a_time_behind_an_escaped_line_break_stays():
     "unit",
     [
         "curl -s http://x/y\\n",
+        "curl \\\n",
+        "curl " * 39 + "\\\n",
+        "mysql " * 33 + "\\\n",
+        "--value x \\\n",
         "curl -sSsS",
         " -sSsSsSs",
         "exp \\t",

@@ -470,6 +470,12 @@ def test_a_folder_in_html_code_tags_runs(rules):
         ("cp a CLAUDE.md", " >>a"),
         ("cp a CLAUDE.md ", ">"),
         ("", ';cp a CLAUDE.md >a "'),
+        # One long word that repeats a guarded name.
+        ("cp a ", ".git/"),
+        ('cp a "', ".git/"),
+        ("cp a ", ".claude/x:"),
+        ("cp a ", "CLAUDE.md,"),
+        ("cp a ", "CLAUDE.md>"),
     ],
 )
 def test_long_commands_stay_cheap(rules, head, piece):

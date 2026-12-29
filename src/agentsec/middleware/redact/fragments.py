@@ -699,12 +699,17 @@ _PS_NOT_A_VALUE = _PATTERNS.compile("named.ps_not_a_value")
 # curl -u user:PASSWORD, and -U for its proxy: the user name stays for context. -u may end a cluster
 # of flags that take no value (-sSu); after one that takes a value (-o, -H) the u is that value's.
 # Not a variable or a placeholder that DLP's check of a reference does not know ("${!U}:${!P}",
-# ${U:-al}:${P:-}, $env:U:$env:P, <user>:<pw>, {user}:{pw}), nor the URL of -sU http://h.
+# ${U:-al}:${P:-}, $env:U:$env:P, <user>:<pw>, {user}:{self.pw}), nor the URL of -sU http://h.
+# $user:$pass, $1:$2, ${C[0]}:${C[1]} only as a pair: a password may start with "$".
 _CURL_FLAGS = r"[\s\"'](?:-[aBfGgIijJkLlMNnOpqRSsvZ#0-46]{0,16}+"
+_CURL_DEFAULT = r"\$\{\w{1,64}:[^}\"'\n]{0,64}\}"
+_CURL_VAR = r"\\?\$(?:[A-Za-z_]{1,64}|\d|\{\w{1,64}(?:\[\w{1,16}\])?\})"
 _CURL_VALUE = (
     "(?:" + _ARGV_SEP + r"|[ \t]*)(?!\\{0,7}[\"']?(?:https?://"
-    r"|(?:\$\{\w{1,64}:[^}\"'\n]{0,64}\}|\$env:\w{1,64}|[^\s:\"']{1,128}+):"
-    r"(?:\$\{!\w{1,64}\}|\$\{\w{1,64}:?[-?]\}|\$env:\w{1,64}|<[A-Za-z_ -]{1,64}>|\{[a-z_]{1,64}\})"
+    r"|(?:(?:" + _CURL_DEFAULT + "|" + _CURL_VAR + "):" + _CURL_VAR + "|"
+    r"(?:" + _CURL_DEFAULT + r"|\$env:\w{1,64}|[^\s:\"']{1,128}+):"
+    r"(?:\$\{!\w{1,64}\}|\$\{\w{1,64}:?(?:-|\?[^}\"'\n]{0,64})\}|\$env:\w{1,64}"
+    r"|<[A-Za-z_ -]{1,64}>|\{[a-z_.]{1,64}\}))"
     r"(?:[\s\"'\\]|\Z)))"
 )
 _CURL_USER = (

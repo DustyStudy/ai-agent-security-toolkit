@@ -468,6 +468,37 @@ def test_a_long_or_repeated_name_line_does_not_hide_a_password(command):
     _hidden(command.replace("{{", "{").replace("}}", "}").replace("{}", "\\\n  ") + "\n")
 
 
+@pytest.mark.parametrize(
+    "who",
+    [
+        "$user:$pass",
+        "$1:$2",
+        "${1}:${2}",
+        "${user}:${pass}",
+        "${C[0]}:${C[1]}",
+        "${U:?no user}:${P:?no pw}",
+        "${U:-al}:$pass",
+        "{self.user}:{self.pw}",
+        "\\$USR:\\$PSW",
+    ],
+)
+def test_a_pair_of_references_after_curl_user_stays(who):
+    for gap in (" ", " \\\n  "):
+        for option in ("-u", "-sSu", "-U"):
+            text = f'curl -s{gap}{option} "{who}"{gap}x.example/y\n'
+            _kept(text)
+            assert DEFAULT_DLP.scan_args({"c": text}, "sh").action is None
+
+
+@pytest.mark.parametrize(
+    "who",
+    [f"$user:{S}", f"$user:$pass{S}", f"${{C[0]}}:{S}", f"{{self.user}}:{S}", "al:" + S + "$w1"],
+)
+def test_a_password_behind_a_reference_is_read(who):
+    _hidden(f'curl -u "{who}" http://x/y\n')
+    _hidden(f'curl \\\n  -u "{who}" \\\n  http://x/y\n')
+
+
 # --- Time -----------------------------------------------------------------------------------------
 
 

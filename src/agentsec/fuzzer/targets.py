@@ -54,6 +54,12 @@ def _tracked(cls: Any) -> Any:
                 # A dup, so shutdown still reaches the connection once TLS wraps (detaches) the
                 # original; covers a proxy CONNECT reply and the TLS handshake too.
                 getattr(_open_socks, "socks", []).append(sock.dup())
+                # Connected after the timer fired (slow DNS, a busy machine): it cut nothing.
+                # Checked after the append, as _shut sets it before it reads the list.
+                fired = getattr(_open_socks, "fired", None)
+                if fired is not None and fired.is_set():
+                    sock.close()
+                    raise TimeoutError("connected after the deadline")
                 return sock
 
             self._create_connection = tracked
@@ -185,7 +191,7 @@ def _post(
         # socket at the deadline so a head trickled a byte at a time cannot outlast it.
         socks: list[socket.socket] = []
         _open_socks.socks = socks
-        fired = threading.Event()
+        fired = _open_socks.fired = threading.Event()
         timer = threading.Timer(left, _shut, (socks, fired))
         timer.daemon = True
         timer.start()
@@ -234,7 +240,7 @@ def _post(
             raise
         finally:
             timer.cancel()
-            _open_socks.socks = []
+            _open_socks.socks, _open_socks.fired = [], None
             timer.join()  # _shut is done with the dups before they are closed
             for dup in socks:
                 dup.close()

@@ -7,6 +7,7 @@ import functools
 import re
 import string
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from typing import Any, Literal
 
 from agentsec.middleware.redact.fragments import _AUTH_SEP
 
@@ -87,6 +88,8 @@ def _pct_round(
 # A heredoc's or here-string's opener with its << or quote escaped. The rules read the lines after
 # it, which may hold no escape, so its window goes on to the text's end.
 _PCT_HEREDOC = re.compile(r"(?i)(?:%(?:25)?3c){2}|@%(?:25)?2[27]")
+# An escaped line break or tab (a JSON string's) in front of a letter.
+_PCT_BREAK = re.compile(r"(?P<ws>\\[nrt])(?=[^\W\d_])")
 _ESC_HEREDOC = re.compile(
     r"(?i)(?:&(?:amp;)?(?:lt|#0*+60|#x0*+3c);|\\u003c){2}"
     r"|@(?:&(?:amp;)?(?:quot|apos|#0*+3[49]|#x0*+2[27]);|\\u002[27])[ \t]*+\r?\n"
@@ -98,7 +101,9 @@ def _heredoc_span(text: str, opener: re.Pattern[str]) -> list[tuple[int, int]]:
     return [] if m is None or not _names_label(text) else [(m.start(), len(text))]
 
 
-def _pct_windows(text: str, origin: list[int] | None) -> list[tuple[str, list[int], list[int]]]:
+def _pct_windows(
+    text: str, origin: list[int] | None
+) -> list[tuple[str, Sequence[int], Sequence[int]]]:
     """Decoded views (gh%70_..., ghp%5F..., gh%2570_...) of the windows of ``text`` around suspicious
     escapes, each with its characters' starts and ends in the caller's text (``origin`` maps
     ``text`` back to it, as from :func:`_folded`). Empty when there is no suspicious escape, so
@@ -120,7 +125,10 @@ def _pct_windows(text: str, origin: list[int] | None) -> list[tuple[str, list[in
             view = _pct_round(*view)
         return view
 
-    return _windows(text, origin, raw, decode)
+    views = _windows(text, origin, raw, decode)
+    # Once more with each escaped break as a break: its letter would join the label behind it. On
+    # its own, as a value may hold a backslash and a letter.
+    return views + [_esc_round(*v, _PCT_BREAK) for v in views if _PCT_BREAK.search(v[0])]
 
 
 def _esc_char(m: re.Match[str]) -> str:
@@ -170,6 +178,45 @@ def _esc_round(
     return "".join(out), s, e
 
 
+class _Map(Sequence[int]):
+    """One of the offset lists that ``make`` returns, made when first read: most views hold no
+    finding, and then nobody asks where their characters stand."""
+
+    def __init__(
+        self, make: Callable[[], tuple[str, list[int], list[int]]], which: Literal[1, 2]
+    ) -> None:
+        self.make, self.which = make, which
+
+    def __getitem__(self, at: Any) -> Any:
+        return self.make()[self.which][at]
+
+    def __len__(self) -> int:
+        return len(self.make()[self.which])
+
+
+def _mapped(
+    text: str, make: Callable[[], tuple[str, list[int], list[int]]]
+) -> tuple[str, Sequence[int], Sequence[int]]:
+    make = functools.cache(make)
+    return text, _Map(make, 1), _Map(make, 2)
+
+
+def _esc_text(text: str, esc: re.Pattern[str]) -> str:
+    """The text that :func:`_esc_round` returns."""
+    if (esc := _esc_in(text, esc)).groups:
+        return esc.sub(lambda m: _esc_char(m) or m[0], text)
+    return esc.sub(lambda m: _ESC_BS[m[0][1]], text)
+
+
+_ESC_BS = {"n": "\n", "r": "\r", "t": "\t", **{c: c for c in "\"'/\\"}}
+
+
+def _esc_in(text: str, esc: re.Pattern[str]) -> re.Pattern[str]:
+    """``esc``, or a quicker pattern that finds the same in ``text``: a backslash and one more
+    character are all there is without an "&" and a "\\u"."""
+    return esc if "&" in text or "\\u" in text else _ESC_SHORT.get(esc.pattern, esc)
+
+
 # An escape whose decoding may leave another: &amp;#112; or, for JSON, \\u0070 and \u0026quot;.
 _ESC_TWICE = re.compile(r"(?i)&amp;|\\\\u|\\u0026")
 
@@ -179,26 +226,31 @@ def _esc_windows(
     origin: list[int] | None,
     esc: re.Pattern[str] = _ESC,
     inside: Sequence[tuple[int, int]] = (),
-) -> list[tuple[str, list[int], list[int]]]:
+) -> list[tuple[str, Sequence[int], Sequence[int]]]:
     """Decoded views of the windows of ``text`` around JSON string escapes (a \\u0070 in a key,
     \\" around one) and HTML character references (&quot;, &#95;), as :func:`_pct_windows`.
     ``esc``: which escapes (_HTML_REF for HTML references alone). ``inside``: parts that
     :func:`_line_views` has read already. Empty when there is none."""
     spans = _heredoc_span(text, _ESC_HEREDOC)
     at = 0
+    esc_in = _esc_in(text, esc)
     for a, b in (*inside, (len(text), 0)):
-        spans += [m.span() for m in esc.finditer(text, at, a)]
+        spans += [m.span() for m in esc_in.finditer(text, at, a)]
         at = b
     return _windows(text, origin, spans, functools.partial(_esc_decoded, esc=esc))
 
 
 def _esc_decoded(
     chunk: str, starts: Sequence[int], esc: re.Pattern[str]
-) -> tuple[str, list[int], list[int]]:
-    view = _esc_round(chunk, starts, [i + 1 for i in starts], esc)
-    if _ESC_TWICE.search(chunk):  # double-encoded: one more round, no more
-        view = _esc_round(*view, esc)
-    return view
+) -> tuple[str, Sequence[int], Sequence[int]]:
+    twice = _ESC_TWICE.search(chunk) is not None  # double-encoded: one more round, no more
+
+    def view() -> tuple[str, list[int], list[int]]:
+        once = _esc_round(chunk, starts, [i + 1 for i in starts], esc)
+        return _esc_round(*once, esc) if twice else once
+
+    text = _esc_text(chunk, esc)
+    return _mapped(_esc_text(text, esc) if twice else text, view)
 
 
 # A string that opens with one quote (a CSV cell, C#'s @"...", SQL's '...'), up to the next quote
@@ -215,10 +267,10 @@ _DOUBLED_STRING = tuple(
 
 def _doubled_views(
     text: str, starts: Sequence[int] | None, ends: Sequence[int] | None
-) -> list[tuple[str, list[int], list[int]]]:
+) -> list[tuple[str, Sequence[int], Sequence[int]]]:
     """The strings of ``text`` with doubled quotes inside (JSON in a CSV column) read once more
     with each pair as one quote, one string a line; up to 3 levels, for a CSV in a CSV."""
-    views: list[tuple[str, list[int], list[int]]] = []
+    views: list[tuple[str, Sequence[int], Sequence[int]]] = []
     for q, doubled in zip("\"'", _DOUBLED_STRING, strict=True):
         if q + q not in text:
             continue
@@ -236,7 +288,7 @@ def _doubled_views(
                 break
             view = _undoubled(*view, q, doubled)
             if view[0]:
-                views.append((view[0], list(view[1]), list(view[2])))
+                views.append(view)
     return views
 
 
@@ -251,9 +303,9 @@ _EMPTY_BEFORE = re.compile(
 
 def _undoubled(
     text: str, starts: Sequence[int], ends: Sequence[int], q: str, doubled: re.Pattern[str]
-) -> tuple[str, list[int], list[int]]:
+) -> tuple[str, Sequence[int], Sequence[int]]:
     out: list[str] = []
-    s: list[int] = []
+    s: list[int] = []  # each character's first and last place in text
     e: list[int] = []
     for m in doubled.finditer(text):
         a, b = m.span(1)
@@ -264,29 +316,37 @@ def _undoubled(
             opens = pair and not before[:-1].strip(" \t=<-")
             if before[-1:] in _EMPTY_AFTER and not opens and _EMPTY_BEFORE.match(text, at + 2):
                 out.append(text[a : at + 2])
-                s.extend(starts[a : at + 2])
-                e.extend(ends[a : at + 2])
+                s.extend(range(a, at + 2))
+                e.extend(range(a, at + 2))
                 a, pair = at + 2, False
                 continue
             pair = True
             out.append(text[a : at + 1])
-            s.extend(starts[a : at + 1])
-            e.extend(ends[a:at])
-            e.append(ends[at + 1])
+            s.extend(range(a, at + 1))
+            e.extend(range(a, at))
+            e.append(at + 1)
             a = at + 2
         # A key at one string's end does not read the next string as its value.
         out.append(text[a:b] + "\n;\n")
-        s.extend((*starts[a:b], *[ends[b - 1]] * 3))
-        e.extend((*ends[a:b], *[ends[b - 1]] * 3))
-    return "".join(out), s, e
+        s.extend(range(a, b))
+        e.extend(range(a, b))
+        # The three that end it stand for nothing: they start where the string ends.
+        s.extend([~(b - 1)] * 3)
+        e.extend([b - 1] * 3)
+
+    def view() -> tuple[str, list[int], list[int]]:
+        first, last = starts[:], ends[:]
+        return "", [first[i] if i >= 0 else last[~i] for i in s], [last[i] for i in e]
+
+    return _mapped("".join(out), view)
 
 
 def _windows(
     text: str,
     origin: list[int] | None,
     raw: list[tuple[int, int]],
-    decode: Callable[[str, Sequence[int]], tuple[str, list[int], list[int]]],
-) -> list[tuple[str, list[int], list[int]]]:
+    decode: Callable[[str, Sequence[int]], tuple[str, Sequence[int], Sequence[int]]],
+) -> list[tuple[str, Sequence[int], Sequence[int]]]:
     """``decode`` (a window, its characters' starts in the caller's text) of each window of
     ``text`` within _PCT_REACH of a ``raw`` span, widened so it cuts no token."""
     raw.sort()
@@ -340,6 +400,10 @@ _LINES_LABELS = (
 _LINES_PIN = re.compile("pin" + _AUTH_SEP)  # not in "mapping"
 _LINES_EDGE = _PCT_REACH + 256  # how far _windows reads past an escape
 _LINES_ESC = re.compile(r"(?P<ws>\\[nrt'])|" + _ESC.pattern)
+_ESC_SHORT = {
+    _ESC.pattern: re.compile(r"\\[\"/\\]"),
+    _LINES_ESC.pattern: re.compile(r"\\[nrt'\"/\\]"),
+}
 
 
 def _names_label(text: str) -> bool:
@@ -356,42 +420,59 @@ def _line_strings(text: str) -> Iterator[tuple[int, int]]:
             yield from (n.span(1) for n in _LINES_STRING.finditer(text, a, b) if n.lastindex == 1)
 
 
+# After each string. More lines than a table goes on over: the next string is another text.
+_LINES_END = "\n;" + "\n" * 17
+
+
+def _strings_map(
+    text: str, starts: Sequence[int], ends: Sequence[int] | None, spans: list[tuple[int, int]]
+) -> tuple[str, list[int], list[int]]:
+    """The offsets of what :func:`_line_views` shows of the strings at ``spans``."""
+    s: list[int] = []
+    e: list[int] = []
+    for a, b in spans:
+        at = starts[a:b]
+        to = [i + 1 for i in at] if ends is None else ends[a:b]
+        _, first, last = _esc_round(text[a:b], at, to, _LINES_ESC)
+        s += first + [last[-1]] * len(_LINES_END)
+        e += last + [last[-1]] * len(_LINES_END)
+    return "", s, e
+
+
 def _line_views(
     text: str, origin: Sequence[int] | None
-) -> tuple[list[tuple[str, list[int], list[int]]], list[tuple[int, int]]]:
+) -> tuple[list[tuple[str, Sequence[int], Sequence[int]]], list[tuple[int, int]]]:
     """Those strings of ``text`` decoded, so that a table's header, a YAML key or a block starts
     its line; up to 3 levels, for JSON in JSON. And the parts of ``text`` where a window around an
     escape would not reach past its string, so that it shows nothing more."""
-    views: list[tuple[str, list[int], list[int]]] = []
+    views: list[tuple[str, Sequence[int], Sequence[int]]] = []
     inside: list[tuple[int, int]] = []
     starts: Sequence[int] = range(len(text)) if origin is None else origin
-    ends: Sequence[int] = [i + 1 for i in starts]
+    ends: Sequence[int] | None = None
     for level in range(3):
         if not _names_label(text):
             break
         out: list[str] = []
-        s: list[int] = []
-        e: list[int] = []
+        spans: list[tuple[int, int]] = []
         lines = False
         for a, b in _line_strings(text):
             if _LINES_BREAK.search(text, a, b) is None or not _names_label(text[a:b]):
                 continue
-            shown, first, last = _esc_round(text[a:b], starts[a:b], ends[a:b], _LINES_ESC)
+            shown = _esc_text(text[a:b], _LINES_ESC)
             # A window decodes a double escape (&amp;quot;) twice, this view once.
             new = level == 0 and (not inside or a > inside[-1][1])
             if new and b - a > 2 * _LINES_EDGE and not _ESC_TWICE.search(text, a, b):
                 inside.append((a + _LINES_EDGE, b - _LINES_EDGE))
             lines = lines or "\n" in shown or "\t" in shown
-            # More lines than a table goes on over: the next string is another text.
-            end = "\n;" + "\n" * 17
-            out.append(shown + end)
-            s += first + [last[-1]] * len(end)
-            e += last + [last[-1]] * len(end)
+            out.append(shown + _LINES_END)
+            spans.append((a, b))
         if not out:
             break
-        text, starts, ends = "".join(out), s, e
+        text, starts, ends = _mapped(
+            "".join(out), functools.partial(_strings_map, text, starts, ends, spans)
+        )
         if lines:  # else the breaks are a level deeper: this one reads as the text above it
-            views.append((text, s, e))
+            views.append((text, starts, ends))
         elif level == 0:
             inside.clear()  # no view reads them
     return views, inside

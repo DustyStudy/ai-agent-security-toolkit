@@ -248,6 +248,9 @@ def _run_then(
     return ok
 
 
+# A call's quoted first argument: setHeader("...
+_CALL_QUOTE = r"[\w$]\(\s*(\\{0,7}[\"'])(?!-)"
+
 _CONTEXT_RULES: tuple[_Rule, ...] = (
     _Rule(
         "aws_access_key_id",
@@ -659,7 +662,8 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
             ),
             (  # Adjacent literals in a call: define('DB_PASSWORD', 'x'), Header.Set("Authorization", "x")
                 re.compile(
-                    r"[\w$]\(\s*(\\{0,7}[\"'])(?!-)[\w.:/-]{0,64}?"
+                    _CALL_QUOTE
+                    + r"[\w.:/-]{0,64}?"
                     + name
                     + r"\1\s*,\s*(\\{0,7}[\"'])"
                     + _REDACTED
@@ -948,18 +952,39 @@ _CONTEXT_RULES: tuple[_Rule, ...] = (
     ),
 )
 
+
+def _alternatives(source: str) -> list[str]:
+    """The patterns of which one matches wherever ``source`` does: for ``(?:a|b)c``, ac and bc.
+    Each has literals of its own, so on most texts the search for most of them is skipped."""
+    out = [""]
+    depth = 1
+    for m in re.finditer(r"\\.|\[\^?\]?(?:\\.|[^\]\\])*\]|.", source[3:], re.S):
+        depth += (m[0] == "(") - (m[0] == ")")
+        if not depth:
+            rest = source[3 + m.end() :]
+            break
+        if m[0] == "|" and depth == 1:
+            out.append("")
+        else:
+            out[-1] += m[0]
+    if not source.startswith("(?:") or rest[:1] in tuple("?*+{|"):
+        return [source]
+    return [y for x in out for y in (_alternatives(x + rest) if len(out) > 1 else [x + rest])]
+
+
 # The starts that many rules share, the longer first: found once per text (see _Rule.lead).
 _LEADS = tuple(
-    re.compile(x) for x in (_CLI_FLAG, _PW_KEY, _CREDENTIAL_FIELD, _PW_NAME, _CREDENTIAL_NAME)
+    (x, tuple(map(re.compile, _alternatives(x) if x is _CLI_FLAG else [x])))
+    for x in (_CLI_FLAG, _CALL_QUOTE, _PW_KEY, _CREDENTIAL_FIELD, _PW_NAME, _CREDENTIAL_NAME)
 )
 
 
 def _with_lead(rule: _Rule) -> _Rule:
     source = rule.pattern.pattern
-    for lead in _LEADS:
-        rest = source[len(lead.pattern) :]
+    for start, lead in _LEADS:
+        rest = source[len(start) :]
         # A repeat or "|" next would make the start optional.
-        if source.startswith(lead.pattern) and rest[:1] not in tuple("?*+{|"):
+        if source.startswith(start) and rest[:1] not in tuple("?*+{|"):
             return dataclasses.replace(rule, lead=lead)
     return rule
 

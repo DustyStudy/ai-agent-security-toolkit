@@ -648,11 +648,14 @@ _PREFIXED_RULES = tuple(
 )
 
 
-@functools.cache  # one object per lead: the scan knows it by its id
+@functools.cache
 def _ascii(pattern: re.Pattern[str]) -> re.Pattern[str]:
     return re.compile(pattern.pattern, pattern.flags & ~re.UNICODE | re.ASCII)
 
 
-_RAW_RULES = tuple(
-    replace(r, pattern=_ascii(r.pattern), lead=r.lead and _ascii(r.lead)) for r in _RULES
-)
+@functools.cache  # one object per lead: the scan knows it by its id
+def _ascii_lead(lead: tuple[re.Pattern[str], ...]) -> tuple[re.Pattern[str], ...]:
+    return tuple(map(_ascii, lead))
+
+
+_RAW_RULES = tuple(replace(r, pattern=_ascii(r.pattern), lead=_ascii_lead(r.lead)) for r in _RULES)

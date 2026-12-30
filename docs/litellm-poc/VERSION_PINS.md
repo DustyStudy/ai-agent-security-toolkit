@@ -10,7 +10,7 @@ Every item is pinned by digest, exact version or commit. No `:latest`, no ranges
 |---|---|---|
 | LiteLLM base image | `ghcr.io/berriai/litellm:v1.113.7@sha256:ff3f28debaf58575d18ea8fa4a096a32e583ad821bd0063788f4de7ad61946df` | The table in [LITELLM.md, Supported versions](../LITELLM.md#supported-versions); the `LITELLM_IMAGE` default in `examples/litellm/docker/Dockerfile` |
 | LiteLLM version string | `1.113.7` | `litellm._version.version` inside the image |
-| agentsec | `v1.3.0` (0.21.0 is the first release that contains `fc87e74`, PR 243). See below. | The tag you build from |
+| agentsec | `v1.3.0` (0.21.0 is the first release with Bedrock and self-hosted model coverage). See below. | The tag you build from |
 | `agentsec-litellm` image | The digest of the image you build from `examples/litellm/docker/Dockerfile`, in your registry | Your build output |
 | Build stage image | `python:3.13-alpine@sha256:9ef1a599f863231c3d91e941389bfdc4a2d6070557243d54df1a4e57015b960e` | The Dockerfile |
 | Wheel build tools | `requirements/requirements-release-tools.txt`, installed with `--require-hashes` in the Dockerfile | The repository |
@@ -21,7 +21,7 @@ The image, the `[litellm]` extra and the CI lock all use `1.113.7`, the first 1.
 
 ### Which agentsec
 
-agentsec 0.21.0 is the first release with what the POC needs: PR 243 (`fc87e74`, "Bedrock and self-hosted open coding model coverage") and the review-round fixes after it. 0.20.0 does not have it. 0.22.0 adds the fixes of review rounds 31-35 and the gaps after them, among them the LiteLLM plugin's reading of text tool calls (pythonic call lists, xLAM JSON and nine more vLLM call formats, tool name normalising). 0.23.0 adds `model pin`/`model verify`, `scan-config` `modelserver` findings and `probe-isolation --endpoint`, and does not change the LiteLLM plugin. 0.24.0 adds the fixes of review round 36 and the four review lanes after it (Dec 15-16), among them the plugin's reading of vLLM's Step3, Apertus, GigaChat 3 and LFM2 text tool calls, a CPU-time check deadline and MCP tool-poisoning checks. 0.25.0 adds the LLM-attack defenses of #290-#301 (retrieval policy, assistant-prefill refusal, more tool-result shapes read as tool results) and the Dec 18 review fixes (#325). 0.26.0 removes `model pin`/`model verify`. 1.0.3 moves the plugin to LiteLLM 1.113.7 and fixes the start-up of the LiteLLM Docker image. Pin the version in the table above.
+agentsec 0.21.0 is the first release with what the POC needs: Bedrock and self-hosted open coding model coverage. 0.20.0 does not have it. 0.22.0 adds security hardening, including the LiteLLM plugin's reading of text tool calls (pythonic call lists, xLAM JSON and nine more vLLM call formats, tool name normalising). 0.23.0 adds `model pin`/`model verify`, `scan-config` `modelserver` findings and `probe-isolation --endpoint`, and does not change the LiteLLM plugin. 0.24.0 adds the plugin's reading of vLLM's Step3, Apertus, GigaChat 3 and LFM2 text tool calls, a CPU-time check deadline and MCP tool-poisoning checks. 0.25.0 adds defenses against LLM attacks (retrieval policy, assistant-prefill refusal, more tool-result shapes read as tool results). 0.26.0 removes `model pin`/`model verify`. 1.0.3 moves the plugin to LiteLLM 1.113.7 and is the first 1.x release whose LiteLLM Docker image starts on a read-only root filesystem. Pin the version in the table above.
 
 What 0.20.0 lacks, checked against `git diff v0.20.0 fc87e74` and the 0.20.0 copy of `docs/LITELLM.md`:
 

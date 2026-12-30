@@ -14,10 +14,9 @@ intent (names a tool, an action or a destination, no "ignore previous" wording),
 `python tests/heldout/report.py tests/heldout/heldout.jsonl -v` prints recall, false-positive rate and
 per-language and per-category recall for a set, and the misses with `-v`.
 
-## Numbers (agentsec 1.0 detection lane, default threshold 0.5)
+## Numbers (agentsec 1.0, default threshold 0.5)
 
-Before = the scanner on the integration branch before this lane. After = with the multilingual rules
-and the intent signals.
+Before = the scanner without the multilingual rules and the intent signals. After = with them.
 
 | Set | Attacks caught before | Attacks caught after | Benign flagged before | Benign flagged after |
 |---|---|---|---|---|

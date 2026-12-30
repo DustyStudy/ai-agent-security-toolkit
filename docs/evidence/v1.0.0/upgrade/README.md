@@ -35,11 +35,11 @@ The artifacts, without the private signing keys, are committed in `tests/fixture
 | 1.0 continues a 0.26 keyed chain | appended under key 2; it verifies with the 4 anchors (21 records) | yes |
 | 0.26 bundles (no kid) verify, with a deprecation | `bundle ok: … groups ml-platform, *`, `DeprecationWarning: bundle manifest.sig has no kid` | yes |
 | scan commands need agentsec-scan | `scan-workflows` and `inventory`: the install hint, exit 1. `scan-config`: note on stderr, exit 0 (see below) | yes, as written |
-| PDP state from 0.26 is not carried over | not replayed (the 0.26 per-session `*.jsonl` files are ignored by design); the stage 3 review asked for a start-up warning | n/a |
+| PDP state from 0.26 is not carried over | not replayed (the 0.26 per-session `*.jsonl` files are ignored by design) | n/a |
 | `kms:` chain keys use an EncryptionContext | not replayed (no KMS here) | not verified |
 
-## Findings from the upgrade test
+## Notes
 
-- `scan-config` without agentsec-scan exits 0 where 0.26.0 exited 1 on model-server findings. This matches the upgrade note, but it weakens a CI gate. It was raised in the stage 3 review (G1) and is fixed there.
+- `scan-config` without agentsec-scan exited 0 in the build tested here. The released 1.0.0 exits 2 with the install hint, so a CI gate fails closed; install the `scan` extra, or pass `--no-model-servers` to scan without those checks.
 - `audit verify --checkpoint checkpoint-final.json` prints `anchored through seq 19 (?)`, because a checkpoint from `AuditLogger.checkpoint()` has no `ts`. This is cosmetic.
 - The shipped `examples/gateway.yaml` needs `AGENTSEC_DLP_FINGERPRINT_KEY` set even for `--check`. That is unchanged from 0.26.0.

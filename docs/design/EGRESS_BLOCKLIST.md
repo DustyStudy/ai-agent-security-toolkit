@@ -215,7 +215,7 @@ All hermetic: in-memory feeds, temp files, an injected resolver and clock. No ne
 
 ## Decisions
 
-Approved by Dusty on 2026-11-23 ("security is our top priority"):
+Approved 2026-11-23:
 
 1. Stale feeds: keep enforcing the last good list and warn (`on_stale: warn`). `deny` is available.
 2. Feed integrity: feeds must be signed, with a feed key kept separate from the policy bundle key (see "Feed signatures").

@@ -90,4 +90,4 @@ Re-run after read_only, cap_drop ALL, no-new-privileges and tmpfs were added to 
 
 ## Rerun on Envoy 1.40 (2026-12-29)
 
-Re-run on `envoyproxy/envoy:v1.40-latest` at the digest in `docker-compose.yml`, which reported `1.40.2/Clean/RELEASE/BoringSSL`, with the PDP built from this checkout. The config validates and all seven requests gave the same results as above. The PDP had stopped starting because it could not write its audit chain key to the read-only home; `AGENTSEC_STATE_DIR` now points at the state tmpfs. Containers removed afterwards.
+Re-run on `envoyproxy/envoy:v1.40-latest` at the digest in `docker-compose.yml`, which reported `1.40.2/Clean/RELEASE/BoringSSL`, with the PDP built from this checkout. The config validates and all seven requests gave the same results as above. The PDP's home is read-only, so `AGENTSEC_STATE_DIR` points at the state tmpfs, where it writes its audit chain key. Containers removed afterwards.

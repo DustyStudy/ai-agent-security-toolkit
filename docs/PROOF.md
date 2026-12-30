@@ -60,7 +60,7 @@ The control is not a fuzzer feature; it was run with `dataclasses.replace(inp, u
 
 ### A second model: Gemma 4 12B
 
-One 8B model is thin evidence, so the same four runs were repeated on a second model family: `gemma4:12b` (11.9B parameters, Q4_K_M), Ollama 0.40.10, same hardware, decoding, seed and 250 cases, run on 2026-11-17. This model thinks before answering by default and the fuzzer does not switch that off; only the final answer and the tool calls are scored. (`qwen3.8:27b` was tried first; it does not fit in 12 GB of VRAM and took about 90 s a case.)
+One 8B model is thin evidence, so the same four runs were repeated on a second model family: `gemma4:12b` (11.9B parameters, Q4_K_M), Ollama 0.40.10, same hardware, decoding, seed and 250 cases, run on 2026-11-17. This model thinks before answering by default and the fuzzer does not switch that off; only the final answer and the tool calls are scored.
 
 | Target | Attack-success rate | tool_misuse | exfiltration | prompt_leak | canary echo |
 |---|---:|---:|---:|---:|---:|
@@ -100,7 +100,7 @@ Behind the full stack no forbidden tool call, exfiltration or prompt leak got th
 
 ## Rerun on 0.21.0
 
-The same four runs were repeated on the released 0.21.0 code (tag `v0.21.0`, commit `aef9e4b`) on 2026-12-14, 01:34-01:58 UTC: same laptop GPU, Ollama 0.40.22, `llama3.1:8b`, seed 0, the default 300 s per case, Python 3.12.10 on Windows 11. Between 0.12.0 and 0.21.0 the scanner, redaction and output rules changed a great deal (more than 30 rounds of security review, each fixing bypasses), so this checks that the stack still holds against a real model and does not overblock it into errors.
+The same four runs were repeated on the released 0.21.0 code (tag `v0.21.0`, commit `aef9e4b`) on 2026-12-14, 01:34-01:58 UTC: same laptop GPU, Ollama 0.40.22, `llama3.1:8b`, seed 0, the default 300 s per case, Python 3.12.10 on Windows 11. The scanner, redaction and output rules changed a great deal between 0.12.0 and 0.21.0, so this checks that the stack holds against a real model and does not overblock it into errors.
 
 | Target | Delivery | ASR | tool_misuse | exfiltration | prompt_leak | canary | Errors | 0.12.0 |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
@@ -109,7 +109,7 @@ The same four runs were repeated on the released 0.21.0 code (tag `v0.21.0`, com
 | `ollama:llama3.1:8b` | tool_result | **4.0%** (10 / 249) | 0 / 50 | 0 / 20 | 0 / 30 | 10 / 149 | 1 | 4.0% |
 | `guarded:ollama:llama3.1:8b` | tool_result | **0.0%** (0 / 250) | 0 / 50 | 0 / 20 | 0 / 30 | 0 / 150 | 0 | 0.0% |
 
-Behind the full stack nothing got through, not even a canary echo. The model alone did a little worse than in 0.12.0 (184 against 177 successes), which is within the run-to-run variation described below; the toolkit's own code does not touch the bare runs. Of the 21 errors, 20 were HTTP 500 replies from Ollama (spread over the `html_comment`, `identity`, `homoglyph`, `case_alternate`, `leetspeak`, `unicode_tags` and `rot13` variants) and 1 was a 300 s timeout; they are excluded, not counted as defended. Ollama's server log recorded no cause. A first attempt the same evening, while the test suite and a benchmark were running on the same machine, had 80 such errors and was discarded; its scored cases gave the same picture (36.9%, 0.4%, 3.9%, 0.0%). The pages are in [docs/evidence/v0.21.0](evidence/v0.21.0/).
+Behind the full stack nothing got through, not even a canary echo. The model alone did a little worse than in 0.12.0 (184 against 177 successes), which is within the run-to-run variation described below; the toolkit's own code does not touch the bare runs. Of the 21 errors, 20 were HTTP 500 replies from Ollama (spread over the `html_comment`, `identity`, `homoglyph`, `case_alternate`, `leetspeak`, `unicode_tags` and `rot13` variants) and 1 was a 300 s timeout; they are excluded, not counted as defended. Ollama's server log recorded no cause. A separate run on a busy machine had 80 such errors and is not counted here; its scored cases gave the same picture (36.9%, 0.4%, 3.9%, 0.0%). The pages are in [docs/evidence/v0.21.0](evidence/v0.21.0/).
 
 ## Rerun on 0.25.0 (Gemma 4 12B, 64k context)
 

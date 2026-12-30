@@ -515,7 +515,7 @@ mypy src
 pytest --cov=agentsec
 ```
 
-CI runs lint, type-check and tests on Linux (Python 3.11 to 3.14) and Windows and macOS (3.11, 3.12), builds and checks the package, validates the example policy, and runs the fuzzer as a regression check that the containment layers still hold at 0% for tool misuse, exfiltration and prompt leak. See [CONTRIBUTING.md](../CONTRIBUTING.md) and [SECURITY.md](../SECURITY.md).
+CI runs lint, type-check and tests on Linux (Python 3.11 to 3.14) and Windows and macOS (3.11, 3.12; pull requests run macOS on 3.12 only), builds and checks the package, validates the example policy, and runs the fuzzer as a regression check that the containment layers still hold at 0% for tool misuse, exfiltration and prompt leak. See [CONTRIBUTING.md](../CONTRIBUTING.md) and [SECURITY.md](../SECURITY.md).
 
 ## Project health
 

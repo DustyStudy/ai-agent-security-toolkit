@@ -32,10 +32,21 @@ def listening():
     return sock
 
 
+_held: list[socket.socket] = []
+
+
 def closed_port() -> int:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
+    """A port that refuses connections: bound, never listening, and held so no server can get it."""
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    _held.append(sock)
+    return int(sock.getsockname()[1])
+
+
+def test_a_closed_port_cannot_be_given_to_a_later_server():
+    port = closed_port()
+    with socket.socket() as sock, pytest.raises(OSError):
+        sock.bind(("127.0.0.1", port))
 
 
 def config(tmp_path, model_port: int, mcp_port: int):

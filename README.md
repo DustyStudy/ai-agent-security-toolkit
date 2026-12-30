@@ -75,7 +75,7 @@ jobs:
 
 The action can also [fuzz your agent in the same job](docs/EVAL.md#github-action); hosted models bill every call. Inputs and outputs are in [action.yml](action.yml).
 
-**New in 1.3.0:** fixes from four rounds of attacks on every guard: tool arguments, redaction, the injection scanner, the output guard, the gateway, the policy server, LiteLLM and the Claude Code hook. Some checks are stricter, so read the [upgrade notes](CHANGELOG.md#130---2026-12-29) before you upgrade.
+**New in 1.3.0:** a security release that hardens every guard: tool arguments, redaction, the injection scanner, the output guard, the gateway, the policy server, LiteLLM and the Claude Code hook. Some checks are stricter, so read the [upgrade notes](CHANGELOG.md#130---2026-12-29) before you upgrade.
 
 <a name="what-you-can-do"></a>
 
@@ -132,7 +132,7 @@ Every layer writes to the same audit log. See the [architecture](docs/ARCHITECTU
 
 In the toolkit's own 500-case fuzz run, the full stack cut attack success from 20.0% (79/396) to 5.6% (27/485); cases that errored are not scored. All 27 only repeated a planted phrase: no tool misuse, data theft or prompt leak succeeded. The stack blocked 3 of 23 benign tasks.
 
-Read these as samples: release 1.0.0 code, one local model (Gemma 4 12B on Ollama), one seed, December 2026. The scanner figures are a rerun: the first run let 73 of 140 Travel attacks through, and 1.0.0 fixed that bypass. AgentDojo ran its stock attack template, and one scanner rule was written from that template. The scanner doesn't detect AgentDojo's plainer `direct` template, which succeeded once in 105 tries with no defence.
+Read these as samples: release 1.0.0 code, one local model (Gemma 4 12B on Ollama), one seed, December 2026. The scanner was changed using this set, so its figures are a rerun, not a blind test. AgentDojo ran its stock attack template, and one scanner rule was written from that template. The scanner doesn't detect AgentDojo's plainer `direct` template, which succeeded once in 105 tries with no defence.
 
 [Method and raw reports](docs/evidence/v1.0.0/README.md) · [Earlier runs and other models](docs/PROOF.md) · [ML classifier results](docs/DETECTION-EVAL.md)
 

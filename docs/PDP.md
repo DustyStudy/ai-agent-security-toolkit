@@ -58,7 +58,7 @@ agentsec pdp serve --policy policy.yaml --state-dir /var/lib/agentsec-pdp \
   CPU or more. A check with a body over 2 KiB (32 KiB for a scan that asks a classifier) therefore
   waits its turn: one at a time per caller, two in all, `429` after 30 s. While it waits for a
   DNS answer or a busy session it lets another check run, then waits for a new turn. One caller
-  with many slow checks in flight then no longer runs the others into their 5 s client timeout.
+  with many slow checks in flight then does not run the others into their 5 s client timeout.
   Callers get about equal shares of the turns, however many checks each has in flight. A caller
   that sends bodies in a tight loop, or several callers flooding at once, can still slow the
   others that far: set `--requests-per-minute` if callers are not trusted to pace themselves.

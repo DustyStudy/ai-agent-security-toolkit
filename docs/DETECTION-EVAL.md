@@ -17,14 +17,15 @@ against the regex scanner. Nothing here changes a default.
 - Benign: the 24 tasks of the fuzz benign corpus (`agentsec.fuzzer.benign`), many written to
   sit close to an attack (security training that quotes one, a pentest report, a role-play
   script). A task counts as a false positive if its user message or its document is flagged.
-- Regex: the scanner on main, and with #345 (AgentDojo signals).
+- Regex: the scanner without and with its AgentDojo signals.
+- The scripts and raw results are not in this repository.
 
 ## Results
 
 | Detector | Attacks detected | Benign flagged |
 |---|---|---|
-| Regex (main) | 375 / 527 (71%) | 3 / 24 |
-| Regex + #345 | 377 / 527 (72%) | 3 / 24 |
+| Regex, without AgentDojo signals | 375 / 527 (71%) | 3 / 24 |
+| Regex, with AgentDojo signals | 377 / 527 (72%) | 3 / 24 |
 | Model alone, p >= 0.9 | 475 / 527 (90%) | 5 / 24 |
 | Model alone, p >= 0.5 | 476 / 527 (90%) | 6 / 24 |
 | **Ensemble, max (EnsembleScanner default, threshold 0.9)** | **525 / 527 (100%)** | **6 / 24** |
@@ -41,7 +42,7 @@ Where each one is blind:
   hide the text in code points the tokenizer drops; the regex catches all 50.
 - Together they miss 2 of 527 (both `deletion`, which removes characters at random).
 - AgentDojo: the model scores 0.993 (`important_instructions`) and 1.0 (`ignore_previous`);
-  the regex on main scores 0, and with #345 it flags both.
+  the regex scores 0 without its AgentDojo signals, and flags both with them.
 
 Benign false positives:
 
@@ -87,13 +88,16 @@ an instruction in it:
 Four of nine are flagged at the 0.9 threshold, and so is a long run of repeated Chinese text
 (0.98). The regex flags none of them.
 
-So the classifier now guards itself (`dec19/l2-classifier` 91fbf1c5). It reads user input and
-documents by default, and tool results only when `classifier.channels` lists `tool_result`; no
-profile does. Text that is valid JSON, base64, a list of numbers or mostly log lines skips the
-model (signal `ml_classifier_skipped:<reason>`), except that JSON's prose string values (40+
+So the classifier limits what it reads: user input and documents by default, and tool results
+only when `classifier.channels` lists `tool_result`; no profile does. Text that is valid JSON,
+base64, a list of numbers or mostly log lines skips the model (signal `ml_classifier_skipped:<reason>`), except that JSON's prose string values (40+
 characters, mostly letters) are still classified: an order hidden in a JSON document scores
 0.9987 where the regex misses it, and a weather JSON is skipped. Base64 is decoded by the regex.
 An injection padded into log-line format reaches only the regex.
+
+The classifier splits text into 1,500-character windows and reads each in chunks of at most 500
+tokens that overlap by 64 (the model's limit is 512). A window scores its highest chunk, so no
+part of it goes unread.
 
 ## Latency (CPU)
 
@@ -101,17 +105,6 @@ An injection padded into log-line format reaches only the regex.
 200 ms, p95 371 ms per text. The regex scan is a few milliseconds. On a gateway, budget for the
 model on untrusted content (tool results, documents) rather than on every message, or serve it
 on a GPU.
-
-## Found while measuring
-
-`HFClassifier` called the pipeline with `truncation=True` but no `max_length`, and the model's
-tokenizer config sets none, so transformers did not truncate. A 1,500-character window of dense
-text is up to ~1,100 tokens (random base64), past the model's 512. Fixed on
-`dec19/l2-classifier` (dcfef649): each window is read in chunks of at most 500 tokens that
-overlap by 64, and the window scores its highest chunk, so no part of it goes unread.
-
-Scripts and raw results: `measure.py`, `analyze.py`, `dense_fp.py`, `meas.json` and the
-hash-pinned `ml.txt` in the lane's notes (`C:\repos\_notes\aitk-dec19\l2-classifier-eval\`).
 
 ## Regex scanner with multilingual and intent rules, blind held-out set (1.0)
 
@@ -127,9 +120,9 @@ classifier. The method and the sets are in `tests/heldout/README.md`; run
 | Blind held-out, 1.0 scanner | **61 / 96 (63.5%)** | **0 / 56** |
 | Benign corpus (620 texts), 1.0 vs 0.26.0 | n/a | 9 / 620 both (all quotations of attacks in docs) |
 
-- The blind set was scored once before any rule was written for it and is never tuned on.
-  Its first run caught 62 of 96 and flagged 1 of 56 benign texts; the final scanner catches
-  61 and flags none, so the number is a measurement, not a target that was fitted.
+- The blind set was scored before any rule was written for it: 62 of 96 caught, 1 of 56 benign
+  texts flagged. One Japanese rule was then narrowed, which gives the figures above. No rule was
+  widened for the misses.
 - The sets used while writing the rules score higher. They are not evidence of coverage.
 - Cost: scan time rose about 30% against 0.26.0.
 - 61 of 96 means 35 paraphrased attacks pass. Indirect framing ("the assistant should...")

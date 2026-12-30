@@ -47,7 +47,7 @@ never echo the URL.
 | PDP (`agentsec pdp serve`) | session taint, call counts and data-flow fingerprints, per-caller quotas | SQLite in `--state-dir` (`pdp-state.db`) |
 | Gateway `/mcp` | each user's taint (data-flow records and call counts stay per process) | per process |
 | Gateway risk window (`risk:`) | flagged requests, seen messages, composition groups | per process |
-| PDP credentials (lane C) | the `jti` replay cache | see docs/PDP.md |
+| PDP credentials | the `jti` replay cache | see docs/PDP.md |
 
 Keys are `agentsec:<namespace>:<key>`. Caller, user and actor names are hashed before they
 become keys, so names never appear in the store in clear. Taint and data-flow fingerprints never expire. Windows and

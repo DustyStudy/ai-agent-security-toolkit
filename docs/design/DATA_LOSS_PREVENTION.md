@@ -1,6 +1,6 @@
 # Design: data-loss prevention for credentials, non-human identities and PII
 
-Status: design approved 2026-11-23; implemented in #148, #149 and the follow-up PR. The admin dashboard named below was removed in 0.26.0; use `/metrics` (`agentsec_gateway_dlp_matches_total`, see [docs/GATEWAY.md](../GATEWAY.md#metrics-and-readiness)); the Grafana example has no DLP panel. Owner: TBD.
+Status: design approved 2026-11-23; implemented. The admin dashboard named below was removed in 0.26.0; use `/metrics` (`agentsec_gateway_dlp_matches_total`, see [docs/GATEWAY.md](../GATEWAY.md#metrics-and-readiness)); the Grafana example has no DLP panel. Owner: TBD.
 
 ## Problem
 
@@ -49,7 +49,7 @@ On every text surface, a credential field, `Authorization`/`Proxy-Authorization`
 
 ### Detector changes
 
-The existing rules are kept as they are: they have a long tail of regression tests and ReDoS fixes. Changes:
+The existing rules and their tests are kept as they are. Changes:
 
 - **`email` (new, `pii`).** Local part 1-64 characters from the RFC 5322 atom set, `@`, a domain of dot-separated labels (each 1-63, total up to 253) ending in a 2-63 letter TLD. Bounded quantifiers and possessive groups, so it stays linear on `a@a@a@...`. Not added to the audit log's always-on redaction (see "Audit records").
 - **`payment_card`: cut false positives.** Today any 13-19 digit run that passes Luhn matches, so one random order number or timestamp in ten is a "card". Add: a known issuer prefix (4; 51-55 and 2221-2720; 34, 37; 6011, 644-649, 65; 35; 30, 36, 38, 39; 62), a length valid for that issuer, and consistent separators (all spaces, all dashes, or none, in 4-digit groups or the Amex 4-6-5 shape).
@@ -187,7 +187,7 @@ What is never recorded: the value, any prefix or suffix of it (`Finding.preview(
 
 **Fingerprint.** Analysts need to tell "the same key leaked 40 times" from "40 different keys". A plain SHA-256 cannot be used: there are only about 10^9 SSNs and a similar number of plausible card numbers, so an unkeyed hash is reversed by brute force in minutes. The fingerprint is HMAC-SHA256 of the matched span with `fingerprint_key` (an `env:` or `file:` reference resolved by the existing `resolve_secret`, at least 32 bytes), truncated to 64 bits. Without a key, the `fingerprint` field is omitted and the gateway logs a startup warning; it does not invent a per-process key, because fingerprints that change on restart mislead more than they help. Rotating the key breaks correlation across the rotation, which is acceptable and documented.
 
-**Email in the audit log.** The audit logger's always-on redaction does not gain the `email` rule, because the OIDC user (`actor`) is often an email address and redacting it would break attribution. Instead, email addresses in logged content (data values, not `actor`, `session_id` or `event`) are replaced. With `fingerprint_key` set they become `[EMAIL:hmac-sha256:<16 hex>]`, the same value as that address's DLP fingerprint, so repeats correlate. Without a key they become `[REDACTED:email]`, never an unkeyed hash, which anyone who guesses an address could confirm. Approved by Dusty on 2026-11-23.
+**Email in the audit log.** The audit logger's always-on redaction does not gain the `email` rule, because the OIDC user (`actor`) is often an email address and redacting it would break attribution. Instead, email addresses in logged content (data values, not `actor`, `session_id` or `event`) are replaced. With `fingerprint_key` set they become `[EMAIL:hmac-sha256:<16 hex>]`, the same value as that address's DLP fingerprint, so repeats correlate. Without a key they become `[REDACTED:email]`, never an unkeyed hash, which anyone who guesses an address could confirm.
 
 **SIEM and metrics.** CEF severity: `dlp_match` 7 when `action` is `block`, 5 for `redact`, 3 for `monitor` and `allowed`. Metrics: `agentsec_gateway_dlp_matches_total{category,surface,action}` (no `kind` label, to keep cardinality bounded with custom detectors). The dashboard gets one row per category with block/redact/monitor counts.
 
@@ -204,7 +204,7 @@ Measured on the cloud dev container (Python 3.13) with the current rule set: `fi
 ## Limits
 
 - **Encoding and splitting.** A model told to base64 a key, space out a card number, or send an SSN in two tool calls defeats any pattern check. Taint gating (deny side-effecting tools after untrusted input) and egress rules remain the main controls against a determined injection. DLP stops the common accidental and naive cases and leaves an audit trail.
-- **Encoded text in the library.** `DlpPolicy.scan`, `scan_args` and `redact_text` read text as written: a percent-encoded label (`password%3D...` in a URL or form body), a `\uXXXX`-escaped JSON key (`{"password": ...}`) or an HTML entity (`password&#61;...`) is not decoded first. The gateway decodes its outbound bodies before DLP; a direct library caller that passes encoded text should decode it first. Decoding inside the scanner needs an offset map for every decoder and was left out of round 32.
+- **Encoded text in the library.** `DlpPolicy.scan`, `scan_args` and `redact_text` read text as written: a percent-encoded label (`password%3D...` in a URL or form body), a `\uXXXX`-escaped JSON key (`{"password": ...}`) or an HTML entity (`password&#61;...`) is not decoded first. The gateway decodes its outbound bodies before DLP; a direct library caller that passes encoded text should decode it first. Decoding inside the scanner needs an offset map for every decoder and is not done.
 - **Text in a JSON string.** A quoted string that holds an escaped line break or tab and a word such as `password`, `token` or `key`, or a command that takes a password and an option (`curl -s`, `mysql -h db`, `docker login -u x`; also SQL*Plus `connect u/x@db`) or a `.pgpass` line (a file or a command's output in a tool's JSON answer, or the Python `repr` of a text or bytes) is also read as the text it stands for, up to 3 levels deep, so tables, YAML and heredocs in it are found as they are outside JSON, with the same false positives. JSON in single quotes (`curl -d '{...}'`, SQL, YAML) is read so too; JSON in a CSV cell, with its quotes doubled, is not, nor is JSON in an HTML page with its quotes as `&quot;`: a table or a later line there can keep its secret, and of two credentials on neighbouring lines the second can be delivered. This is a second read of that string: a scan of a JSON answer that is one such string takes about twice as long as without it (100 KB of source code: 0.25 s, not 0.14 s).
 - **Control characters that separate fields.** A value is read with U+001C to U+001F dropped, as a client shows it, so columns separated by them can read as one value (`4111`, `1111`, `1111`, `1111` is a card, as it is with spaces between), and a secret right before one is redacted with the text after it. NUL separates fields (`find -print0`), so a secret that is already complete before a NUL ends there: when a token of variable length is split by a NUL past its shortest valid form, the first part is redacted and the rest, which reads the same as a next field, stays. Only vendor tokens, JWTs, bearer tokens, SSNs and cards are looked for across a NUL.
 - **Name/value objects with many fields.** `{"name": "DB_PASSWORD", ..., "value": "x"}` text is paired across at most 32 other fields between the two keys; more fields than that hide the pairing from the text rules, as does a field nested more than 3 levels deep. In YAML (`- name: DB_PASSWORD` ... `value: x`) at most 16 lines may sit between the two keys (a nested list deeper than the entry's dash, anchors and tags on the name, and quoted keys are read; the value may be a block scalar, a plain scalar on the next lines or a quoted string across lines). An inline value also withholds up to 256 following lines indented deeper than the entry's keys: a plain scalar's continuation lines, or a quoted value's lines past the 4096-character cap. A credential key's plain value at a line's start (`password: x`, also under a parent key or a `- ` entry) withholds up to 256 following lines indented deeper than the key that each hold one token (no blank inside, not a `#` comment), so a stack trace or a comment under `Password: expired` stays; `KEY=x` lines have no continuation. Dicts passed to `scan_args` are paired structurally, with no such limit.
@@ -247,7 +247,7 @@ All hermetic. Every secret-looking test value is built at test time (concatenati
 
 ## Phasing
 
-Phase 1 shipped in #148 (detectors, `DlpPolicy`, allowlist, `output` and `tool_args`, gateway config). Phase 2 adds the `tool_results` and `upstream` surfaces, `on_pii`, metrics and per-group email keys in the audit log; the dashboard row, custom detectors and `agentsec dlp hash` followed.
+Phase 1 is the core (detectors, `DlpPolicy`, allowlist, `output` and `tool_args`, gateway config). Phase 2 adds the `tool_results` and `upstream` surfaces, `on_pii`, metrics and per-group email keys in the audit log; the dashboard row, custom detectors and `agentsec dlp hash` followed.
 
 1. `dlp.py` (category map, `DlpPolicy`, single-pass scan, audit events, fingerprint), detector changes, `ToolGuard(dlp=...)` and `OutputGuard.default(dlp=...)` for library users, with tests and benchmarks.
 2. Gateway: `dlp` in bundle entries and single-policy config, `tool_results` and `upstream` surfaces, `on_pii`, metrics, CEF, dashboard row.
@@ -256,7 +256,7 @@ Phase 1 shipped in #148 (detectors, `DlpPolicy`, allowlist, `output` and `tool_a
 
 ## Decisions
 
-Approved by Dusty on 2026-11-23 (the proposed answer to each open question):
+Approved 2026-11-23:
 
 1. **Email in answers**: `monitor` by default. Operators switch it to `redact` per kind.
 2. **Redact in tool arguments**: always treated as `block`. There is no per-tool opt-in.

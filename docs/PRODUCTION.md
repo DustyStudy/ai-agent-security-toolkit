@@ -63,7 +63,7 @@ Run the gateway as a StatefulSet from `deploy/helm/agentsec-gateway` (per-replic
 
 ## Performance
 
-The overhead is small next to most model calls, which take hundreds of milliseconds to seconds, but the text scanners are no longer negligible. Measured with [`scripts/bench_overhead.py`](../scripts/bench_overhead.py) on agentsec 0.21.0 on 2026-12-14 (Python 3.12.10, Windows 11, a laptop with nothing else running), on benign text:
+The overhead is small next to most model calls, which take hundreds of milliseconds to seconds, but the text scanners are not negligible. Measured with [`scripts/bench_overhead.py`](../scripts/bench_overhead.py) on agentsec 0.21.0 on 2026-12-14 (Python 3.12.10, Windows 11, a laptop with nothing else running), on benign text:
 
 | Operation | median (us) | p95 (us) |
 |---|---:|---:|
@@ -80,7 +80,7 @@ The overhead is small next to most model calls, which take hundreds of milliseco
 | `AuditLogger.log` (memory sink) | 313.7 | 317.1 |
 | `AuditLogger.log` (file sink, no fsync) | 500.9 | 516.4 |
 
-These are 2.5x to 50x the figures measured on the code that became 0.2.0 (for example `redact_text` on 4 KB: 0.5 ms then, 12 ms now): the argument checks, scanner, redaction and audit-redaction rules grew with every review round, and each text rule is another pass over the text. Re-run the benchmark on your hardware; these numbers are indicative, not a guarantee.
+Each text rule is another pass over the text, so the cost of the argument checks, scanner, redaction and audit redaction grows with the rule set. Re-run the benchmark on your hardware; these numbers are indicative, not a guarantee.
 
 Scanning and output validation scale with text length; the tool guard does not. `FileSink` does a small synchronous append, so in async code that is latency-sensitive use a queue-backed `CallbackSink`. Turning on `fsync` trades throughput for durability. With a size limit, the record that closes a full file waits for one sync of that file to disk.
 

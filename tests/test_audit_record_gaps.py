@@ -71,6 +71,17 @@ def test_unregistered_tool_is_recorded_as_blocked(api, is_async, profile, name, 
     assert session.tainted == (let_through and name != "ask")
 
 
+def test_unregistered_tool_keeps_the_policys_own_reason_code():
+    tools = {"ask": {"require_approval": True, "allow_extra_args": True}}
+    policy = {"profile": "monitor", "tools": tools}
+    guard, sink = _guard(policy, policy_hook=lambda c, d: False)
+    guard.authorize(ToolCall("ask", {}), Session(), registered=False)
+    assert _decision(sink)["reason_code"] == "policy.external_deny"
+    guard, sink = _guard(policy)
+    guard.authorize(ToolCall("ask", {"a": "../../etc/passwd"}), Session(), registered=False)
+    assert _decision(sink)["reason_code"] == "arg.traversal"
+
+
 # ------------------------------------------------- non-object arguments under profile: monitor
 @pytest.mark.parametrize("is_async", [False, True])
 @pytest.mark.parametrize("flow", [True, False])

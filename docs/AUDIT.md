@@ -361,6 +361,7 @@ storing the value, `Violation.detail` can carry a fingerprint:
 - `tool_request` records log each `type: url` argument as `url_hmac:<16 hex>` (the same value),
   or as `[url withheld]` without a key, in place of the earlier `sha256:<64 hex>`.
   Arguments that are not an object, or a URL argument that is not a string, are always withheld.
+  For a tool without URL arguments, text sent in place of an object is logged in a list (`["text"]`).
 
 Each is the first 16 hex characters of HMAC-SHA256 under a key derived from `dlp.fingerprint_key`:
 `HMAC-SHA256(fingerprint_key, "agentsec-redact-v1")`. The separate label means they never equal the DLP

@@ -76,7 +76,9 @@ class Decision:
         """Dotted code of the reason that decided, e.g. ``tool.undeclared``; None when allowed."""
         if self.verdict == Verdict.ALLOW and not self.would_block:
             return None
-        codes = [reason_code(r) for r in self.reasons]
+        # A missing function is appended after the policy's own reasons: it decides only alone.
+        own = [r for r in self.reasons if r != _UNREGISTERED] or self.reasons
+        codes = [reason_code(r) for r in own]
         # An approver's or external policy's answer is appended last and is what decided.
         if codes and codes[-1].split(".")[0] in ("approval", "policy"):
             return codes[-1]

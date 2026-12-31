@@ -145,7 +145,6 @@ _REFUSED = [
     (_ANTHROPIC, {"type": "tool_use", "id": "c", "name": "send", "input": "text"}),
     (_ANTHROPIC, {"type": "tool_use", "id": "c", "name": "send", "input": [["a", 1], 2]}),
     (_ANTHROPIC, {"type": "tool_use", "id": "c", "name": "nope", "input": []}),
-    (_ANTHROPIC, {"type": "tool_use", "id": "c", "name": "post", "input": []}),
     (_ANTHROPIC, {"type": "tool_use", "id": "c", "input": {}}),
     (_ANTHROPIC, "not a dict"),
 ]
@@ -156,7 +155,7 @@ _REFUSED = [
 @pytest.mark.parametrize(("api", "entry"), _REFUSED)
 def test_malformed_call_leaves_one_block_record(api, entry, profile, is_async):
     sink, session, ran = MemorySink(), Session(), []
-    tools = {"send": {"allow_extra_args": True}, "post": {"side_effects": True}}
+    tools = {"send": {"allow_extra_args": True}}
     policy = Policy.from_dict({"profile": profile, "tools": tools})
     guard = ToolGuard(policy, audit=AuditLogger(sink))
     registry = dict.fromkeys(tools, lambda **kw: ran.append(kw))
@@ -196,9 +195,58 @@ def test_monitor_still_runs_anthropic_input_that_converts_to_an_object(raw, kwar
     assert (record["action"], record["would_block"]) == ("log", True)
 
 
+def _tool_use(name, raw):
+    return {"type": "tool_use", "id": name, "name": name, "input": raw}
+
+
+def _anthropic(guard, session, blocks, registry, is_async):
+    if is_async:
+        return asyncio.run(arun_anthropic_tool_uses(guard, session, blocks, registry))
+    return run_anthropic_tool_uses(guard, session, blocks, registry)
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize(("raw", "kwargs"), [("", {}), ([], {}), ([["a", 1]], {"a": 1})])
+@pytest.mark.parametrize(
+    ("first", "flow", "extra"),
+    [
+        ("fetch", {}, {}),  # tainted: the commit skips the value-label check
+        ("fetch", {"value_labels": False}, {}),
+        ("secret", {}, {}),
+        ("secret", {"value_labels": False}, {}),  # the data-flow check reads the arguments
+        ("plain", {}, {"max_total_calls": 1}),
+        ("plain", {}, {}),
+    ],
+)
+def test_monitor_runs_convertible_input_after_other_calls(
+    first, flow, extra, raw, kwargs, is_async
+):
+    sink, session, ran = MemorySink(), Session(), []
+    tools = {
+        "fetch": {"returns_untrusted": True},
+        "secret": {"returns_sensitive": True},
+        "plain": {},
+        "post": {"side_effects": True, "public_sink": True, "allow_extra_args": True},
+    }
+    policy = Policy.from_dict({"profile": "monitor", "flow": flow, "tools": tools, **extra})
+    guard = ToolGuard(policy, audit=AuditLogger(sink))
+    registry = dict.fromkeys(tools, lambda **kw: "secretvalue-1234567890")
+    registry["post"] = lambda **kw: ran.append(kw)
+    _anthropic(guard, session, [_tool_use(first, {})], registry, is_async)
+    sink.records.clear()
+    _anthropic(guard, session, [_tool_use("post", raw)], registry, is_async)
+    assert ran == [kwargs]
+    assert [r["event"] for r in sink.records] == ["tool_request", "tool_decision", "tool_result"]
+    assert (sink.records[1]["action"], sink.records[1]["would_block"]) == ("log", True)
+    assert session.total_calls == 2
+
+
 def test_a_refused_call_does_not_taint_or_count_and_needs_no_session():
-    sink = MemorySink()
-    guard = _guard(sink)
+    tools = {
+        "fetch": {"returns_untrusted": True, "allow_extra_args": True},
+        "send": {"side_effects": True},
+    }
+    guard = ToolGuard(Policy.from_dict({"tools": tools, "max_total_calls": 1}))
     bad = {"id": "1", "function": {"name": "fetch", "arguments": {"a": 1}}}
     good = {"id": "2", "function": {"name": "send", "arguments": "{}"}}
     out = run_openai_tool_calls(guard, None, [bad, good], {"send": lambda: "sent"})  # type: ignore[arg-type]
@@ -207,3 +255,55 @@ def test_a_refused_call_does_not_taint_or_count_and_needs_no_session():
         "sent",
     ]
     assert not guard.default_session.tainted
+    assert guard.default_session.total_calls == 1
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+def test_a_failing_audit_sink_keeps_the_results_of_the_batch(is_async):
+    class Failing(MemorySink):
+        def write(self, record):
+            if record["data"].get("tool") == "send":
+                raise OSError("disk full")
+            super().write(record)
+
+    ran: list[str] = []
+    guard = ToolGuard(
+        Policy.from_dict({"tools": {"fetch": {}, "send": {}}}), audit=AuditLogger(Failing())
+    )
+    registry = {"fetch": lambda: ran.append("fetch") or "page", "send": lambda: ran.append("send")}
+    blocks = [_tool_use("fetch", {}), _tool_use("send", "text")]
+    out = _anthropic(guard, Session(), blocks, registry, is_async)
+    assert ran == ["fetch"]
+    assert out[0]["content"] == "page"
+    assert out[1]["is_error"]
+
+
+def test_a_call_refused_inside_an_approver_has_its_own_call_id():
+    sink, session = MemorySink(), Session()
+    tools = {"look": {}, "send": {"require_approval": True}}
+
+    async def approver(call, decision):
+        inner = {"id": "i", "function": {"name": "look", "arguments": "[1]"}}
+        await arun_openai_tool_calls(guard, session, [inner], {"look": lambda: "x"})
+        return True
+
+    guard = ToolGuard(
+        Policy.from_dict({"tools": tools}), approver=approver, audit=AuditLogger(sink)
+    )
+    outer = {"id": "o", "function": {"name": "send", "arguments": "{}"}}
+    asyncio.run(arun_openai_tool_calls(guard, session, [outer], {"send": lambda: "sent"}))
+    ids = {
+        name: {r["data"]["call_id"] for r in sink.records if r["data"].get("tool") == name}
+        for name in tools
+    }
+    assert len(ids["look"]) == len(ids["send"]) == 1
+    assert ids["look"] != ids["send"]
+
+
+def test_execute_still_works_when_a_subclass_overrides_authorize_without_refuse():
+    class Custom(ToolGuard):
+        def authorize(self, call, session=None):  # type: ignore[override]
+            return super().authorize(call, session)
+
+    guard = Custom(Policy.from_dict({"tools": {"fetch": {}}}))
+    assert guard.execute(ToolCall("fetch", {}), lambda: "page") == "page"

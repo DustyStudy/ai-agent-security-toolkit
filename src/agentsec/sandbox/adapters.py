@@ -20,7 +20,15 @@ from typing import Any
 
 from agentsec import metrics
 from agentsec.middleware.redact import redact_text
-from agentsec.sandbox.guard import Decision, Session, ToolDenied, ToolGuard, Verdict
+from agentsec.sandbox.guard import (
+    _CALL_ID,
+    Decision,
+    Session,
+    ToolDenied,
+    ToolGuard,
+    Verdict,
+    _scope,
+)
 from agentsec.types import ToolCall
 
 ToolRegistry = Mapping[str, Callable[..., Any]]
@@ -60,28 +68,29 @@ _NO_NAME = "tool name must be a non-empty string"
 _NOT_OBJECT = "arguments must be an object"
 
 
-def _monitor_runs(
-    guard: ToolGuard, session: Session, registry: ToolRegistry, call: ToolCall
-) -> bool:
-    """Whether ``profile: monitor`` runs ``call`` although its arguments are not an object:
-    the guard passes a declared tool ``dict(arguments)``, which accepts ``""``, ``[]`` and pairs."""
-    rule = guard.policy.tools.get(call.name)
-    if not guard.policy.monitor or rule is None or call.name not in registry:
-        return False
-    if (rule.side_effects or rule.public_sink) and guard._labels(session) is not None:
-        return False  # the value-label check raises on them, so the tool never ran
+def _as_object(guard: ToolGuard, registry: ToolRegistry, call: ToolCall) -> ToolCall:
+    """``profile: monitor`` never blocks, so arguments ``dict()`` accepts (``""``, ``[]``, pairs)
+    become the object the tool gets, and the guard judges that. Any other ``call`` as it is."""
+    if (
+        isinstance(call.arguments, Mapping)
+        or not guard.policy.monitor
+        or call.name not in guard.policy.tools
+        or registry.get(call.name) is None
+    ):
+        return call
     try:
-        return all(isinstance(key, str) for key in dict(call.arguments))
+        arguments = dict(call.arguments)
     except (TypeError, ValueError):
-        return False
+        return call
+    if not all(isinstance(key, str) for key in arguments):
+        return call
+    return ToolCall(name=call.name, arguments=arguments, id=call.id)
 
 
-def _malformed(
-    guard: ToolGuard, session: Session, registry: ToolRegistry, call: ToolCall
-) -> str | None:
+def _malformed(registry: ToolRegistry, call: ToolCall) -> str | None:
     """Why ``call`` cannot run whatever the policy says, or ``None``."""
     if not isinstance(call.arguments, Mapping):
-        return None if _monitor_runs(guard, session, registry, call) else _NOT_OBJECT
+        return _NOT_OBJECT
     return _NO_NAME if not call.name and call.name not in registry else None
 
 
@@ -96,17 +105,17 @@ def _refuse(guard: ToolGuard, session: Session, call: ToolCall, reason: str) -> 
     decision = Decision(Verdict.DENY, call.name, (reason,))
     metrics.record_decision("toolguard", decision.action, decision.reason_code, 0.0)
     fields = {"action": decision.action, "reason_code": decision.reason_code}
-    guard._audit(
-        "tool_decision",
-        session,
-        fields,
-        tool=call.name,
-        verdict=decision.verdict.value,
-        reasons=[reason],
-        arguments=guard.logged_arguments(call),
-        call_id=uuid.uuid4().hex,
-        **fields,
-    )
+    with _scope(_CALL_ID, uuid.uuid4().hex):  # not the id of a call whose approver runs this one
+        guard._audit(
+            "tool_decision",
+            session,
+            fields,
+            tool=call.name,
+            verdict=decision.verdict.value,
+            reasons=[reason],
+            arguments=guard.logged_arguments(call),
+            **fields,
+        )
     return decision
 
 
@@ -118,14 +127,20 @@ def _run(
 ) -> tuple[str, bool]:
     """Return ``(content, is_error)``. Denials become error text the model can read."""
     session = session or guard.default_session
-    if (why := _malformed(guard, session, registry, call)) is not None:
-        return _refusal(ToolDenied(_refuse(guard, session, call, why)))
+    raw, call = call, _as_object(guard, registry, call)
+    why = _malformed(registry, call)
     fn = registry.get(call.name)
     if fn is None:
+        if why is not None:
+            return _refusal(ToolDenied(_refuse(guard, session, call, why)))
         # Still authorize so unknown tools are audited and denied by policy.
         return _unregistered(guard.authorize(call, session))
     try:
-        return _to_text(guard.execute(call, fn, session)), False
+        if why is not None:
+            raise ToolDenied(_refuse(guard, session, call, why))
+        # A converted call runs, but the record still says that the other profiles refuse it.
+        extra = {} if call is raw else {"refuse": _NOT_OBJECT}
+        return _to_text(guard.execute(call, fn, session, **extra)), False
     except ToolDenied as exc:
         return _refusal(exc)
     except Exception as exc:  # noqa: BLE001 - tool failures are reported to the model, not raised
@@ -140,13 +155,19 @@ async def _arun(
 ) -> tuple[str, bool]:
     """Async form of :func:`_run`."""
     session = session or guard.default_session
-    if (why := _malformed(guard, session, registry, call)) is not None:
-        return _refusal(ToolDenied(await asyncio.to_thread(_refuse, guard, session, call, why)))
+    raw, call = call, _as_object(guard, registry, call)
+    why = _malformed(registry, call)
     fn = registry.get(call.name)
     if fn is None:
+        if why is not None:
+            return _refusal(ToolDenied(await asyncio.to_thread(_refuse, guard, session, call, why)))
         return _unregistered(await guard.aauthorize(call, session))
     try:
-        return _to_text(await guard.aexecute(call, fn, session)), False
+        if why is not None:
+            raise ToolDenied(await asyncio.to_thread(_refuse, guard, session, call, why))
+        # A converted call runs, but the record still says that the other profiles refuse it.
+        extra = {} if call is raw else {"refuse": _NOT_OBJECT}
+        return _to_text(await guard.aexecute(call, fn, session, **extra)), False
     except ToolDenied as exc:
         return _refusal(exc)
     except Exception as exc:  # noqa: BLE001 - tool failures are reported to the model, not raised

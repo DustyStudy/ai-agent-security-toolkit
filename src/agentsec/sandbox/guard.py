@@ -1299,14 +1299,22 @@ class ToolGuard:
         )
 
     def execute(
-        self, call: ToolCall, fn: Callable[..., Any], session: Session | None = None
+        self,
+        call: ToolCall,
+        fn: Callable[..., Any],
+        session: Session | None = None,
+        refuse: str | None = None,
     ) -> Any:
-        """Authorize then run ``fn(**call.arguments)``. Raises :class:`ToolDenied`."""
+        """Authorize then run ``fn(**call.arguments)``. Raises :class:`ToolDenied`.
+
+        ``refuse``: as for :meth:`authorize`."""
         session = session or self.default_session
         call = self._snapshot(call)
         cid = uuid.uuid4().hex
         with _scope(_HANDOFF, cid):
-            decision = self.authorize(call, session)
+            # Passed only when set: a subclass may override authorize(call, session).
+            extra = {} if refuse is None else {"refuse": refuse}
+            decision = self.authorize(call, session, **extra)
         if not decision.allowed:
             raise ToolDenied(decision)
         rule = self._rule(call.name)

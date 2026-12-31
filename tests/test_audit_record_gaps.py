@@ -47,7 +47,7 @@ def _adapter_call(guard, session, api, is_async, name):
 @pytest.mark.parametrize(
     ("profile", "name", "code", "text"),
     [
-        ("monitor", "nope", "tool.unregistered", "no implementation registered"),
+        ("monitor", "nope", "tool.undeclared", "no implementation registered"),
         ("monitor", "fetch", "tool.unregistered", "no implementation registered"),
         ("balanced", "fetch", "tool.unregistered", "no implementation registered"),
         ("balanced", "ask", "tool.unregistered", "no implementation registered"),
@@ -66,7 +66,7 @@ def test_unregistered_tool_is_recorded_as_blocked(api, is_async, profile, name, 
         assert "tool not in policy (default deny)" in record["data"]["reasons"]
     assert learn(sink.records)["tools"] == {}
     # Which later calls run must not change: it still counts and taints as before.
-    let_through = code == "tool.unregistered"
+    let_through = text == "no implementation registered"
     assert session.total_calls == let_through
     assert session.tainted == (let_through and name != "ask")
 
@@ -114,9 +114,6 @@ def test_monitor_still_runs_empty_arguments_no_flow_check_reads():
         "",
         None,
         5,
-        # how the audit log writes a string past its length limits
-        {"sha256": "0" * 64, "length": 900},
-        {"truncated": "abc", "sha256": "0" * 64, "length": 90_000},
     ],
 )
 def test_logged_non_object_arguments_are_not_replayed_or_learned_as_empty(arguments):
@@ -139,6 +136,19 @@ def test_long_malformed_arguments_are_replayed_as_malformed():
         guard = ToolGuard(policy, audit=logger)
         guard.authorize(ToolCall("send", "word " * 20_000), Session())  # type: ignore[arg-type]
     assert replay(policy, sink.records)["reason_codes"] == {"tool.malformed": 2}
+
+
+def test_a_real_call_with_sha256_and_length_arguments_is_replayed_and_learned():
+    guard, sink = _guard({"tools": {"check": {"allow_extra_args": True}}})
+    guard.authorize(ToolCall("check", {"sha256": "ab" * 32, "length": 900}), Session())
+    assert replay(guard.policy, sink.records)["actions"] == {"allow": 1}
+    assert set(learn(sink.records)["tools"]["check"]["args"]) == {"sha256", "length"}
+
+
+def test_monitor_does_not_learn_an_undeclared_tool_from_long_malformed_arguments():
+    guard, sink = _guard({"profile": "monitor", "tools": {}})
+    guard.authorize(ToolCall("send", "word " * 20_000), Session())  # type: ignore[arg-type]
+    assert learn(sink.records)["tools"] == {}
 
 
 # ---------------------------------------------------------------- URL arguments in the log
@@ -170,4 +180,4 @@ def test_no_record_holds_the_url_of_malformed_arguments(arguments, profile):
 def test_malformed_arguments_of_a_tool_without_url_arguments_stay_in_the_log():
     guard, sink = _guard({"tools": {"send": {}}})
     guard.authorize(ToolCall("send", "text"), Session())  # type: ignore[arg-type]
-    assert sink.records[0]["data"]["arguments"] == "text"
+    assert sink.records[0]["data"]["arguments"] == ["text"]

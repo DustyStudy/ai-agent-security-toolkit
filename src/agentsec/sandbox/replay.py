@@ -57,15 +57,7 @@ def read_records(path: str | Path) -> Iterator[dict[str, Any]]:
 def _logged_call(data: dict[str, Any]) -> ToolCall:
     """The logged call. Arguments that were not an object stay so: the guard denies them, while
     ``{}`` could pass."""
-    args = data.get("arguments", {})
-    if (
-        isinstance(args, dict)
-        and args.keys() - {"truncated"} == {"sha256", "length"}
-        and isinstance(args["length"], int)
-        and re.fullmatch(r"[0-9a-f]{64}", str(args["sha256"]))
-    ):
-        args = "[long text]"  # how AuditLogger writes a string past its length limits
-    return ToolCall(name=data["tool"], arguments=args)
+    return ToolCall(name=data["tool"], arguments=data.get("arguments", {}))
 
 
 def _session_of(rec: dict[str, Any]) -> str:

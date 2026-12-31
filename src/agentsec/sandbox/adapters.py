@@ -17,7 +17,7 @@ from collections.abc import Callable, Iterator, Mapping
 from typing import Any
 
 from agentsec.middleware.redact import redact_text
-from agentsec.sandbox.guard import Decision, Session, ToolDenied, ToolGuard
+from agentsec.sandbox.guard import _UNREGISTERED, Decision, Session, ToolDenied, ToolGuard
 from agentsec.types import ToolCall
 
 ToolRegistry = Mapping[str, Callable[..., Any]]
@@ -43,8 +43,7 @@ def _failure(exc: Exception) -> tuple[str, bool]:
 
 
 def _unregistered(decision: Decision) -> tuple[str, bool]:
-    unregistered = decision.reason_code == "tool.unregistered"
-    reason = "no implementation registered" if unregistered else decision.message()
+    reason = _UNREGISTERED if _UNREGISTERED in decision.reasons else decision.message()
     return f"Tool call refused: {reason}", True
 
 

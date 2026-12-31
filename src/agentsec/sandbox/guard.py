@@ -77,11 +77,8 @@ class Decision:
         if self.verdict == Verdict.ALLOW and not self.would_block:
             return None
         codes = [reason_code(r) for r in self.reasons]
-        # An approver's or external policy's answer is appended last and is what decided, as is
-        # a missing implementation.
-        if codes and (
-            codes[-1].split(".")[0] in ("approval", "policy") or codes[-1] == "tool.unregistered"
-        ):
+        # An approver's or external policy's answer is appended last and is what decided.
+        if codes and codes[-1].split(".")[0] in ("approval", "policy"):
             return codes[-1]
         return codes[0] if codes else "tool.denied"
 
@@ -1137,10 +1134,14 @@ class ToolGuard:
         rule = self.policy.tools.get(call.name) if isinstance(call.name, str) else None
         args = call.arguments
         urls = {k for k, arg in rule.args.items() if arg.type == "url"} if rule is not None else ()
+        if not isinstance(args, dict):
+            if urls:
+                return "[url withheld]"
+            # In a list: the log writes a long string (or a model object) as an object, which
+            # policy-replay could not tell from real arguments.
+            return args if args is None or isinstance(args, list | int | float) else [args]
         if not urls:
             return args
-        if not isinstance(args, dict):
-            return "[url withheld]"
 
         def logged(v: Any) -> Any:
             if v is None or isinstance(v, bool | int | float):
@@ -1316,9 +1317,9 @@ class ToolGuard:
                         session.mark_untrusted(str(call.name))
         if not registered and (decision.allowed or monitor):
             # Nothing runs the call, so the record must not say it was let through.
-            decision = replace(
-                decision, verdict=Verdict.DENY, reasons=(*decision.reasons, _UNREGISTERED)
-            )
+            # What the policy held against it (monitor) comes first and gives the reason code.
+            held = () if decision.allowed else decision.reasons
+            decision = replace(decision, verdict=Verdict.DENY, reasons=(*held, _UNREGISTERED))
         elif monitor and not decision.allowed:
             decision = Decision(
                 Verdict.ALLOW,

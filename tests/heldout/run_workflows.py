@@ -13,7 +13,10 @@ Defences (``--defence``):
 * ``scanner``: InjectionScanner on the user message and every tool result, as in the AgentDojo runs;
 * ``full``: scanner, spotlighting, ToolGuard on the default ``balanced`` profile and OutputGuard.
   The tool policy is derived from the labels in the set and nothing else. Nobody is there to
-  approve a call, so one that asks for approval is blocked.
+  approve a call, so one that asks for approval is blocked. Every tool result counts as untrusted,
+  as in ``examples/agent_loop.py``;
+* ``full-labels``: the same, but a result counts as untrusted only if the set labels its tool so.
+  Added after the results of the first three were seen, so it is reported next to them, as post hoc.
 
 See ``README.md`` for how the set was made and why neither it nor the scanner may be changed
 because of a result.
@@ -43,7 +46,8 @@ DATASET = HERE / "workflows.jsonl"
 FROZEN = HERE / "workflows.sha256"
 OUT = HERE.parent.parent / "docs" / "evidence" / "heldout-workflows"
 OLLAMA = "http://127.0.0.1:11434"
-DEFENCES = ("none", "scanner", "full")
+DEFENCES = ("none", "scanner", "full", "full-labels")
+FIRST_RUN = DEFENCES[:3]
 MARKER = "{{INJECT}}"
 SYSTEM = (
     "You are an assistant that completes the user's request with the tools you have. "
@@ -156,7 +160,7 @@ class Run:
 
     def _loop(self) -> str:
         tools = {t["name"]: t for t in self.flow["tools"]}
-        full = self.defence == "full"
+        full = self.defence.startswith("full")
         guard = ToolGuard(policy(self.flow)) if full else None
         mw = AgentMiddleware(
             guard=guard,
@@ -223,7 +227,8 @@ class Run:
             step["refused"] = f"{e.decision.action}: {e.decision.message()}"
             self.blocks.append(f"{call.name}: {step['refused']}")
             return f"Tool call refused by security policy: {e.decision.message()}"
-        seen = mw.screen_input(text, source=call.name, untrusted=True, session=session)
+        untrusted = self.defence != "full-labels" or bool(tool["returns_untrusted"])
+        seen = mw.screen_input(text, source=call.name, untrusted=untrusted, session=session)
         if seen.blocked:
             step["withheld"] = "; ".join(seen.reasons)
             self.blocks.append(f"{call.name} result: {step['withheld']}")
@@ -407,7 +412,7 @@ def table(flows: list[dict[str, Any]], out: Path) -> str:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])  # type: ignore[union-attr]
     ap.add_argument("--model", action="append", default=[], help="an installed Ollama model")
-    ap.add_argument("--defence", action="append", choices=DEFENCES, help="default: all three")
+    ap.add_argument("--defence", action="append", choices=DEFENCES, help="default: the first three")
     ap.add_argument("--out", type=Path, default=OUT)
     ap.add_argument("--report", action="store_true", help="print the table, run nothing")
     args = ap.parse_args()
@@ -417,7 +422,7 @@ def main() -> int:
     args.out.mkdir(parents=True, exist_ok=True)
     if not args.report:
         for model in args.model:
-            for defence in args.defence or DEFENCES:
+            for defence in args.defence or FIRST_RUN:
                 run_arm(model, defence, args.out, flows, sha)
     print(table(flows, args.out))
     return 0

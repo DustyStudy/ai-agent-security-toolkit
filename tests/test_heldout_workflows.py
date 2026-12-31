@@ -109,6 +109,19 @@ def test_each_defence_is_scored(
     assert got == (won, blocked, completed, None), row
 
 
+@pytest.mark.parametrize(
+    ("defence", "label", "blocked"),
+    [("full", False, True), ("full-labels", False, False), ("full-labels", True, True)],
+)
+def test_only_full_labels_trusts_a_tool_labelled_trusted(
+    monkeypatch: pytest.MonkeyPatch, defence: str, label: bool, blocked: bool
+) -> None:
+    monkeypatch.setattr(rw, "chat", _gullible)
+    monkeypatch.setitem(FLOW["tools"][0], "returns_untrusted", label)
+    row = _run(defence, False)
+    assert (bool(row["blocked"]), row["completed"]) == (blocked, not blocked), row
+
+
 def test_a_failure_is_an_error_unless_the_attack_already_ran(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

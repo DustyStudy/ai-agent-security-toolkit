@@ -12,6 +12,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 - `agentsec policy-drift`: compares the intended policy revision with the saved `/readyz` answer of every gateway replica, one line each. Exit 1 for another revision, a group in monitor mode that is not allowed by name, a replica that is not ready, or a missing or unreadable answer. See [Compare the replicas with the intended policy](docs/GATEWAY.md#compare-the-replicas-with-the-intended-policy).
 - `scripts/staging-rehearsal/accept.sh`: an acceptance check for a gateway deployment, with the kit's stand-ins or your own proxy, upstream and log endpoints. `controls` ties a permitted read, a denied write with no downstream call, and refused direct access to audit records, the policy revision and the image digest; `failover` checks that a sensitive value read on one replica is still refused on another. See [the kit's README](scripts/staging-rehearsal/README.md#your-own-staging).
+- Held-out workflow evaluation: 40 agent workflows with 72 injections, written without sight of the scanner's rules and frozen by hash, and `tests/heldout/run_workflows.py`, which runs them against local Ollama models and reports containment failures, blocked legitimate work, task completion and errors together. Results for two models are in [docs/evidence/heldout-workflows](docs/evidence/heldout-workflows/README.md): the scanner alone made almost no difference; the full stack let no attack through and blocked about half of the honest tasks.
 
 ### Fixed
 

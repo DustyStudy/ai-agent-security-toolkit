@@ -41,7 +41,7 @@ Status values: `PASS` (evidence attached), `FAIL`, `OPEN` (not yet run), `BLOCKE
 | R17 | Live model evaluation | Fuzz matrix against a real model | claude | PASS | Ollama `gemma4-12b-64k` on this machine, defended rerun on `21d9ea84`: AgentDojo agentsec ASR 0% in all four suites and both slack-alt templates (a rerun: the scanner was changed using these suites), workspace benign FP 3/40; fuzz `guarded:` 27/485; adaptive guarded 1/195, evasion 2/204 (all `delimiter_escape` canary echoes). Evidence in [docs/evidence/v1.0.0](docs/evidence/v1.0.0/README.md) |
 | R18 | Version set | `pyproject.toml` and `agentsec.__version__` = tag; CHANGELOG dated | claude | PASS | `pyproject.toml`, `agentsec.__version__`, the `fuzz` extra pin, both Helm charts are 1.0.1 (1.0.1 re-release; the TypeScript and Java SDKs stay 1.0.0); CHANGELOG `[1.0.1] - 2026-12-22` and `[1.0.0] - 2026-12-20` with compare links for `[Unreleased]`, `[1.0.1]` and `[1.0.0]` |
 | R19 | Release published from `main` | PR merged, tag on `main`, `release.yml` and `image.yml` succeed | maintainer | PASS | 1.0.0 is a tag only and was not published; `v1.0.1` is the published release. PR #356 merged 2026-12-22, tag `v1.0.1` on the merge commit `362777fe`; `release.yml` (run 51070782394) and `image.yml` (run 51070782371) succeeded; the GitHub release and PyPI 1.0.1 are public |
-| R20 | Staging acceptance for gateway deployments | `docs/PRODUCTION.md` acceptance in each real deployment | maintainer | BLOCKED | Per deployment. 1.0.0 changes audit keying (on by default), gateway header mode (`header_secret` required), proxy JWT (`email_verified`), PDP session keys and state, and monitor-mode consent: rehearse before rollout |
+| R20 | Staging acceptance for gateway deployments | `docs/PRODUCTION.md` acceptance in each real deployment | maintainer | BLOCKED | Per deployment. 1.0.0 changes audit keying (on by default), gateway header mode (`header_secret` required), proxy JWT (`email_verified`), PDP session keys and state, and monitor-mode consent: rehearse before rollout. Kit: `scripts/staging-rehearsal/accept.sh`; last local run 2026-12-31, below |
 
 ## Known issues
 
@@ -84,6 +84,22 @@ Mocks: every upstream, the identity proxy, the IdP and the SIEM are stand-ins; n
 
 - For HTTPS upstreams with an internal CA, set `SSL_CERT_FILE`. It works for both the model and MCP clients (GATEWAY.md, "Container image").
 - The published image's digest and attestation were not checked in this run. The deployment's R20 run must pull `ghcr.io/dustystudy/ai-agent-security-toolkit:0.15.0` and run `gh attestation verify` as in GATEWAY.md, "Container image".
+
+### Local acceptance run, 2026-12-31 (1.3.0)
+
+Kit: `scripts/staging-rehearsal`, `MODE=local`, Docker 29.10.2 (Docker Desktop on Windows), every upstream, the identity proxy, the IdP and the SIEM stand-ins. Published images, pulled by digest, `gh attestation verify` (as in GATEWAY.md) passed for both: 1.3.0 `sha256:96ef2eb2fb9252322ec28c32200f857d1d32ae5372ab78b24296e4b05806bd36`, and 1.2.0 for rollback `sha256:620d04244c857e1ef6d0fe58b8a567acf7e600a50be4e723fb357d4d10988ec2`.
+
+| Check | Result |
+|---|---|
+| Employee-side phases on 1.3.0 | PASS: identity 10/10, network 9/9, tools 5/5, secrets 2/2; the user removed from the IdP was refused |
+| `accept.sh controls` on 1.3.0, policy `bundle:1:860fd568401c8095:dad1864755c24ef0` | PASS 16/16. Read: allowed, reached the MCP server once, audit seq 90. Write: denied (`taint.side_effects`), 0 downstream calls, seq 97. Second read: seq 106. All three records came through the SIEM copy from replica `4447e01c0a6f`, whose container ran the 1.3.0 digest. Direct access to the gateway, both upstreams and one upstream by name was refused; the upstreams answered from the gateway side |
+| Audit | PASS: SIEM copy complete (297 of 297 records at the end). `audit verify --checkpoint --require-keyed` passed at 108 and 297 records, across both versions; a copy with its last record removed failed (`truncated`). The synthetic AWS key, GitHub token and SIEM token appear 0 times in the audit file, the SIEM copy and the model's log |
+| Rollback | PASS: 1.2.0 with revision 1 (smoke, tools, `accept.sh controls`) and revision 2 (smoke); revision 1 again was refused (exit 2). Forward to 1.3.0 with revision 2: all phases and `accept.sh controls` passed |
+| `accept.sh failover`, local build of `main` at `d0650142` (`sha256:989183f92c2afd36ef85ad38fa065d0ff9a2efaa3fc94634b57f09a2ac5ae7aa`, not published) | PASS 15/15 (and `controls` 16/16). Policy `bundle:1:fb91f0b879d1c6a9:db4930c8e25b659c`. The value was read on replica `49c6d82d9f2a` (seq 41), which was then killed. Replica `f7b8b53d91fb` denied it at the public sink (`flow.sensitive_to_sink`, seq 22), 0 downstream calls, and accepted harmless text. Shared state: one SQLite file |
+| `accept.sh failover` on 1.3.0 | FAIL, as expected: the value reached the MCP server. The fix is in `main` (#412), not in a release |
+| `MODE=own` | PASS 12/12 against the same stand-ins, through settings alone: another test user, both logs over HTTP with a token. A wrong policy revision, and a wrong or missing image digest, were refused |
+
+Not covered: a real IdP, network, model, MCP server or log pipeline; Redis as `state.url`; two hosts. 1.1.0 was not run. R20b (AWS) was not rerun since 0.15.0.
 
 ## Staging rehearsal on AWS (R20b)
 

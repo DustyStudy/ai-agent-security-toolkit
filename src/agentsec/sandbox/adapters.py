@@ -139,7 +139,7 @@ def _run(
         if why is not None:
             raise ToolDenied(_refuse(guard, session, call, why))
         # A converted call runs, but the record still says that the other profiles refuse it.
-        extra = {} if call is raw else {"refuse": _NOT_OBJECT}
+        extra: dict[str, Any] = {} if call is raw else {"refuse": _NOT_OBJECT}
         return _to_text(guard.execute(call, fn, session, **extra)), False
     except ToolDenied as exc:
         return _refusal(exc)
@@ -166,7 +166,7 @@ async def _arun(
         if why is not None:
             raise ToolDenied(await asyncio.to_thread(_refuse, guard, session, call, why))
         # A converted call runs, but the record still says that the other profiles refuse it.
-        extra = {} if call is raw else {"refuse": _NOT_OBJECT}
+        extra: dict[str, Any] = {} if call is raw else {"refuse": _NOT_OBJECT}
         return _to_text(await guard.aexecute(call, fn, session, **extra)), False
     except ToolDenied as exc:
         return _refusal(exc)

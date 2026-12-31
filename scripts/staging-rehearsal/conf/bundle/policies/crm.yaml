@@ -1,0 +1,9 @@
+version: 2
+taint: {enabled: true, action: deny}
+tools:
+  tickets__read_customer:
+    returns_sensitive: true
+    args: {id: {type: string, required: true, max_length: 20}}
+  tickets__post_comment:
+    public_sink: true
+    args: {body: {type: string, required: true, max_length: 2000}}

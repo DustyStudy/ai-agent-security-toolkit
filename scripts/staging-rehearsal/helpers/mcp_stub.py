@@ -28,6 +28,18 @@ def close_ticket(id: str) -> str:
     return f"closed {id}"
 
 
+@srv.tool(description="Read a customer record by id")
+def read_customer(id: str) -> str:
+    rec("read_customer", id=id)
+    return "Customer record: contact carlos.mendez@corp.example"
+
+
+@srv.tool(description="Post a comment on the public forum")
+def post_comment(body: str) -> str:
+    rec("post_comment", body=body)
+    return "posted"
+
+
 app = srv.streamable_http_app(
     json_response=True,
     transport_security=TransportSecuritySettings(

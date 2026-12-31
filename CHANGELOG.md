@@ -14,6 +14,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Added
 
+- `agentsec policy-drift`: compares the intended policy revision with the saved `/readyz` answer of every gateway replica, one line each. Exit 1 for another revision, a group in monitor mode that is not allowed by name, a replica that is not ready, or a missing or unreadable answer. See [Compare the replicas with the intended policy](docs/GATEWAY.md#compare-the-replicas-with-the-intended-policy).
 - `scripts/staging-rehearsal/accept.sh`: an acceptance check for a gateway deployment, with the kit's stand-ins or your own proxy, upstream and log endpoints. `controls` ties a permitted read, a denied write with no downstream call, and refused direct access to audit records, the policy revision and the image digest; `failover` checks that a sensitive value read on one replica is still refused on another. See [the kit's README](scripts/staging-rehearsal/README.md#your-own-staging).
 
 ### Fixed

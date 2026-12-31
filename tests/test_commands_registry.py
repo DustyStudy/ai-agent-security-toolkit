@@ -23,6 +23,7 @@ SUBCOMMANDS = [
     "serve",
     "probe-isolation",
     "bundle",
+    "policy-drift",
     "egress",
     "dlp",
     "honeytoken",

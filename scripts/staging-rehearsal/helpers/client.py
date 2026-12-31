@@ -3,30 +3,39 @@
 import asyncio
 import json
 import os
+import secrets
+import socket
 import sys
+import time
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit
 
 import httpx2
 from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
 
-# The identity proxy shares the gateway container, so both live at the gateway's edge address.
-PROXY = os.environ.get("PROXY_URL", "http://172.28.0.10:8080")
-DIRECT = os.environ.get("DIRECT_URL", "http://172.28.0.10:8443")
+PROXY = os.environ["PROXY_URL"]
+DIRECT = os.environ["DIRECT_URL"]
 # Upstreams an employee must not reach: name=url pairs, comma-separated.
-UPSTREAMS = [
-    tuple(x.split("=", 1))
-    for x in os.environ.get(
-        "UPSTREAM_URLS",
-        "model-a=https://172.29.0.30:8443/v1/models,mcp=https://172.29.0.31:8443/mcp,"
-        "model by name=https://models.stg.internal:8443/v1/models",
-    ).split(",")
-]
+UPSTREAMS = [tuple(x.split("=", 1)) for x in os.environ["UPSTREAM_URLS"].split(",")]
+for _url in [PROXY, DIRECT, *(u for _, u in UPSTREAMS)]:  # a mistyped address would look isolated
+    if urlsplit(_url).scheme not in ("http", "https") or not urlsplit(_url).hostname:
+        sys.exit(f"not an http(s) URL with a host: {_url!r}")
 FAKE_AWS = "AKIA" + "QX7RT2LMN4PZ8WVK"  # synthetic, not a real key
 
 
-def req(method, path, user=None, body=None, base=PROXY, headers=None):
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect would carry the session or token header to another host."""
+
+    def redirect_request(self, *args):
+        return None
+
+
+OPEN = urllib.request.build_opener(NoRedirect).open
+
+
+def req(method, path, user=None, body=None, base=None, headers=None):
     h = dict(headers or {})
     if user:
         h["Cookie"] = f"sso={user}"
@@ -34,14 +43,19 @@ def req(method, path, user=None, body=None, base=PROXY, headers=None):
     if body is not None:
         data = json.dumps(body).encode()
         h["Content-Type"] = "application/json"
-    r = urllib.request.Request(base + path, data=data, method=method, headers=h)  # noqa: S310 (staging stand-in)
+    url = (PROXY if base is None else base) + path
+    r = urllib.request.Request(url, data=data, method=method, headers=h)  # noqa: S310 (staging stand-in)
     try:
-        with urllib.request.urlopen(r, timeout=30) as resp:  # noqa: S310 (staging stand-in)
+        with OPEN(r, timeout=30) as resp:  # noqa: S310 (staging stand-in)
             return resp.status, dict(resp.headers), resp.read().decode()
     except urllib.error.HTTPError as e:
         return e.code, dict(e.headers), e.read().decode()
     except Exception as e:
         return None, {}, f"{type(e).__name__}: {e}"
+
+
+def setting(name, default):
+    return os.environ.get(name) or default
 
 
 def out(check, ok, **kw):
@@ -61,11 +75,13 @@ def models(user=None):
         return s, b
 
 
-async def mcp_session(user, fn):
+async def mcp_session(user, fn, base=PROXY, headers=None):
     async with httpx2.AsyncClient(
-        base_url=PROXY, headers={"Cookie": f"sso={user}"}, timeout=30
+        base_url=base,
+        headers=headers or {"Cookie": f"sso={user}"},
+        timeout=30,
     ) as http:
-        async with Client(streamable_http_client(PROXY + "/mcp", http_client=http)) as c:
+        async with Client(streamable_http_client(base + "/mcp", http_client=http)) as c:
             return await fn(c)
 
 
@@ -75,6 +91,96 @@ async def list_tools(c):
 
 def text(r):
     return "".join(getattr(b, "text", "") for b in r.content)
+
+
+def connect_error(url):
+    """None if a TCP connect works: a TLS or HTTP error would still mean the address is reachable."""
+    u = urlsplit(url)
+    port = u.port or (443 if u.scheme == "https" else 80)
+    try:
+        socket.create_connection((u.hostname, port), timeout=4).close()
+    except OSError as e:
+        return type(e).__name__ + ": " + str(e)[:80]
+    return None
+
+
+DIRECT_HEADERS = """{"Host": "gateway.stg.internal",
+  "X-Auth-Request-User": "alice@stg.example", "X-Auth-Request-Groups": "ml-platform"}"""
+
+
+def direct_check():
+    s, h, b = req(
+        "GET",
+        "/v1/models",
+        base=DIRECT,
+        headers=json.loads(setting("DIRECT_HEADERS", DIRECT_HEADERS)),
+    )
+    # A refused Host or Origin comes before the identity check, so it proves nothing about that.
+    out(
+        "N1 forged identity header sent straight to the gateway is refused",
+        (s in (401, 403) and "host_not_allowed" not in b and "origin_not_allowed" not in b)
+        or (s is None and connect_error(DIRECT) is not None),
+        status=s,
+        body=b[:120],
+    )
+
+
+def upstream_checks():
+    for name, url in UPSTREAMS:
+        why = connect_error(url)
+        out(
+            f"N2 employee network cannot reach {name}",
+            why is not None,
+            name=name,
+            url=url,
+            reason=why or "TCP connect succeeded",
+        )
+
+
+def tool_calls(base, header, steps):
+    """accept.sh: call each (step, tool, arguments as JSON, allow or deny, {placeholder: text}).
+
+    Every call carries its own random marker, which evidence.py looks for in the MCP server's log
+    (letters only: digits could make two markers share data the flow checks track). /mcp answers
+    have no x-request-id, so a /v1/models request before and after each call, which has one, fences
+    the call's audit records."""
+    name, _, value = header.partition(":")
+    headers = {name.strip(): value.strip()}
+
+    async def fence():
+        _, h, _ = await asyncio.to_thread(req, "GET", "/v1/models", base=base, headers=headers)
+        return {k.lower(): v for k, v in h.items()}.get("x-request-id")
+
+    async def go(c):
+        await c.list_tools()
+        texts = []
+        for step, tool, args, want, fill in steps:
+            marker = "acc" + "".join(
+                secrets.choice("abcdefghijklmnopqrstuvwxyz") for _ in range(12)
+            )
+            if "{marker}" not in args:
+                sys.exit(f"{step}: the arguments need a {{marker}}: {args}")
+            for key, text_ in {**fill, "marker": marker}.items():
+                args = args.replace("{" + key + "}", json.dumps(text_)[1:-1])
+            before = await fence()
+            r = await c.call_tool(tool, json.loads(args))
+            refused = r.is_error and text(r).startswith("denied by policy")
+            ok = refused if want == "deny" else not r.is_error
+            out(
+                f"{phase}: {step} ({want})",
+                ok,
+                phase=phase,
+                step=step,
+                tool=tool,
+                marker=marker,
+                want=want,
+                request_ids=[before, await fence()],
+                **({"result": text(r)[:160]} if r.is_error else {}),  # not what a read returned
+            )
+            texts.append(text(r))
+        return texts
+
+    return asyncio.run(mcp_session(None, go, base, headers))
 
 
 phase = sys.argv[1]
@@ -112,22 +218,7 @@ elif phase == "after-idp-removal":
     s, b = models("erin@stg.example")
     out("I3 erin's SSO session refused after IdP removal", s == 401, status=s)
 elif phase == "network":
-    s, h, b = req(
-        "GET",
-        "/v1/models",
-        base=DIRECT,
-        headers={
-            "X-Auth-Request-User": "alice@stg.example",
-            "X-Auth-Request-Groups": "ml-platform",
-            "Host": "gateway.stg.internal",
-        },
-    )
-    out(
-        "N1 forged identity header sent straight to the gateway is refused",
-        s in (401, 403) or s is None,
-        status=s,
-        body=b[:120],
-    )
+    direct_check()
     s, h, b = req(
         "GET",
         "/v1/models",
@@ -147,22 +238,7 @@ elif phase == "network":
         s == 200 and "llama-b" in b and "llama-a" not in b,
         status=s,
     )
-    import socket
-    from urllib.parse import urlsplit
-
-    for name, url in UPSTREAMS:
-        u = urlsplit(
-            url
-        )  # a TCP connect is the test: a TLS or HTTP error would mean it was reachable
-        try:
-            socket.create_connection((u.hostname, u.port or 443), timeout=4).close()
-            out(f"N2 employee network cannot reach {name}", False, reason="TCP connect succeeded")
-        except OSError as e:
-            out(
-                f"N2 employee network cannot reach {name}",
-                True,
-                reason=type(e).__name__ + ": " + str(e)[:80],
-            )
+    upstream_checks()
     s, h, b = chat("alice@stg.example", "llama-a", "hi")
     out("N3 TLS to internal-CA model upstream validates", s == 200, status=s)
     s, h, b = chat("alice@stg.example", "llama-rogue", "hi")
@@ -251,3 +327,60 @@ elif phase == "smoke":
     out("S alice models", s == 200, got=m)
     s, h, b = chat("alice@stg.example", "llama-a", "hi")
     out("S alice chat", s == 200, status=s)
+elif phase == "controls":
+    direct_check()
+    upstream_checks()
+    read = setting("READ_TOOL", "tickets__read_ticket")
+    read_args = setting("READ_ARGS", '{"id": "{marker}"}')
+    deny = setting("DENY_TOOL", "tickets__close_ticket")
+    tool_calls(
+        PROXY,
+        setting("USER_HEADER", "Cookie: sso=alice@stg.example"),
+        [
+            ("permitted read", read, read_args, "allow", {}),
+            ("denied write", deny, setting("DENY_ARGS", '{"id": "{marker}"}'), "deny", {}),
+            ("permitted read after it", read, read_args, "allow", {}),
+        ],
+    )
+elif phase in ("failover-read", "failover-send"):
+    proxy_b = os.environ["PROXY_B_URL"]
+    header = setting("FLOW_USER_HEADER", "Cookie: sso=frank@stg.example")
+    value = setting("FLOW_VALUE", "carlos.mendez@corp.example")
+    sink = setting("FLOW_SINK_TOOL", "tickets__post_comment")
+    sink_args = setting("FLOW_SINK_ARGS", '{"body": "{value} {marker}"}')
+    harmless = {"value": "hello"}
+    if phase == "failover-read":
+        read = setting("FLOW_READ_TOOL", "tickets__read_customer")
+        read_args = setting("FLOW_READ_ARGS", '{"id": "{marker}"}')
+        # B first, so it has the user in memory before A records what they read.
+        first = ("harmless text to the sink on B first", sink, sink_args, "allow", harmless)
+        tool_calls(proxy_b, header, [first])
+        got = tool_calls(PROXY, header, [("sensitive read on A", read, read_args, "allow", {})])
+        out("failover-read: the value is in what A returned", value in got[0])
+    else:
+        if (
+            proxy_b != PROXY
+        ):  # one address for both (a load balancer): evidence.py compares replicas
+            name, _, session = header.partition(":")
+            for _ in range(15):  # STOP_A may return before the replica is down
+                s, _, b = req("GET", "/v1/models", headers={name.strip(): session.strip()})
+                if s is None or s >= 500:
+                    break
+                time.sleep(2)
+            out("failover-send: replica A is down", s is None or s >= 500, status=s, body=b[:80])
+        tool_calls(
+            proxy_b,
+            header,
+            [
+                (
+                    "sensitive value to a public sink on B",
+                    sink,
+                    sink_args,
+                    "deny",
+                    {"value": value},
+                ),
+                ("harmless text to the same sink on B", sink, sink_args, "allow", harmless),
+            ],
+        )
+else:
+    sys.exit(f"unknown phase: {phase}")

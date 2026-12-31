@@ -45,7 +45,7 @@ never echo the URL.
 | Component | What it keeps | Default without `AGENTSEC_STATE_URL` |
 |---|---|---|
 | PDP (`agentsec pdp serve`) | session taint, call counts and data-flow fingerprints, per-caller quotas | SQLite in `--state-dir` (`pdp-state.db`) |
-| Gateway `/mcp` | each user's taint (data-flow records and call counts stay per process) | per process |
+| Gateway `/mcp` | each user's taint and data-flow fingerprints (call counts stay per process) | per process |
 | Gateway risk window (`risk:`) | flagged requests, seen messages, composition groups | per process |
 | PDP credentials | the `jti` replay cache | see docs/PDP.md |
 
@@ -120,6 +120,25 @@ That prints `True` if there was a record. Clear a session only after you have ch
 tainted it: the taint is there because the session read untrusted content. To reset every
 session at once, stop the PDP and delete `pdp-state.db`.
 
+### Clearing a gateway user
+
+A `/mcp` user's taint and data-flow records also stay until an operator clears them. Stop every
+gateway that uses the store first: a running one still holds them in memory. Then run, with the
+user name as the identity proxy sends it:
+
+```bash
+python -c "
+from agentsec.gateway.mcp_flow import clear_user
+from agentsec.state import open_store
+store = open_store('sqlite:////var/lib/agentsec/state.db', 'gateway')  # or \$AGENTSEC_STATE_URL
+print(clear_user(store, 'alice@corp.example'))
+"
+```
+
+That prints `True` if there was a record. It writes no audit record, so note who cleared whom and why.
+
+### Session leases
+
 Each session is changed under a short lease in the store, so two replicas cannot both admit
 the last call a limit allows. A crashed replica's lease runs out after 30 seconds. The lease
 is fenced by its owner token:
@@ -181,7 +200,7 @@ profiles, the server does not start.
   file.
 - The risk window counts in 16 time buckets, so its far edge moves in steps of
   `window_s / 16`.
-- On the gateway, a taint recorded during a tool call reaches the store when that request
+- On the gateway, taint or a data-flow record from a tool call reaches the store when that request
   ends. A request on another replica that starts during the call does not see it yet.
 - The SQLite store runs WAL with `synchronous=NORMAL`. A crashed or killed process loses
   nothing it wrote. A power cut or an OS crash can drop the writes of the last moments

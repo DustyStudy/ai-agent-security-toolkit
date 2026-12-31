@@ -269,6 +269,9 @@ class Session:
             object.__setattr__(self, "plan_attachment", f"{self.id}:{uuid.uuid4().hex}")
         object.__setattr__(self, name, value)
 
+    def _new_labels(self) -> ValueLabels:
+        return ValueLabels()  # a session kept in a store returns its own kind
+
     def mark_untrusted(self, source: str) -> None:
         self.tainted = True
         if source not in self.taint_sources:
@@ -872,7 +875,7 @@ class ToolGuard:
         if session.flow is None and self.policy.flow.value_labels:
             with session.lock:
                 if session.flow is None:
-                    session.flow = ValueLabels()
+                    session.flow = session._new_labels()
         return session.flow
 
     def _label_finding(

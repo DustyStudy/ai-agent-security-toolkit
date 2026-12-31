@@ -13,6 +13,7 @@ pytest.importorskip("cryptography")
 from agentsec.cli import main  # noqa: E402
 from agentsec.gateway import Gateway  # noqa: E402
 from agentsec.gateway.bundle import sign_bundle  # noqa: E402
+from agentsec.gateway.config import load_config  # noqa: E402
 from tests.test_gateway import FakeUpstream  # noqa: E402
 from tests.test_gateway_bundle import KEY, OTHER, load, make_bundle, pem, pub, pub_pem  # noqa: E402
 from tests.test_gateway_metrics import admin, write_config  # noqa: E402
@@ -111,15 +112,15 @@ def test_the_bundle_shows_a_tool_policy_in_monitor(tmp_path, capsys):
     root = make_bundle(tmp_path / "b")
     (root / "policies" / "eng.yaml").write_text("version: 1\nprofile: monitor\ntools: {}\n")
     sign_bundle(root, pem(KEY))
-    file = answer(tmp_path, policy_rev=load(root).revision)  # /readyz does not list it
+    file = answer(tmp_path, policy_rev=load(root).revision)  # as a gateway up to 1.3.0 answers
     args = ("--bundle", str(root), "--public-key", str(pub(tmp_path)), file)
     assert drift(*args) == 1
     assert 'in monitor mode: ["eng"]' in capsys.readouterr().out
     assert drift(*args, "--allow-monitor-group", "eng") == 0
-    # --revision cannot see it, and says so
+    # --revision cannot see it on such a replica, and says so
     capsys.readouterr()
     assert drift("--revision", load(root).revision, file) == 0
-    assert "not checked" in capsys.readouterr().err
+    assert "up to 1.3.0" in capsys.readouterr().err
     # on another revision, what this bundle holds is not known to be running
     assert drift(*args[:-1], answer(tmp_path)) == 1
     assert "in monitor mode" not in capsys.readouterr().out
@@ -137,6 +138,24 @@ def test_it_reads_what_the_gateway_answers(tmp_path):
     file = answer(tmp_path, doc["replica_id"], raw=body.encode())
     assert drift("--revision", doc["policy_rev"], file) == 0
     assert drift("--revision", REV, file) == 1
+
+
+def test_revision_finds_a_real_tool_policy_in_monitor(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("AGENTSEC_ALLOW_MONITOR", "1")
+    write_config(tmp_path)  # mode: enforce
+    policy = tmp_path / "policy.yaml"
+    policy.write_text(policy.read_text() + "\nprofile: monitor\n")
+    app = Gateway(
+        load_config(tmp_path / "gateway.yaml"),
+        transport=FakeUpstream(),
+        allow_unprotected_header_identity=True,
+    )
+    body = admin(app, "/readyz")[1]
+    doc = json.loads(body)
+    file = answer(tmp_path, doc["replica_id"], raw=body.encode())
+    assert drift("--revision", doc["policy_rev"], file) == 1
+    assert 'in monitor mode: ["*"]' in capsys.readouterr().out
+    assert drift("--revision", doc["policy_rev"], "--allow-monitor-group", "*", file) == 0
 
 
 def test_a_real_monitor_and_expired_answer_fails(tmp_path, capsys):

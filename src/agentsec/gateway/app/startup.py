@@ -15,10 +15,9 @@ from agentsec.middleware import audit as _ev
 
 
 def monitor_modes(policies: PolicySet) -> list[str]:
-    """What the monitor gate reads: each group's mode, and ``monitor`` for each group whose tool
-    policy runs under the monitor profile (ToolGuard then allows every call)."""
-    groups = policies.groups
-    return [g.mode for g in groups] + ["monitor" for g in groups if g.policy.monitor]
+    """What the monitor gate reads: each group's mode, and ``monitor`` for each group whose
+    mode or tool policy is in monitor (``PolicySet.monitor_groups``)."""
+    return [g.mode for g in policies.groups] + ["monitor"] * len(policies.monitor_groups)
 
 
 def check_startup(config: GatewayConfig) -> None:

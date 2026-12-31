@@ -184,7 +184,7 @@ class _Admin(_GatewayCore):
             "replica_id": self.config.replica_id,
             "policy_rev": policies.revision,
             # Shown so a group left in monitor mode is not forgotten.
-            "monitor_groups": [g.group for g in policies.groups if g.mode == "monitor"],
+            "monitor_groups": policies.monitor_groups,
         }
         if self._feeds is not None:
             # Still ready: a stale deny list keeps blocking what it listed (on_stale decides).

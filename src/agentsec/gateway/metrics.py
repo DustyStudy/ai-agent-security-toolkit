@@ -138,9 +138,9 @@ class Metrics:
             "# HELP agentsec_gateway_policy_info The policy revision in force.",
             "# TYPE agentsec_gateway_policy_info gauge",
             f'agentsec_gateway_policy_info{{policy_rev="{_label(policies.revision)}"}} 1',
-            "# HELP agentsec_gateway_monitor_groups Policy groups in monitor mode (not enforcing).",
+            "# HELP agentsec_gateway_monitor_groups Policy groups in monitor mode, or whose tool policy sets the monitor profile.",
             "# TYPE agentsec_gateway_monitor_groups gauge",
-            f"agentsec_gateway_monitor_groups {sum(g.mode == 'monitor' for g in policies.groups)}",
+            f"agentsec_gateway_monitor_groups {len(policies.monitor_groups)}",
         ]
         if policies.expires is not None:
             lines += [

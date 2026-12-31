@@ -123,12 +123,12 @@ class FlowSession(Session):
                     "label",
                     [*sources],
                     bool(untrusted),
-                    bool(),
+                    bool(sensitive),
                     str() | None as found,
                     str(windows),
                     str() | None as urls,
                 ] if all(isinstance(s, str) for s in sources) and (
-                    urls is not None or not untrusted
+                    urls is not None if untrusted else sensitive
                 ):
                     for fps in (found, windows, urls):
                         _unpack_or_none(fps)  # refuse now, not when labels are turned on

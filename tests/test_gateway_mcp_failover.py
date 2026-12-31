@@ -271,6 +271,7 @@ def test_the_store_never_holds_the_text(store: StateStore) -> None:
         [["data", "docs", False, "", None]],
         [["label", ["docs"], True, False, "", None, ""]],
         [["label", ["docs"], True, False, "", "", None]],
+        [["label", ["docs"], False, False, "", "", ""]],
     ],
 )
 def test_a_damaged_log_is_refused(store: StateStore, rows: object) -> None:

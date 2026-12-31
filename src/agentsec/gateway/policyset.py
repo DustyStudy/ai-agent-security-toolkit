@@ -205,6 +205,12 @@ class PolicySet:
     # tools whose definition matches its pin; without pins, the gateway pins each tool on first use.
     mcp_pins: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
 
+    @property
+    def monitor_groups(self) -> list[str]:
+        """Groups with ``mode: monitor``, or whose tool policy runs under the monitor profile
+        (ToolGuard then allows every call outside ``/mcp``; the other checks follow ``mode``)."""
+        return [g.group for g in self.groups if g.mode == "monitor" or g.policy.monitor]
+
     def resolve(self, user_groups: Iterable[str]) -> GroupPolicy | None:
         """First entry that names one of the user's groups, or "*". None means 403."""
         mine = set(user_groups)

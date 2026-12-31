@@ -11,6 +11,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from agentsec.gateway import ConfigError, Gateway
+from agentsec.gateway.config import load_config
 from agentsec.gateway.metrics import _label
 from agentsec.middleware.audit import verify_file
 from tests.test_gateway import (
@@ -126,6 +127,23 @@ def test_readyz_reports_policy_and_monitor_groups(tmp_path):
     assert payload["status"] == "ready"
     assert payload["monitor_groups"] == ["*"]
     assert payload["policy_rev"].startswith("sha256:")
+    assert metric(admin(app, "/metrics")[1], "agentsec_gateway_monitor_groups") == 1
+
+
+@pytest.mark.parametrize("mode", ["enforce", "monitor"])  # both reasons: listed once
+def test_a_monitor_tool_policy_is_reported_whatever_the_mode(tmp_path, monkeypatch, mode):
+    monkeypatch.setenv("AGENTSEC_ALLOW_MONITOR", "1")
+    write_config(tmp_path, mode=mode)
+    policy = tmp_path / "policy.yaml"
+    policy.write_text(policy.read_text() + "\nprofile: monitor\n")
+    app = Gateway(
+        load_config(tmp_path / "gateway.yaml"),
+        transport=FakeUpstream(),
+        allow_unprotected_header_identity=True,
+    )
+    status, body = admin(app, "/readyz")
+    assert status == 200
+    assert json.loads(body)["monitor_groups"] == ["*"]
     assert metric(admin(app, "/metrics")[1], "agentsec_gateway_monitor_groups") == 1
 
 

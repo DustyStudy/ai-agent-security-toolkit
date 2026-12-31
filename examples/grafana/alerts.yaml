@@ -75,7 +75,7 @@ groups:
         labels:
           severity: info
         annotations:
-          summary: A policy group has been in monitor mode (not enforcing) for a day.
+          summary: A policy group, or its tool policy, has been in monitor mode (logs what it does not block) for a day.
 
       - alert: AgentsecGatewayAuditWriteFailing
         # Not covered by the 5xx alert for records written outside a request.

@@ -4,6 +4,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Added
+
+- `agentsec policy-drift`: compares the intended policy revision with the saved `/readyz` answer of every gateway replica, one line each. Exit 1 for another revision, a group in monitor mode that is not allowed by name, a replica that is not ready, or a missing or unreadable answer. See [Compare the replicas with the intended policy](docs/GATEWAY.md#compare-the-replicas-with-the-intended-policy).
+
 ### Security
 
 - Gateway `/mcp`: with `state.url` set, the data-flow records (`returns_sensitive`, `dataflow.dlp_results`, `flow.value_labels`) are kept in the state store, as taint already was. Before, a restart or another replica did not know what a user had read, so a `public_sink` tool without `side_effects` accepted a value it should have refused. **Behaviour change:** a restart no longer clears these records, including a user's "too much was recorded" state; see [Clearing a gateway user](docs/STATE.md#clearing-a-gateway-user). Upgrade every replica that shares a store: an older one neither writes nor reads the records. Run Redis with `maxmemory-policy noeviction`. Without `state.url` nothing changes.

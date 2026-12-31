@@ -509,6 +509,39 @@ Set `admin: {port: 9090}` (and optionally `host`, which must be a loopback IP su
 
 Labels are event names and status codes only, never users or request content. To scrape from another host, run the scraper as a sidecar or put an authenticating proxy in front; the admin listener itself never leaves loopback.
 
+### Compare the replicas with the intended policy
+
+`agentsec policy-drift` reads one saved `/readyz` answer per replica and compares it with the policy that should be running. Name each file `<replica_id>.json`. The admin listener is loopback only, so collect the answers from inside each pod. With the Helm chart the replica id is the pod name:
+
+```bash
+sts=gateway-agentsec-gateway   # kubectl get statefulset
+port=9090                      # config.admin.port
+dir=$(mktemp -d)
+n=$(kubectl get statefulset "$sts" -o jsonpath='{.spec.replicas}')
+for i in $(seq 0 $((n - 1))); do   # the replicas that should run, not only the pods that do
+  # timeout is GNU coreutils (gtimeout on macOS)
+  timeout 30 kubectl exec "$sts-$i" -c gateway -- python -c '
+import http.client, sys
+c = http.client.HTTPConnection("127.0.0.1", int(sys.argv[1]), timeout=20)
+c.request("GET", "/readyz")
+print(c.getresponse().read().decode())' "$port" > "$dir/$sts-$i.json" || true
+done
+agentsec policy-drift --bundle ./bundle --public-key bundle-signing.pub "$dir"/*.json
+```
+
+```text
+expected bundle:7:0f3a5c1be2d49876:91c2ab34de56f078
+OK gateway-agentsec-gateway-0
+DRIFT gateway-agentsec-gateway-1: runs policy "bundle:6:77aa01b2c3d4e5f6:12ab34cd56ef7890"
+DRIFT gateway-agentsec-gateway-2: no readable /readyz answer
+```
+
+- **Expected policy.** `--bundle` verifies the signed bundle and takes the revision from it. With a single `policy:` file, or without the bundle at hand, pass the whole `policy_rev` as `--revision`; `agentsec serve --check` and `agentsec bundle verify` print it.
+- **Exit code.** 0 only when every replica is ready, runs that revision and reports no group in monitor mode that you did not allow. 1 for anything else, including an empty, missing or unreadable answer and one from another replica id. 2 when the expected policy cannot be read or two files name the same replica.
+- **Monitor mode.** Allow a group by name with `--allow-monitor-group GROUP` (repeatable). `'*'` allows only the bundle entry for `'*'` (or a single `policy:` file, which is reported as `*`), not every group. `/readyz` does not list a tool policy that sets `profile: monitor` itself; `--bundle` finds those. `--revision` cannot and prints a note: with a single `policy:` file, check its `profile` yourself.
+- **Timing.** A replica looks for a new bundle at most every `reload_interval_s`, and Kubernetes takes a while to update a mounted ConfigMap. Run the check after both.
+- **What it trusts.** It compares what each replica reports about itself, at the moment it was asked. It sees only the replicas you pass. The revision covers the policy file or the signed bundle, not the rest of `gateway.yaml` (with a single `policy:` file that includes `input`, `output` and `dlp`).
+
 ### Grafana and alerts
 
 For history, dashboards and alerting, use the Prometheus and Grafana you already run:

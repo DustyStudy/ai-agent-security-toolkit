@@ -140,7 +140,7 @@
       "id": 3,
       "type": "stat",
       "title": "Groups in monitor mode",
-      "description": "Policy groups that log decisions but do not enforce them.",
+      "description": "Policy groups that, or whose tool policy, log decisions but do not enforce them.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"

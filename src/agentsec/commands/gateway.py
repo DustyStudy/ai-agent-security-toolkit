@@ -233,10 +233,8 @@ def cmd_policy_drift(args: argparse.Namespace) -> int:
                     profile=profiles.DEFAULT,  # not this machine's AGENTSEC_PROFILE
                 )
             expected = policies.revision
-            # /readyz lists a group's own mode, not a tool policy with `profile: monitor`.
-            monitored = [
-                g.group for g in policies.groups if g.mode == "monitor" or g.policy.monitor
-            ]
+            # A replica up to 1.3.0 lists a group's own mode only, not `profile: monitor`.
+            monitored = policies.monitor_groups
         if not expected.strip():
             raise ValueError("--revision is empty (an unset variable?)")
         names = [Path(f).stem for f in args.answers]
@@ -246,8 +244,8 @@ def cmd_policy_drift(args: argparse.Namespace) -> int:
         print(f"policy-drift failed: {e}", file=sys.stderr)
         return 2
     if args.bundle is None:
-        print("note: a tool policy that sets `profile: monitor` is not in /readyz, so it is not "
-              "checked here; --bundle checks it", file=sys.stderr)  # fmt: skip
+        print("note: a gateway up to 1.3.0 does not list a tool policy that sets `profile: "
+              "monitor` in /readyz; --bundle checks it there too", file=sys.stderr)  # fmt: skip
     print(f"expected {json.dumps(expected)[1:-1]}")
     drifted = False
     for name, file in zip(names, args.answers, strict=True):

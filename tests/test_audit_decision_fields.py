@@ -34,6 +34,7 @@ from agentsec.middleware.siem import _syslog_severity
 from agentsec.middleware.validators import OutputGuard
 from agentsec.sandbox.guard import ToolGuard
 from agentsec.sandbox.policy import Policy
+from agentsec.sandbox.replay import ran_calls, replay
 from agentsec.types import REASON_CODE, ToolCall
 from tests.conftest import fake_aws_key
 from tests.test_gateway import USER, FakeUpstream, call, chat, gateway, write_config
@@ -519,6 +520,68 @@ def test_litellm_records_say_what_was_decided(setup, tmp_path, monkeypatch, case
     if passed and answer is not None:
         assert top(one(records, "litellm_response")) == ("allow", None, None)
     check_exports(records, mode)
+
+
+@pytest.mark.parametrize("policy_profile", ["balanced", "monitor"])
+@pytest.mark.parametrize(
+    "arguments",
+    ['{"q": "a", "q": "b"}', '["a"]', "{not json", f'{{"q": "{fake_aws_key()}", "q": "b"}}'],
+    ids=["duplicate key", "not an object", "not json", "secret in the first of two"],
+)
+def test_litellm_never_records_a_withheld_malformed_call_as_let_through(
+    setup,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+    policy_profile,
+    arguments,
+):
+    """Withheld whatever ``profile`` the policy file sets, so no record may say otherwise, and
+    policy-learn and policy-replay must not take it for a call that ran."""
+    monkeypatch.setenv("AGENTSEC_ALLOW_MONITOR", "1")
+    rule = "search: {args: {q: {type: string}}}"
+    checker = setup(f"version: 1\nprofile: {policy_profile}\ntools:\n  {rule}\n")
+    assert checker.enforce
+    answer = _answer(content=None, tool_calls=[_tc("search", arguments)])
+    assert not _check(checker, _chat("hi"), answer)
+    records = _records(tmp_path)
+    want = {"litellm_tool_call_malformed": "tool.malformed"}
+    want["litellm_tool_calls_withheld"] = "tool.denied"
+    if fake_aws_key() in arguments:
+        want["litellm_tool_call_output_violation"] = "dlp.secret"
+    for event, code in want.items():
+        assert top(one(records, event)) == expected(code, "enforce"), event
+    assert not [r for r in records if r["event"] in ("tool_request", "tool_decision")]
+    assert not list(ran_calls(records))
+    assert replay(checker.config.policy, records)["requests"] == 0
+    assert fake_aws_key() not in (tmp_path / "audit.jsonl").read_text(encoding="utf-8")
+    check_exports(records, "enforce")
+
+
+@pytest.mark.parametrize("mode", ["enforce", "monitor"])
+def test_litellm_does_not_ask_the_guard_about_a_malformed_call(
+    setup,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+    mode,
+):
+    """No decision on the last of two values, and no lookup of a host the model chose."""
+    monkeypatch.setenv("AGENTSEC_ALLOW_MONITOR", "1")
+    looked_up = []
+
+    def lookup(host, *_args, **_kwargs):
+        looked_up.append(host)
+        return [(2, 1, 6, "", ("93.184.216.34", 443))]
+
+    monkeypatch.setattr("socket.getaddrinfo", lookup)
+    checker = setup("version: 1\ntools:\n  fetch: {args: {url: {type: url}}}\n", agentsec_mode=mode)
+    good, twice = '{"url": "https://a.example/"}', '{"url": "x", "url": "https://b.example/"}'
+    for arguments in (good, twice):
+        answer = _answer(content=None, tool_calls=[_tc("fetch", arguments)])
+        assert _check(checker, _chat("hi"), answer) == (arguments == good or mode == "monitor")
+    assert set(looked_up) == {"a.example"}
+    records = _records(tmp_path)
+    assert top(one(records, "tool_decision")) == ("allow", None, None)  # the good call's
+    assert top(one(records, "litellm_tool_call_malformed")) == expected("tool.malformed", mode)
 
 
 @pytest.mark.parametrize("mode", ["enforce", "monitor"])

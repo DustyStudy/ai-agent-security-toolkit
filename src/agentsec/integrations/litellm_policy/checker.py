@@ -620,15 +620,6 @@ class Checker(_RequestChecks):
     def _tool_call(self, c: _Ctx, call: _Call) -> bool:
         """Whether the call may go out: ToolGuard (policy, taint, argument DLP) and secrets."""
         raw, parsed, refusal = parse_call(call)
-        if refusal is not None:
-            c.log.log(
-                "litellm_tool_call_malformed",
-                decided("tool.malformed", self.enforce),
-                tool=call.name,
-                reason=refusal,
-            )
-            c.guard.authorize(parsed, c.session)  # denied; called so the attempt is audited
-            return False
         # Before the guard, whose URL rule may resolve the host: a lookup of
         # <secret>.attacker.example would deliver the secret to that name server.
         result = self.config.argument_guard.process(argument_text(raw, parsed.arguments))
@@ -642,6 +633,15 @@ class Checker(_RequestChecks):
                 validators=validators,
             )
             refuse = f"argument check: {', '.join(validators)}"
+        if refusal is not None:
+            # Not asked of the guard: it would judge, and record, a call that is not the one sent.
+            c.log.log(
+                "litellm_tool_call_malformed",
+                decided("tool.malformed", self.enforce),
+                tool=call.name,
+                reason=refusal,
+            )
+            return False
         return c.mw.authorize_tool(parsed, c.session, refuse).allowed
 
     def check_stream(

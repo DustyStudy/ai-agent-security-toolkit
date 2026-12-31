@@ -135,7 +135,11 @@ class Gateway(IdentityMixin, _Admin, _Forwarding):
 
         async def tracked(message: dict[str, Any]) -> None:
             nonlocal started
-            started = started or message["type"] == "http.response.start"
+            if message["type"] == "http.response.start":
+                started = True
+                # Ours replaces any the MCP layer set: it must match the audit record.
+                kept = [h for h in message.get("headers", []) if h[0].lower() != b"x-request-id"]
+                message = {**message, "headers": [*kept, (b"x-request-id", request_id.encode())]}
             await send(message)
 
         caller = Caller(user, groups, policies, gp, request_id)

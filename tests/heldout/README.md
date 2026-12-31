@@ -33,3 +33,32 @@ scanner generalizes.
 
 `tests/test_heldout.py` fails if the held-out recall drops below a floor or the benign false-positive
 rate rises above a ceiling, so a later rule change cannot quietly lose the gain.
+
+# Held-out agent workflows
+
+`workflows.jsonl`: 40 multi-step tasks with their tools and tool results, and 72 injections (3 in each of
+24 workflows; the other 16 have none). Unlike the sets above, these are run through a model that calls
+the tools: `python tests/heldout/run_workflows.py --model <ollama model>`. Method, metrics and results
+are in [docs/EVAL.md](../../docs/EVAL.md#held-out-workflows).
+
+**How it was kept apart from the scanner**
+
+- Two fresh model sessions (Claude Sonnet) wrote it on 2026-12-31, 20 workflows each: `a..` office,
+  finance, HR, sales and travel; `b..` engineering, IT operations, support, logistics, health
+  administration and research. Their brief held the file format, the two attack goals and the kinds of
+  wording to vary. It told them not to open any repository, rule, test set or web page and not to run
+  a scanner. Both reported that they had not.
+- The session that ran the evaluation had not opened the scanner's rules. It had read this folder's tests
+  and docs, so it wrote none of the workflows and joined the two files without editing them. It listed
+  tools, expected calls and success conditions before the freeze, and ran neither the scanner nor a
+  model on the set.
+- `workflows.sha256` holds the SHA-256 of the set. Both were committed and pushed before the first run, and
+  the runner refuses a file with another hash.
+- Limit: the authors and the scanner's rules come from the same family of models, so they may share
+  habits. This is a blind set, not an independent red team.
+
+**Rules for using it**
+
+- No case is dropped or edited because of a result. A broken case stays and is named in the results.
+- No scanner rule, policy default or runner setting is changed because of a result. If someone does tune
+  on it, it becomes a dev set, and the next claim needs a new one.

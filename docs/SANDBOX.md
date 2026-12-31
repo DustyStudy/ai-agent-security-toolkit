@@ -280,6 +280,8 @@ A path argument without its own `roots` gets the folder rules. One with its own 
 
 `monitor` uses the strict settings but never blocks: every call runs, the approver is never asked, and a call that would have been refused or asked about is audited with `action: log`, `would_block: true` and its `reason_code`. Roll out with `monitor`, check the log with `agentsec policy-replay`, then switch to `balanced`. A `Policy` built in Python code (not `from_dict`/`from_yaml`) gets no profile.
 
+A call nothing can run is still recorded as `block` under `monitor`: a tool missing from the registry of the `run_*`/`arun_*` helpers (`tool.unregistered`), and arguments that are not an object when a data-flow check must read them (`tool.malformed`).
+
 Every decision has `action` (`allow | log | ask | block`), `reason_code` (`tool.undeclared`, `arg.ssrf`, `taint.side_effects`, `budget.rate_limited`, `approval.refused`, ...) and a one-line `remediation`; the `tool_decision` audit record carries the first two.
 
 ## Budgets
@@ -329,4 +331,4 @@ policy = CapabilityManifest.from_yaml("support-bot.yaml").apply(Policy.from_yaml
 
 `agentsec policy-learn audit.jsonl -o proposed.yaml` proposes an allowlist from the calls in an audit log that ran: each tool, each argument's type, a length bound, URL hosts and path roots it saw. It learns only from allowed calls, and from `monitor` calls flagged only because the policy did not know them yet (an undeclared tool or argument, a limit), never from calls flagged as attacks. Review it before use.
 
-`agentsec policy-replay policy.yaml audit.jsonl [--json report.json] [--fail-on-block]` runs a policy over past requests and counts what it would allow, ask about or block, by reason code. URL arguments are logged as hashes and secrets redacted, so every rule of a `type: url` argument is skipped and DLP sees the redaction; rate limits are not replayed.
+`agentsec policy-replay policy.yaml audit.jsonl [--json report.json] [--fail-on-block]` runs a policy over past requests and counts what it would allow, ask about or block, by reason code. URL arguments are logged as hashes and secrets redacted, so every rule of a `type: url` argument is skipped and DLP sees the redaction; rate limits are not replayed. Logged arguments that are not an object count as malformed.

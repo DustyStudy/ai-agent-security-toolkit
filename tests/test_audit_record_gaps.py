@@ -1,0 +1,173 @@
+"""Audit records of calls that never run, and logs whose arguments are not an object."""
+
+import asyncio
+
+import pytest
+
+from agentsec.middleware.audit import AuditLogger, MemorySink
+from agentsec.sandbox.adapters import (
+    arun_anthropic_tool_uses,
+    arun_openai_tool_calls,
+    run_anthropic_tool_uses,
+    run_openai_tool_calls,
+)
+from agentsec.sandbox.guard import Session, ToolDenied, ToolGuard
+from agentsec.sandbox.policy import Policy
+from agentsec.sandbox.replay import learn, replay
+from agentsec.types import ToolCall
+
+URL = "https://files.example/a?user=jane-doe"
+
+
+def _guard(policy, **kwargs):
+    sink = MemorySink()
+    return ToolGuard(Policy.from_dict(policy), audit=AuditLogger(sink), **kwargs), sink
+
+
+def _decision(sink):
+    (record,) = [r for r in sink.records if r["event"] == "tool_decision"]
+    return record
+
+
+# ------------------------------------------------------------------ a tool without a function
+def _adapter_call(guard, session, api, is_async, name):
+    if api == "openai":
+        entry = {"id": "c", "function": {"name": name, "arguments": "{}"}}
+        run = arun_openai_tool_calls if is_async else run_openai_tool_calls
+    else:
+        entry = {"type": "tool_use", "id": "c", "name": name, "input": {}}
+        run = arun_anthropic_tool_uses if is_async else run_anthropic_tool_uses
+    out = run(guard, session, [entry], {})
+    (message,) = asyncio.run(out) if is_async else out
+    return message["content"]
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("api", ["openai", "anthropic"])
+@pytest.mark.parametrize(
+    ("profile", "name", "code", "text"),
+    [
+        ("monitor", "nope", "tool.unregistered", "no implementation registered"),
+        ("monitor", "fetch", "tool.unregistered", "no implementation registered"),
+        ("balanced", "fetch", "tool.unregistered", "no implementation registered"),
+        ("balanced", "ask", "tool.unregistered", "no implementation registered"),
+        ("balanced", "nope", "tool.undeclared", "tool not in policy (default deny)"),
+    ],
+)
+def test_unregistered_tool_is_recorded_as_blocked(api, is_async, profile, name, code, text):
+    tools = {"fetch": {"returns_untrusted": True}, "ask": {"require_approval": True}}
+    guard, sink = _guard({"profile": profile, "tools": tools}, approver=lambda c, d: True)
+    session = Session()
+    assert _adapter_call(guard, session, api, is_async, name) == f"Tool call refused: {text}"
+    record = _decision(sink)
+    assert (record["action"], record["reason_code"]) == ("block", code)
+    assert record["data"]["verdict"] == "deny" and "would_block" not in record
+    if profile == "monitor" and name == "nope":
+        assert "tool not in policy (default deny)" in record["data"]["reasons"]
+    assert learn(sink.records)["tools"] == {}
+    # Which later calls run must not change: it still counts and taints as before.
+    let_through = code == "tool.unregistered"
+    assert session.total_calls == let_through
+    assert session.tainted == (let_through and name != "ask")
+
+
+# ------------------------------------------------- non-object arguments under profile: monitor
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("flow", [True, False])
+@pytest.mark.parametrize("arguments", [[1], [], "", "text", None, [["to", "a"]]])
+def test_monitor_refuses_arguments_the_flow_checks_cannot_read(arguments, flow, is_async):
+    guard, sink = _guard(
+        {
+            "profile": "monitor",
+            "flow": {"value_labels": flow},
+            "tools": {"send": {"side_effects": True, "public_sink": True}},
+        }
+    )
+    session = Session()
+    if not flow:
+        session.record_sensitive("crm", "account 4417-9921-0033 of jane.doe")
+    call = ToolCall("send", arguments)  # type: ignore[arg-type]
+    got = (
+        asyncio.run(guard.aauthorize(call, session)) if is_async else guard.authorize(call, session)
+    )
+    assert not got.allowed
+    record = _decision(sink)
+    assert (record["action"], record["reason_code"]) == ("block", "tool.malformed")
+    assert session.total_calls == 0
+    with pytest.raises(ToolDenied):
+        guard.execute(call, lambda **kw: pytest.fail("ran"), session)
+
+
+def test_monitor_still_runs_empty_arguments_no_flow_check_reads():
+    guard, sink = _guard({"profile": "monitor", "tools": {"read": {}}})
+    assert guard.execute(ToolCall("read", []), lambda: "ok", Session()) == "ok"  # type: ignore[arg-type]
+    assert _decision(sink)["action"] == "log"
+
+
+# ------------------------------------------------------------------------ learn and replay
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        [1],
+        [],
+        "text",
+        "",
+        None,
+        5,
+        # how the audit log writes a string past its length limits
+        {"sha256": "0" * 64, "length": 900},
+        {"truncated": "abc", "sha256": "0" * 64, "length": 90_000},
+    ],
+)
+def test_logged_non_object_arguments_are_not_replayed_or_learned_as_empty(arguments):
+    data = {"tool": "send", "tool_session": "s", "call_id": "1"}
+    records = [
+        {"event": "tool_request", "data": {**data, "arguments": arguments}},
+        {"event": "tool_decision", "data": {**data, "verdict": "allow"}},
+    ]
+    policy = Policy.from_dict({"tools": {"send": {"allow_extra_args": True}}})
+    report = replay(policy, records)
+    assert report["actions"] == {"block": 1}
+    assert report["reason_codes"] == {"tool.malformed": 1}
+    assert learn(records)["tools"] == {}
+
+
+def test_long_malformed_arguments_are_replayed_as_malformed():
+    sink = MemorySink()
+    policy = Policy.from_dict({"tools": {"send": {"allow_extra_args": True}}})
+    for logger in (AuditLogger(sink), AuditLogger(sink, log_content=False)):
+        guard = ToolGuard(policy, audit=logger)
+        guard.authorize(ToolCall("send", "word " * 20_000), Session())  # type: ignore[arg-type]
+    assert replay(policy, sink.records)["reason_codes"] == {"tool.malformed": 2}
+
+
+# ---------------------------------------------------------------- URL arguments in the log
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        URL,
+        [URL],
+        [["url", URL]],
+        f'{{"url": "{URL}"',
+        URL.replace("/", "\\/"),
+        URL.encode(),
+        {URL},
+        {"url": [URL]},
+        {"url": {"href": URL}},
+        {"url": URL.encode()},
+    ],
+)
+@pytest.mark.parametrize("profile", ["monitor", "balanced"])
+def test_no_record_holds_the_url_of_malformed_arguments(arguments, profile):
+    guard, sink = _guard(
+        {"profile": profile, "tools": {"fetch": {"args": {"url": {"type": "url"}}}}}
+    )
+    guard.authorize(ToolCall("fetch", arguments), Session())  # type: ignore[arg-type]
+    assert sink.records
+    assert "jane-doe" not in str(sink.records)
+
+
+def test_malformed_arguments_of_a_tool_without_url_arguments_stay_in_the_log():
+    guard, sink = _guard({"tools": {"send": {}}})
+    guard.authorize(ToolCall("send", "text"), Session())  # type: ignore[arg-type]
+    assert sink.records[0]["data"]["arguments"] == "text"

@@ -360,6 +360,7 @@ storing the value, `Violation.detail` can carry a fingerprint:
   `ToolGuard`'s `dlp=` policy). It replaces the earlier unkeyed `url_sha256`.
 - `tool_request` records log each `type: url` argument as `url_hmac:<16 hex>` (the same value),
   or as `[url withheld]` without a key, in place of the earlier `sha256:<64 hex>`.
+  Arguments that are not an object, or a URL argument that is not a string, are always withheld.
 
 Each is the first 16 hex characters of HMAC-SHA256 under a key derived from `dlp.fingerprint_key`:
 `HMAC-SHA256(fingerprint_key, "agentsec-redact-v1")`. The separate label means they never equal the DLP

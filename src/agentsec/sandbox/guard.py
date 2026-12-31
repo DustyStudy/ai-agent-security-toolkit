@@ -77,8 +77,11 @@ class Decision:
         if self.verdict == Verdict.ALLOW and not self.would_block:
             return None
         codes = [reason_code(r) for r in self.reasons]
-        # An approver's or external policy's answer is appended last and is what decided.
-        if codes and codes[-1].split(".")[0] in ("approval", "policy"):
+        # An approver's or external policy's answer is appended last and is what decided, as is
+        # a missing implementation.
+        if codes and (
+            codes[-1].split(".")[0] in ("approval", "policy") or codes[-1] == "tool.unregistered"
+        ):
             return codes[-1]
         return codes[0] if codes else "tool.denied"
 
@@ -105,6 +108,11 @@ class Decision:
 _OUTCOME_RISK = {Action.ASK: 0.75, Action.BLOCK: 1.0}
 
 
+class _NotAnObject(TypeError):
+    """A flow check had to read arguments that are not an object (``profile: monitor`` only: any
+    other profile denies them first)."""
+
+
 class ToolDenied(PermissionError):
     def __init__(self, decision: Decision) -> None:
         super().__init__(f"tool {decision.tool!r} denied: {decision.message()}")
@@ -118,11 +126,14 @@ _RATE_PREFIX = "session rate limit of"
 _RATE_HISTORY_S = 3600.0
 # "information flow (flow.off_plan): ..." - agentsec.flow findings carry their own code.
 _FLOW_PREFIX = "information flow ("
+_UNREGISTERED = "no implementation registered"
+_NOT_OBJECT = "arguments must be an object"
 
 # (reason prefix or fragment, code), first match wins. Reasons are this module's own sentences.
 _CODES: tuple[tuple[str, str], ...] = (
     ("tool not in policy", "tool.undeclared"),
     ("tool explicitly disabled", "tool.disabled"),
+    (_UNREGISTERED, "tool.unregistered"),
     ("tool name must be", "tool.malformed"),
     ("arguments must be", "tool.malformed"),
     ("sensitive data in arguments", "dlp.secret"),
@@ -144,6 +155,7 @@ _CODES: tuple[tuple[str, str], ...] = (
 REMEDIATION: dict[str, str] = {
     "tool.undeclared": "add the tool to the policy (or the agent's manifest) if it should run",
     "tool.disabled": "the policy sets allow: false for this tool",
+    "tool.unregistered": "add the tool's function to the registry, or stop offering the tool",
     "tool.malformed": "the model sent a malformed tool call; nothing to change in the policy",
     "dlp.secret": "keep credentials out of tool arguments; pass them to the tool out of band",
     "tool.unexpected_arg": "declare the argument under the tool's args, or drop it",
@@ -554,7 +566,7 @@ class ToolGuard:
         reasons: list[str] = []
         args = call.arguments
         if not isinstance(args, dict):
-            return Decision(Verdict.DENY, call.name, ("arguments must be an object",))
+            return Decision(Verdict.DENY, call.name, (_NOT_OBJECT,))
 
         found = self.dlp.scan_args(args, call.name) if self.dlp is not None else None
         dlp = found.matches if found is not None else ()
@@ -804,6 +816,8 @@ class ToolGuard:
 
     @staticmethod
     def _dataflow_hit(call: ToolCall, recorded: set[bytes], sources: str) -> str | None:
+        if not isinstance(call.arguments, Mapping):
+            raise _NotAnObject
         inner = argchecks.Inner(recorded)  # one budget for every argument of the call
         try:
             for arg_name, value in call.arguments.items():
@@ -900,6 +914,8 @@ class ToolGuard:
             )
         ):
             return memo[3]
+        if not isinstance(call.arguments, Mapping):
+            raise _NotAnObject
         finding = labels.check_call(
             call.name,
             call.arguments,
@@ -937,18 +953,27 @@ class ToolGuard:
 
     # ---------------------------------------------------------- authorization
     def authorize(
-        self, call: ToolCall, session: Session | None = None, refuse: str | None = None
+        self,
+        call: ToolCall,
+        session: Session | None = None,
+        refuse: str | None = None,
+        *,
+        registered: bool = True,
     ) -> Decision:
         """Evaluate, run approval if required, record the call, and audit.
 
         ``refuse``: a reason from the caller's own check to deny the call. It is still
         evaluated and audited, but neither the hook, the approver nor DNS is asked.
+        ``registered=False``: the caller has no function for the tool, so the call is refused
+        and audited as blocked under any profile, ``monitor`` too. It still counts and taints.
         """
         cid = _HANDOFF.get() or uuid.uuid4().hex
         with _scope(_HANDOFF, None), _scope(_CALL_ID, cid):
-            return self._authorize(call, session, refuse)
+            return self._authorize(call, session, refuse, registered)
 
-    def _authorize(self, call: ToolCall, session: Session | None, refuse: str | None) -> Decision:
+    def _authorize(
+        self, call: ToolCall, session: Session | None, refuse: str | None, registered: bool
+    ) -> Decision:
         session = session or self.default_session
         decision = self._begin(call, session, refuse)
         if decision.verdict == Verdict.APPROVE and not self.policy.monitor:
@@ -959,7 +984,10 @@ class ToolGuard:
                     answer = self._ask(self.approver, call, decision)
                 except Exception as exc:  # noqa: BLE001 - a failing approver refuses the call
                     return self._commit(
-                        call, session, self._approver_failed(call, session, decision, exc)
+                        call,
+                        session,
+                        self._approver_failed(call, session, decision, exc),
+                        registered,
                     )
                 if inspect.isawaitable(answer):
                     # An un-awaited coroutine is truthy: treating it as an answer would
@@ -972,18 +1000,23 @@ class ToolGuard:
                     self._audit("approval", session, tool=call.name, approved=False)
                 else:
                     decision = self._answer(call, session, decision, answer)
-        return self._commit(call, session, self._dns_checked(call, decision))
+        return self._commit(call, session, self._dns_checked(call, decision), registered)
 
     async def aauthorize(
-        self, call: ToolCall, session: Session | None = None, refuse: str | None = None
+        self,
+        call: ToolCall,
+        session: Session | None = None,
+        refuse: str | None = None,
+        *,
+        registered: bool = True,
     ) -> Decision:
         """Async :meth:`authorize`. The approver may be a plain function or a coroutine function."""
         cid = _HANDOFF.get() or uuid.uuid4().hex
         with _scope(_HANDOFF, None), _scope(_CALL_ID, cid):
-            return await self._aauthorize(call, session, refuse)
+            return await self._aauthorize(call, session, refuse, registered)
 
     async def _aauthorize(
-        self, call: ToolCall, session: Session | None, refuse: str | None
+        self, call: ToolCall, session: Session | None, refuse: str | None, registered: bool
     ) -> Decision:
         session = session or self.default_session
         decision = await self._abegin(call, session, refuse)
@@ -1006,7 +1039,7 @@ class ToolGuard:
         decision = await self._adns_checked(call, decision)
         # Off the event loop, as its re-check may fingerprint large arguments again. A caller
         # cancelled here may still be counted and tainted, which only refuses more.
-        return await asyncio.to_thread(self._commit, call, session, decision)
+        return await asyncio.to_thread(self._commit, call, session, decision, registered)
 
     def _ask(self, approver: Approver, call: ToolCall, decision: Decision) -> Any:
         """The sync approver's answer; TimeoutError past ``approval_timeout_s``."""
@@ -1097,23 +1130,27 @@ class ToolGuard:
         without ``dlp.fingerprint_key``, whatever log_content says.
 
         Query strings carry tokens and personal data, and short strings are kept verbatim even
-        with log_content off, so a URL argument is never written to the audit trail.
+        with log_content off, so a URL argument is never written to the audit trail. In arguments
+        that are not an object, or a URL argument that is not a string, any part may be the URL:
+        the whole value is withheld.
         """
         rule = self.policy.tools.get(call.name) if isinstance(call.name, str) else None
         args = call.arguments
-        if rule is None or not isinstance(args, dict):
+        urls = {k for k, arg in rule.args.items() if arg.type == "url"} if rule is not None else ()
+        if not urls:
             return args
+        if not isinstance(args, dict):
+            return "[url withheld]"
 
-        def logged(v: str) -> str:
+        def logged(v: Any) -> Any:
+            if v is None or isinstance(v, bool | int | float):
+                return v
+            if not isinstance(v, str):
+                return "[url withheld]"
             mac = self._url_fingerprint(v).get("url_hmac")
             return "[url withheld]" if mac is None else f"url_hmac:{mac}"
 
-        return {
-            k: logged(v)
-            if isinstance(v, str) and k in rule.args and rule.args[k].type == "url"
-            else v
-            for k, v in args.items()
-        }
+        return {k: logged(v) if k in urls else v for k, v in args.items()}
 
     def _first_check(self, call: ToolCall, session: Session, refuse: str | None) -> Decision:
         """Audit the request; :meth:`_evaluate`, denied with ``refuse`` when it is given."""
@@ -1213,7 +1250,19 @@ class ToolGuard:
             )
         return Decision(Verdict.DENY, call.name, (*decision.reasons, "approval refused"))
 
-    def _commit(self, call: ToolCall, session: Session, decision: Decision) -> Decision:
+    def _commit(
+        self, call: ToolCall, session: Session, decision: Decision, registered: bool = True
+    ) -> Decision:
+        try:
+            return self._commit_checked(call, session, decision, registered)
+        except _NotAnObject:
+            refused = Decision(Verdict.DENY, call.name, (_NOT_OBJECT,))
+            self._audit_decision(call, session, refused)
+            return refused
+
+    def _commit_checked(
+        self, call: ToolCall, session: Session, decision: Decision, registered: bool
+    ) -> Decision:
         monitor = self.policy.monitor
         if decision.allowed or monitor:
             with session.lock:
@@ -1265,7 +1314,12 @@ class ToolGuard:
                     # return anything: treat its output as untrusted.
                     if rule.returns_untrusted or self._rule(call.name) is None:
                         session.mark_untrusted(str(call.name))
-        if monitor and not decision.allowed:
+        if not registered and (decision.allowed or monitor):
+            # Nothing runs the call, so the record must not say it was let through.
+            decision = replace(
+                decision, verdict=Verdict.DENY, reasons=(*decision.reasons, _UNREGISTERED)
+            )
+        elif monitor and not decision.allowed:
             decision = Decision(
                 Verdict.ALLOW,
                 call.name,

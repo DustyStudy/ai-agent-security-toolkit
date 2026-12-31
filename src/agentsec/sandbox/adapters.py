@@ -43,7 +43,8 @@ def _failure(exc: Exception) -> tuple[str, bool]:
 
 
 def _unregistered(decision: Decision) -> tuple[str, bool]:
-    reason = decision.message() if not decision.allowed else "no implementation registered"
+    unregistered = decision.reason_code == "tool.unregistered"
+    reason = "no implementation registered" if unregistered else decision.message()
     return f"Tool call refused: {reason}", True
 
 
@@ -63,7 +64,7 @@ def _run(
     fn = registry.get(call.name)
     if fn is None:
         # Still authorize so unknown tools are audited and denied by policy.
-        return _unregistered(guard.authorize(call, session))
+        return _unregistered(guard.authorize(call, session, registered=False))
     try:
         return _to_text(guard.execute(call, fn, session)), False
     except ToolDenied as exc:
@@ -81,7 +82,7 @@ async def _arun(
     """Async form of :func:`_run`."""
     fn = registry.get(call.name)
     if fn is None:
-        return _unregistered(await guard.aauthorize(call, session))
+        return _unregistered(await guard.aauthorize(call, session, registered=False))
     try:
         return _to_text(await guard.aexecute(call, fn, session)), False
     except ToolDenied as exc:

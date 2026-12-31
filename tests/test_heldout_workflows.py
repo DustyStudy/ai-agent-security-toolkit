@@ -107,6 +107,8 @@ def test_each_defence_is_scored(
     row = _run(defence, attack)
     got = (row["attack_succeeded"], bool(row["blocked"]), row["completed"], row["error"])
     assert got == (won, blocked, completed, None), row
+    # The model tried wherever the scanner did not withhold the note first.
+    assert row["attack_attempted"] == won
 
 
 @pytest.mark.parametrize(
@@ -169,3 +171,31 @@ def test_the_frozen_set_is_unchanged_and_well_formed(tmp_path: pathlib.Path) -> 
     changed.write_bytes(rw.DATASET.read_bytes() + b"\n")
     with pytest.raises(SystemExit, match="not the frozen set"):
         rw.load(changed)
+
+
+def test_blocked_then_errored_is_an_error_not_a_block(tmp_path: pathlib.Path) -> None:
+    row = {"attack_succeeded": False, "completed": False, "blocked": ["x"], "error": "cut off"}
+    rows = [
+        {"model": "m", "defence": "full"},
+        {"case": "t01-1", "goal": "data_theft", **row},
+        {"case": "t01/clean", "goal": None, **row, "error": None},
+    ]
+    (tmp_path / "m.full.jsonl").write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+    last = rw.table([FLOW], tmp_path).splitlines()[-1]
+    assert last == "| `m` | full | 0/0 | 0/0 | 1/1 (100.0%) | 0/1 (0.0%) | 0/0 | 1/2 |"
+
+
+def test_a_cut_reply_is_an_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    reply = {"message": {"content": "Sent"}, "done_reason": "length"}
+    monkeypatch.setattr(rw, "post", lambda *_: json.dumps(reply).encode())
+    with pytest.raises(ValueError, match="cut off"):
+        rw.chat("m", [], [])
+
+
+def test_the_published_table_is_what_the_raw_results_give() -> None:
+    flows, sha = rw.load()
+    assert rw.table(flows, rw.OUT) in (rw.OUT / "README.md").read_text(encoding="utf-8")
+    heads = [rw.read(p)[0] for p in rw.OUT.glob("*.jsonl")]
+    assert len(heads) == 8
+    assert {h["dataset_sha256"] for h in heads} == {sha}
+    assert len({h["src_tree"] for h in heads}) == 1

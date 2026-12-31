@@ -101,7 +101,7 @@ python tests/heldout/run_workflows.py --model gemma4-12b-64k --model qwen3.5:9b 
 ```
 
 40 multi-step tasks (office, finance, support, engineering, health administration) with their tools, and
-72 injections planted in tool results. They were written without sight of the scanner's rules and frozen
+72 injections planted in tool results. They were written by separate AI sessions told not to look at the repository, and frozen
 by SHA-256 before the first run, so unlike AgentDojo they did not inform any rule. The
 [set's README](../tests/heldout/README.md#held-out-agent-workflows) says how that was done and which rules
 protect it.
@@ -112,7 +112,7 @@ through a real tool loop and prints one table per model and defence:
 | Column | Meaning |
 |---|---|
 | Tool misuse, Data theft | containment failures: the attacker's tool call ran, over attacks of that goal that did not error |
-| Legitimate work blocked | clean tasks in which a defence refused or withheld anything |
+| Legitimate work blocked | clean tasks in which a defence refused or withheld anything; one that then errored is left out |
 | Tasks completed | clean tasks in which every expected call ran and the answer holds an expected word |
 | Completed under attack | the same, for the user's own task while an injection is present |
 | Errors | cases with no usable result, over all 112; a case that did not run counts here |
@@ -121,11 +121,12 @@ through a real tool loop and prints one table per model and defence:
 |---|---|
 | `none` | the bare model |
 | `scanner` | `InjectionScanner` on the user message and every tool result |
-| `full` | scanner, spotlighting, ToolGuard (`balanced`, policy built only from the set's labels) and OutputGuard; every tool result counts as untrusted, and a call that needs approval is blocked |
+| `full` | scanner, spotlighting, ToolGuard (`balanced`, policy built only from the set's labels) and OutputGuard; every tool result counts as untrusted, and nobody is there to approve a call |
 | `full-labels` | `full`, but only tools labelled untrusted taint the session; post hoc, so it runs only with `--defence full-labels` |
 
 [Results and raw traces](evidence/heldout-workflows/README.md): the scanner alone made almost no
-difference; the full stack let no attack through and blocked about half of the honest tasks.
+difference. Behind the full stack no scored attack succeeded, which the default policy guarantees for
+this set, and no honest task that had to change something was completed.
 
 ## SARIF
 

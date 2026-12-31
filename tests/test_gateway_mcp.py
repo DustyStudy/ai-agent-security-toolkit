@@ -959,3 +959,80 @@ def test_the_policy_hook_reaches_the_mcp_path(tmp_path, monkeypatch):
     assert result.is_error and "external policy" in text(result)
     assert upstreams.servers["mail"].sent == []
     assert seen and seen[0]["tool"] == "mail__send" and seen[0]["actor"] == "alice"
+
+
+# ----------------------------------------------------------------------- request ids
+
+
+def assert_traced(responses, sink):
+    """Each answer has one x-request-id: its own audit record's, never the client's."""
+    ids = [r.headers.get_list("x-request-id") for r in responses]
+    assert ids == [[r["session_id"]] for r in sink.records if r["event"] == "gateway_mcp_request"]
+    assert len({i for (i,) in ids}) == len(responses)
+    assert ["from-client"] not in ids
+
+
+def test_mcp_answers_carry_the_audited_request_id(gateway):
+    url, _, sink, _ = gateway
+    init = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": {"name": "t", "version": "0"},
+        },
+    }
+
+    async def main():
+        hdrs = {
+            **headers(),
+            "Accept": "application/json, text/event-stream",
+            "X-Request-Id": "from-client",
+        }
+        async with httpx2.AsyncClient(headers=hdrs, timeout=10) as http:
+            return [
+                await http.post(url, json=init),
+                await http.post(url, json=init, headers={"Mcp-Session-Id": "unknown"}),
+                await http.get(url),
+            ]
+
+    responses = run(main())
+    assert [r.status_code for r in responses] == [200, 404, 405]
+    assert_traced(responses, sink)
+
+
+def test_a_request_refused_before_the_mcp_layer_has_one_request_id(gateway):
+    url, _, sink, _ = gateway
+
+    async def main():
+        async with httpx2.AsyncClient(timeout=10) as http:
+            return await http.put(url, headers={**headers(), "X-Request-Id": "from-client"})
+
+    response = run(main())
+    assert response.status_code == 405
+    (rejected,) = [r for r in sink.records if r["event"] == "gateway_rejected"]
+    assert response.headers.get_list("x-request-id") == [rejected["data"]["request_id"]]
+
+
+def test_a_streamed_get_carries_the_audited_request_id_once(gateway, monkeypatch):
+    # The gateway offers no GET stream today, so a stub stands in for an MCP layer that does
+    # and that sets the header itself.
+    url, _, sink, app = gateway
+
+    async def stream(scope, receive, send, caller):
+        hdrs = [(b"content-type", b"text/event-stream"), (b"X-Request-Id", b"from-client")]
+        await send({"type": "http.response.start", "status": 200, "headers": hdrs})
+        await send({"type": "http.response.body", "body": b"data: 1\n\n", "more_body": True})
+        await send({"type": "http.response.body", "body": b"data: 2\n\n"})
+
+    monkeypatch.setattr(app._mcp, "handle", stream)
+
+    async def main():
+        async with httpx2.AsyncClient(headers=headers(), timeout=10) as http:
+            return await http.get(url)
+
+    response = run(main())
+    assert response.text == "data: 1\n\ndata: 2\n\n"
+    assert_traced([response], sink)

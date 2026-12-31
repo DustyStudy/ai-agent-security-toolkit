@@ -278,7 +278,7 @@ A path argument without its own `roots` gets the folder rules. One with its own 
 | `rate_limit` per session | 30 calls / 60 s | 120 calls / 60 s |
 | approver timeout (no answer = deny) | 120 s | 300 s |
 
-`monitor` uses the strict settings but never blocks: every call runs, the approver is never asked, and a call that would have been refused or asked about is audited with `action: log`, `would_block: true` and its `reason_code`. Roll out with `monitor`, check the log with `agentsec policy-replay`, then switch to `balanced`. A `Policy` built in Python code (not `from_dict`/`from_yaml`) gets no profile.
+`monitor` uses the strict settings but never blocks: every call runs, the approver is never asked, and a call that would have been refused or asked about is audited with `action: log`, `would_block: true` and its `reason_code`. The exception is a malformed call in the `run_*`/`arun_*` helpers for OpenAI and Anthropic (arguments that are not an object, no tool name) that cannot run: it is refused and recorded as `action: block`, `tool.malformed`. Roll out with `monitor`, check the log with `agentsec policy-replay`, then switch to `balanced`. A `Policy` built in Python code (not `from_dict`/`from_yaml`) gets no profile.
 
 Every decision has `action` (`allow | log | ask | block`), `reason_code` (`tool.undeclared`, `arg.ssrf`, `taint.side_effects`, `budget.rate_limited`, `approval.refused`, ...) and a one-line `remediation`; the `tool_decision` audit record carries the first two.
 

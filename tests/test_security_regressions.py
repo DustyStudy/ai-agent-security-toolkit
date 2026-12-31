@@ -1145,8 +1145,8 @@ def test_openai_tool_calls_with_malformed_arguments_are_audited(raw):
         else:
             out = asyncio.run(arun_openai_tool_calls(guard, Session(), calls, registry))
         assert out[0]["content"].startswith("Tool call refused")
-        events = [r["event"] for r in sink.records]
-        assert "tool_request" in events and "tool_decision" in events
+        (record,) = sink.records
+        assert record["event"] == "tool_decision" and record["data"]["arguments"]
 
 
 @pytest.mark.parametrize(

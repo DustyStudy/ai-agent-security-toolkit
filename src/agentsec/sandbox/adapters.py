@@ -12,12 +12,15 @@ concurrency, call :meth:`ToolGuard.aexecute` yourself.
 
 from __future__ import annotations
 
+import asyncio
 import json
+import uuid
 from collections.abc import Callable, Iterator, Mapping
 from typing import Any
 
+from agentsec import metrics
 from agentsec.middleware.redact import redact_text
-from agentsec.sandbox.guard import Decision, Session, ToolDenied, ToolGuard
+from agentsec.sandbox.guard import Decision, Session, ToolDenied, ToolGuard, Verdict
 from agentsec.types import ToolCall
 
 ToolRegistry = Mapping[str, Callable[..., Any]]
@@ -49,8 +52,62 @@ def _unregistered(decision: Decision) -> tuple[str, bool]:
 
 def _tool_name(value: Any) -> str:
     # A missing or non-string name (a JSON list, say) would raise in registry lookup and crash
-    # the agent loop. "" is never a policy tool, so the guard denies and audits the call.
+    # the agent loop. "" is refused as malformed (see _malformed).
     return value if isinstance(value, str) else ""
+
+
+_NO_NAME = "tool name must be a non-empty string"
+_NOT_OBJECT = "arguments must be an object"
+
+
+def _monitor_runs(
+    guard: ToolGuard, session: Session, registry: ToolRegistry, call: ToolCall
+) -> bool:
+    """Whether ``profile: monitor`` runs ``call`` although its arguments are not an object:
+    the guard passes a declared tool ``dict(arguments)``, which accepts ``""``, ``[]`` and pairs."""
+    rule = guard.policy.tools.get(call.name)
+    if not guard.policy.monitor or rule is None or call.name not in registry:
+        return False
+    if (rule.side_effects or rule.public_sink) and guard._labels(session) is not None:
+        return False  # the value-label check raises on them, so the tool never ran
+    try:
+        return all(isinstance(key, str) for key in dict(call.arguments))
+    except (TypeError, ValueError):
+        return False
+
+
+def _malformed(
+    guard: ToolGuard, session: Session, registry: ToolRegistry, call: ToolCall
+) -> str | None:
+    """Why ``call`` cannot run whatever the policy says, or ``None``."""
+    if not isinstance(call.arguments, Mapping):
+        return None if _monitor_runs(guard, session, registry, call) else _NOT_OBJECT
+    return _NO_NAME if not call.name and call.name not in registry else None
+
+
+def _refuse(guard: ToolGuard, session: Session, call: ToolCall, reason: str) -> Decision:
+    """Record a malformed call, which never runs, as one ``block`` decision.
+
+    The guard is not asked: under ``profile: monitor`` it would record the call as let through.
+    There is no ``tool_request`` either, as ``policy-replay`` would judge it as a real call; the
+    decision carries the arguments instead.
+    """
+    session = session or guard.default_session
+    decision = Decision(Verdict.DENY, call.name, (reason,))
+    metrics.record_decision("toolguard", decision.action, decision.reason_code, 0.0)
+    fields = {"action": decision.action, "reason_code": decision.reason_code}
+    guard._audit(
+        "tool_decision",
+        session,
+        fields,
+        tool=call.name,
+        verdict=decision.verdict.value,
+        reasons=[reason],
+        arguments=guard.logged_arguments(call),
+        call_id=uuid.uuid4().hex,
+        **fields,
+    )
+    return decision
 
 
 def _run(
@@ -60,6 +117,9 @@ def _run(
     call: ToolCall,
 ) -> tuple[str, bool]:
     """Return ``(content, is_error)``. Denials become error text the model can read."""
+    session = session or guard.default_session
+    if (why := _malformed(guard, session, registry, call)) is not None:
+        return _refusal(ToolDenied(_refuse(guard, session, call, why)))
     fn = registry.get(call.name)
     if fn is None:
         # Still authorize so unknown tools are audited and denied by policy.
@@ -79,6 +139,9 @@ async def _arun(
     call: ToolCall,
 ) -> tuple[str, bool]:
     """Async form of :func:`_run`."""
+    session = session or guard.default_session
+    if (why := _malformed(guard, session, registry, call)) is not None:
+        return _refusal(ToolDenied(await asyncio.to_thread(_refuse, guard, session, call, why)))
     fn = registry.get(call.name)
     if fn is None:
         return _unregistered(await guard.aauthorize(call, session))
@@ -98,11 +161,9 @@ def _dict_entries(
         if isinstance(entry, dict):
             yield entry
         else:
-            # .get() would raise and crash the agent loop. "" is never a policy tool, so the
-            # guard denies and audits the malformed entry (default deny returns before any
-            # blocking check, so the sync call is safe on the async path too). It has no id,
-            # and a result with an empty call id would be rejected, so none is made.
-            guard.authorize(ToolCall(name="", arguments={}, id=""), session)
+            # .get() would raise and crash the agent loop. The entry has no id, and a result
+            # with an empty call id would be rejected, so none is made.
+            _refuse(guard, session, ToolCall(name="", arguments={}, id=""), _NO_NAME)
 
 
 # ------------------------------------------------------------------------ Anthropic
@@ -135,7 +196,7 @@ def _anthropic_calls(
             continue
         raw_input: Any = block.get("input")
         # dict() on a malformed (non-object) input would raise and crash the whole agent loop.
-        # Pass it through instead: the guard denies non-object arguments and audits the attempt.
+        # Pass it through instead: _run refuses non-object arguments and audits the attempt.
         arguments: Any = dict(raw_input) if isinstance(raw_input, dict) else raw_input
         yield ToolCall(
             name=_tool_name(block.get("name")),
@@ -202,8 +263,7 @@ def parse_openai_tool_call(tc: dict[str, Any]) -> tuple[ToolCall, str | None]:
         refusal = "Tool call refused: arguments were not valid JSON"
     if refusal is None and not isinstance(args, dict):
         refusal = "Tool call refused: arguments must be a JSON object"
-    # Keep a malformed value as-is (like the Anthropic path) so the guard, which denies
-    # non-object arguments, records the attempt in the audit log.
+    # Keep a malformed value as-is (like the Anthropic path) so the audit log can show it.
     call = ToolCall(name=_tool_name(fn.get("name")), arguments=args, id=tc.get("id", ""))
     return call, refusal
 
@@ -227,7 +287,7 @@ def run_openai_tool_calls(
     for tc in _dict_entries(guard, session, tool_calls):
         call, refusal = parse_openai_tool_call(tc)
         if refusal is not None:
-            guard.authorize(call, session)  # denied; called so the attempt is audited
+            _refuse(guard, session, call, _NOT_OBJECT)
             content = refusal
         else:
             content = _run(guard, session, registry, call)[0]
@@ -246,7 +306,7 @@ async def arun_openai_tool_calls(
     for tc in _dict_entries(guard, session, tool_calls):
         call, refusal = parse_openai_tool_call(tc)
         if refusal is not None:
-            await guard.aauthorize(call, session)  # denied; called so the attempt is audited
+            await asyncio.to_thread(_refuse, guard, session, call, _NOT_OBJECT)
             content = refusal
         else:
             content = (await _arun(guard, session, registry, call))[0]

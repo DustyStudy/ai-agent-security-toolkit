@@ -15,6 +15,7 @@ from agentsec.sandbox.adapters import (
     run_anthropic_tool_uses,
     run_openai_tool_calls,
 )
+from agentsec.sandbox.replay import learn, replay
 from agentsec.types import ToolCall
 
 TAINT_POLICY = {"tools": {"fetch": {"returns_untrusted": True}, "send": {"side_effects": True}}}
@@ -130,3 +131,79 @@ def test_anthropic_real_tool_use_next_to_a_non_dict_block_still_runs():
     blocks = [None, {"type": "tool_use", "id": "t1", "name": "fetch", "input": {}}]
     results = run_anthropic_tool_uses(_guard(), Session(), blocks, {"fetch": lambda: "page"})  # type: ignore[arg-type]
     assert results == [{"type": "tool_result", "tool_use_id": "t1", "content": "page"}]
+
+
+# ------------------------------- a call the adapter refuses is never recorded as let through
+_OPENAI, _ANTHROPIC = "openai", "anthropic"
+_REFUSED = [
+    (_OPENAI, {"id": "c", "function": {"name": "send", "arguments": "{not json"}}),
+    (_OPENAI, {"id": "c", "function": {"name": "send", "arguments": "[1]"}}),
+    (_OPENAI, {"id": "c", "function": {"name": "send", "arguments": {"a": 1}}}),
+    (_OPENAI, {"id": "c", "function": {"name": "nope", "arguments": "[1]"}}),
+    (_OPENAI, {"id": "c", "function": {"name": ["send"], "arguments": "{}"}}),
+    (_OPENAI, "not a dict"),
+    (_ANTHROPIC, {"type": "tool_use", "id": "c", "name": "send", "input": "text"}),
+    (_ANTHROPIC, {"type": "tool_use", "id": "c", "name": "send", "input": [["a", 1], 2]}),
+    (_ANTHROPIC, {"type": "tool_use", "id": "c", "name": "nope", "input": []}),
+    (_ANTHROPIC, {"type": "tool_use", "id": "c", "name": "post", "input": []}),
+    (_ANTHROPIC, {"type": "tool_use", "id": "c", "input": {}}),
+    (_ANTHROPIC, "not a dict"),
+]
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("profile", ["monitor", "balanced"])
+@pytest.mark.parametrize(("api", "entry"), _REFUSED)
+def test_malformed_call_leaves_one_block_record(api, entry, profile, is_async):
+    sink, session, ran = MemorySink(), Session(), []
+    tools = {"send": {"allow_extra_args": True}, "post": {"side_effects": True}}
+    policy = Policy.from_dict({"profile": profile, "tools": tools})
+    guard = ToolGuard(policy, audit=AuditLogger(sink))
+    registry = dict.fromkeys(tools, lambda **kw: ran.append(kw))
+    if is_async:
+        arun = arun_openai_tool_calls if api == _OPENAI else arun_anthropic_tool_uses
+        asyncio.run(arun(guard, session, [entry], registry))
+    else:
+        run = run_openai_tool_calls if api == _OPENAI else run_anthropic_tool_uses
+        run(guard, session, [entry], registry)
+    assert ran == []
+    (record,) = [r for r in sink.records if r["event"] == "tool_decision"]
+    assert (record["action"], record["reason_code"]) == ("block", "tool.malformed")
+    assert record["data"]["verdict"] == "deny"
+    assert "would_block" not in record and "would_block" not in record["data"]
+    assert session.total_calls == 0  # nothing ran, so nothing counts
+    assert learn(sink.records)["tools"] == {}
+    replayed = replay(policy, sink.records)
+    assert "allow" not in replayed["actions"]
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize(("raw", "kwargs"), [("", {}), ([], {}), ([["a", 1]], {"a": 1})])
+def test_monitor_still_runs_anthropic_input_that_converts_to_an_object(raw, kwargs, is_async):
+    sink, ran = MemorySink(), []
+    tools = {"send": {"allow_extra_args": True}}
+    guard = ToolGuard(
+        Policy.from_dict({"profile": "monitor", "tools": tools}), audit=AuditLogger(sink)
+    )
+    block = {"type": "tool_use", "id": "c", "name": "send", "input": raw}
+    registry = {"send": lambda **kw: ran.append(kw)}
+    if is_async:
+        asyncio.run(arun_anthropic_tool_uses(guard, Session(), [block], registry))
+    else:
+        run_anthropic_tool_uses(guard, Session(), [block], registry)
+    assert ran == [kwargs]
+    (record,) = [r for r in sink.records if r["event"] == "tool_decision"]
+    assert (record["action"], record["would_block"]) == ("log", True)
+
+
+def test_a_refused_call_does_not_taint_or_count_and_needs_no_session():
+    sink = MemorySink()
+    guard = _guard(sink)
+    bad = {"id": "1", "function": {"name": "fetch", "arguments": {"a": 1}}}
+    good = {"id": "2", "function": {"name": "send", "arguments": "{}"}}
+    out = run_openai_tool_calls(guard, None, [bad, good], {"send": lambda: "sent"})  # type: ignore[arg-type]
+    assert [m["content"] for m in out] == [
+        "Tool call refused: arguments were not valid JSON",
+        "sent",
+    ]
+    assert not guard.default_session.tainted

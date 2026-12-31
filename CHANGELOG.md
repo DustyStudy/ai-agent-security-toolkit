@@ -8,6 +8,11 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 - Gateway `/mcp`: with `state.url` set, the data-flow records (`returns_sensitive`, `dataflow.dlp_results`, `flow.value_labels`) are kept in the state store, as taint already was. Before, a restart or another replica did not know what a user had read, so a `public_sink` tool without `side_effects` accepted a value it should have refused. **Behaviour change:** a restart no longer clears these records, including a user's "too much was recorded" state; see [Clearing a gateway user](docs/STATE.md#clearing-a-gateway-user). Upgrade every replica that shares a store: an older one neither writes nor reads the records. Run Redis with `maxmemory-policy noeviction`. Without `state.url` nothing changes.
 
+### Added
+
+- `agentsec policy-drift`: compares the intended policy revision with the saved `/readyz` answer of every gateway replica, one line each. Exit 1 for another revision, a group in monitor mode that is not allowed by name, a replica that is not ready, or a missing or unreadable answer. See [Compare the replicas with the intended policy](docs/GATEWAY.md#compare-the-replicas-with-the-intended-policy).
+- `scripts/staging-rehearsal/accept.sh`: an acceptance check for a gateway deployment, with the kit's stand-ins or your own proxy, upstream and log endpoints. `controls` ties a permitted read, a denied write with no downstream call, and refused direct access to audit records, the policy revision and the image digest; `failover` checks that a sensitive value read on one replica is still refused on another. See [the kit's README](scripts/staging-rehearsal/README.md#your-own-staging).
+
 ### Fixed
 
 - GitHub Action: `bedrock:` targets work. For them the action now installs boto3 from a hash-pinned lock (`requirements/requirements-bedrock.txt`); before, boto3 was missing and the job failed. The job still supplies the AWS credentials.

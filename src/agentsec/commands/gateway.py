@@ -1,4 +1,4 @@
-"""Gateway commands: ``serve``, ``probe-isolation``, ``bundle`` and ``egress``."""
+"""Gateway commands: ``serve``, ``probe-isolation``, ``bundle``, ``policy-drift``, ``egress``."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import math
 import sys
 import time
 from collections import Counter
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from agentsec import profiles
@@ -182,6 +183,81 @@ def cmd_bundle(args: argparse.Namespace) -> int:
     return 0
 
 
+def _no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    doc = dict(pairs)
+    if len(doc) != len(pairs):
+        raise ValueError("duplicate key")
+    return doc
+
+
+def _drift(path: Path, expected: str, monitored: list[str], allowed: list[str]) -> list[str]:
+    """What is wrong with one replica's ``/readyz`` answer. Empty only for a complete match."""
+    try:
+        answer = json.loads(path.read_bytes(), object_pairs_hook=_no_duplicates)
+    except (OSError, ValueError, RecursionError):  # also empty: the replica did not answer
+        return ["no readable /readyz answer"]
+    if not isinstance(answer, dict):
+        return ["not a /readyz answer"]
+    problems = []
+    # The file name says who was asked; a second copy of another replica's answer must not pass.
+    if answer.get("replica_id") != path.stem:
+        problems.append(f"answered as replica {json.dumps(answer.get('replica_id'))}")
+    if answer.get("status") != "ready":
+        problems.append(f"not ready: {json.dumps(answer.get('status'))}")
+    if answer.get("policy_rev") != expected:
+        problems.append(f"runs policy {json.dumps(answer.get('policy_rev'))}")
+        monitored = []  # known for the expected bundle only
+    groups = answer.get("monitor_groups")
+    if not isinstance(groups, list) or not all(isinstance(g, str) for g in groups):
+        problems.append("monitor_groups is missing or malformed")
+        groups = []
+    if extra := sorted({*groups, *monitored} - set(allowed)):
+        problems.append(f"in monitor mode: {json.dumps(extra)}")
+    return problems
+
+
+def cmd_policy_drift(args: argparse.Namespace) -> int:
+    from agentsec.gateway.bundle import BundleError, load_bundle, load_public_key
+    from agentsec.gateway.config import placeholder_key_resolver
+
+    expected, monitored = args.revision, []
+    try:
+        if (args.bundle is None) != (args.public_key is None):
+            raise ValueError("--bundle and --public-key go together")
+        if args.bundle is not None:
+            with open(args.public_key, "rb") as fh:
+                policies = load_bundle(
+                    args.bundle,
+                    load_public_key(fh.read()),
+                    resolve_secret=placeholder_key_resolver([]),
+                    profile=profiles.DEFAULT,  # not this machine's AGENTSEC_PROFILE
+                )
+            expected = policies.revision
+            # /readyz lists a group's own mode, not a tool policy with `profile: monitor`.
+            monitored = [
+                g.group for g in policies.groups if g.mode == "monitor" or g.policy.monitor
+            ]
+        if not expected.strip():
+            raise ValueError("--revision is empty (an unset variable?)")
+        names = [Path(f).stem for f in args.answers]
+        if len(set(names)) != len(names):
+            raise ValueError("two answers for one replica")
+    except (BundleError, OSError, ValueError) as e:
+        print(f"policy-drift failed: {e}", file=sys.stderr)
+        return 2
+    if args.bundle is None:
+        print("note: a tool policy that sets `profile: monitor` is not in /readyz, so it is not "
+              "checked here; --bundle checks it", file=sys.stderr)  # fmt: skip
+    print(f"expected {json.dumps(expected)[1:-1]}")
+    drifted = False
+    for name, file in zip(names, args.answers, strict=True):
+        problems = _drift(Path(file), expected, monitored, args.allow_monitor_group)
+        drifted |= bool(problems)
+        print(f"{'DRIFT' if problems else 'OK'} {json.dumps(name)[1:-1]}"
+              f"{': ' if problems else ''}{'; '.join(problems)}")  # fmt: skip
+    return int(drifted)
+
+
 def cmd_egress(args: argparse.Namespace) -> int:
     from agentsec.gateway.bundle import BundleError, load_public_key
     from agentsec.gateway.config import ConfigError, resolve_secret
@@ -261,6 +337,32 @@ def register(sub: Any) -> None:
     bv.add_argument("dir")
     bv.add_argument("--public-key", required=True, help="Ed25519 public key PEM file")
     b.set_defaults(func=cmd_bundle)
+
+    pd = sub.add_parser(
+        "policy-drift",
+        help="Compare the intended policy with each gateway replica's saved /readyz answer. "
+        "Exit 1 if any differs, is not ready, did not answer or is in monitor mode.",
+    )
+    want = pd.add_mutually_exclusive_group(required=True)
+    want.add_argument(
+        "--revision", help="the full policy_rev, as printed by `serve --check` or `bundle verify`"
+    )
+    want.add_argument("--bundle", metavar="DIR", help="the signed bundle that should be running")
+    pd.add_argument("--public-key", help="Ed25519 public key PEM file, with --bundle")
+    pd.add_argument(
+        "--allow-monitor-group",
+        action="append",
+        default=[],
+        metavar="GROUP",
+        help="a group that may be in monitor mode; repeatable. '*' is the group named '*' only",
+    )
+    pd.add_argument(
+        "answers",
+        nargs="+",
+        metavar="REPLICA_ID.json",
+        help="one file per replica that should be running; empty if it did not answer",
+    )
+    pd.set_defaults(func=cmd_policy_drift)
 
     eg = sub.add_parser("egress", help="Sign or check a gateway egress blocklist feed.")
     eg_sub = eg.add_subparsers(dest="action", required=True)

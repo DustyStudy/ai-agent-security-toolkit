@@ -40,12 +40,16 @@ def _pack(fps: Fps) -> str | None:
     return None if fps is None else b"".join(fps).hex()
 
 
-def _unpack(text: Any) -> Fps:
-    if text is None:
-        return None
-    if not isinstance(text, str) or len(text) % _FP_HEX:
+def _unpack(text: str) -> set[bytes]:
+    data = bytes.fromhex(text)
+    size = _FP_HEX // 2
+    if len(text) % _FP_HEX or 2 * len(data) != len(text):  # fromhex skips spaces
         raise ValueError("shared MCP data-flow record is malformed")
-    return {bytes.fromhex(text[i : i + _FP_HEX]) for i in range(0, len(text), _FP_HEX)}
+    return {data[i : i + size] for i in range(0, len(data), size)}
+
+
+def _unpack_or_none(text: str | None) -> Fps:
+    return None if text is None else _unpack(text)
 
 
 class _Labels(ValueLabels):
@@ -107,19 +111,27 @@ class FlowSession(Session):
 
     def _replay(self, raw: bytes) -> None:
         rows = json.loads(raw)
-        if not isinstance(rows, list):
+        if not isinstance(rows, list) or not rows:
             raise ValueError("shared MCP data-flow record is malformed")
         for row in rows:
             match row:
-                case ["data", str(source), bool(any_sink), found, windows]:
+                case ["data", str(source), bool(any_sink), str() | None as found, str(windows)]:
                     super().record_fingerprints(
-                        source, _unpack(found), _unpack(windows) or set(), any_sink=any_sink
+                        source, _unpack_or_none(found), _unpack(windows), any_sink=any_sink
                     )
-                case ["label", [*sources], bool(), bool(), found, windows, urls] if all(
-                    isinstance(s, str) for s in sources
+                case [
+                    "label",
+                    [*sources],
+                    bool(untrusted),
+                    bool(),
+                    str() | None as found,
+                    str(windows),
+                    str() | None as urls,
+                ] if all(isinstance(s, str) for s in sources) and (
+                    urls is not None or not untrusted
                 ):
                     for fps in (found, windows, urls):
-                        _unpack(fps)  # malformed: refuse now, not when labels are turned on
+                        _unpack_or_none(fps)  # refuse now, not when labels are turned on
                     with self.lock:  # _new_labels runs under it
                         if self.flow is None:
                             self._unlabeled.append(row)
@@ -163,7 +175,7 @@ def _replay_label(labels: ValueLabels, row: list[Any]) -> None:
     label = Label(frozenset(sources), untrusted=untrusted, sensitive=sensitive)
     # The base class's: what comes from the store is not pending.
     ValueLabels.record_fingerprints(
-        labels, label, _unpack(found), _unpack(windows) or set(), _unpack(urls)
+        labels, label, _unpack_or_none(found), _unpack(windows), _unpack_or_none(urls)
     )
 
 

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -16,7 +17,7 @@ from mcp.server.mcpserver import MCPServer  # noqa: E402
 
 from agentsec.flow.check import ValueLabels  # noqa: E402
 from agentsec.gateway import Gateway, load_config  # noqa: E402
-from agentsec.gateway.mcp_flow import FlowSession, clear_user  # noqa: E402
+from agentsec.gateway.mcp_flow import FlowSession, clear_user, user_hash  # noqa: E402
 from agentsec.middleware.audit import MemorySink  # noqa: E402
 from agentsec.sandbox import argchecks  # noqa: E402
 from agentsec.state import StateError, StateStore, open_store  # noqa: E402
@@ -265,6 +266,11 @@ def test_the_store_never_holds_the_text(store: StateStore) -> None:
         [["label", [1], True, False, "", "", ""]],
         [["label", ["docs"], True, False, 5, "", ""]],
         [["later", "docs"]],
+        [],
+        [["data", "docs", False, " " * 16, ""]],
+        [["data", "docs", False, "", None]],
+        [["label", ["docs"], True, False, "", None, ""]],
+        [["label", ["docs"], True, False, "", "", None]],
     ],
 )
 def test_a_damaged_log_is_refused(store: StateStore, rows: object) -> None:
@@ -278,6 +284,21 @@ def test_a_damaged_log_is_refused(store: StateStore, rows: object) -> None:
     store.set(key, json.dumps(rows).encode())
     with pytest.raises(ValueError):
         stored(store)
+
+
+def test_a_long_log_loads_without_rescanning_what_it_loaded(store: StateStore) -> None:
+    """Each entry once walked every fingerprint loaded before it: a user's few thousand results
+    took minutes after a restart, on a thread other users wait for."""
+    # Whole fingerprints, not text: this times the replay only.
+    for n in range(3000):
+        fps = "".join(f"{n * 40 + i:016x}" for i in range(40))
+        rows = [["data", "docs", False, fps, ""], ["label", ["docs"], True, False, fps, "", ""]]
+        store.set(f"mcp.flow:{user_hash('alice')}:{n}", json.dumps(rows).encode())
+    start = time.process_time()
+    session = stored(store)
+    took = time.process_time() - start
+    assert len(session.sensitive) == 120_000 and session._read == 3000
+    assert took < 5.0  # about 0.3 s; quadratic took 8 s
 
 
 def test_an_operator_can_clear_a_user(store: StateStore) -> None:

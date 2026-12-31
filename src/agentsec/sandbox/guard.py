@@ -296,7 +296,7 @@ class Session:
         self, source: str, found: set[bytes] | None, windows: set[bytes], *, any_sink: bool = False
     ) -> None:
         """Store what :meth:`record_sensitive` computed (``found`` None: unreadable). The PDP
-        computes outside its session lease and calls this under it. Changes both sets."""
+        computes outside its session lease and calls this under it."""
         with self.lock:
             if source not in self.sensitive_sources:
                 self.sensitive_sources.append(source)
@@ -304,13 +304,14 @@ class Session:
                 self.sensitive_overflow = True
                 return
             target = self.dlp_sensitive if any_sink else self.sensitive
-            found -= target  # a resent history must not count twice toward the cap
+            # A resent history must not count twice toward the cap. Not ``-=``: that walks target.
+            found = found - target
             kept = len(self.sensitive) + len(self.dlp_sensitive) - self.sensitive_windows
             if kept + len(found) > argchecks.MAX_FINGERPRINTS:
                 self.sensitive_overflow = True
                 return
             target |= found
-            windows -= target
+            windows = windows - target
             if self.sensitive_windows + len(windows) <= argchecks.MAX_WINDOWS:
                 target |= windows
                 self.sensitive_windows += len(windows)

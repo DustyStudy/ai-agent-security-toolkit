@@ -122,14 +122,16 @@ class ValueLabels:
         url_label = Label(label.sources, untrusted=True)
         with self._lock:
             kept = len(self._fps) - self._windows
-            new_fps = () if found is None else (found | (urls or set())) - self._fps.keys()
+            # Membership tests: ``set - keys()`` walks all of _fps, for every result recorded.
+            seen = self._fps
+            new_fps = () if found is None else {x for x in found | (urls or set()) if x not in seen}
             over = self._overflow
             # Once every argument has the label, one more fingerprint of it changes no answer.
             full = over.untrusted >= label.untrusted and over.sensitive >= label.sensitive
             if found is None or full or kept + len(new_fps) > self._max:
                 self._overflow = over | label
                 return
-            added = len(windows - self._fps.keys() - found)
+            added = sum(x not in seen and x not in found for x in windows)
             if self._windows + added <= argchecks.MAX_WINDOWS:
                 found |= windows
                 self._windows += added

@@ -11,8 +11,9 @@ checked under the identity and group policy of the HTTP request that carried it:
   the client that did so is gone: an upstream error, new rules, idling);
 - taint and listing state live per user, shared by all their sessions and upstreams, so
   they cannot be dropped by opening a new session; a session id is bound to its opener;
-  with a shared state store (``state.url`` or ``AGENTSEC_STATE_URL``) taint is also read and
-  written there on every request, so another replica or a restart keeps it;
+  with a shared state store (``state.url`` or ``AGENTSEC_STATE_URL``) taint and the data-flow
+  records are also read and written there on every request, so another replica or a restart
+  keeps them;
 - a tool result is scanned for injection, has secrets redacted, and is withheld if it is
   flagged, too large or impossible to scan, before the client sees it.
 
@@ -27,7 +28,6 @@ import collections
 import contextlib
 import dataclasses
 import functools
-import hashlib
 import itertools
 import json
 import logging
@@ -40,6 +40,7 @@ from typing import TYPE_CHECKING, Any
 from agentsec import profiles
 from agentsec.flow.labels import TRUSTED
 from agentsec.gateway.config import NAMESPACE, GatewayConfig, McpUpstream
+from agentsec.gateway.mcp_flow import FlowSession, user_hash
 from agentsec.gateway.names import name_key, owner_key
 from agentsec.gateway.outbound import join_budget
 from agentsec.gateway.policyset import GroupPolicy, PolicySet
@@ -309,7 +310,7 @@ class _State:
             self.last_used = clock()  # a call longer than the idle time is not idling
 
     def has_data_flow(self) -> bool:
-        """Whether the session holds data-flow records, which no store keeps."""
+        """Whether the session holds data-flow records."""
         s = self.session
         return bool(
             s.sensitive
@@ -355,7 +356,7 @@ class McpGateway:
         store: StateStore | None = None,
     ) -> None:
         require_sdk()
-        self._store = store  # None: taint lives in this process only
+        self._store = store  # None: taint and data-flow records live in this process only
         from mcp import types
         from mcp.server.lowlevel import Server
         from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
@@ -512,7 +513,7 @@ class McpGateway:
         # tainted user's upstream connections still close. Users are authenticated, so tainted
         # state is bounded by the users. With a store the taint is kept there, so any may go
         # once all its taint is stored (a failed _save_taint leaves this copy the only one),
-        # unless it holds data-flow records: those are in no store.
+        # unless it holds data-flow records: reading a long log again is slow.
         def keep(st: _State) -> bool:
             return st.session.tainted and (
                 self._store is None
@@ -562,7 +563,7 @@ class McpGateway:
             label = f"mcp:{caller.request_id}"
             state = _State(
                 user=caller.user,
-                session=Session(id=label),
+                session=Session(id=label) if self._store is None else FlowSession(id=label),
                 audit=self._audit.bind(actor=caller.user, session_id=label),
                 last_used=self._clock(),
             )
@@ -706,8 +707,18 @@ class McpGateway:
         return client
 
     def _taint_key(self, state: _State) -> str:
-        # Hashed: names stay out of the store. owner_key: one person in every letter case.
-        return "mcp.taint:" + hashlib.sha256(owner_key(state.user).encode()).hexdigest()[:32]
+        return f"mcp.taint:{user_hash(state.user)}"
+
+    def _load(self, state: _State) -> None:
+        self._load_taint(state)
+        if self._store is not None and isinstance(state.session, FlowSession):
+            state.session.load(self._store, state.user)
+
+    def _save(self, state: _State) -> None:
+        """Before the answer goes out: a client must not hold a value no other replica knows."""
+        self._save_taint(state)
+        if self._store is not None and isinstance(state.session, FlowSession):
+            state.session.save(self._store, state.user)
 
     def _load_taint(self, state: _State) -> None:
         """Take in the taint another replica (or this one before a restart) recorded."""
@@ -738,20 +749,20 @@ class McpGateway:
         caller, state, rev = self._caller(ctx)
         # Off the event loop: a store round trip must not stall other users' requests.
         with state.serving(self._clock):
-            await asyncio.to_thread(self._load_taint, state)
+            await asyncio.to_thread(self._load, state)
             try:
                 return await self._list_tools_for(caller, state, rev, self._called(ctx))
             finally:
-                await asyncio.to_thread(self._save_taint, state)
+                await asyncio.to_thread(self._save, state)
 
     async def _call_tool(self, ctx: Any, params: Any) -> Any:
         caller, state, rev = self._caller(ctx)
         with state.serving(self._clock):
-            await asyncio.to_thread(self._load_taint, state)
+            await asyncio.to_thread(self._load, state)
             try:
                 return await self._call_tool_for(caller, state, rev, params)
             finally:
-                await asyncio.to_thread(self._save_taint, state)
+                await asyncio.to_thread(self._save, state)
 
     def _called(self, ctx: Any) -> str | None:
         """The upstream whose tool is being called, when this listing is the SDK's own: for a

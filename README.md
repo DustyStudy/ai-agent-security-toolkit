@@ -75,7 +75,7 @@ jobs:
 
 The action can also [fuzz your agent in the same job](docs/EVAL.md#github-action); hosted models bill every call. Inputs and outputs are in [action.yml](action.yml).
 
-**New in 1.3.0:** a security release that hardens every guard: tool arguments, redaction, the injection scanner, the output guard, the gateway, the policy server, LiteLLM and the Claude Code hook. Some checks are stricter, so read the [upgrade notes](CHANGELOG.md#130---2026-12-29) before you upgrade.
+**New in 1.4.0:** gateway replicas share what each user has read, so a failover no longer drops data-flow checks; `agentsec policy-drift` compares replicas with the intended policy; and a [blind evaluation of 40 agent workflows](docs/evidence/heldout-workflows/README.md). Audit records change for some calls, so read the [upgrade notes](CHANGELOG.md#140---2027-01-01) before you upgrade.
 
 <a name="what-you-can-do"></a>
 

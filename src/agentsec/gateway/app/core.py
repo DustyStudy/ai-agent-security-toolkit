@@ -75,6 +75,7 @@ from agentsec.middleware.audit import (
 from agentsec.middleware.classifier import build_scanner
 from agentsec.middleware.risk import RiskWindow
 from agentsec.middleware.siem import BackgroundSink, CefFileSink
+from agentsec.sandbox.approvers import WebhookApprover
 from agentsec.sandbox.blocklist import Blocklist
 from agentsec.sandbox.policy_hook import HttpPolicyHook
 from agentsec.state import StateStore, open_store
@@ -148,6 +149,7 @@ class _GatewayCore:
             # The longest a request holds its slot: the body, checks, and the upstream call
             # (holdback sends and MCP get twice upstream_timeout_s), plus a minute.
             longest = config.body_timeout_s + 2 * config.upstream_timeout_s + 2 * MAX_CHECK_S
+            longest += config.approval_wait_s
             self._shared = SharedState(
                 client, state.key_prefix, clock=wall_clock, active_ttl_s=longest + 60
             )
@@ -345,6 +347,7 @@ class _GatewayCore:
             else FeedSet(config.egress, wall_clock=wall_clock, clock=clock)
         )
         self._mcp = None
+        self._approver = self._build_approver()
         if config.mcp_upstreams:
             try:
                 from agentsec.gateway.mcp import McpGateway
@@ -362,6 +365,8 @@ class _GatewayCore:
                 blocklist=self._blocklist,
                 hook_args=self.policy_hook_args,
                 store=self._state,
+                approver=self._approver,
+                current=self._group_policy,
                 **extra,
             )
         self._audit.log(
@@ -377,6 +382,7 @@ class _GatewayCore:
             ],
             # No reviewed pins: these upstreams' tools are trusted as first listed.
             unpinned_mcp_upstreams=unpinned(config.policies, config.mcp_upstreams),
+            approvals=config.approvals is not None,
         )
         for event, data in self._feeds.loaded_events() if self._feeds else ():
             self._audit.log(event, **data)
@@ -538,6 +544,25 @@ class _GatewayCore:
             self._log_allow_expiry(new)
         finally:
             self._reload_lock.release()
+
+    def _build_approver(self) -> WebhookApprover | None:
+        """The listener that answers approval links; anything wrong with it refuses startup."""
+        a = self.config.approvals
+        if a is None:
+            return None
+        try:
+            return WebhookApprover(
+                resolve_secret(a.webhook_ref),
+                public_url=a.public_url,
+                kind=a.kind,
+                listen=(a.host, a.port),
+                timeout_s=a.timeout_s,
+                identity=a.identity,
+                approvers=a.approvers,
+                per_call=True,
+            )
+        except (ValueError, OSError) as e:
+            raise ConfigError(f"approvals: {e}") from None
 
     def policy_hook_args(self, user: str) -> dict[str, Any]:
         """``ToolGuard`` keyword arguments for the configured external policy service, if any."""

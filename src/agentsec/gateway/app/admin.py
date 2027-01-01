@@ -84,6 +84,8 @@ class _Admin(_GatewayCore):
         then stop them (the next start sends what is left from the audit file), and give up the
         replica id. First, anchor the chain head (up to
         ANCHOR_AT_EXIT_S): records since the last anchor would otherwise stay unanchored."""
+        if self._approver is not None:
+            self._approver.close()
         anchoring = self._audit.anchoring
         if anchoring is not None:
             # A thread, so a stalled anchor (S3, Rekor) cannot hang the shutdown.

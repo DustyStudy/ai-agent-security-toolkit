@@ -27,6 +27,13 @@ upstreams:
     model: rogue
 mcp_upstreams:
   tickets: {url: https://mcp.stg.internal:${PORT_MCP}/mcp}
+approvals:          # /mcp writes of the group ops; the sidecar proxy serves the links on 8081
+  type: slack
+  webhook: env:APPROVALS_WEBHOOK
+  public_url: http://127.0.0.1:8787   # the client swaps in the proxy's address
+  timeout_s: 8
+  identity: {header: X-Auth-Request-User, secret: env:AGENTSEC_PROXY_SECRET}
+  approvers: [heidi@stg.example, grace@stg.example]   # grace asks: self-approval must fail
 admin: {host: 127.0.0.1, port: 9090}
 audit:
   file: /var/lib/agentsec/audit.jsonl

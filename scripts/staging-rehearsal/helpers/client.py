@@ -137,13 +137,57 @@ def upstream_checks():
         )
 
 
-def tool_calls(base, header, steps):
+def chat_links():
+    """The approval links the chat stand-in got, oldest first, at the approval proxy's address."""
+    with open("/log/chat.jsonl", encoding="utf-8") as f:
+        words = [w for line in f for w in json.loads(line)["text"].split()]
+    return [
+        os.environ["APPROVALS_URL"] + urlsplit(w).path for w in words if w.startswith("http://")
+    ]
+
+
+def press(link, user, button):
+    sso = {"Cookie": f"sso={user}"}
+    r = urllib.request.Request(link, data=f"answer={button}".encode(), headers=sso)  # noqa: S310 (staging stand-in)
+    try:
+        with OPEN(r, timeout=30) as resp:  # noqa: S310 (staging stand-in)
+            return resp.status, resp.read().decode()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode()
+
+
+def answer(seen, user, button, marker):
+    """Wait for the next approval request, try it as someone who may not answer, answer it as
+    ``user``, then press Approve again. ``button`` None: leave it to expire."""
+    for _ in range(100):
+        if len(links := chat_links()) > seen:
+            break
+        time.sleep(0.05)
+    else:
+        return out(f"P {marker}: an approval request reached the chat", False)
+    link = links[seen]
+    s, page = press(link, "bob@stg.example", "approve")
+    out("P a user who is no approver is refused", s == 403 and marker not in page, status=s)
+    if button is None:
+        return None
+    s, page = press(link, user, "view")
+    out("P the approver sees the exact arguments", s == 200 and marker in page, status=s)
+    s, page = press(link, user, button)
+    out(f"P {user} presses {button}", s == 200, status=s, page=page[:80])
+    s, _ = press(link, user, "approve")
+    out("P the link does not work twice", s == 404, status=s)
+
+
+def tool_calls(base, header, steps, answers=None):
     """accept.sh: call each (step, tool, arguments as JSON, allow or deny, {placeholder: text}).
 
     Every call carries its own random marker, which evidence.py looks for in the MCP server's log
     (letters only: digits could make two markers share data the flow checks track). /mcp answers
     have no x-request-id, so a /v1/models request before and after each call, which has one, fences
-    the call's audit records."""
+    the call's audit records.
+
+    ``answers``: step -> (who, approve or deny), the approver's side of that call."""
+    answers = answers or {}
     name, _, value = header.partition(":")
     headers = {name.strip(): value.strip()}
 
@@ -163,7 +207,13 @@ def tool_calls(base, header, steps):
             for key, text_ in {**fill, "marker": marker}.items():
                 args = args.replace("{" + key + "}", json.dumps(text_)[1:-1])
             before = await fence()
+            approver = asyncio.create_task(
+                asyncio.to_thread(answer, len(chat_links()), *answers[step], marker)
+                if step in answers
+                else asyncio.sleep(0)
+            )
             r = await c.call_tool(tool, json.loads(args))
+            await approver
             refused = r.is_error and text(r).startswith("denied by policy")
             ok = refused if want == "deny" else not r.is_error
             out(
@@ -176,6 +226,7 @@ def tool_calls(base, header, steps):
                 want=want,
                 request_ids=[before, await fence()],
                 **({"result": text(r)[:160]} if r.is_error else {}),  # not what a read returned
+                **({"approver": answers[step][0]} if step in answers else {}),
             )
             texts.append(text(r))
         return texts
@@ -341,6 +392,28 @@ elif phase == "controls":
             ("denied write", deny, setting("DENY_ARGS", '{"id": "{marker}"}'), "deny", {}),
             ("permitted read after it", read, read_args, "allow", {}),
         ],
+    )
+elif phase == "approvals":
+    write = ("tickets__close_ticket", '{"id": "{marker}"}')
+    read = ("tickets__read_ticket", '{"id": "{marker}"}')
+    heidi, grace = "heidi@stg.example", "grace@stg.example"
+    tool_calls(
+        PROXY,
+        f"Cookie: sso={grace}",
+        [
+            ("untrusted read", *read, "allow", {}),
+            ("approved write", *write, "allow", {}),
+            ("refused write", *write, "deny", {}),
+            ("self-approved write", *write, "deny", {}),
+            ("write nobody answers", *write, "deny", {}),
+            ("read after them", *read, "allow", {}),
+        ],
+        {
+            "approved write": (heidi, "approve"),
+            "refused write": (heidi, "deny"),
+            "self-approved write": (grace, "approve"),
+            "write nobody answers": (heidi, None),
+        },
     )
 elif phase in ("failover-read", "failover-send"):
     proxy_b = os.environ["PROXY_B_URL"]

@@ -1124,6 +1124,10 @@ class ToolGuard:
             decision = Decision(
                 Verdict.DENY, call.name, (refuse,), dlp_matches=decision.dlp_matches
             )
+        elif refuse is not None and self.policy.monitor and reason_code(refuse) == "tool.malformed":
+            # The call runs: policy-learn must see that a wider policy would not allow it. Any
+            # other caller's reason must not hide the code of what the policy itself found.
+            decision = replace(decision, reasons=(refuse, *decision.reasons))
         metrics.record_decision(
             "toolguard", decision.action, decision.reason_code, time.monotonic() - started
         )

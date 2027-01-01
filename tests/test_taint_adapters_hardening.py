@@ -259,6 +259,53 @@ def test_a_refused_call_does_not_taint_or_count_and_needs_no_session():
 
 
 @pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("raw", ["", [], [["a", 1]]])
+@pytest.mark.parametrize("profile", ["balanced", "strict", None])
+def test_convertible_input_is_refused_outside_monitor(profile, raw, is_async):
+    sink, ran = MemorySink(), []
+    policy = {"tools": {"send": {"allow_extra_args": True}}}
+    if profile:
+        policy["profile"] = profile
+    guard = ToolGuard(Policy.from_dict(policy), audit=AuditLogger(sink))
+    registry = {"send": lambda **kw: ran.append(kw)}
+    (out,) = _anthropic(guard, Session(), [_tool_use("send", raw)], registry, is_async)
+    assert ran == [] and out["is_error"]
+    (record,) = sink.records
+    assert (record["action"], record["reason_code"]) == ("block", "tool.malformed")
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize(
+    ("raw", "extra"),
+    [
+        ([["to", "a"], ["cc", "b"]], {}),  # unexpected argument
+        ([], {}),  # missing argument
+        ([["to", "a"]], {"max_total_calls": 0}),
+    ],
+)
+def test_policy_learn_does_not_learn_from_converted_input(raw, extra, is_async):
+    sink = MemorySink()
+    tools = {"send": {"args": {"to": {"type": "string", "required": True}}}}
+    guard = ToolGuard(
+        Policy.from_dict({"profile": "monitor", "tools": tools, **extra}), audit=AuditLogger(sink)
+    )
+    _anthropic(guard, Session(), [_tool_use("send", raw)], {"send": lambda **kw: "ok"}, is_async)
+    (record,) = [r for r in sink.records if r["event"] == "tool_decision"]
+    assert (record["action"], record["reason_code"]) == ("log", "tool.malformed")
+    assert len(record["data"]["reasons"]) == 2  # the other reason is kept
+    assert learn(sink.records)["tools"] == {}
+
+
+@pytest.mark.parametrize(("name", "code"), [("nope", "tool.undeclared"), ("off", "tool.disabled")])
+def test_another_callers_refusal_does_not_hide_the_policys_reason_in_monitor(name, code):
+    sink = MemorySink()
+    policy = Policy.from_dict({"profile": "monitor", "tools": {"off": {"allow": False}}})
+    guard = ToolGuard(policy, audit=AuditLogger(sink))
+    guard.authorize(ToolCall(name, {}), Session(), refuse="argument check: secret_leak")
+    assert sink.records[-1]["reason_code"] == code
+
+
+@pytest.mark.parametrize("is_async", [False, True])
 def test_a_failing_audit_sink_keeps_the_results_of_the_batch(is_async):
     class Failing(MemorySink):
         def write(self, record):

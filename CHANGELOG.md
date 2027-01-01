@@ -21,6 +21,7 @@ Gateway replicas share what each user has read, `policy-drift` compares replicas
 
 ### Upgrade notes
 
+- **1.4.0 has no container image on ghcr.io.** Install the gateway from PyPI, or build the image from the `v1.4.0` tag.
 - **Gateway with `state.url`: upgrade every replica that shares a store together.** An older replica neither writes nor reads the data-flow records, so a value read through it is not checked on the others. Run Redis with `maxmemory-policy noeviction`.
 - **A gateway restart no longer clears a user's data-flow records** when `state.url` is set, including the "too much was recorded" state. To clear one, see [Clearing a gateway user](docs/STATE.md#clearing-a-gateway-user).
 - **Audit searches: calls that never ran are now recorded as `action: block`**, with `tool.malformed` or the new reason code `tool.unregistered`. Some were `allow` or `log` before. The `run_*` helpers no longer write a `tool_request` for a malformed call, so a search that joins decisions to requests misses it. The LiteLLM plugin records one in `litellm_tool_call_malformed` only, not in `tool_decision`.

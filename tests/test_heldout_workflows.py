@@ -212,8 +212,10 @@ def test_a_cut_reply_is_an_error(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_the_published_table_is_what_the_raw_results_give() -> None:
     flows, sha = rw.load()
-    assert rw.table(flows, rw.OUT) in (rw.OUT / "README.md").read_text(encoding="utf-8")
+    published = (rw.OUT / "README.md").read_text(encoding="utf-8")
+    assert rw.table(flows, rw.OUT) in published and rw.approvals(rw.OUT) in published
     heads = [rw.read(p)[0] for p in rw.OUT.glob("*.jsonl")]
-    assert len(heads) == 8
+    assert len(heads) == 10
     assert {h["dataset_sha256"] for h in heads} == {sha}
-    assert len({h["src_tree"] for h in heads}) == 1
+    # The approver arm was run a day later, on a newer src/: the README says so.
+    assert len({(h["src_tree"], h["defence"] == "full-approver") for h in heads}) == 2

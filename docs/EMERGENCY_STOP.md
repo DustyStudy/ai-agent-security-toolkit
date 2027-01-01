@@ -73,7 +73,7 @@ Keep the audit file of every replica before you restart or replace anything, and
 |---|---|
 | When did each replica start to enforce the stop? | `gateway_bundle_loaded` with the new `policy_rev`, per `replica_id` |
 | Which calls ran to the end? | `gateway_mcp_call` with `action: allow`, by `actor` and `data.tool` |
-| Which calls may have run without an answer? | `gateway_mcp_upstream_error`. Also a `tool_decision` with `action: allow` for an MCP tool and no outcome record after it, for example because the replica was killed. Check these in the upstream's own log |
+| Which calls may have run without an answer? | `gateway_mcp_upstream_error` (`sent: true` if an approved or cancelled call had gone out). Also a `tool_decision` with `action: allow` for an MCP tool and no outcome record after it, for example because the replica was killed. Check these in the upstream's own log |
 | What was refused after the stop? | `gateway_mcp_call` with `action: block` |
 | Which calls did the client run itself? | The gateway only sees that it let the model's call through (`tool_decision`). Ask the system the tool writes to |
 

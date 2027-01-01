@@ -138,7 +138,7 @@ def _run(
         if why is not None:
             return _refusal(ToolDenied(_refuse(guard, session, call, why)))
         # Still authorize so unknown tools are audited and denied by policy.
-        with _scope(_NO_FUNCTION, call):
+        with _scope(_NO_FUNCTION, (guard, session, call)):
             return _unregistered(guard.authorize(call, session))
     try:
         if why is not None:
@@ -164,7 +164,7 @@ async def _arun(
     if fn is None:
         if why is not None:
             return _refusal(ToolDenied(await asyncio.to_thread(_refuse, guard, session, call, why)))
-        with _scope(_NO_FUNCTION, call):
+        with _scope(_NO_FUNCTION, (guard, session, call)):
             return _unregistered(await guard.aauthorize(call, session))
     try:
         if why is not None:

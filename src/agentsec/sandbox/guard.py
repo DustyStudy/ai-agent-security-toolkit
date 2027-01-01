@@ -354,18 +354,22 @@ _CALL_ID: contextvars.ContextVar[str | None] = contextvars.ContextVar(
 _HANDOFF: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "agentsec_call_handoff", default=None
 )
-# The call an adapter has no function for, for the authorize() it asks: refused and audited as
-# blocked under any profile, ``monitor`` too, but counted and tainted as before. Not an argument
-# of authorize(), which a subclass may override without it.
-_NO_FUNCTION: contextvars.ContextVar[ToolCall | None] = contextvars.ContextVar(
-    "agentsec_no_function", default=None
+# The guard and session an adapter asks about a call it has no function for, and that call:
+# refused and audited as blocked under any profile, ``monitor`` too, but counted and tainted as
+# before. Not an argument of authorize(), which a subclass may override without it.
+_NO_FUNCTION: contextvars.ContextVar[tuple[ToolGuard, Session, ToolCall] | None] = (
+    contextvars.ContextVar("agentsec_no_function", default=None)
 )
 
 
-def _has_no_function(call: ToolCall) -> bool:
-    # By name and id: an overridden authorize() may pass on a copy, or ask about another call.
+def _has_no_function(guard: ToolGuard, session: Session, call: ToolCall) -> bool:
+    # By name and id: an overridden authorize() may pass on a copy, or ask about another call. Only
+    # for this guard and session: an override that first asks another guard, or with a scratch
+    # session, and stops at a denial would leave this session uncounted and untainted.
     marked = _NO_FUNCTION.get()
-    return marked is not None and (marked.name, marked.id) == (call.name, call.id)
+    if marked is None or marked[0] is not guard or marked[1] is not session:
+        return False
+    return (marked[2].name, marked[2].id) == (call.name, call.id)
 
 
 @contextlib.contextmanager
@@ -986,7 +990,7 @@ class ToolGuard:
         evaluated and audited, but neither the hook, the approver nor DNS is asked.
         """
         cid = _HANDOFF.get() or uuid.uuid4().hex
-        registered = not _has_no_function(call)
+        registered = not _has_no_function(self, session or self.default_session, call)
         with _scope(_HANDOFF, None), _scope(_NO_FUNCTION, None), _scope(_CALL_ID, cid):
             return self._authorize(call, session, refuse, registered)
 
@@ -1029,7 +1033,7 @@ class ToolGuard:
     ) -> Decision:
         """Async :meth:`authorize`. The approver may be a plain function or a coroutine function."""
         cid = _HANDOFF.get() or uuid.uuid4().hex
-        registered = not _has_no_function(call)
+        registered = not _has_no_function(self, session or self.default_session, call)
         with _scope(_HANDOFF, None), _scope(_NO_FUNCTION, None), _scope(_CALL_ID, cid):
             return await self._aauthorize(call, session, refuse, registered)
 

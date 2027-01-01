@@ -153,6 +153,64 @@ def test_a_call_with_a_function_runs_inside_the_check_of_one_without():
     assert guard.ran == ["sync", "async"]
 
 
+class _Layered(ToolGuard):
+    """Asks a guard first (another one, or itself) and stops at a denial."""
+
+    first: ToolGuard | None = None
+    scratch = True
+
+    def authorize(self, call, session=None, refuse=None):
+        ask = self.first.authorize if self.first else super().authorize
+        decision = ask(call, Session() if self.scratch else session)
+        return super().authorize(call, session, refuse) if decision.allowed else decision
+
+    async def aauthorize(self, call, session=None, refuse=None):
+        ask = self.first.aauthorize if self.first else super().aauthorize
+        decision = await ask(call, Session() if self.scratch else session)
+        return await super().aauthorize(call, session, refuse) if decision.allowed else decision
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize(("other_guard", "scratch"), [(True, True), (True, False), (False, True)])
+@pytest.mark.parametrize("extra", [{}, {"max_total_calls": 1}])
+def test_a_guard_asked_first_does_not_keep_the_session_clean(extra, other_guard, scratch, is_async):
+    taints = {"returns_untrusted": not extra}
+    tools = {"read": taints, "send": {"side_effects": True}}
+    policy = Policy.from_dict({"tools": tools, **extra})
+    sink, ran, session = MemorySink(), [], Session()
+    guard = _Layered(policy, audit=AuditLogger(sink))
+    other = ToolGuard(Policy.from_dict({"tools": {"read": {}, "send": {}}}))
+    guard.first, guard.scratch = other if other_guard else None, scratch
+    calls, registry = [_openai("read"), _openai("send")], {"send": lambda: ran.append(1)}
+    if is_async:
+        asyncio.run(arun_openai_tool_calls(guard, session, calls, registry))
+    else:
+        run_openai_tool_calls(guard, session, calls, registry)
+    assert ran == [] and session.tainted == (not extra)
+    actions = [r.get("action") for r in sink.records if r["data"].get("tool") == "read"]
+    assert "block" in actions
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+def test_an_approver_that_asks_the_same_guard_gets_the_policys_answer(is_async):
+    answers = []
+
+    def approver(call, decision):
+        if answers:
+            return True
+        answers.append(None)
+        answers[0] = guard.authorize(ToolCall("ask", {}, id="c"), session).allowed
+        return True
+
+    guard, _ = _guard({"tools": {"ask": {"require_approval": True}}}, approver=approver)
+    session = Session()
+    if is_async:
+        asyncio.run(arun_openai_tool_calls(guard, session, [_openai("ask")], {}))
+    else:
+        run_openai_tool_calls(guard, session, [_openai("ask")], {})
+    assert answers == [True]
+
+
 def test_an_approver_that_raises_leaves_a_block_record_for_an_unregistered_tool():
     def approver(call, decision):
         raise RuntimeError

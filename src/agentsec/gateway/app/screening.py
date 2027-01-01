@@ -691,12 +691,15 @@ class _Screening(_GatewayCore):
             refuse = None
             if arg_check is not None and arg_check.violations:
                 validators = sorted({v.validator for v in arg_check.violations})
+                # The guard passes a refused call on under the tool policy's own monitor
+                # profile; a malformed one never reaches it and is withheld.
+                blocked = enforce and (refusal is not None or not gp.policy.monitor)
                 log.log(
                     "gateway_tool_call_output_violation",
-                    decided("dlp.secret", enforce),
+                    decided("dlp.secret", blocked),
                     tool=call.name,
                     validators=validators,
-                    enforced=enforce,
+                    enforced=blocked,
                 )
                 refuse = f"argument check: {', '.join(validators)}"
             if refusal is None:

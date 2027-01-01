@@ -637,7 +637,8 @@ class Checker(_RequestChecks):
             validators = sorted({v.validator for v in result.violations})
             c.log.log(
                 "litellm_tool_call_output_violation",
-                decided("dlp.secret", self.enforce),
+                # The guard lets the call out under the policy file's own monitor profile.
+                decided("dlp.secret", self.enforce and not c.guard.policy.monitor),
                 tool=call.name,
                 validators=validators,
             )

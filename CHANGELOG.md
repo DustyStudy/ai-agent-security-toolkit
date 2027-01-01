@@ -19,6 +19,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Fixed
 
+- Gateway: under `mode: enforce` with a tool policy that sets `profile: monitor`, a tool call with a secret or protected string in its arguments is let through, but `gateway_tool_call_output_violation` said `action: block` and `enforced: true`. It now says `action: log`, `would_block: true` and `enforced: false`; a malformed call is still withheld and recorded as a block. The LiteLLM plugin had the same fault for a secret, in `litellm_tool_call_output_violation`, when `agentsec_mode` is not set. Which calls are let through does not change.
 - Gateway `/readyz` (`monitor_groups`) and the metric `agentsec_gateway_monitor_groups` also count a group with `mode: enforce` whose tool policy sets `profile: monitor`. Before, they showed no such group, although calls its tool policy refuses were not blocked outside `/mcp`. The example alert `AgentsecGatewayMonitorMode` can fire for these groups after the upgrade.
 - GitHub Action: `bedrock:` targets work. For them the action now installs boto3 from a hash-pinned lock (`requirements/requirements-bedrock.txt`); before, boto3 was missing and the job failed. The job still supplies the AWS credentials.
 - The Envoy example (`examples/deploy/envoy-istio`) starts again: its PDP exited because it could not write its audit chain key to a read-only home. The example now runs Envoy 1.40.

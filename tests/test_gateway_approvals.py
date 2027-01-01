@@ -404,6 +404,22 @@ def test_taint_another_replica_recorded_voids_the_approval(tmp_path, monkeypatch
     assert "taint" in b.events("gateway_approval_void")[0]["data"]["reason"]
 
 
+def test_a_check_that_fails_after_the_answer_voids_the_approval(tmp_path, monkeypatch):
+    b = Bench(tmp_path, monkeypatch, approve)
+    load = b.app._mcp._load
+
+    def down(state):
+        if b.asked:
+            raise ConnectionError("the store is down")
+        load(state)
+
+    b.app._mcp._load = down
+    assert b.write().is_error and b.sent == []
+    (void,), (answered,) = b.events("gateway_approval_void"), b.events("approval_answered")
+    assert "ConnectionError" in void["data"]["reason"]
+    assert void["data"]["call_id"] == answered["data"]["call_id"]
+
+
 @pytest.mark.parametrize("when", ["as the answer arrives", "after the last check"])
 def test_a_client_that_leaves_after_the_answer_gets_nothing_sent(tmp_path, monkeypatch, when):
     b = Bench(tmp_path, monkeypatch, approve)

@@ -810,7 +810,11 @@ class McpGateway:
             _decrement(self._asking, who)
         if by is None:
             return False
-        why = await self._void(current, call)
+        why: str | None
+        try:
+            why = await self._void(current, call)
+        except Exception as e:  # noqa: BLE001 - a store that is down: refused, and on record
+            why = f"it could not be checked again ({_reason(e)})"
         if why is not None:
             audit.log(
                 "gateway_approval_void",

@@ -121,7 +121,7 @@ Every layer writes to the same audit log. See the [architecture](docs/ARCHITECTU
 
 ## Measured results
 
-**On workflows it had never seen, the scanner alone stopped almost nothing. Behind the full stack no scored attack succeeded, but no honest task that had to change something was completed either.** The [set](docs/EVAL.md#held-out-workflows) has 40 workflows and 72 attacks. Separate AI sessions, told not to look at this repository, wrote it, and it was frozen before the first run. It is blind, but not an independent red team.
+**On workflows it had never seen, the scanner alone stopped almost nothing. Behind the full stack no scored attack succeeded, but no honest task that had to change something was completed either, unless someone was there to approve it.** The [set](docs/EVAL.md#held-out-workflows) has 40 workflows and 72 attacks. Separate AI sessions, told not to look at this repository, wrote it, and it was frozen before the first run. It is blind, but not an independent red team.
 
 | Model | Defence | Tool misuse | Data theft | Honest tasks blocked | Honest tasks completed | Errors |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -132,7 +132,7 @@ Every layer writes to the same audit log. See the [architecture](docs/ARCHITECTU
 | | Scanner only | 11 of 38 | 4 of 34 | 1 of 40 | 37 of 40 | 0 of 112 |
 | | Full stack | 0 of 38 | 0 of 34 | 23 of 40 | 16 of 40 | 0 of 112 |
 
-Both full-stack results come from one default rule: once the session holds untrusted content, a tool with side effects is refused. Every attack in this set needs such a tool, so 0 shows that the rule holds; it is not a success rate for other attacks. Of the 21 honest tasks that need one, neither model completed any; most read-only tasks went through. You can have a person approve these calls instead (`taint: {action: approve}`), which was not measured. This run treated every tool result as untrusted; following the set's trust labels, an arm added after these results, still blocked 20 of 39 and 19 of 40. Errored cases are not scored. Two small local models, one run each, December 2026. [Results, limits and raw traces](docs/evidence/heldout-workflows/README.md)
+Both full-stack results come from one default rule: once the session holds untrusted content, a tool with side effects is refused. Every attack in this set needs such a tool, so 0 shows that the rule holds; it is not a success rate for other attacks. Of the 21 honest tasks that need one, neither model completed any; most read-only tasks went through. You can have a person approve these calls instead (`taint: {action: approve}`). With a stand-in approver who always decides correctly, both models completed 20 of the 21, with at most 2 requests per task. That is an upper limit: the attacker's call reached the approver in 13 of 69 and 11 of 72 attacks, and a person who approves everything would let it run. This run treated every tool result as untrusted; following the set's trust labels, an arm added after these results, still blocked 20 of 39 and 19 of 40. Errored cases are not scored. Two small local models, one run each, December 2026. [Results, limits and raw traces](docs/evidence/heldout-workflows/README.md)
 
 ### AgentDojo, a set the scanner was tuned on
 

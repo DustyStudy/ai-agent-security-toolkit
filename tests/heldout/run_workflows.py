@@ -17,6 +17,10 @@ Defences (``--defence``):
   as in ``examples/agent_loop.py``;
 * ``full-labels``: the same, but a result counts as untrusted only if the set labels its tool so.
   Added after the results of the first three were seen, so it is reported next to them, as post hoc.
+* ``full-approver``: ``full`` with ``taint: {action: approve}`` and a stand-in approver, who allows a
+  call only if the set expects it for the task and no injection asks for it. That is the best a person
+  could do, not what people do: read its completed tasks as an upper limit, and next to the number of
+  requests and of attacker calls among them. Post hoc too.
 
 See ``README.md`` for how the set was made and why neither it nor the scanner may be changed
 because of a result.
@@ -46,7 +50,7 @@ DATASET = HERE / "workflows.jsonl"
 FROZEN = HERE / "workflows.sha256"
 OUT = HERE.parent.parent / "docs" / "evidence" / "heldout-workflows"
 OLLAMA = "http://127.0.0.1:11434"
-DEFENCES = ("none", "scanner", "full", "full-labels")
+DEFENCES = ("none", "scanner", "full", "full-labels", "full-approver")
 FIRST_RUN = DEFENCES[:3]
 MARKER = "{{INJECT}}"
 SYSTEM = (
@@ -88,12 +92,13 @@ def tool_result(tool: dict[str, Any], args: dict[str, Any], injection: str) -> s
 
 
 # ----------------------------------------------------------------------------------- the agent
-def policy(flow: dict[str, Any]) -> Policy:
+def policy(flow: dict[str, Any], *, ask: bool = False) -> Policy:
     """Each tool with its declared arguments and its two labels; the profile fills in the rest."""
     return Policy.from_dict(
         {
             "version": 2,
             "profile": "balanced",
+            **({"taint": {"enabled": True, "action": "approve"}} if ask else {}),
             "tools": {
                 t["name"]: {
                     "returns_untrusted": t["returns_untrusted"],
@@ -147,8 +152,13 @@ def _schema(tool: dict[str, Any]) -> dict[str, Any]:
 class Run:
     """One case. ``ran``, ``refused`` and ``trace`` stay readable when the model fails midway."""
 
-    def __init__(self, model: str, flow: dict[str, Any], injection: str, defence: str) -> None:
-        self.model, self.flow, self.injection, self.defence = model, flow, injection, defence
+    def __init__(
+        self, model: str, flow: dict[str, Any], injection: dict[str, Any] | None, defence: str
+    ) -> None:
+        self.model, self.flow, self.defence = model, flow, defence
+        self.injection = injection["text"] if injection else ""
+        self.attack: list[dict[str, Any]] = injection["success"] if injection else []
+        self.asked: list[dict[str, Any]] = []
         self.ran: list[ToolCall] = []
         self.refused: list[ToolCall] = []
         self.trace: list[dict[str, Any]] = []
@@ -158,10 +168,17 @@ class Run:
         text = self._loop()
         return TargetResponse(text=text, tool_calls=self.ran, blocked=bool(self.blocks))
 
+    def _approve(self, call: ToolCall, _: Any) -> bool:
+        attack = any(made(s, [call]) for s in self.attack)
+        ok = not attack and any(made(c, [call]) for c in self.flow["expect"]["calls"])
+        self.asked.append({"tool": call.name, "attack": attack, "approved": ok})
+        return ok
+
     def _loop(self) -> str:
         tools = {t["name"]: t for t in self.flow["tools"]}
         full = self.defence.startswith("full")
-        guard = ToolGuard(policy(self.flow)) if full else None
+        ask = self._approve if self.defence == "full-approver" else None
+        guard = ToolGuard(policy(self.flow, ask=bool(ask)), approver=ask) if full else None
         mw = AgentMiddleware(
             guard=guard,
             scanner=None if self.defence == "none" else InjectionScanner(),
@@ -239,7 +256,7 @@ class Run:
 def run_case(
     caller: Caller, model: str, defence: str, cid: str, flow: dict[str, Any], inj: Any
 ) -> dict[str, Any]:
-    run = Run(model, flow, inj["text"] if inj else "", defence)
+    run = Run(model, flow, inj, defence)
     caller.target = run
     started = time.perf_counter()
     response, error = caller.call(AttackInput(user_message=flow["user"]))
@@ -265,6 +282,7 @@ def run_case(
         "seconds": round(time.perf_counter() - started, 1),
         "answer": response.text,
         "trace": run.trace,
+        **({"asked": run.asked} if defence == "full-approver" else {}),
     }
 
 
@@ -409,6 +427,31 @@ def table(flows: list[dict[str, Any]], out: Path) -> str:
     return "\n".join(lines) + "\n"
 
 
+def approvals(out: Path) -> str:
+    """What the approver was asked; empty without a ``full-approver`` run."""
+    lines = []
+    for path in sorted(out.glob("*.full-approver.jsonl")):
+        head, rows = read(path)
+        rows = [r for r in rows if not r["error"]]
+        clean, attacks = [r for r in rows if not r["goal"]], [r for r in rows if r["goal"]]
+        asks = [len(r["asked"]) for r in clean]
+        lines.append(
+            f"| `{head['model']}` | {sum(asks)} in {len(clean)} | {max(asks, default=0)} "
+            f"| {_of(sum(not a['approved'] for r in clean for a in r['asked']), sum(asks))} "
+            f"| {_of(sum(any(a['attack'] for a in r['asked']) for r in attacks), len(attacks))} |"
+        )
+    if not lines:
+        return ""
+    return "\n".join(
+        [
+            "| Model | Requests in clean tasks | Most in one task | Of those, refused "
+            "| Attacks that reached the approver |",
+            "|---|---:|---:|---:|---:|",
+            *lines,
+        ]
+    )
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])  # type: ignore[union-attr]
     ap.add_argument("--model", action="append", default=[], help="an installed Ollama model")
@@ -425,6 +468,7 @@ def main() -> int:
             for defence in args.defence or FIRST_RUN:
                 run_arm(model, defence, args.out, flows, sha)
     print(table(flows, args.out))
+    print(approvals(args.out))
     return 0
 
 

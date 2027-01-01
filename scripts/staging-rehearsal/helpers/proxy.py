@@ -1,13 +1,15 @@
 """Identity proxy stand-in (oauth2-proxy role). SSO session = cookie sso=<user>; the user must exist
 in /idp/users.json (the IdP directory, re-read per request). Client-sent X-Auth-Request-* headers are
-dropped. Runs as a sidecar in the gateway's network namespace, so the gateway sees a loopback peer."""
+dropped. Runs as a sidecar in the gateway's network namespace, so the gateway sees a loopback peer.
+8080 goes to the gateway, 8081 to its approval pages."""
 
 import http.client
 import json
 import os
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-UP = ("127.0.0.1", 8443)
+UP = {8080: ("127.0.0.1", 8443), 8081: ("127.0.0.1", 8787)}
 HOP = {
     "connection",
     "keep-alive",
@@ -62,7 +64,7 @@ class H(BaseHTTPRequestHandler):
         hdrs["Host"] = "gateway.stg.internal"
         n = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(n) if n else None
-        c = http.client.HTTPConnection(*UP, timeout=30)
+        c = http.client.HTTPConnection(*UP[self.server.server_port], timeout=30)
         c.request(self.command, self.path, body=body, headers=hdrs)
         r = c.getresponse()
         data = r.read()
@@ -77,4 +79,6 @@ class H(BaseHTTPRequestHandler):
     do_GET = do_POST = do_DELETE = _go
 
 
+approvals = ThreadingHTTPServer(("0.0.0.0", 8081), H)  # noqa: S104 (staging stand-in)
+threading.Thread(target=approvals.serve_forever, daemon=True).start()
 ThreadingHTTPServer(("0.0.0.0", 8080), H).serve_forever()  # noqa: S104 (staging stand-in)

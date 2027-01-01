@@ -108,6 +108,9 @@ while True:
 
 for c in allowed:
     n = downstream.count(c["marker"])
+    if "approver" in c:  # a write: one approval is one write
+        out(f"E1 {c['step']}: reached the MCP server exactly once", n == 1, downstream=n)
+        continue
     out(f"E1 {c['step']}: reached the MCP server", n > 0, downstream=n)
 for c in denied:
     n = downstream.count(c["marker"])
@@ -151,6 +154,28 @@ for c, (req, decision) in zip(calls, found, strict=True):
         decision={k: decision.get(k) for k in ("seq", "hash", "action", "reason_code", "ts")},
         reason=reason,
         restarted_since=restarted,
+    )
+for c, (_, decision) in zip(calls, found, strict=True):
+    if "approver" not in c or decision is None:
+        continue
+    # The guard gives one call one id: on its request, its decision and the person's answer.
+    mine = [r for r in audit if r["replica_id"] == decision["replica_id"]]
+    ids = {
+        r["data"]["call_id"]
+        for r in mine
+        if r["event"] == "tool_request" and c["marker"] in json.dumps(r["data"])
+    }
+    answers = [
+        r for r in mine if r["event"] == "approval_answered" and r["data"].get("call_id") in ids
+    ]
+    said = [(r["actor"], r["action"]) for r in answers]
+    expired = not answers and c["want"] == "deny" and "nobody" in c["step"]
+    out(
+        f"E5 {c['step']}: the log ties it to who answered",
+        len(ids) == 1
+        and (expired or said == [(c["approver"], "allow" if c["want"] == "allow" else "block")]),
+        call_id=sorted(ids),
+        answers=said,
     )
 if calls[0]["phase"] == "failover-read":
     on = {c["step"]: r and r["replica_id"] for c, (r, _) in zip(calls, found, strict=True)}

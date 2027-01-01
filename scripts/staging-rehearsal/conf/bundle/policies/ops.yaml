@@ -1,0 +1,12 @@
+version: 2
+taint: {enabled: true, action: approve}   # a person may allow a write after an untrusted read
+tools:
+  tickets__read_ticket:
+    returns_untrusted: true
+    args:
+      id: {type: string, required: true, max_length: 20}
+  tickets__close_ticket:
+    side_effects: true
+    require_approval: true
+    args:
+      id: {type: string, required: true, max_length: 20}

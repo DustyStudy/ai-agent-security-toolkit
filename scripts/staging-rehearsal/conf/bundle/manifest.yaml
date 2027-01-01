@@ -13,6 +13,12 @@ group_policies:
     mcp: [tickets]
     output: {allowed_hosts: [stg.example], protected: []}
     dlp: {fingerprint_key: env:AGENTSEC_DLP_FINGERPRINT_KEY}
+  - group: ops   # the approvals check: a write after an untrusted read, if a person agrees
+    tools: policies/ops.yaml
+    models: [llama-b]
+    mcp: [tickets]
+    output: {allowed_hosts: [stg.example], protected: []}
+    dlp: {fingerprint_key: env:AGENTSEC_DLP_FINGERPRINT_KEY}
   - group: crm   # the replica failover check: a sensitive read and a public sink that taint does not stop
     tools: policies/crm.yaml
     models: [llama-b]

@@ -1,0 +1,204 @@
+"""Audit records hold no path or query of a URL in an argument the policy does not declare."""
+
+import json
+import time
+
+import pytest
+
+from agentsec.middleware.audit import AuditLogger, MemorySink
+from agentsec.middleware.dlp import DlpPolicy
+from agentsec.sandbox.adapters import run_anthropic_tool_uses, run_openai_tool_calls
+from agentsec.sandbox.guard import Session, ToolGuard
+from agentsec.sandbox.policy import Policy
+from agentsec.sandbox.replay import learn, replay
+from agentsec.types import ToolCall
+from tests.conftest import fake_aws_key
+
+URL = "https://files.example/a?user=jane-doe"
+CUT = "https://files.example/[url withheld]"
+GONE = "https:///[url withheld]"
+TOOLS = ["fetch", "plain", "not_in_the_policy"]
+
+
+def _guard(profile="balanced", extra=False, **kwargs):
+    sink = MemorySink()
+    rule = {"allow_extra_args": extra, "args": {"url": {"type": "url"}, "text": {}}}
+    policy = Policy.from_dict({"profile": profile, "tools": {"fetch": rule, "plain": {}}})
+    audit = AuditLogger(sink)
+    return ToolGuard(policy, audit=audit, resolver=lambda h: ["93.184.215.14"], **kwargs), sink
+
+
+def _run(arguments, tool="fetch", *args, **kwargs):
+    guard, sink = _guard(*args, **kwargs)
+    guard.authorize(ToolCall(tool, arguments), Session())
+    return sink.records
+
+
+def _logged(*args, **kwargs):
+    (record,) = [r for r in _run(*args, **kwargs) if r["event"] == "tool_request"]
+    return record["data"]["arguments"]
+
+
+@pytest.mark.parametrize("profile", ["balanced", "monitor"])
+@pytest.mark.parametrize("extra", [True, False])
+@pytest.mark.parametrize("tool", TOOLS)
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"URL": URL},
+        {"next": URL},
+        {"next": URL.upper().replace("JANE-DOE", "jane-doe")},
+        {"next": f"summarise {URL}, then stop"},
+        {"next": f"{URL}\n{URL}"},
+        {"next": [(URL,)]},
+        {"next": {"a": [{"b": URL}]}},
+        {"next": json.dumps({"a": URL})},
+        {"next": {URL: 1}},
+        {"next": URL.encode()},
+        {"next": {URL}},
+        {"next": "https://jane-doe:pw@files.example"},
+        {"next": "https://files.example\\@jane-doe.example/"},
+        {"next": "https://files.example#jane-doe"},
+        {URL: "x"},
+        {URL: "../../etc/passwd"},
+    ],
+)
+def test_no_record_holds_an_undeclared_url(arguments, tool, extra, profile):
+    records = _run(arguments, tool, profile, extra)
+    assert records and "jane-doe" not in str(records)
+
+
+@pytest.mark.parametrize("tool", ["plain", "not_in_the_policy"])
+@pytest.mark.parametrize("arguments", [URL, [URL], [["next", URL]], f'{{"URL": "{URL}'])
+def test_arguments_that_are_not_an_object(arguments, tool):
+    assert "jane-doe" not in str(_run(arguments, tool))
+
+
+@pytest.mark.parametrize("profile", ["balanced", "monitor"])
+@pytest.mark.parametrize("tool", TOOLS)
+@pytest.mark.parametrize("arguments", [[["URL", URL]], [URL], URL, 7])
+def test_malformed_calls_of_the_helpers(arguments, tool, profile):
+    """Refused ones (one ``tool_decision``), and the ones ``monitor`` converts and runs."""
+    ran = []
+    registry = {"fetch": lambda **kw: ran.append(kw), "plain": lambda **kw: ran.append(kw)}
+    guard, sink = _guard(profile)
+    block = {"type": "tool_use", "id": "c", "name": tool, "input": arguments}
+    run_anthropic_tool_uses(guard, Session(), [block], registry)
+    function = {"name": tool, "arguments": json.dumps(arguments)}
+    run_openai_tool_calls(guard, Session(), [{"id": "c", "function": function}], registry)
+    converts = profile == "monitor" and tool != "not_in_the_policy" and arguments == [["URL", URL]]
+    assert ran == ([{"URL": URL}] if converts else [])  # the tool still gets the whole URL
+    assert "tool.malformed" in str(sink.records) and "jane-doe" not in str(sink.records)
+
+
+@pytest.mark.parametrize("profile", ["balanced", "monitor"])
+@pytest.mark.parametrize("extra", [True, False])
+def test_the_decision_and_the_tools_arguments_do_not_change(extra, profile):
+    def decide(arguments):
+        guard, _ = _guard(profile, extra)
+        call = ToolCall("fetch", arguments)
+        before = repr(arguments)
+        decision = guard.authorize(call, Session())
+        assert repr(call.arguments) == before
+        return decision.action, decision.reason_code
+
+    unknown = "allow" if extra else "log" if profile == "monitor" else "block"
+    code = None if extra else "tool.unexpected_arg"
+    assert decide({"URL": "x"}) == decide({"URL": URL}) == decide({URL: 1}) == (unknown, code)
+    internal = decide({"url": "https://10.0.0.5/x"})
+    assert internal == ("log" if profile == "monitor" else "block", "arg.invalid")
+
+
+def test_only_the_path_and_query_are_withheld():
+    assert _logged({"url": URL, "URL": "files.example/a", "text": URL, "next": URL}) == {
+        "url": "[url withheld]",
+        "URL": GONE,
+        "text": URL,  # declared as text
+        "next": CUT,
+    }
+    both = f'see {URL} and "http://[::1]:80/b?c", not https://c.example or a://u@b/'
+    assert _logged({"x": both})["x"] == (
+        f'see {CUT} and "http://[::1]:80/[url withheld]", not https://c.example or {GONE}'
+    )
+
+
+@pytest.mark.parametrize("tool", TOOLS)
+def test_text_without_a_url_stays(tool):
+    arguments = {
+        "note": "50% / half? see C:\\temp & a/b",
+        "code": "// TODO\nx = a // b",
+        "host": "files.example:80",
+        "n": [5, 1.5, True, None, {"k": "v"}],
+    }
+    assert _logged(arguments, tool) == arguments
+
+
+def test_a_host_that_is_not_plain_is_withheld():
+    for host in ("files.example;user=x", "files.example%3Fuser=x", "u@files.example", "a\\b"):
+        assert _logged({"x": f"https://{host}"}) == {"x": GONE}
+
+
+def test_names_cut_to_the_same_text_do_not_hide_a_value():
+    other = f"{URL}&b"
+    assert _logged({"x": {URL: 1, other: 2}}) == {"x": [[CUT, 1], [CUT, 2]]}
+    assert _logged({URL: 1, other: 2}) == [[CUT, 1], [CUT, 2]]
+
+
+def test_nesting_is_limited_and_an_unreadable_value_is_recorded():
+    class Odd:
+        def __repr__(self):
+            raise RuntimeError
+
+    deep = URL
+    for _ in range(5000):
+        deep = [deep]
+    for value in (deep, Odd()):
+        assert "jane-doe" not in str(_logged({"x": value}))
+
+
+@pytest.mark.parametrize(
+    "unit", ["a", "a.", "://", "a://", "https://a", "a@", "/", "https://a/,", "a-", "[", ":"]
+)
+def test_the_url_pattern_runs_in_linear_time(unit):
+    from agentsec.sandbox.guard import _cut_urls
+
+    started = time.process_time()
+    _cut_urls(unit * (1_000_000 // len(unit)))
+    _cut_urls("https://" + unit * (1_000_000 // len(unit)))
+    assert time.process_time() - started < 5  # about 0.1 s; quadratic takes hours
+
+
+def test_dlp_and_data_flow_records_do_not_name_a_url():
+    dlp = DlpPolicy.from_dict({"categories": {"credentials": {"tool_args": "block"}}})
+    records = _run({"x": {URL: {"k": fake_aws_key()}}}, extra=True, dlp=dlp)
+    assert "dlp_match" in {r["event"] for r in records} and "jane-doe" not in str(records)
+
+    sink = MemorySink()
+    tools = {
+        "read": {"returns_untrusted": True},
+        "send": {"side_effects": True, "allow_extra_args": True},
+    }
+    policy = Policy.from_dict({"flow": {"value_labels": True}, "tools": tools})
+    guard, session = ToolGuard(policy, audit=AuditLogger(sink)), Session()
+    guard.execute(ToolCall("read", {}), lambda: "pay account ACME-4417-9921-0033", session)
+    session.tainted = False  # so that the value's own label is the reason
+    decision = guard.authorize(ToolCall("send", {URL: "ACME-4417-9921-0033"}), session)
+    assert "carries untrusted data" in str(decision.reasons)
+    assert "jane-doe" not in str(sink.records) + str(decision.reasons)
+
+
+def test_policy_learn_proposes_the_host_and_never_any_host():
+    def learned(value):
+        records = _run({"u": value}, "new", "monitor")
+        return [t["args"] for t in learn(records)["tools"].values()]
+
+    assert learned(URL) == [{"u": {"required": True, "type": "url", "hosts": ["files.example"]}}]
+    assert learned("https://u:p@files.example/") in ([], [{}])
+    records = _run({"url": URL, "URL": URL}, "fetch", "monitor")
+    assert "URL" not in str(learn(records)["tools"])
+
+
+def test_policy_replay_still_checks_the_host():
+    policy = Policy.from_dict({"tools": {"new": {"allow_extra_args": True}}})
+    assert replay(policy, _run({"u": URL}, "new"))["actions"] == {"allow": 1}
+    assert replay(policy, _run({"u": "http://10.0.0.5/x"}, "new"))["actions"] != {"allow": 1}

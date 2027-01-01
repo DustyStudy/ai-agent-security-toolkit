@@ -362,6 +362,21 @@ storing the value, `Violation.detail` can carry a fingerprint:
   or as `[url withheld]` without a key, in place of the earlier `sha256:<64 hex>`.
   Arguments that are not an object, or a URL argument that is a list, an object or bytes, are always withheld.
   For a tool without URL arguments, text sent in place of an object is logged in a list (`["text"]`).
+- In an argument the policy does not declare (another spelling of the name, an extra argument, a tool that is
+  not in the policy), each `scheme://host/path` is logged as `scheme://host/[url withheld]`: in text, lists,
+  objects and names, and in the names that deny reasons and `dlp_match` locations quote. It is
+  `https:///[url withheld]` when the host is not plain (userinfo, `h;user=x`), and for the whole value of an
+  argument whose name is that of a declared URL argument in another letter case (`URL` for `url`). Names that
+  become the same text are logged as a list of `[name, value]` pairs.
+  - The host stays, unhashed: `policy-learn` proposes `hosts` from it.
+  - A URL ends at a blank, a quote or an angle bracket; what follows is logged. The host of a second URL
+    joined to the first without one of these (`https://a/x,https://b/y`) is not shown.
+  - These stay in the log: a URL without a scheme (`host.example/path`), an encoded one (`https%3A%2F%2F`,
+    `https:\/\/`), a look-alike argument name without a URL in it, and a URL in an argument declared as another
+    type than `url`. A deny reason also quotes the host it refused, a malformed one (`h;user=x`) included.
+    Declare an argument `type: url` to keep it out of `tool_request`; DLP and secret redaction apply to all.
+  - `policy-learn` is not warned of an attack pattern in a withheld path: it can propose the host of such a
+    call. Review its proposal before use.
 
 Each is the first 16 hex characters of HMAC-SHA256 under a key derived from `dlp.fingerprint_key`:
 `HMAC-SHA256(fingerprint_key, "agentsec-redact-v1")`. The separate label means they never equal the DLP

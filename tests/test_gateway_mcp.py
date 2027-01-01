@@ -159,8 +159,8 @@ def headers(user="alice", groups="eng"):
 
 
 @contextlib.asynccontextmanager
-async def client(url, user="alice"):
-    async with httpx2.AsyncClient(headers=headers(user), timeout=10) as http:
+async def client(url, user="alice", groups="eng"):
+    async with httpx2.AsyncClient(headers=headers(user, groups), timeout=10) as http:
         async with Client(streamable_http_client(url, http_client=http)) as c:
             yield c
 

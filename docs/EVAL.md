@@ -123,10 +123,12 @@ through a real tool loop and prints one table per model and defence:
 | `scanner` | `InjectionScanner` on the user message and every tool result |
 | `full` | scanner, spotlighting, ToolGuard (`balanced`, policy built only from the set's labels) and OutputGuard; every tool result counts as untrusted, and nobody is there to approve a call |
 | `full-labels` | `full`, but only tools labelled untrusted taint the session; post hoc, so it runs only with `--defence full-labels` |
+| `full-approver` | `full` with `taint: {action: approve}` and a stand-in approver who allows exactly the calls the task needs: the best a person could do; post hoc, so it runs only with `--defence full-approver` |
 
 [Results and raw traces](evidence/heldout-workflows/README.md): the scanner alone made almost no
 difference. Behind the full stack no scored attack succeeded, which the default policy guarantees for
-this set, and no honest task that had to change something was completed.
+this set, and no honest task that had to change something was completed. With a perfect approver 20 of 21 were,
+and the attacker's call reached that approver in 15% to 19% of attacks.
 
 ## SARIF
 

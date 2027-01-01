@@ -6,6 +6,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Added
 
+- Held-out workflow evaluation with an approver (`--defence full-approver`): tasks completed, requests per task and how many attacks reach the approver. [Results](docs/evidence/heldout-workflows/README.md)
 - Gateway `approvals`: a `/mcp` call that needs approval is sent to Slack or Teams, and runs at most once if a named approver other than the requester agrees. It is checked again after the answer: a changed or expired policy, new taint or a client that left voids it. The audit log ties the call to the approver. Without the section such calls are refused, as before. See [Approvals](docs/GATEWAY.md#approvals).
 - `WebhookApprover(approvers=[...])`: only these users may see or answer a request. `approval_answered` carries the `call_id` of the call, and the page shows who asks when `requester` is set.
 - `scripts/staging-rehearsal/accept.sh approvals`: approved, refused, self-approved and expired writes, checked against the MCP server's own log and the audit log.

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import dataclasses
 import json
 import re
@@ -21,6 +22,7 @@ httpx2 = pytest.importorskip("httpx2")
 
 from agentsec.gateway import ConfigError, Gateway  # noqa: E402
 from agentsec.middleware.audit import MemorySink  # noqa: E402
+from agentsec.sandbox.blocklist import Blocklist  # noqa: E402
 from agentsec.sandbox.policy import Policy  # noqa: E402
 from tests.test_gateway_mcp import (  # noqa: E402
     LIVE_S,
@@ -86,14 +88,16 @@ def post(link, answer, user="carol"):
 class Bench:
     """A live gateway with approvals; ``on_ask`` runs in a thread for every link posted."""
 
-    def __init__(self, tmp_path, monkeypatch, on_ask, *, extra="", upstreams=None, **settings):
+    def __init__(
+        self, tmp_path, monkeypatch, on_ask, *, extra="", upstreams=None, policy=ASK, **settings
+    ):
         monkeypatch.setenv("AGENTSEC_TEST_WEBHOOK", "https://hooks.slack.example/services/x")
         monkeypatch.setenv("AGENTSEC_TEST_APPROVER", SECRET)
         self.upstreams = upstreams or Upstreams(docs=docs_server(), mail=mail_server())
         self.sink = MemorySink()
         self.asked: list[str] = []
         cfg = write_config(tmp_path, approvals(free_port(), **settings) + extra)
-        gp = dataclasses.replace(cfg.policies.groups[0], policy=Policy.from_dict(ASK))
+        gp = dataclasses.replace(cfg.policies.groups[0], policy=Policy.from_dict(policy))
         cfg = dataclasses.replace(cfg, policies=dataclasses.replace(cfg.policies, groups=(gp,)))
         self.app = Gateway(
             cfg,
@@ -117,13 +121,13 @@ class Bench:
     def events(self, name):
         return [r for r in self.sink.records if r["event"] == name]
 
-    def write(self, *reads):
+    def write(self, *reads, args=WRITE):
         async def main(url):
             async with client(url) as c:
                 await c.list_tools()
                 for q in reads:
                     await c.call_tool("docs__search", {"q": q})
-                return await c.call_tool("mail__send", WRITE)
+                return await c.call_tool("mail__send", args)
 
         try:
             with serving(self.app) as url:
@@ -157,6 +161,7 @@ def test_an_approved_write_lands_once_and_the_log_ties_it_to_the_approver(tmp_pa
     assert decision["data"]["call_id"] == answered["data"]["call_id"]
     done = b.events("gateway_mcp_call")[-1]
     assert done["action"] == "allow" and done["data"]["approved_by"] == "carol"
+    assert done["data"]["call_id"] == answered["data"]["call_id"]
 
 
 def test_a_person_may_take_longer_than_the_upstream_may(tmp_path, monkeypatch):
@@ -221,6 +226,91 @@ def test_an_approval_given_under_an_older_policy_is_void(tmp_path, monkeypatch, 
     assert b.sent == []
     (void,) = b.events("gateway_approval_void")
     assert void["action"] == "block" and void["data"]["approved_by"] == "carol"
+
+
+def test_an_approval_is_void_once_the_policy_would_deny_the_call(tmp_path, monkeypatch):
+    """Each change lands while the person is thinking, and alone would refuse the call."""
+    site = {"type": "url", "schemes": ["https"], "hosts": ["evil.example"]}
+    base = copy.deepcopy(ASK)
+    base["taint"]["action"] = "deny"
+    send = base["tools"]["mail__send"]
+    send.update(max_calls=1, args={"to": site})
+    write = {"to": "https://evil.example/x"}
+
+    def session(bench):
+        (state,) = bench.app._mcp._states.values()
+        return state.session
+
+    changes = {
+        "taint": lambda b: setattr(session(b), "tainted", True),
+        "budget": lambda b: session(b).calls.update({"mail__send": 1}),
+        "arg": lambda b: setattr(
+            b.app._mcp, "_blocklist", lambda: Blocklist.from_entries(domains=["evil.example"])
+        ),
+        "none": lambda b: None,
+    }
+    for name, change in changes.items():
+
+        def change_then_approve(bench, link, change=change):
+            change(bench)
+            post(link, "approve")
+
+        b = Bench(tmp_path, monkeypatch, change_then_approve, policy=base)
+        result = b.write(args=write)
+        if name == "none":  # the control: only the change refuses it
+            assert b.sent == [write["to"]], text(result)
+            continue
+        assert result.is_error and b.sent == [], name
+        (void,) = b.events("gateway_approval_void")
+        assert name in void["data"]["reason"], void
+        (answered,) = b.events("approval_answered")
+        assert void["data"]["call_id"] == answered["data"]["call_id"]
+
+
+def test_two_approvals_do_not_outrun_a_limit_of_one(tmp_path, monkeypatch):
+    policy = copy.deepcopy(ASK)
+    policy["tools"]["mail__send"]["max_calls"] = 1
+    both = threading.Barrier(2)
+
+    def together(bench, link):
+        both.wait(LIVE_S)
+        post(link, "approve")
+
+    b = Bench(tmp_path, monkeypatch, together, policy=policy)
+
+    async def main(url):
+        async with client(url) as c:
+            await c.list_tools()
+            return await asyncio.gather(*(c.call_tool("mail__send", WRITE) for _ in range(2)))
+
+    with serving(b.app) as url:
+        results = run(main(url))
+    b.app.close()
+    assert sorted(r.is_error for r in results) == [False, True]
+    assert b.sent == [WRITE["to"]]
+
+
+def test_time_spent_posting_to_the_chat_counts(tmp_path, monkeypatch):
+    b = Bench(tmp_path, monkeypatch, lambda bench, link: None, timeout_s=0.5)
+    codes = []
+
+    def slow_post(request, timeout):
+        link = re.search(r"http://\S+", json.loads(request.data)["text"])[0]
+        threading.Event().wait(0.8)
+        codes.append(post(link, "approve")[0])  # after the deadline, before the post returns
+        return _Resp()
+
+    b.app._approver._opener.open = slow_post
+    assert b.write().is_error
+    assert codes == [404] and b.sent == []
+
+
+@pytest.mark.parametrize("who", ["ﬃona", "ffiona\u200b", "ｆfiona"])
+def test_a_look_alike_of_an_approver_may_not_answer(who):
+    from agentsec.sandbox.approvers import _listed
+
+    assert _listed(who) != _listed("ffiona")
+    assert _listed(" FFiona ") == _listed("ffiona")
 
 
 def test_a_client_that_left_ends_the_request(tmp_path, monkeypatch):

@@ -30,6 +30,7 @@ import os
 import re
 import secrets
 import threading
+import time
 import unicodedata
 import urllib.request
 from collections.abc import Callable, Iterable
@@ -113,7 +114,7 @@ class WebhookApprover:
         self.requester = requester
         self.audit = audit
         self._per_call = per_call
-        self._approvers = None if approvers is None else {_norm(a) for a in approvers}
+        self._approvers = None if approvers is None else {_listed(a) for a in approvers}
         self.kind = kind
         self.timeout_s = timeout_s
         self.agent = agent
@@ -145,8 +146,7 @@ class WebhookApprover:
         token, entry = self._open(call, decision, answered.set, self.requester, self.audit)
         try:
             self._post(call, entry["reasons"], f"{self._public}/approval/{token}")
-            # An answer that lands after the timeout (before the token is dropped) is ignored.
-            return answered.wait(self.timeout_s) and entry["answer"] is True
+            return answered.wait(_left(entry)) and entry["answer"] is True
         finally:
             self._drop(token)
 
@@ -167,7 +167,7 @@ class WebhookApprover:
         try:
             link = f"{self._public}/approval/{token}"
             await asyncio.to_thread(self._post, call, entry["reasons"], link)
-            await asyncio.wait(waits, timeout=self.timeout_s, return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait(waits, timeout=_left(entry), return_when=asyncio.FIRST_COMPLETED)
             ok = answered.is_set() and not gone.is_set() and entry["answer"] is True
             return entry["who"] if ok else None
         finally:
@@ -193,6 +193,7 @@ class WebhookApprover:
             "reasons": list(getattr(decision, "reasons", ())),
             "requester": requester,
             "audit": audit,
+            "until": time.monotonic() + self.timeout_s,  # a slow chat post does not extend it
         }
         with self._lock:
             self._pending[token] = entry
@@ -248,13 +249,13 @@ class WebhookApprover:
         return None, True  # loopback, no identity configured (local development)
 
     def _may_answer(self, who: str | None) -> bool:
-        return self._approvers is None or (who is not None and _norm(who) in self._approvers)
+        return self._approvers is None or (who is not None and _listed(who) in self._approvers)
 
     def _answer(self, token: str, answer: str, who: str | None = None) -> str | None:
         """Record an answer; what was recorded ("approve", "deny" or "self-approval")."""
         with self._lock:
             entry = self._pending.pop(token, None)  # single use
-        if entry is None:
+        if entry is None or not _left(entry):
             return None
         call: ToolCall = entry["call"]
         reason = None
@@ -332,6 +333,17 @@ def _chat_name(name: object) -> str:
 def _same_user(a: str, b: str) -> bool:
     """Names compared as people read them: spaces trimmed, NFKC, case folded."""
     return bool(_norm(a)) and _norm(a) == _norm(b)
+
+
+def _listed(name: str) -> str:
+    """The form a name is matched in against ``approvers``: any letter case, but never another
+    name that only looks alike (:func:`_norm`, which refuses, joins those on purpose)."""
+    nfc = unicodedata.normalize("NFC", name.strip())
+    return unicodedata.normalize("NFC", nfc.lower())
+
+
+def _left(entry: dict[str, Any]) -> float:
+    return max(0.0, float(entry["until"]) - time.monotonic())
 
 
 def _norm(name: str) -> str:

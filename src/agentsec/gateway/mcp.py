@@ -70,7 +70,7 @@ from agentsec.middleware.validators import (
 )
 from agentsec.sandbox.argchecks import Unreadable
 from agentsec.sandbox.blocklist import Blocklist
-from agentsec.sandbox.guard import Decision, Session, ToolDenied, ToolGuard, Verdict
+from agentsec.sandbox.guard import _CALL_ID, Decision, Session, ToolDenied, ToolGuard, Verdict
 from agentsec.types import ToolCall, decided, redaction
 
 if TYPE_CHECKING:
@@ -127,6 +127,7 @@ class _Call:
     guard: ToolGuard
     audit: AuditLogger
     approved_by: str | None = None
+    call_id: str | None = None  # the guard's, on its records and the approver's answer
     sent: bool = False  # the request went out: the upstream may have run it
 
 
@@ -758,12 +759,16 @@ class McpGateway:
     async def _send(self, upstream: str, call: Callable[[], Awaitable[Any]]) -> Any:
         """Send one tool call to its upstream, once: nothing here or above tries again."""
         current = _CALL.get()
-        if current.approved_by is not None and current.caller.gone.is_set():
-            raise ApprovalVoid("the client is gone")
+
+        async def once() -> Any:
+            if current.approved_by is not None and current.caller.gone.is_set():
+                raise ApprovalVoid("the client is gone")
+            current.sent = True
+            return await call()
+
         self._calling[upstream] += 1
-        current.sent = True
         try:
-            return await asyncio.wait_for(call(), self._config.upstream_timeout_s)
+            return await asyncio.wait_for(once(), self._config.upstream_timeout_s)
         finally:
             self._calling[upstream] -= 1
 
@@ -800,10 +805,11 @@ class McpGateway:
                 decided("approval.failed", True),
                 tool=call.name,
                 approved_by=by,
+                call_id=_CALL_ID.get(),
                 reason=why,
             )
             raise ApprovalVoid(why)
-        current.approved_by = by
+        current.approved_by, current.call_id = by, _CALL_ID.get()
         return True
 
     async def _void(self, current: _Call, call: ToolCall) -> str | None:
@@ -1009,14 +1015,14 @@ class McpGateway:
             return self._error(f"denied by policy: {e}")
         except Exception as e:  # noqa: BLE001 - an MCP error result, never a crash or a leak
             state.failed((rev, upstream), client)
-            by = current.approved_by if current is not None else None
+            tie = _approval(current)
             # An approved write whose answer was lost: say so, or the client just asks again.
-            unknown = current is not None and by is not None and current.sent
+            unknown = current is not None and bool(tie) and current.sent
             state.audit.log(
                 "gateway_mcp_upstream_error",
                 upstream=upstream,
                 error=_reason(e),
-                **({"tool": name, "approved_by": by, "sent": unknown} if by is not None else {}),
+                **({"tool": name, "sent": unknown, **tie} if tie else {}),
             )
             if unknown:
                 return self._error(
@@ -1029,7 +1035,7 @@ class McpGateway:
             {"action": "allow"},
             tool=name,
             allowed=True,
-            **({"approved_by": current.approved_by} if current.approved_by is not None else {}),
+            **_approval(current),
         )
         return result
 
@@ -1314,6 +1320,13 @@ def _decrement(counts: dict[str, int], key: str) -> None:
 
 def _result_code(reason: str) -> str:
     return next((c for start, c in _RESULT_CODES if reason.startswith(start)), "output.blocked")
+
+
+def _approval(call: _Call | None) -> dict[str, Any]:
+    """Audit fields that tie an approved call's outcome to the answer; empty for any other call."""
+    if call is None or call.approved_by is None:
+        return {}
+    return {"approved_by": call.approved_by, "call_id": call.call_id}
 
 
 class _Watched:

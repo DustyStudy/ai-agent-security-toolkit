@@ -177,7 +177,7 @@ approvals:
   port: 8787                                   # default
   identity: {header: X-Auth-Request-User, secret: env:APPROVALS_PROXY_SECRET}   # or {proxy_jwt: {...}}
   approvers: [carol@corp.example, dan@corp.example]   # required: nobody else sees or answers a request
-  timeout_s: 120                               # default; at most 900
+  timeout_s: 120                               # default; at most 900; includes posting to the chat
 ```
 
 - **What the approver sees.** The chat message has the tool name, the reason codes and a link that works once. The page behind it shows who asks, the exact arguments and the full reasons. Arguments too long to show whole can only be denied.
@@ -187,7 +187,7 @@ approvals:
 - **No answer, a failed chat post or a restart** refuses the call.
 - **A lost answer.** If the upstream fails after the call was sent, the write may have happened. The client is told so, the gateway does not send it again, and `gateway_mcp_upstream_error` has `sent: true`. A person can still approve a second attempt, so give the tool an idempotency key argument where the upstream supports one.
 - **Limits.** A user may have 2 requests waiting, and all users together 100. A waiting call holds one of the user's `limits.concurrent_requests`. The HTTP request stays open while the person decides, so set the read timeout of the MCP client and of every proxy above `timeout_s` plus `limits.upstream_timeout_s`.
-- **Audit.** `approval_answered` has the approver as `actor`, and the same `data.call_id` as the call's `tool_request` and `tool_decision`. `gateway_mcp_call` names the approver in `data.approved_by`. A void approval is `gateway_approval_void` with the reason.
+- **Audit.** `approval_answered` has the approver as `actor`, and the same `data.call_id` as the call's `tool_request` and `tool_decision`. `gateway_mcp_call` (or `gateway_mcp_upstream_error`) has the outcome, with `data.approved_by` and that `call_id`. A void approval is `gateway_approval_void` with the reason.
 - **Replicas.** A link works only on the replica that posted it. Put `{replica_id}` in `public_url` and route each name to its replica. The Helm chart has no port for this yet.
 - **Model path.** `/v1/chat/completions` still withholds a tool call that needs approval: there the client runs the tool, not the gateway.
 

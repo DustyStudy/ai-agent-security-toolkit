@@ -1,19 +1,21 @@
 #!/bin/bash
-# Acceptance check with evidence. Usage: accept.sh <controls|failover> [calls|evidence]
+# Acceptance check with evidence. Usage: accept.sh <controls|failover|approvals> [calls|evidence]
 #   controls: a permitted read, a denied write, direct access, and the audit records of each call
 #   failover: a sensitive read on replica A, A stopped, the value sent to a public sink on replica B
+#   approvals: writes that are approved, refused, self-approved and left to expire (MODE=local)
 # calls runs on the employee side, evidence where the logs and upstreams are; without it, both run here.
 # Writes $WORK/log/<check>-client.jsonl and <check>-evidence.json. Exits 1 unless every check passes.
 set -uo pipefail
 . "$(dirname "$0")/env.sh"
 CHECK=${1:-}; PART=${2:-both}; CALLS=$WORK/log/$CHECK-client.jsonl
-[[ "$CHECK $PART" =~ ^(controls|failover)\ (calls|evidence|both)$ ]] || { sed -n 2,6p "$0" >&2; exit 2; }
+[[ "$CHECK $PART" =~ ^(controls|failover|approvals)\ (calls|evidence|both)$ ]] || { sed -n 2,7p "$0" >&2; exit 2; }
+[ "$CHECK" != approvals ] || [ "$MODE" = local ] || { echo "approvals answers its own requests, so it needs the stand-ins: MODE=local" >&2; exit 2; }
 mkdir -p "$WORK/log"; chmod a+rwX "$WORK/log"; rm -f "$WORK/log/$CHECK-evidence.json"
 
 if [ "$PART" != evidence ]; then
   : > "$CALLS"
-  if [ "$CHECK" = controls ]; then
-    "$KIT/client.sh" controls | tee -a "$CALLS" || exit 1
+  if [ "$CHECK" != failover ]; then
+    "$KIT/client.sh" "$CHECK" | tee -a "$CALLS" || exit 1
   else
     [ "$MODE" = local ] && STOP_A=${STOP_A:-docker kill stg-gateway}
     : "${STOP_A:?set STOP_A to the command that stops replica A}"

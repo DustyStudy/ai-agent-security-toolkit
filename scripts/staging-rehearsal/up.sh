@@ -45,6 +45,7 @@ docker create --name stg-gateway$S --network stg-edge --ip $EDGE_NET.$IP $pub $A
   -v "$WORK/conf/pki:/etc/agentsec/pki:ro" -v "$WORK/conf/$BUNDLE:/etc/agentsec/bundle:ro" -v stg-data$S:/var/lib/agentsec \
   -v stg-state:/var/lib/agentsec-state -e AGENTSEC_STATE_URL=sqlite:////var/lib/agentsec-state/state.db \
   -e AGENTSEC_DLP_FINGERPRINT_KEY="$(cat "$WORK/host/dlp.key")" -e SIEM_TOKEN=siem-staging-token-0123456789 \
+  -e APPROVALS_WEBHOOK=https://siem.stg.internal:$PORT_SIEM/chat \
   -e SSL_CERT_FILE=/etc/agentsec/pki/trust-bundle.crt -e AGENTSEC_PROXY_SECRET="$(cat "$WORK/host/proxy.secret")" \
   "$GW_IMAGE" serve --config /etc/agentsec/gateway.yaml >/dev/null
 [ "$MODE" = local ] && docker network connect --ip $BACKEND_NET.$BIP stg-backend stg-gateway$S

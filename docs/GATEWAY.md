@@ -163,6 +163,36 @@ mcp: {require_pins: true}   # refuse to start while an upstream (jira, here) has
 - **Identity.** The same modes as the model endpoint (see [Identity](#identity)). The gateway issues no tokens, so an IDE MCP client (Claude Code, Cursor, Continue) reaches `/mcp` through the proxy: use a proxy that accepts the IDE's own credential, such as oauth2-proxy accepting a bearer token or JWT from your IdP (with `--skip-jwt-bearer-tokens`), or a sidecar on the developer's machine that adds the identity. The gateway still sees only the proxy's identity assertion.
 - Only tools are proxied: no resources, prompts or sampling, and no server-initiated streams (`GET /mcp` is 405). `mode: monitor` and `profile: monitor` do not apply to calls: they are always enforced, because the gateway would be the one running a call the policy refuses. Under `profile: monitor` they are checked with the `balanced` settings, plus whatever the tool policy file sets itself.
 
+### Approvals
+
+By default the gateway refuses a `/mcp` call that the tool policy sends for approval (`require_approval`, `taint: {action: approve}`). With `approvals` set, it asks a person in Slack or Teams and sends the call once they agree.
+
+```yaml
+# gateway.yaml
+approvals:
+  type: slack                                  # or teams
+  webhook: env:APPROVALS_WEBHOOK               # env: or file: reference; the URL is a credential
+  public_url: https://approvals.corp.example   # your SSO proxy, in front of host:port below
+  host: 127.0.0.1                              # default
+  port: 8787                                   # default
+  identity: {header: X-Auth-Request-User, secret: env:APPROVALS_PROXY_SECRET}   # or {proxy_jwt: {...}}
+  approvers: [carol@corp.example, dan@corp.example]   # required: nobody else sees or answers a request
+  timeout_s: 120                               # default; at most 900
+```
+
+- **What the approver sees.** The chat message has the tool name, the reason codes and a link that works once. The page behind it shows who asks, the exact arguments and the full reasons. Arguments too long to show whole can only be denied.
+- **Who may answer.** Only a name in `approvers`, as your SSO proxy reports it. The user who made the call cannot approve it. That check compares two names, so the approval proxy must report users under the same name as the gateway's identity proxy (not an email address in one and a login name in the other).
+- **What one approval allows.** That call, with those arguments, sent at most once. Nothing is kept: a changed argument or a retry is a new request.
+- **Checked again after the answer.** The call is void if the policy revision or the user's group policy changed, the bundle expired, the policy would now deny it (new taint, a limit, an egress feed), or the client disconnected. `policy_hook` is asked before the person, not again.
+- **No answer, a failed chat post or a restart** refuses the call.
+- **A lost answer.** If the upstream fails after the call was sent, the write may have happened. The client is told so, the gateway does not send it again, and `gateway_mcp_upstream_error` has `sent: true`. A person can still approve a second attempt, so give the tool an idempotency key argument where the upstream supports one.
+- **Limits.** A user may have 2 requests waiting, and all users together 100. A waiting call holds one of the user's `limits.concurrent_requests`. The HTTP request stays open while the person decides, so set the read timeout of the MCP client and of every proxy above `timeout_s` plus `limits.upstream_timeout_s`.
+- **Audit.** `approval_answered` has the approver as `actor`, and the same `data.call_id` as the call's `tool_request` and `tool_decision`. `gateway_mcp_call` names the approver in `data.approved_by`. A void approval is `gateway_approval_void` with the reason.
+- **Replicas.** A link works only on the replica that posted it. Put `{replica_id}` in `public_url` and route each name to its replica. The Helm chart has no port for this yet.
+- **Model path.** `/v1/chat/completions` still withholds a tool call that needs approval: there the client runs the tool, not the gateway.
+
+An approval moves the decision to a person. A malicious write that looks reasonable can be approved, so keep `taint: {action: deny}` wherever no one will read the requests with care.
+
 ## Identity
 
 The gateway does not sign users in, issue tokens or provision accounts. Sign-in, MFA, account rules, provisioning and session revocation belong to the identity-aware proxy or IdP in front of it (oauth2-proxy, Cloudflare Access, Google IAP, Pomerium). The gateway verifies who that proxy says the user is, and applies policy, limits and audit to that name. It never sees a password and has no user store.
@@ -640,6 +670,7 @@ A request whose last message is the assistant's has the model continue text the 
 | More than 8 assertion verifications in flight (`proxy_jwt` mode) | 503 `busy` |
 | Redis does not answer within 1 second (`shared_state`) | 503 `shared_state_unavailable`; nothing is forwarded. Fails closed rather than lifting the limits |
 | This replica lost its id lease (`shared_state`) | `/readyz` answers 503 `replica_lease_lost` |
+| A `/mcp` call needs approval and `approvals` is not set, or nobody answers in time | MCP error "denied by policy"; nothing is sent |
 | More than 32 upstream model calls in flight | 503 `busy`, at once (not queued) |
 
 ## Deployment requirements

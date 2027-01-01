@@ -102,6 +102,13 @@ upstreams:                 # "model" in a request selects one of these by name; 
 #   docs: {url: https://mcp-docs.internal/mcp, pins: pins/docs.json}
 # mcp: {require_pins: true}   # refuse to start while an mcp_upstream has no pins (jira, above)
 
+# approvals:              # ask a person about /mcp writes the policy sends for approval
+#   type: slack
+#   webhook: env:APPROVALS_WEBHOOK
+#   public_url: https://approvals.corp.example   # your SSO proxy, in front of 127.0.0.1:8787
+#   identity: {header: X-Auth-Request-User, secret: env:APPROVALS_PROXY_SECRET}
+#   approvers: [carol@corp.example]
+
 # shared_state:            # more than one replica: limits shared through Redis (redis extra)
 #   redis: env:AGENTSEC_REDIS_URL   # redis:// or rediss:// URL, from the environment or a file
 #   replica_id: gw-1               # default: $AGENTSEC_REPLICA_ID, else the host name

@@ -26,6 +26,7 @@ import asyncio
 import bisect
 import collections
 import contextlib
+import contextvars
 import dataclasses
 import functools
 import itertools
@@ -69,15 +70,20 @@ from agentsec.middleware.validators import (
 )
 from agentsec.sandbox.argchecks import Unreadable
 from agentsec.sandbox.blocklist import Blocklist
-from agentsec.sandbox.guard import Session, ToolDenied, ToolGuard
-from agentsec.types import decided, redaction
+from agentsec.sandbox.guard import Decision, Session, ToolDenied, ToolGuard, Verdict
+from agentsec.types import ToolCall, decided, redaction
 
 if TYPE_CHECKING:
+    from agentsec.sandbox.approvers import WebhookApprover
     from agentsec.state import StateStore
 
 _LOG = logging.getLogger("agentsec.gateway.mcp")
 
 SCOPE_KEY = "agentsec.mcp"  # where the gateway puts the caller's identity in the ASGI scope
+# Approvals one user may wait for: each holds a request slot, and a person asked about one
+# call after another stops reading them.
+MAX_USER_APPROVALS = 2
+MAX_APPROVALS = 100  # across all users
 MAX_STATES = 1000  # users whose MCP state may be evicted; the least recently used go first
 SWEEP_EVERY_S = 1.0  # a sweep walks every active user's state on the event loop
 MAX_SESSIONS = 10000  # open MCP sessions, across all users
@@ -107,6 +113,32 @@ class Caller:
     policies: PolicySet
     gp: GroupPolicy
     request_id: str
+    # Set once nobody waits for the answer: the client left, or the request is over.
+    gone: asyncio.Event = field(default_factory=asyncio.Event)
+
+
+@dataclass
+class _Call:
+    """One tool call being served, for the code the guard calls back."""
+
+    caller: Caller
+    state: _State
+    rev: Rev
+    guard: ToolGuard
+    audit: AuditLogger
+    approved_by: str | None = None
+    sent: bool = False  # the request went out: the upstream may have run it
+
+
+_CALL: contextvars.ContextVar[_Call] = contextvars.ContextVar("agentsec_gateway_call")
+
+
+class ApprovalVoid(Exception):
+    """A person approved the call, but it may no longer run."""
+
+
+class TooManyApprovals(Exception):
+    pass
 
 
 @contextlib.asynccontextmanager
@@ -187,11 +219,15 @@ class UpstreamTooLarge(Exception):
     pass
 
 
+Send = Callable[[Callable[[], Awaitable[Any]]], Awaitable[Any]]
+
+
 class _Namespaced:
     """One upstream seen through ``<upstream>__<tool>`` names, so policy keys are unambiguous."""
 
-    def __init__(self, client: Any, prefix: str) -> None:
+    def __init__(self, client: Any, prefix: str, send: Send | None = None) -> None:
         self._client = client
+        self._send = send or (lambda call: call())
         self._prefix = prefix + NAMESPACE
         self._listed = 0  # tools received in the current listing, across its pages
 
@@ -207,7 +243,8 @@ class _Namespaced:
     async def call_tool(self, name: str, arguments: dict[str, Any], **kwargs: Any) -> Any:
         if not name.startswith(self._prefix):
             raise ValueError("tool is not on this upstream")
-        return await self._client.call_tool(name[len(self._prefix) :], arguments, **kwargs)
+        tool = name[len(self._prefix) :]
+        return await self._send(lambda: self._client.call_tool(tool, arguments, **kwargs))
 
 
 class _Connection:
@@ -354,8 +391,15 @@ class McpGateway:
         blocklist: Callable[[], Blocklist | None] = lambda: None,
         hook_args: Callable[[str], dict[str, Any]] = lambda user: {},
         store: StateStore | None = None,
+        approver: WebhookApprover | None = None,
+        current: Callable[[tuple[str, ...]], tuple[PolicySet, GroupPolicy]] | None = None,
     ) -> None:
         require_sdk()
+        if approver is not None and current is None:
+            raise ValueError("an approver needs current: the policy is checked again")
+        self._approver = approver  # None: a call that needs approval is refused
+        self._current = current  # the policy in force now, for a user's groups
+        self._asking: dict[str, int] = {}  # owner_key(user) -> approvals being waited for
         self._store = store  # None: taint and data-flow records live in this process only
         from mcp import types
         from mcp.server.lowlevel import Server
@@ -458,9 +502,13 @@ class McpGateway:
         if opening:
             who = owner_key(caller.user)
             self._opening[who] = self._opening.get(who, 0) + 1
+        watched = _Watched(receive, caller.gone) if self._approver is not None else None
         try:
-            await self._manager.handle_request(scope, receive, recording_send)
+            await self._manager.handle_request(scope, watched or receive, recording_send)
         finally:
+            caller.gone.set()
+            if watched is not None:
+                watched.close()
             if opening:
                 _decrement(self._opening, owner_key(caller.user))
             if session_id is not None:
@@ -685,7 +733,7 @@ class McpGateway:
         if policy.monitor:  # a GroupPolicy built in code, without its enforcing copy
             policy = dataclasses.replace(policy, profile=profiles.DEFAULT)
         client = GuardedMCPClient(
-            _Namespaced(raw, name),
+            _Namespaced(raw, name, functools.partial(self._send, name)),
             # this request's rules only
             ToolGuard(
                 policy,
@@ -696,6 +744,7 @@ class McpGateway:
                 blocklist=self._blocklist(),
                 dlp=caller.gp.dlp,
                 **self._hook_args(caller.user),
+                **self._approval_args(),
             ),
             state.session,  # one session across upstreams: what one returns taints the rest
             pins=first_seen if pins is None else ToolPins(pins),
@@ -705,6 +754,74 @@ class McpGateway:
         state.connections[key] = conn
         state.clients[key] = client
         return client
+
+    async def _send(self, upstream: str, call: Callable[[], Awaitable[Any]]) -> Any:
+        """Send one tool call to its upstream, once: nothing here or above tries again."""
+        current = _CALL.get()
+        if current.approved_by is not None and current.caller.gone.is_set():
+            raise ApprovalVoid("the client is gone")
+        self._calling[upstream] += 1
+        current.sent = True
+        try:
+            return await asyncio.wait_for(call(), self._config.upstream_timeout_s)
+        finally:
+            self._calling[upstream] -= 1
+
+    def _approval_args(self) -> dict[str, Any]:
+        settings = self._config.approvals
+        if self._approver is None or settings is None:
+            return {}
+        return {"approver": self._approve, "approval_timeout_s": self._config.approval_wait_s}
+
+    async def _approve(self, call: ToolCall, decision: Decision) -> bool:
+        """The guard's approver: ask a person, then check again that the call may still run."""
+        assert self._approver is not None  # noqa: S101 - _approval_args checks it
+        current = _CALL.get()
+        caller, audit = current.caller, current.audit
+        who = owner_key(caller.user)
+        if (
+            self._asking.get(who, 0) >= MAX_USER_APPROVALS
+            or sum(self._asking.values()) >= MAX_APPROVALS
+        ):
+            raise TooManyApprovals
+        self._asking[who] = self._asking.get(who, 0) + 1
+        try:
+            by = await self._approver.ask(
+                call, decision, requester=caller.user, audit=audit, gone=caller.gone
+            )
+        finally:
+            _decrement(self._asking, who)
+        if by is None:
+            return False
+        why = await self._void(current, call)
+        if why is not None:
+            audit.log(
+                "gateway_approval_void",
+                decided("approval.failed", True),
+                tool=call.name,
+                approved_by=by,
+                reason=why,
+            )
+            raise ApprovalVoid(why)
+        current.approved_by = by
+        return True
+
+    async def _void(self, current: _Call, call: ToolCall) -> str | None:
+        """Why a call approved just now may no longer run; None when it may."""
+        assert self._current is not None  # noqa: S101 - __init__ checks it
+        try:
+            policies, gp = await asyncio.to_thread(self._current, current.caller.groups)
+        except Exception as e:  # noqa: BLE001 - an expired bundle, a group removed from it
+            return f"no policy serves the user now ({_reason(e)})"
+        if (policies.revision, gp.group) != current.rev:
+            return "the policy changed"
+        # What other replicas, and newer feeds, learned while the person was thinking.
+        await asyncio.to_thread(self._load, current.state)
+        current.guard.blocklist = self._blocklist()
+        again = await asyncio.to_thread(current.guard.evaluate, call, current.state.session)
+        if again.verdict == Verdict.DENY:
+            return f"the call is refused now ({again.reason_code})"
+        return "the client is gone" if current.caller.gone.is_set() else None
 
     def _taint_key(self, state: _State) -> str:
         return f"mcp.taint:{user_hash(state.user)}"
@@ -860,6 +977,7 @@ class McpGateway:
             )
             refuse = f"argument check: {', '.join(validators)}"
         client = None
+        current: _Call | None = None
         try:
             client, _ = await self._listing(caller, state, rev, upstream, again=False)
             guard = client.guard
@@ -867,21 +985,19 @@ class McpGateway:
             log = state.audit.bind(
                 email_key=caller.gp.dlp.fingerprint_key, detectors=caller.gp.dlp.detectors
             )
+            current = _Call(caller, state, rev, guard, log)
+            _CALL.set(current)
 
             def deliver(raw: Any) -> Any:
                 seen = record_view(raw)
                 record = functools.partial(guard.record_result, name, seen, state.session)
                 return self._screen(raw, caller.gp, name, log, record)
 
-            self._calling[upstream] += 1
-            try:
-                with state.connections[rev, upstream].calling():
-                    result = await asyncio.wait_for(
-                        client.call_tool(name, arguments, refuse=refuse, deliver=deliver),
-                        self._config.upstream_timeout_s,
-                    )
-            finally:
-                self._calling[upstream] -= 1
+            with state.connections[rev, upstream].calling():
+                result = await asyncio.wait_for(
+                    client.call_tool(name, arguments, refuse=refuse, deliver=deliver),
+                    self._config.upstream_timeout_s + self._config.approval_wait_s,
+                )
         except ToolDenied as e:
             state.audit.log(
                 "gateway_mcp_call",
@@ -893,9 +1009,28 @@ class McpGateway:
             return self._error(f"denied by policy: {e}")
         except Exception as e:  # noqa: BLE001 - an MCP error result, never a crash or a leak
             state.failed((rev, upstream), client)
-            state.audit.log("gateway_mcp_upstream_error", upstream=upstream, error=_reason(e))
+            by = current.approved_by if current is not None else None
+            # An approved write whose answer was lost: say so, or the client just asks again.
+            unknown = current is not None and by is not None and current.sent
+            state.audit.log(
+                "gateway_mcp_upstream_error",
+                upstream=upstream,
+                error=_reason(e),
+                **({"tool": name, "approved_by": by, "sent": unknown} if by is not None else {}),
+            )
+            if unknown:
+                return self._error(
+                    "upstream error: the approved call was sent and may have run. Check its "
+                    "effect before you ask for it again"
+                )
             return self._error("upstream error")
-        state.audit.log("gateway_mcp_call", {"action": "allow"}, tool=name, allowed=True)
+        state.audit.log(
+            "gateway_mcp_call",
+            {"action": "allow"},
+            tool=name,
+            allowed=True,
+            **({"approved_by": current.approved_by} if current.approved_by is not None else {}),
+        )
         return result
 
     def _screen(
@@ -1179,6 +1314,33 @@ def _decrement(counts: dict[str, int], key: str) -> None:
 
 def _result_code(reason: str) -> str:
     return next((c for start, c in _RESULT_CODES if reason.startswith(start)), "output.blocked")
+
+
+class _Watched:
+    """An ASGI ``receive`` that sets ``gone`` when the client leaves after its request is in."""
+
+    def __init__(self, receive: Any, gone: asyncio.Event) -> None:
+        self._receive = receive
+        self._gone = gone
+        self._next: asyncio.Task[Any] | None = None
+
+    async def __call__(self) -> Any:
+        if self._next is not None:
+            return await asyncio.shield(self._next)
+        message = await self._read()
+        if message["type"] == "http.request" and not message.get("more_body"):
+            self._next = asyncio.create_task(self._read())
+        return message
+
+    async def _read(self) -> Any:
+        message = await self._receive()
+        if message["type"] == "http.disconnect":
+            self._gone.set()
+        return message
+
+    def close(self) -> None:
+        if self._next is not None:
+            self._next.cancel()
 
 
 def _reason(e: BaseException) -> str:

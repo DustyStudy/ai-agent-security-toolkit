@@ -151,6 +151,7 @@ class Gateway(IdentityMixin, _Admin, _Forwarding):
         )  # fmt: skip
         # One deadline for the whole exchange: a stalled body or upstream holds a slot otherwise.
         deadline = self.config.body_timeout_s + 2 * self.config.upstream_timeout_s
+        deadline += self.config.approval_wait_s
         try:
             await asyncio.wait_for(self._mcp.handle(scope, receive, tracked, caller), deadline)
         except TimeoutError:

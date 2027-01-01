@@ -17,7 +17,9 @@ Other approvers come from ``agentsec.approvers`` entry points, loaded only when 
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import contextlib
 import hashlib
 import hmac
 import html
@@ -30,6 +32,7 @@ import secrets
 import threading
 import unicodedata
 import urllib.request
+from collections.abc import Callable, Iterable
 from http.server import BaseHTTPRequestHandler
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
@@ -41,7 +44,7 @@ from agentsec._httpserve import (
     conflicting_framing,
     drain_unread,
 )
-from agentsec.sandbox.guard import REMEDIATION, reason_code
+from agentsec.sandbox.guard import _CALL_ID, REMEDIATION, reason_code
 from agentsec.sandbox.policy_hook import NoRedirect as _NoRedirect
 from agentsec.sandbox.policy_hook import check_headers as _check_headers
 from agentsec.sandbox.policy_hook import opener as _opener
@@ -72,7 +75,14 @@ class WebhookApprover:
         identity: dict[str, Any] | None = None,
         requester: str | None = None,
         audit: Any = None,
+        approvers: Iterable[str] | None = None,
+        per_call: bool = False,
     ) -> None:
+        """``approvers``: the only users who may see or answer a request (None: whoever the
+        SSO proxy lets in). ``per_call``: each request comes through :meth:`ask`, which names
+        its requester."""
+        if approvers is not None and identity is None:
+            raise ValueError("approvers needs identity: without it nobody is named")
         if kind not in ("slack", "teams"):
             raise ValueError("kind must be 'slack' or 'teams'")
         if urlsplit(webhook_url).scheme != "https":
@@ -96,13 +106,14 @@ class WebhookApprover:
             )
         if requester is not None and not _norm(requester):
             raise ValueError("requester must name a user")
-        if identity is not None and requester is None:
-            # shortcut: one requester per approver; a per-request requester is not bound yet.
+        if identity is not None and requester is None and not per_call:
             _LOG.warning(
                 "approver has an identity but no requester: the self-approval check is off"
             )
         self.requester = requester
         self.audit = audit
+        self._per_call = per_call
+        self._approvers = None if approvers is None else {_norm(a) for a in approvers}
         self.kind = kind
         self.timeout_s = timeout_s
         self.agent = agent
@@ -130,18 +141,66 @@ class WebhookApprover:
         self._server.server_close()
 
     def __call__(self, call: ToolCall, decision: Any) -> bool:
-        token = secrets.token_urlsafe(32)
-        entry: dict[str, Any] = {"event": threading.Event(), "answer": None, "call": call,
-                                 "reasons": list(getattr(decision, "reasons", ()))}  # fmt: skip
-        with self._lock:
-            self._pending[token] = entry
+        answered = threading.Event()
+        token, entry = self._open(call, decision, answered.set, self.requester, self.audit)
         try:
             self._post(call, entry["reasons"], f"{self._public}/approval/{token}")
             # An answer that lands after the timeout (before the token is dropped) is ignored.
-            return entry["event"].wait(self.timeout_s) and entry["answer"] is True
+            return answered.wait(self.timeout_s) and entry["answer"] is True
         finally:
-            with self._lock:
-                self._pending.pop(token, None)
+            self._drop(token)
+
+    async def ask(
+        self, call: ToolCall, decision: Any, *, requester: str, audit: Any, gone: asyncio.Event
+    ) -> str | None:
+        """Ask for one call of ``requester``; who approved it, or None. Holds no thread while it
+        waits. ``gone``: set when nobody waits for the call any more, which ends the request."""
+        loop = asyncio.get_running_loop()
+        answered = asyncio.Event()
+
+        def notify() -> None:
+            with contextlib.suppress(RuntimeError):  # the loop closed: nobody waits
+                loop.call_soon_threadsafe(answered.set)
+
+        token, entry = self._open(call, decision, notify, requester, audit)
+        waits = [asyncio.ensure_future(e.wait()) for e in (answered, gone)]
+        try:
+            link = f"{self._public}/approval/{token}"
+            await asyncio.to_thread(self._post, call, entry["reasons"], link)
+            await asyncio.wait(waits, timeout=self.timeout_s, return_when=asyncio.FIRST_COMPLETED)
+            ok = answered.is_set() and not gone.is_set() and entry["answer"] is True
+            return entry["who"] if ok else None
+        finally:
+            self._drop(token)
+            for w in waits:
+                w.cancel()
+
+    def _open(
+        self,
+        call: ToolCall,
+        decision: Any,
+        notify: Callable[[], None],
+        requester: str | None,
+        audit: Any,
+    ) -> tuple[str, dict[str, Any]]:
+        token = secrets.token_urlsafe(32)
+        entry: dict[str, Any] = {
+            "notify": notify,
+            "answer": None,
+            "who": None,
+            "call": call,
+            "call_id": _CALL_ID.get(),
+            "reasons": list(getattr(decision, "reasons", ())),
+            "requester": requester,
+            "audit": audit,
+        }
+        with self._lock:
+            self._pending[token] = entry
+        return token, entry
+
+    def _drop(self, token: str) -> None:
+        with self._lock:
+            self._pending.pop(token, None)
 
     def _post(self, call: ToolCall, reasons: list[str], link: str) -> None:
         who = f" by agent `{_chat_name(self.agent)}`" if self.agent else ""
@@ -188,6 +247,9 @@ class WebhookApprover:
                 return None, False
         return None, True  # loopback, no identity configured (local development)
 
+    def _may_answer(self, who: str | None) -> bool:
+        return self._approvers is None or (who is not None and _norm(who) in self._approvers)
+
     def _answer(self, token: str, answer: str, who: str | None = None) -> str | None:
         """Record an answer; what was recorded ("approve", "deny" or "self-approval")."""
         with self._lock:
@@ -196,22 +258,28 @@ class WebhookApprover:
             return None
         call: ToolCall = entry["call"]
         reason = None
-        own = who is not None and self.requester is not None
-        if answer == "approve" and own and _same_user(who, self.requester):  # type: ignore[arg-type]
+        requester, audit = entry["requester"], entry["audit"]
+        own = who is not None and requester is not None and _same_user(who, requester)
+        if answer == "approve" and own:
             reason = "self-approval"  # four eyes: the requester never approves their own call
         # The page offers no Approve for arguments too large to show; a hand-made POST gets none.
         entry["answer"] = reason is None and answer == "approve" and _shown_args(call) is not None
-        if self.audit is not None:
-            self.audit.log(
+        if self._per_call and audit is not None and who is not None:
+            # An email address inside a record is redacted; its actor is not.
+            audit = audit.bind(actor=who)
+        if audit is not None:
+            audit.log(
                 "approval_answered",
                 {"action": "allow" if entry["answer"] else "block"},
                 tool=str(call.name),
                 answer="approve" if entry["answer"] else "deny",
                 approved_by=who,
-                requester=self.requester,
+                requester=requester,
                 reason=reason,
+                **({"call_id": entry["call_id"]} if entry["call_id"] else {}),
             )
-        entry["event"].set()
+        entry["who"] = who
+        entry["notify"]()
         return reason or ("approve" if entry["answer"] else "deny")
 
     def _landing(self, token: str) -> str | None:
@@ -241,9 +309,12 @@ class WebhookApprover:
             body = f"<style>{_STYLE}</style><pre>{html.escape(args)}</pre>"
             approve = "<button name=answer value=approve>Approve</button> "
         reasons = "".join(f"<li>{html.escape(r)}</li>" for r in entry["reasons"])
+        asker = entry["requester"]
+        # ASCII, as the arguments: a name must not reorder or hide what stands beside it.
+        by = f"<p>Requested by {html.escape(ascii(asker)[1:-1])}</p>" if asker else ""
         return (
             "<!doctype html><meta charset=utf-8><title>agentsec approval</title>"
-            f"<h1>Run tool {html.escape(str(call.name))}?</h1><ul>{reasons}</ul>"
+            f"<h1>Run tool {html.escape(str(call.name))}?</h1>{by}<ul>{reasons}</ul>"
             f"{body}<form method=post>{approve}"
             "<button name=answer value=deny>Deny</button></form>"
         )
@@ -380,6 +451,9 @@ def _handler(approver: WebhookApprover) -> type[BaseHTTPRequestHandler]:
             who, ok = approver._who(self.headers)
             if not ok:  # neither the arguments nor an answer without a proven approver
                 self._send(403, "sign in through your SSO proxy to answer")
+                return
+            if not approver._may_answer(who):
+                self._send(403, "you are not one of the approvers")
                 return
             if answer == "view":
                 # Arguments only on a POST: link-preview fetchers only GET.

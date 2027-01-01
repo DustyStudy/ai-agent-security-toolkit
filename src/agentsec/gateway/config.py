@@ -130,6 +130,7 @@ class GatewayConfig:
     mcp_require_pins: bool = False  # set: every mcp_upstream needs reviewed pins, or no start
     egress: EgressSettings | None = None  # set: URL arguments are checked against signed feeds
     policy_hook: PolicyHookSettings | None = None  # set: an external service vets each tool call
+    approvals: ApprovalSettings | None = None  # set: a person answers /mcp calls that ask
     # set: RiskWindow arguments (flagged requests per user over a rolling window)
     risk: dict[str, Any] | None = None
     # This process's name among replicas: its audit chain id and the {replica_id} in audit.file.
@@ -146,6 +147,11 @@ class GatewayConfig:
     profile: str = profiles.DEFAULT
     # plugins.allow entries (agentsec.sinks:<name>): audit copies behind the hash-chained file
     sink_plugins: tuple[str, ...] = ()
+
+    @property
+    def approval_wait_s(self) -> float:
+        """The longest an ``/mcp`` call waits for a person; 0 without ``approvals``."""
+        return 0.0 if self.approvals is None else self.approvals.timeout_s + APPROVAL_GRACE_S
 
 
 @dataclass(frozen=True)
@@ -167,6 +173,20 @@ class PolicyHookSettings:
     url: str
     timeout_s: float = 5.0
     auth_ref: str | None = None  # env:/file: reference; sent as "Authorization: Bearer <it>"
+
+
+@dataclass(frozen=True)
+class ApprovalSettings:
+    """Ask a person about ``/mcp`` calls the policy sends for approval."""
+
+    kind: str  # slack | teams
+    webhook_ref: str  # env:/file: reference: an incoming webhook URL is a credential
+    public_url: str  # where approvers' browsers reach ``host:port``, through the SSO proxy
+    identity: dict[str, Any]  # as WebhookApprover's: who answers
+    approvers: tuple[str, ...]  # the only users who may see or answer a request
+    host: str = "127.0.0.1"
+    port: int = 8787
+    timeout_s: float = 120.0
 
 
 @dataclass(frozen=True)
@@ -243,6 +263,9 @@ def unread_key(ref: str) -> str:
     return "x" * 32
 
 
+MAX_APPROVAL_S = 900  # a waiting call holds one of its user's request slots
+APPROVAL_GRACE_S = 30.0  # posting the message and checking the call again
+
 _TOP = {
     "listen",
     "admin",
@@ -260,6 +283,7 @@ _TOP = {
     "dlp",
     "egress",
     "policy_hook",
+    "approvals",
     "risk",
     "shared_state",
     "state",
@@ -359,6 +383,16 @@ _SECTIONS: dict[str, set[str]] = {
     },
     "blocklist": {"name", "kind", "file", "max_age_h"},
     "policy_hook": {"url", "timeout_s", "auth"},
+    "approvals": {
+        "type",
+        "webhook",
+        "public_url",
+        "host",
+        "port",
+        "identity",
+        "approvers",
+        "timeout_s",
+    },
 }
 
 
@@ -724,6 +758,48 @@ def _policy_hook(data: dict[str, Any]) -> PolicyHookSettings | None:
     except ValueError as e:
         raise ConfigError(f"policy_hook.url: {e}") from e
     return settings
+
+
+def _approvals(data: dict[str, Any], replica_id: str, mcp: bool) -> ApprovalSettings | None:
+    if "approvals" not in data:
+        return None
+    if not mcp:
+        raise ConfigError("approvals covers /mcp calls only: it needs mcp_upstreams")
+    section = _section(data, "approvals")
+    kind = section.get("type")
+    if kind not in ("slack", "teams"):
+        raise ConfigError("approvals.type must be 'slack' or 'teams'")
+    webhook = _typed(section.get("webhook"), str, "approvals.webhook")
+    if not webhook.startswith(("env:", "file:")):
+        raise ConfigError("approvals.webhook must be a reference: 'env:NAME' or 'file:/path'")
+    url = _typed(section.get("public_url"), str, "approvals.public_url")
+    url = url.replace("{replica_id}", replica_id)
+    parts = urlsplit(url)
+    if not parts.hostname or not (
+        parts.scheme == "https"
+        or (parts.scheme == "http" and parts.hostname in ("127.0.0.1", "::1", "localhost"))
+    ):
+        raise ConfigError("approvals.public_url must be https (http only for a loopback host)")
+    identity = _typed(section.get("identity"), dict, "approvals.identity")
+    if set(identity) not in ({"header", "secret"}, {"proxy_jwt"}):
+        raise ConfigError("approvals.identity must be {header, secret} or {proxy_jwt: {...}}")
+    approvers = _strs(section.get("approvers", []), "approvals.approvers")
+    if not approvers or not all(a.strip() for a in approvers):
+        raise ConfigError("approvals.approvers must name at least one user")
+    port = _positive(section, "port", 8787)
+    timeout_s = _positive(section, "timeout_s", 120.0, float)
+    if timeout_s > MAX_APPROVAL_S:
+        raise ConfigError(f"approvals.timeout_s must be at most {MAX_APPROVAL_S}")
+    return ApprovalSettings(
+        kind=kind,
+        webhook_ref=webhook,
+        public_url=url,
+        identity=identity,
+        approvers=approvers,
+        host=_typed(section.get("host", "127.0.0.1"), str, "approvals.host"),
+        port=port,
+        timeout_s=timeout_s,
+    )
 
 
 def _pin_file(path: Path) -> dict[str, str]:
@@ -1131,6 +1207,7 @@ def load_config(
         mcp_require_pins=require_pins,
         egress=_egress(data, base),
         policy_hook=_policy_hook(data),
+        approvals=_approvals(data, replica_id, bool(mcp_upstreams)),
         risk=_risk(data),
         replica_id=replica_id,
         shared_state=shared_state,

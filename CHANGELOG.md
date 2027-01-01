@@ -9,7 +9,19 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - Gateway `approvals`: a `/mcp` call that needs approval is sent to Slack or Teams, and runs at most once if a named approver other than the requester agrees. It is checked again after the answer: a changed or expired policy, new taint or a client that left voids it. The audit log ties the call to the approver. Without the section such calls are refused, as before. See [Approvals](docs/GATEWAY.md#approvals).
 - `WebhookApprover(approvers=[...])`: only these users may see or answer a request. `approval_answered` carries the `call_id` of the call, and the page shows who asks when `requester` is set.
 - `scripts/staging-rehearsal/accept.sh approvals`: approved, refused, self-approved and expired writes, checked against the MCP server's own log and the audit log.
-- Gateway: every `/mcp` answer carries `x-request-id`, as the model path's answers do. It is the `session_id` of that request's `gateway_mcp_request` audit record.
+
+## [1.4.0] - 2027-01-01
+
+Gateway replicas share what each user has read, `policy-drift` compares replicas with the intended policy, and audit records say `block` for calls that never ran.
+
+### Upgrade notes
+
+- **Gateway with `state.url`: upgrade every replica that shares a store together.** An older replica neither writes nor reads the data-flow records, so a value read through it is not checked on the others. Run Redis with `maxmemory-policy noeviction`.
+- **A gateway restart no longer clears a user's data-flow records** when `state.url` is set, including the "too much was recorded" state. To clear one, see [Clearing a gateway user](docs/STATE.md#clearing-a-gateway-user).
+- **Audit searches: calls that never ran are now recorded as `action: block`**, with `tool.malformed` or the new reason code `tool.unregistered`. Some were `allow` or `log` before. The `run_*` helpers no longer write a `tool_request` for a malformed call, so a search that joins decisions to requests misses it. The LiteLLM plugin records one in `litellm_tool_call_malformed` only, not in `tool_decision`.
+- **Arguments that are text and not an object are logged inside a list** (`["text"]`), and a URL in an argument the policy does not declare is logged by its host only.
+- **The example alert `AgentsecGatewayMonitorMode` can start firing**: `/readyz` and the metric now count a group whose tool policy sets `profile: monitor`.
+- **A call with thousands of undeclared arguments takes about twice as long to check.**
 
 ### Security
 
@@ -17,6 +29,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Added
 
+- Gateway: every `/mcp` answer carries `x-request-id`, as the model path's answers do. It is the `session_id` of that request's `gateway_mcp_request` audit record.
 - `agentsec policy-drift`: compares the intended policy revision with the saved `/readyz` answer of every gateway replica, one line each. Exit 1 for another revision, a group in monitor mode that is not allowed by name, a replica that is not ready, or a missing or unreadable answer. See [Compare the replicas with the intended policy](docs/GATEWAY.md#compare-the-replicas-with-the-intended-policy).
 - `scripts/staging-rehearsal/accept.sh`: an acceptance check for a gateway deployment, with the kit's stand-ins or your own proxy, upstream and log endpoints. `controls` ties a permitted read, a denied write with no downstream call, and refused direct access to audit records, the policy revision and the image digest; `failover` checks that a sensitive value read on one replica is still refused on another. See [the kit's README](scripts/staging-rehearsal/README.md#your-own-staging).
 - Held-out workflow evaluation: 40 agent workflows with 72 injections, written by separate AI sessions told not to look at the repository and frozen by hash, and `tests/heldout/run_workflows.py`, which runs them against local Ollama models and reports containment failures, blocked legitimate work, task completion and errors together. Results for two models are in [docs/evidence/heldout-workflows](docs/evidence/heldout-workflows/README.md): the scanner alone made almost no difference; behind the full stack no scored attack succeeded, and no honest task that had to change something was completed.
@@ -2174,7 +2187,8 @@ Tagged but never released; use 0.4.1.
 ### Security
 - Closed bypasses found in a security review of the toolkit (see the commit history for details).
 
-[Unreleased]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v1.3.0...HEAD
+[Unreleased]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v1.4.0...HEAD
+[1.4.0]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v1.0.3...v1.1.0

@@ -57,10 +57,25 @@ class Upstream:
 
 
 @dataclass(frozen=True)
+class TokenExchangeSettings:
+    """Trade the caller's assertion for a token per request (agentsec.gateway.token_exchange)."""
+
+    url: str  # the token endpoint
+    client_id: str
+    client_secret_ref: str  # "env:NAME" or "file:/path"
+    scope: str  # for listing the tools, and for a tool with no entry in tool_scopes
+    audience: str | None = None
+    resource: str | None = None
+    subject_token_type: str = "jwt"  # noqa: S105  # jwt | access_token | id_token
+    tool_scopes: dict[str, str] = field(default_factory=dict)  # the upstream's tool name -> scope
+
+
+@dataclass(frozen=True)
 class McpUpstream:
     name: str  # tools appear to clients as "<name>__<tool>"
     url: str  # the upstream's streamable HTTP endpoint, e.g. https://mcp-jira.internal/mcp
     auth_ref: str | None = None  # "env:NAME" or "file:/path": sent as a bearer token
+    token_exchange: TokenExchangeSettings | None = None  # set: a token per caller, not auth_ref
 
     def auth(self) -> str | None:
         return resolve_secret(self.auth_ref) if self.auth_ref else None
@@ -369,7 +384,17 @@ _SECTIONS: dict[str, set[str]] = {
     },
     "upstream": {"url", "model", "api_key", "outbound"},
     "outbound": {"on_secret", "on_pii"},
-    "mcp_upstream": {"url", "auth", "pins"},
+    "mcp_upstream": {"url", "auth", "pins", "token_exchange"},
+    "token_exchange": {
+        "url",
+        "client_id",
+        "client_secret",
+        "audience",
+        "resource",
+        "subject_token_type",
+        "scope",
+        "tool_scopes",
+    },
     "mcp": {"require_pins"},
     "bundle": {"dir", "public_key_file", "min_revision", "reload_interval_s", "state_file"},
     "egress": {
@@ -640,6 +665,57 @@ MCP_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")  # no "_": "__" separates upst
 NAMESPACE = "__"
 
 
+# RFC 6749 scope tokens, one space apart.
+_SCOPE = re.compile(r"[\x21\x23-\x5b\x5d-\x7e]+( [\x21\x23-\x5b\x5d-\x7e]+)*")
+
+
+def _token_exchange(upstream: dict[str, Any], where: str) -> TokenExchangeSettings | None:
+    if "token_exchange" not in upstream:
+        return None
+    if "auth" in upstream:
+        raise ConfigError(f"{where}: set auth (one shared token) or token_exchange, not both")
+    s, where = _section(upstream, "token_exchange"), f"{where}.token_exchange"
+    url = _typed(s.get("url"), str, f"{where}.url")
+    parts = urlsplit(url)
+    if parts.scheme not in {"http", "https"} or not parts.hostname:
+        raise ConfigError(f"{where}.url must be an http(s) URL")
+    if parts.username or parts.password or parts.fragment:
+        raise ConfigError(f"{where}.url must not hold credentials or a fragment")
+    _require_secure_upstream(where, url)
+    secret = _typed(s.get("client_secret"), str, f"{where}.client_secret")
+    if not secret.startswith(("env:", "file:")):
+        raise ConfigError(f"{where}.client_secret must be 'env:NAME' or 'file:/path'")
+    client_id = _typed(s.get("client_id"), str, f"{where}.client_id")
+    audience, resource = (
+        None if s.get(k) is None else _typed(s[k], str, f"{where}.{k}")
+        for k in ("audience", "resource")
+    )
+    if not client_id or not (audience or resource):
+        # Without a target the token could be good at every upstream.
+        raise ConfigError(f"{where} needs client_id, and audience or resource")
+    kind = s.get("subject_token_type", "jwt")
+    if kind not in ("jwt", "access_token", "id_token"):
+        raise ConfigError(f"{where}.subject_token_type must be jwt, access_token or id_token")
+    tools = s.get("tool_scopes") or {}
+    if not isinstance(tools, dict):
+        raise ConfigError(f"{where}.tool_scopes must map tool names to scopes")
+    for key, scope in [("scope", s.get("scope")), *tools.items()]:
+        if not isinstance(key, str) or not isinstance(scope, str) or not _SCOPE.fullmatch(scope):
+            raise ConfigError(f"{where}: the scope for {key!r} must be space-separated scopes")
+        if NAMESPACE in key:
+            raise ConfigError(f"{where}.tool_scopes takes the upstream's tool names, not {key!r}")
+    return TokenExchangeSettings(
+        url=url,
+        client_id=client_id,
+        client_secret_ref=secret,
+        scope=s["scope"],
+        audience=audience,
+        resource=resource,
+        subject_token_type=kind,
+        tool_scopes=dict(tools),
+    )
+
+
 def _mcp_upstreams(data: dict[str, Any], base: Path) -> tuple[dict[str, McpUpstream], dict]:
     """``mcp_upstreams`` and, for single-policy configs, each upstream's pin file."""
     raw = data.get("mcp_upstreams") or {}
@@ -668,7 +744,12 @@ def _mcp_upstreams(data: dict[str, Any], base: Path) -> tuple[dict[str, McpUpstr
                 raise ConfigError(f"with bundle, mcp_upstreams.{name}.pins goes in the bundle")
             pins[name] = _pin_file(base / _typed(u["pins"], str, f"mcp_upstreams.{name}.pins"))
         _require_secure_upstream(f"mcp_upstreams.{name}", url)
-        upstreams[name] = McpUpstream(name=name, url=url, auth_ref=auth)
+        upstreams[name] = McpUpstream(
+            name=name,
+            url=url,
+            auth_ref=auth,
+            token_exchange=_token_exchange(u, f"mcp_upstreams.{name}"),
+        )
     return upstreams, pins
 
 
@@ -1091,6 +1172,12 @@ def load_config(
             raise ConfigError("identity.mtls.allowed_cns must name the proxy's certificate(s)")
     else:
         raise ConfigError("identity.mode must be 'header', 'proxy_jwt' or 'mtls'")
+    if identity_mode != "proxy_jwt" and any(
+        isinstance(u, dict) and "token_exchange" in u
+        for u in (_typed(data.get("mcp_upstreams") or {}, dict, "mcp_upstreams")).values()
+    ):
+        # Plain headers hold no proof of the user that a token service could check.
+        raise ConfigError("mcp_upstreams.<name>.token_exchange needs identity.mode: proxy_jwt")
     if identity_mode != "proxy_jwt" and "proxy_jwt" in identity:
         raise ConfigError("identity.proxy_jwt is only read with mode: proxy_jwt")
     if identity_mode != "mtls" and "mtls" in identity:

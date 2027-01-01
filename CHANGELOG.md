@@ -6,6 +6,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Added
 
+- Gateway `mcp_upstreams.<name>.token_exchange`: each `/mcp` call reaches the upstream with a short-lived token for its own caller and tool scope (OAuth 2.0 Token Exchange, RFC 8693) instead of one shared token, so the upstream can keep customers apart. It needs `identity.mode: proxy_jwt`. Without a token nothing is sent. See [A credential per caller](docs/GATEWAY.md#a-credential-per-caller).
 - Gateway `approvals`: a `/mcp` call that needs approval is sent to Slack or Teams, and runs at most once if a named approver other than the requester agrees. It is checked again after the answer: a changed or expired policy, new taint or a client that left voids it. The audit log ties the call to the approver. Without the section such calls are refused, as before. See [Approvals](docs/GATEWAY.md#approvals).
 - `WebhookApprover(approvers=[...])`: only these users may see or answer a request. `approval_answered` carries the `call_id` of the call, and the page shows who asks when `requester` is set.
 - `scripts/staging-rehearsal/accept.sh approvals`: approved, refused, self-approved and expired writes, checked against the MCP server's own log and the audit log.

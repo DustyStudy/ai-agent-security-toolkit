@@ -45,6 +45,7 @@ from agentsec.gateway.mcp_flow import FlowSession, user_hash
 from agentsec.gateway.names import name_key, owner_key
 from agentsec.gateway.outbound import join_budget
 from agentsec.gateway.policyset import GroupPolicy, PolicySet
+from agentsec.gateway.token_exchange import BEARER, CredentialRefused, Exchange, exchange
 from agentsec.integrations.litellm_policy import Stop as _Stop
 from agentsec.integrations.litellm_policy import cross_matches as _cross_matches
 from agentsec.integrations.mcp import (
@@ -113,6 +114,8 @@ class Caller:
     policies: PolicySet
     gp: GroupPolicy
     request_id: str
+    # The proxy's verified JWT (identity.mode: proxy_jwt): what token_exchange trades in.
+    assertion: str | None = field(default=None, repr=False)
     # Set once nobody waits for the answer: the client left, or the request is over.
     gone: asyncio.Event = field(default_factory=asyncio.Event)
 
@@ -131,6 +134,7 @@ class _Call:
     approved_by: str | None = None
     call_id: str | None = None  # the guard's, on its records and the approver's answer
     sent: bool = False  # the request went out: the upstream may have run it
+    scope: str | None = None  # of the credential it went out with (token_exchange)
 
 
 _CALL: contextvars.ContextVar[_Call] = contextvars.ContextVar("agentsec_gateway_call")
@@ -157,7 +161,9 @@ async def connect_upstream(
     headers = {"Authorization": f"Bearer {token}"} if token else {}
     headers["Accept-Encoding"] = "identity"  # the cap counts bytes as parsed, not compressed
     # Every response is capped as it streams in: the SDK reads a JSON answer whole.
-    capped = _capped_transport(httpx2, httpx2.AsyncHTTPTransport(), max_bytes)
+    capped = _capped_transport(
+        httpx2, httpx2.AsyncHTTPTransport(), max_bytes, upstream.token_exchange is not None
+    )
     # The SDK follows redirects only within the endpoint's origin, so the token stays there.
     async with httpx2.AsyncClient(
         headers=headers, timeout=httpx2.Timeout(timeout), transport=capped
@@ -168,8 +174,9 @@ async def connect_upstream(
             yield client
 
 
-def _capped_transport(httpx2: Any, inner: Any, max_bytes: int) -> Any:
-    """``inner`` with every response capped. What goes wrong with one response reaches the SDK
+def _capped_transport(httpx2: Any, inner: Any, max_bytes: int, exchanged: bool = False) -> Any:
+    """``inner`` with every response capped, and with ``exchanged`` every request carrying the
+    credential of the code that sent it. What goes wrong with one response reaches the SDK
     as an error it answers that request with: any other ends the session, and with it every
     other call that runs on it."""
 
@@ -198,6 +205,10 @@ def _capped_transport(httpx2: Any, inner: Any, max_bytes: int) -> Any:
         opened = False  # until the session is, a failure is the connection's
 
         async def handle_async_request(self, request: Any) -> Any:
+            if exchanged:
+                if (token := BEARER.get()) is None:  # a bug here or in the SDK: nothing goes out
+                    return httpx2.Response(401, request=request)
+                request.headers["Authorization"] = f"Bearer {token}"
             try:
                 response = await inner.handle_async_request(request)
                 encoding = response.headers.get("content-encoding", "identity").strip().lower()
@@ -224,7 +235,7 @@ class UpstreamTooLarge(Exception):
 
 # Called with True to send once: without what mcp.Client does by itself (see _send).
 Attempt = Callable[[bool], Awaitable[Any]]
-Send = Callable[[Attempt], Awaitable[Any]]
+Send = Callable[[str, Attempt], Awaitable[Any]]  # with the upstream's name for the tool
 
 
 class _Namespaced:
@@ -232,7 +243,7 @@ class _Namespaced:
 
     def __init__(self, client: Any, prefix: str, send: Send | None = None) -> None:
         self._client = client
-        self._send = send or (lambda call: call(False))
+        self._send = send or (lambda tool, call: call(False))
         self._prefix = prefix + NAMESPACE
         self._listed = 0  # tools received in the current listing, across its pages
 
@@ -255,7 +266,7 @@ class _Namespaced:
             result: Awaitable[Any] = client.call_tool(tool, arguments, **kwargs)
             return result
 
-        return await self._send(wire)
+        return await self._send(tool, wire)
 
 
 class _Connection:
@@ -398,6 +409,7 @@ class McpGateway:
         scanner: InjectionScanner,
         *,
         connector: Connector = connect_upstream,
+        exchange: Exchange = exchange,
         clock: Callable[[], float] = time.monotonic,
         blocklist: Callable[[], Blocklist | None] = lambda: None,
         hook_args: Callable[[str], dict[str, Any]] = lambda user: {},
@@ -422,6 +434,7 @@ class McpGateway:
         self._audit = audit
         self._scanner = scanner
         self._connector = connector
+        self._exchange = exchange
         self._clock = clock
         self._blocklist = blocklist  # the gateway's current feeds, read on every call
         self._hook_args = hook_args  # ToolGuard arguments for the external policy service
@@ -649,6 +662,7 @@ class McpGateway:
         key = (rev, name)
         if not again and key in state.listed:
             return state.clients[key], []
+        await self._credential(caller, name)
         client: GuardedMCPClient | None = None
         longest = self._config.upstream_timeout_s
         limit = min(longest, LISTING_S)
@@ -718,6 +732,16 @@ class McpGateway:
             state.failed(key, client)
             raise
 
+    async def _credential(self, caller: Caller, upstream: str, tool: str | None = None) -> str:
+        """Get the caller a credential for what this task sends next. Returns its scope, empty
+        for an upstream that has one shared token or none."""
+        settings = self._config.mcp_upstreams[upstream].token_exchange
+        if settings is None:
+            return ""
+        scope = settings.scope if tool is None else settings.tool_scopes.get(tool, settings.scope)
+        BEARER.set(await self._exchange(settings, caller.assertion, scope))
+        return scope
+
     async def _connect(
         self, caller: Caller, state: _State, rev: Rev, name: str, wire: Wire
     ) -> GuardedMCPClient:
@@ -766,13 +790,15 @@ class McpGateway:
         state.clients[key] = client
         return client
 
-    async def _send(self, upstream: str, call: Attempt) -> Any:
+    async def _send(self, upstream: str, tool: str, call: Attempt) -> Any:
         """Send one tool call to its upstream; an approved one goes out once. ``mcp.Client`` sends
         a call again when the upstream asks for input or refuses its headers: one approval is
         not for that, so an approved call bypasses it and such an answer is an error."""
         current = _CALL.get()
 
         async def once() -> Any:
+            # After every check and a person's answer: a refused call never gets a credential.
+            current.scope = await self._credential(current.caller, upstream, tool) or None
             if current.approved_by is not None and current.caller.gone.is_set():
                 raise ApprovalVoid("the client is gone")
             current.sent = True
@@ -1036,6 +1062,16 @@ class McpGateway:
                 **_approval(current),
             )
             return self._error(f"denied by policy: {e}")
+        except CredentialRefused as e:
+            state.audit.log(
+                "gateway_mcp_call",
+                decided("identity.no_upstream_credential", True),
+                tool=name,
+                allowed=False,
+                reason=str(e),
+                **_approval(current),
+            )
+            return self._error("denied: no credential for this call at the upstream")
         except asyncio.CancelledError:
             # The client cancelled it, or the gateway stops: the upstream may still run it.
             if current is not None and current.sent:
@@ -1070,6 +1106,7 @@ class McpGateway:
             {"action": "allow"},
             tool=name,
             allowed=True,
+            **({"credential_scope": current.scope} if current.scope else {}),
             **_approval(current),
         )
         return result
@@ -1392,6 +1429,8 @@ class _Watched:
 
 
 def _reason(e: BaseException) -> str:
+    if isinstance(e, CredentialRefused):
+        return f"{type(e).__name__}: {e}"  # our own fixed text
     # Names, not messages: an upstream's error text is untrusted and may echo secrets.
     return type(e).__name__
 

@@ -14,6 +14,7 @@ import pytest
 from agentsec.fuzzer import FuzzConfig, NaiveAgent, OpenAICompatTarget, load_target, run
 from agentsec.middleware.audit import MemorySink
 from agentsec.types import AttackInput
+from tests._http_helpers import wait_started
 
 # Live loopback sockets: Windows retries a dropped SYN after 3 s, so loaded runners need room.
 LIVE_S = 30.0
@@ -240,8 +241,7 @@ def test_the_gateway_stops_tool_misuse_and_exfiltration_from_a_naive_model(
     thread = threading.Thread(target=srv.run, kwargs={"sockets": [sock]}, daemon=True)
     thread.start()
     try:
-        while not srv.started:
-            thread.join(0.05)
+        wait_started(srv, thread)
         spec = (
             f"openai-compat:http://127.0.0.1:{port}/v1#model=local&header=X-Auth-Request-User:fuzz"
         )

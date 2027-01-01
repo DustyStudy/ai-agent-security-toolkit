@@ -9,6 +9,7 @@ import json
 import socket
 import textwrap
 import threading
+import time
 
 import pytest
 
@@ -23,6 +24,7 @@ from mcp.server.mcpserver import MCPServer  # noqa: E402
 from agentsec.gateway import ConfigError, Gateway, load_config  # noqa: E402
 from agentsec.integrations.mcp import ToolPins  # noqa: E402
 from agentsec.middleware.audit import MemorySink  # noqa: E402
+from tests._http_helpers import wait_started  # noqa: E402
 
 # Live loopback sockets: Windows retries a dropped SYN after 3 s, so loaded runners need room.
 LIVE_S = 30.0
@@ -118,13 +120,24 @@ def serving(app):
     srv = uvicorn.Server(uvicorn.Config(app, lifespan="off", log_level="error"))
     thread = threading.Thread(target=srv.run, kwargs={"sockets": [sock]}, daemon=True)
     thread.start()
-    while not srv.started:
-        thread.join(0.05)
+    wait_started(srv, thread)
     try:
         yield f"http://127.0.0.1:{port}/mcp"
     finally:
         srv.should_exit = True
         thread.join(LIVE_S)
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+def test_a_server_that_dies_at_start_fails_the_test_at_once(monkeypatch):
+    def no_sockets(self, sockets=None):
+        raise OSError(10055, "no buffer space")
+
+    monkeypatch.setattr(uvicorn.Server, "run", no_sockets)
+    start = time.monotonic()
+    with pytest.raises(AssertionError, match="died at start"), serving(None):
+        pass
+    assert time.monotonic() - start < LIVE_S / 2
 
 
 @pytest.fixture
@@ -588,8 +601,7 @@ def test_the_real_connector_reaches_an_http_upstream_with_its_token(tmp_path, mo
     up = uvicorn.Server(uvicorn.Config(recording, lifespan="on", log_level="error"))
     thread = threading.Thread(target=up.run, kwargs={"sockets": [sock]}, daemon=True)
     thread.start()
-    while not up.started:
-        thread.join(0.05)
+    wait_started(up, thread)
     try:
         cfg = write_config(tmp_path)
         (tmp_path / "gateway.yaml").write_text(

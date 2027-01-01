@@ -54,6 +54,12 @@ def read_records(path: str | Path) -> Iterator[dict[str, Any]]:
                 yield rec
 
 
+def _logged_call(data: dict[str, Any]) -> ToolCall:
+    """The logged call. Arguments that were not an object stay so: the guard denies them, while
+    ``{}`` could pass."""
+    return ToolCall(name=data["tool"], arguments=data.get("arguments", {}))
+
+
 def _session_of(rec: dict[str, Any]) -> str:
     return str(rec["data"].get("tool_session") or rec.get("session_id") or "")
 
@@ -90,8 +96,7 @@ def ran_calls(
         cid = data.get("call_id")
         cid = cid if isinstance(cid, str) and cid else None
         if rec.get("event") == "tool_request" and isinstance(data.get("tool"), str):
-            args = data.get("arguments")
-            call = ToolCall(name=data["tool"], arguments=args if isinstance(args, dict) else {})
+            call = _logged_call(data)
             if cid is None:
                 pending[sid].append([call, False])
             elif (sid, cid) in by_id:  # a repeated id names two requests: neither is learned
@@ -271,8 +276,7 @@ def replay(
         data = rec["data"]
         if rec.get("event") != "tool_request" or not isinstance(data.get("tool"), str):
             continue
-        args = data.get("arguments")
-        call = ToolCall(name=data["tool"], arguments=args if isinstance(args, dict) else {})
+        call = _logged_call(data)
         session = sessions.setdefault(_session_of(rec), Session())
         decision = guard.evaluate(call, session)
         if decision.verdict != Verdict.DENY:

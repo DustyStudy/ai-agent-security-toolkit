@@ -22,6 +22,8 @@ from agentsec import metrics
 from agentsec.middleware.redact import redact_text
 from agentsec.sandbox.guard import (
     _CALL_ID,
+    _NO_FUNCTION,
+    _NOT_OBJECT,
     Decision,
     Session,
     ToolDenied,
@@ -55,7 +57,8 @@ def _failure(exc: Exception) -> tuple[str, bool]:
 
 
 def _unregistered(decision: Decision) -> tuple[str, bool]:
-    reason = decision.message() if not decision.allowed else "no implementation registered"
+    missing = "no implementation registered"
+    reason = missing if decision.allowed or missing in decision.reasons else decision.message()
     return f"Tool call refused: {reason}", True
 
 
@@ -66,7 +69,6 @@ def _tool_name(value: Any) -> str:
 
 
 _NO_NAME = "tool name must be a non-empty string"
-_NOT_OBJECT = "arguments must be an object"
 
 
 def _as_object(guard: ToolGuard, registry: ToolRegistry, call: ToolCall) -> ToolCall:
@@ -136,7 +138,8 @@ def _run(
         if why is not None:
             return _refusal(ToolDenied(_refuse(guard, session, call, why)))
         # Still authorize so unknown tools are audited and denied by policy.
-        return _unregistered(guard.authorize(call, session))
+        with _scope(_NO_FUNCTION, (guard, session, call)):
+            return _unregistered(guard.authorize(call, session))
     try:
         if why is not None:
             raise ToolDenied(_refuse(guard, session, call, why))
@@ -161,7 +164,8 @@ async def _arun(
     if fn is None:
         if why is not None:
             return _refusal(ToolDenied(await asyncio.to_thread(_refuse, guard, session, call, why)))
-        return _unregistered(await guard.aauthorize(call, session))
+        with _scope(_NO_FUNCTION, (guard, session, call)):
+            return _unregistered(await guard.aauthorize(call, session))
     try:
         if why is not None:
             raise ToolDenied(await asyncio.to_thread(_refuse, guard, session, call, why))

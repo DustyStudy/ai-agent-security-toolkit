@@ -367,7 +367,8 @@ storing the value, `Violation.detail` can carry a fingerprint:
   redaction: in text, lists, objects and names. It is `scheme:///[url withheld]` when the host is not plain
   (userinfo, `h;user=x`), and `https:///[url withheld]` for the whole value of an argument whose name is that of
   a declared URL argument in another letter case (`URL` for `url`). A deny reason or a `dlp_match` location that
-  quotes such a name ends at the cut.
+  quotes such a name ends at the cut. A logger of your own (not an `AuditLogger`) gets
+  `https:///[url withheld]` for any text that holds more than the URL, as it may hash long text by its length.
   - The host stays, unhashed: `policy-learn` proposes `hosts` from it.
   - A URL ends at a blank, a double quote or an angle bracket; what follows is logged. The host of a second URL
     joined to the first without one of these (`https://a/x,https://b/y`) is not shown.
@@ -375,6 +376,7 @@ storing the value, `Violation.detail` can carry a fingerprint:
     encoded one (`https%3A%2F%2F`, `https:\/\/`), a look-alike argument name without a URL in it, and a URL in
     an argument declared as another type than `url`. A deny reason also quotes the host it refused, a malformed
     one (`h;user=x`) included.
+    So does the rest of a URL whose start was redacted as a secret (`--password https://host/a;b` keeps `;b`).
     Declare an argument `type: url` to keep it out of `tool_request`; DLP and secret redaction apply to all.
   - `policy-learn` is not warned of an attack pattern in a withheld path: it can propose the host of such a
     call. Review its proposal before use. `policy-replay` does not see userinfo, and can miss

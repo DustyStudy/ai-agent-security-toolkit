@@ -1498,13 +1498,13 @@ class AuditLogger:
         self._after(record, prev_ts)
         return record
 
-    def cleaned(self, value: Any) -> Any:
-        """``value`` as :meth:`log` writes it. For a caller that shortens a value before it logs
+    def _cleaned(self, key: str, value: Any) -> Any:
+        """``value`` as :meth:`log` writes it under ``key``. For a caller that shortens a value before it logs
         it: redaction and the length rules have to read the whole text first."""
         outer = getattr(_RECORD, "budget", None)
         _RECORD.budget = MAX_RECORD_CHARS
         try:
-            return self._clean_field("", value)
+            return self._clean_field(key, value)
         finally:
             _RECORD.budget = outer
 

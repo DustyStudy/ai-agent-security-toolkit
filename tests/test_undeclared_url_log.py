@@ -144,6 +144,41 @@ def test_text_the_log_would_hash_is_not_shown_because_the_cut_made_it_short():
     assert set(logged["a"]) == {"sha256", "length"} and logged["b"] == CUT
 
 
+def test_a_callers_own_logger_gets_no_text_the_cut_made_short():
+    class Own:
+        def log(self, event, top=None, /, **data):
+            logger.log(event, top, **data)
+
+    sink = MemorySink()
+    logger = AuditLogger(sink, log_content=False)
+    guard = ToolGuard(Policy.from_dict({"tools": {}}), audit=Own())
+    guard.authorize(ToolCall("t", {"a": f"{URL}{'x' * 300} private", "b": URL, "c": "d"}))
+    assert sink.records[0]["data"]["arguments"] == {"a": GONE, "b": CUT, "c": "d"}
+
+
+def test_a_kept_field_is_cut_too():
+    sink = MemorySink()
+    audit = AuditLogger(sink, log_content=False, keep_fields=("arguments",))
+    guard = ToolGuard(Policy.from_dict({"tools": {}}), audit=audit)
+    guard.authorize(ToolCall("t", {"a": f"{'words ' * 20}{URL}"}))
+    assert sink.records[0]["data"]["arguments"] == {"a": f"{'words ' * 20}{CUT}"}
+
+
+def test_truncated_text_keeps_its_shape():
+    logged = _logged({"page": "see https://h.example/a now. " * 200})["page"]
+    assert isinstance(logged["truncated"], str) and logged["length"] == 5800
+    assert len(logged["truncated"]) == 4000 and "/a" not in logged["truncated"]
+
+
+def test_nothing_is_cleaned_without_an_audit_log(monkeypatch):
+    monkeypatch.setattr(AuditLogger, "_cleaned", lambda *a: pytest.fail("cleaned for nothing"))
+    guard = ToolGuard(Policy.from_dict({"tools": {}}))
+    assert not guard.authorize(ToolCall("t", {"a": URL})).allowed
+    bad = {"id": "c", "function": {"name": "t", "arguments": "[1]"}}
+    (out,) = run_openai_tool_calls(guard, Session(), [bad], {})
+    assert "must be a JSON object" in str(out)
+
+
 def test_only_the_path_and_query_are_withheld():
     assert _logged({"url": URL, "URL": "files.example/a", "text": URL, "next": URL}) == {
         "url": "[url withheld]",

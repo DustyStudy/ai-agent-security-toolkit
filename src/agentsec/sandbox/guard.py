@@ -1203,25 +1203,29 @@ class ToolGuard:
         if all(k in declared for k in args):
             return args
 
-        def cut(cleaned: Any) -> Any:
+        def cut(cleaned: Any, whole: bool) -> Any:
             if not isinstance(cleaned, dict) or len(cleaned) != len(args):  # cut short: too large
-                return _cut_urls(cleaned)
+                return _cut_urls(cleaned, whole)
             return unique_keys(
-                (_cut_urls(name), v if k in declared else _cut_urls(v))
+                (_cut_urls(name, whole), v if k in declared else _cut_urls(v, whole))
                 for k, (name, v) in zip(args, cleaned.items(), strict=True)
             )
 
         return self._cut_logged(args, cut)
 
-    def _cut_logged(self, args: Any, cut: Callable[[Any], Any]) -> Any:
-        """``cut`` of ``args`` as the audit log cleans them; ``args`` if that has nothing to cut."""
+    def _cut_logged(self, args: Any, cut: Callable[[Any, bool], Any]) -> Any:
+        """``cut`` of ``args`` as the audit log cleans them; ``args`` if that has nothing to cut.
+        A caller's own logger may hash long text: it gets no text that the cut made shorter."""
+        own = self.audit is not None and not isinstance(self.audit, AuditLogger)
         audit = self.audit if isinstance(self.audit, AuditLogger) else AuditLogger(MemorySink())
-        cleaned = audit.cleaned(args)
-        return args if (out := cut(cleaned)) == cleaned else out
+        cleaned = audit._cleaned("arguments", args)
+        return args if (out := cut(cleaned, own)) == cleaned else out
 
     def _first_check(self, call: ToolCall, session: Session, refuse: str | None) -> Decision:
         """Audit the request; :meth:`_evaluate`, denied with ``refuse`` when it is given."""
-        self._audit("tool_request", session, tool=call.name, arguments=self.logged_arguments(call))
+        if self.audit is not None:  # cleaning the arguments takes time
+            arguments = self.logged_arguments(call)
+            self._audit("tool_request", session, tool=call.name, arguments=arguments)
         started = time.monotonic()
         decision = self._evaluate(call, session)
         if refuse is not None and decision.verdict != Verdict.DENY:
@@ -1648,15 +1652,21 @@ def _cut_url(m: re.Match[str]) -> str:
     return f"{scheme}{host if _PLAIN_HOST.fullmatch(host) else ''}/[url withheld]"
 
 
-def _cut_urls(value: Any) -> Any:
+def _cut_urls(value: Any, whole: bool = False) -> Any:
     """``value`` (cleaned for the log: only dicts, lists and scalars) with each
     ``scheme://host/path`` in its text, keys included, cut to ``scheme://host/[url withheld]``,
-    or to ``scheme:///[url withheld]`` when the host is not plain (userinfo)."""
+    or to ``scheme:///[url withheld]`` when the host is not plain (userinfo). ``whole``: text
+    with more in it than that one URL is withheld whole."""
     if isinstance(value, str):
-        return _URL.sub(_cut_url, value)
+        cut = _URL.sub(_cut_url, value)
+        return _URL_WITHHELD if whole and cut != value and not _URL.fullmatch(value) else cut
     if isinstance(value, dict):
-        return unique_keys((_cut_urls(k), _cut_urls(v)) for k, v in value.items())
-    return [_cut_urls(v) for v in value] if isinstance(value, list) else value
+        out = unique_keys((_cut_urls(k, whole), _cut_urls(v, whole)) for k, v in value.items())
+        if value.keys() == {"truncated", "sha256", "length"} and isinstance(out["truncated"], str):
+            # Text the log cut to its limit: a marker longer than its path must not pass it again.
+            out["truncated"] = out["truncated"][: len(str(value["truncated"]))]
+        return out
+    return [_cut_urls(v, whole) for v in value] if isinstance(value, list) else value
 
 
 def _cut_name(name: Any) -> Any:

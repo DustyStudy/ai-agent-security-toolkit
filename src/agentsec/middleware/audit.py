@@ -1043,6 +1043,9 @@ def _unique_keys(items: Iterable[tuple[str, Any]]) -> dict[str, Any]:
     return out
 
 
+unique_keys = _unique_keys
+
+
 class _Writer:
     """One AuditLogger and its bind() copies, which share it: alive while any of them is."""
 
@@ -1494,6 +1497,16 @@ class AuditLogger:
             prev_ts, head.ts = head.ts, record["ts"]
         self._after(record, prev_ts)
         return record
+
+    def _cleaned(self, key: str, value: Any) -> Any:
+        """``value`` as :meth:`log` writes it under ``key``. For a caller that shortens a value
+        before it logs it: redaction and the length rules have to read the whole text first."""
+        outer = getattr(_RECORD, "budget", None)
+        _RECORD.budget = MAX_RECORD_CHARS
+        try:
+            return self._clean_field(key, value)
+        finally:
+            _RECORD.budget = outer
 
     def rotate_key(self, new_key: bytes) -> dict[str, Any]:
         """Hand the chain to ``new_key``: one ``audit_key_rotation`` record, written under the new

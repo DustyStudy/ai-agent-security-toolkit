@@ -108,6 +108,8 @@ def _refuse(guard: ToolGuard, session: Session, call: ToolCall, reason: str) -> 
     session = session or guard.default_session
     decision = Decision(Verdict.DENY, call.name, (reason,))
     metrics.record_decision("toolguard", decision.action, decision.reason_code, 0.0)
+    if guard.audit is None:
+        return decision
     fields = {"action": decision.action, "reason_code": decision.reason_code}
     with _scope(_CALL_ID, uuid.uuid4().hex):  # not the id of a call whose approver runs this one
         guard._audit(

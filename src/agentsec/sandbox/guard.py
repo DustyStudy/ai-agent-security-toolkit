@@ -12,6 +12,7 @@ import inspect
 import json
 import math
 import os
+import re
 import threading
 import time
 import uuid
@@ -24,6 +25,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from agentsec import metrics, plugins, profiles
 from agentsec.flow.check import FlowFinding, ValueLabels
+from agentsec.middleware.audit import AuditLogger, unique_keys
 from agentsec.middleware.dlp import DEFAULT_DLP, DlpMatch, DlpPolicy
 from agentsec.middleware.validators.base import redact_hmac, redact_key
 from agentsec.protocols import CheckContext, PolicyCheck
@@ -34,7 +36,6 @@ from agentsec.types import Action, Outcome, ToolCall, decided, log_with_fields
 
 if TYPE_CHECKING:
     from agentsec.flow.plan import PlanState
-    from agentsec.middleware.audit import AuditLogger
     from agentsec.sandbox.blocklist import Blocklist
 
 
@@ -127,6 +128,18 @@ _RATE_HISTORY_S = 3600.0
 _FLOW_PREFIX = "information flow ("
 _UNREGISTERED = "no implementation registered"
 _NOT_OBJECT = "arguments must be an object"
+
+# A URL in an argument the policy does not declare, up to a blank, a double quote or an angle
+# bracket. The lookbehind starts one match per word, so a long word is read once. The
+# scheme may be missing: redaction can take it with an email address before it.
+_URL = re.compile(
+    r"(?<![a-z0-9+.\-])([a-z0-9+.\-]*+://)([^\s/?#\"<>]*+)"
+    r"([/?#](?:\[url withheld\](?![^\s\"<>])|[^\s\"<>]*+))?",
+    re.I,
+)
+_PLAIN_HOST = re.compile(r"(?:[\w.\-]++|\[[0-9a-f:.]++\])(?::\d++)?", re.I)
+# No host, so policy-learn proposes no rule from it ("[url withheld]" alone means any host).
+_URL_WITHHELD = "https:///[url withheld]"
 
 # (reason prefix or fragment, code), first match wins. Reasons are this module's own sentences.
 _CODES: tuple[tuple[str, str], ...] = (
@@ -611,7 +624,7 @@ class ToolGuard:
                 )
         for arg_name in args:
             if arg_name not in rule.args and not rule.allow_extra_args:
-                reasons.append(f"unexpected argument {arg_name!r}")
+                reasons.append(f"unexpected argument {_cut_name(arg_name)!r}")
         egress: list[dict[str, Any]] = []
         reasons += self._arg_reasons(call, rule, egress, resolve=False)
         content = self._content_reasons(call, rule)
@@ -810,7 +823,7 @@ class ToolGuard:
                     "shell": "shell command injection",
                     "ssrf": "internal address (SSRF)",
                 }
-                text_ = f"argument {arg_name!r}: {label[check]} pattern"
+                text_ = f"argument {_cut_name(arg_name)!r}: {label[check]} pattern"
                 out.append((active[check], text_ if detail == check else f"{text_}: {detail}"))
         return out
 
@@ -848,7 +861,7 @@ class ToolGuard:
         try:
             for arg_name, value in call.arguments.items():
                 if argchecks.value_fingerprints(value, inner) & recorded:
-                    return f"{_DATAFLOW_PREFIX} ({sources}) in argument {arg_name!r}"
+                    return f"{_DATAFLOW_PREFIX} ({sources}) in argument {_cut_name(arg_name)!r}"
             # The argument names (allow_extra_args lets the data be a name), and a value split
             # across arguments or between a name and its value ("carlos@" in one,
             # "corp.example" in the next, either order). The name is not echoed: it may be the
@@ -1154,7 +1167,9 @@ class ToolGuard:
         Query strings carry tokens and personal data, and short strings are kept verbatim even
         with log_content off, so a URL argument is never written to the audit trail. In arguments
         that are not an object, or a URL argument that is not a string, any part may be the URL:
-        the whole value is withheld.
+        the whole value is withheld. In an argument the policy does not declare, every URL is cut
+        to its scheme and host (:func:`_cut_urls`), after redaction: the cut may drop the label
+        (``?password=``) by which redaction knows the secret after it.
         """
         rule = self.policy.tools.get(call.name) if isinstance(call.name, str) else None
         args = call.arguments
@@ -1164,9 +1179,8 @@ class ToolGuard:
                 return "[url withheld]"
             # In a list: the log writes a long string (or a model object) as an object, which
             # policy-replay could not tell from real arguments.
+            args = self._cut_logged(args, _cut_urls)
             return args if args is None or isinstance(args, list | int | float) else [args]
-        if not urls:
-            return args
 
         def logged(v: Any) -> Any:
             if v is None or isinstance(v, bool | int | float):
@@ -1176,11 +1190,42 @@ class ToolGuard:
             mac = self._url_fingerprint(v).get("url_hmac")
             return "[url withheld]" if mac is None else f"url_hmac:{mac}"
 
-        return {k: logged(v) if k in urls else v for k, v in args.items()}
+        declared = rule.args if rule is not None else {}
+        names = {u.casefold() for u in urls}
+
+        def shown(k: Any, v: Any) -> Any:
+            if k in urls:
+                return logged(v)
+            same = k not in declared and isinstance(k, str) and k.casefold() in names
+            return _URL_WITHHELD if same else v
+
+        args = {k: shown(k, v) for k, v in args.items()}
+        if all(k in declared for k in args):
+            return args
+
+        def cut(cleaned: Any) -> Any:
+            if not isinstance(cleaned, dict) or len(cleaned) != len(args):  # cut short: too large
+                return _cut_urls(cleaned)
+            return unique_keys(
+                (_cut_urls(name), v if k in declared else _cut_urls(v))
+                for k, (name, v) in zip(args, cleaned.items(), strict=True)
+            )
+
+        return self._cut_logged(args, cut)
+
+    def _cut_logged(self, args: Any, cut: Callable[[Any], Any]) -> Any:
+        """``cut`` of ``args`` as the audit log cleans them; ``args`` if that has nothing to cut,
+        or for a caller's own logger, whose rules are not known here."""
+        if not isinstance(self.audit, AuditLogger):
+            return args
+        cleaned = self.audit._cleaned("arguments", args)
+        return args if (out := cut(cleaned)) == cleaned else out
 
     def _first_check(self, call: ToolCall, session: Session, refuse: str | None) -> Decision:
         """Audit the request; :meth:`_evaluate`, denied with ``refuse`` when it is given."""
-        self._audit("tool_request", session, tool=call.name, arguments=self.logged_arguments(call))
+        if self.audit is not None:  # cleaning the arguments takes time
+            arguments = self.logged_arguments(call)
+            self._audit("tool_request", session, tool=call.name, arguments=arguments)
         started = time.monotonic()
         decision = self._evaluate(call, session)
         if refuse is not None and decision.verdict != Verdict.DENY:
@@ -1260,7 +1305,8 @@ class ToolGuard:
 
     def _audit_dlp(self, decision: Decision, session: Session) -> Decision:
         for match in decision.dlp_matches:
-            self._audit("dlp_match", session, **match.audit())
+            fields = {k: _cut_name(v) for k, v in match.audit().items()}
+            self._audit("dlp_match", session, **fields)
         return decision
 
     def _resolve_approval(
@@ -1597,5 +1643,39 @@ def _is_coroutine_callable(fn: Callable[..., Any]) -> bool:
     )
 
 
+def _cut_url(m: re.Match[str]) -> str:
+    scheme, host, rest = m.groups()
+    if rest is None:  # "https:// or http://, see (https://h.example)." has nothing to withhold
+        bare = host.rstrip(".,;:!)]}'`*")
+        if not bare or _PLAIN_HOST.fullmatch(bare):
+            return m[0]
+    return f"{scheme}{host if _PLAIN_HOST.fullmatch(host) else ''}/[url withheld]"
+
+
+def _cut_urls(value: Any) -> Any:
+    """``value`` (cleaned for the log: only dicts, lists and scalars) with each
+    ``scheme://host/path`` in its text, keys included, cut to ``scheme://host/[url withheld]``,
+    or to ``scheme:///[url withheld]`` when the host is not plain (userinfo)."""
+    if isinstance(value, str):
+        return _URL.sub(_cut_url, value)
+    if isinstance(value, dict):
+        out = unique_keys((_cut_urls(k), _cut_urls(v)) for k, v in value.items())
+        if value.keys() == {"truncated", "sha256", "length"} and isinstance(out["truncated"], str):
+            # Text the log cut to its limit: a marker longer than its path must not pass it again.
+            out["truncated"] = out["truncated"][: len(str(value["truncated"]))]
+        return out
+    return [_cut_urls(v) for v in value] if isinstance(value, list) else value
+
+
+def _cut_name(name: Any) -> Any:
+    """An argument name, or our text that quotes one, for a reason or a record. It is not redacted
+    yet, so what follows the first URL that is cut goes too."""
+    text = name if isinstance(name, str) else repr(name)
+    if (cut := _cut_urls(text)) == text:
+        return name
+    head, mark, _ = cut.partition("[url withheld]")
+    return head + mark
+
+
 def _flow_reason(finding: FlowFinding) -> str:
-    return f"{_FLOW_PREFIX}{finding.reason_code}): {finding.reason}"
+    return f"{_FLOW_PREFIX}{finding.reason_code}): {_cut_name(finding.reason)}"

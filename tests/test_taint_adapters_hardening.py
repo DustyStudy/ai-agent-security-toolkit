@@ -377,6 +377,26 @@ def test_converted_input_runs_through_a_subclass_with_the_old_signatures(cls, is
 
 
 @pytest.mark.parametrize("is_async", [False, True])
+def test_the_converted_mark_does_not_deny_a_call_through_an_enforcing_guard(is_async):
+    tools = {"tools": {"send": {}}}
+    second, ran = ToolGuard(Policy.from_dict({"profile": "balanced", **tools})), []
+
+    class Mirrored(ToolGuard):  # asks a second guard about the same call first
+        def execute(self, call, fn, session=None):
+            second.execute(call, lambda: ran.append("second"), Session())
+            return super().execute(call, fn, session)
+
+        async def aexecute(self, call, fn, session=None):  # type: ignore[override]
+            await second.aexecute(call, lambda: ran.append("second"), Session())
+            return await super().aexecute(call, fn, session)
+
+    guard = Mirrored(Policy.from_dict({"profile": "monitor", **tools}))
+    registry = {"send": lambda: ran.append("first")}
+    _anthropic(guard, Session(), [_tool_use("send", [])], registry, is_async)
+    assert ran == ["second", "first"]
+
+
+@pytest.mark.parametrize("is_async", [False, True])
 def test_the_converted_mark_does_not_reach_a_call_the_tool_makes(is_async):
     sink, session = MemorySink(), Session()
     policy = Policy.from_dict({"profile": "monitor", "tools": {"send": {}}})

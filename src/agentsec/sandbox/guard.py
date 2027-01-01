@@ -958,7 +958,7 @@ class ToolGuard:
         evaluated and audited, but neither the hook, the approver nor DNS is asked.
         """
         cid = _HANDOFF.get() or uuid.uuid4().hex
-        if refuse is None and _was_converted(call):
+        if refuse is None and self.policy.monitor and _was_converted(call):
             refuse = _NOT_OBJECT
         with _scope(_HANDOFF, None), _scope(_CONVERTED, None), _scope(_CALL_ID, cid):
             return self._authorize(call, session, refuse)
@@ -994,7 +994,7 @@ class ToolGuard:
     ) -> Decision:
         """Async :meth:`authorize`. The approver may be a plain function or a coroutine function."""
         cid = _HANDOFF.get() or uuid.uuid4().hex
-        if refuse is None and _was_converted(call):
+        if refuse is None and self.policy.monitor and _was_converted(call):
             refuse = _NOT_OBJECT
         with _scope(_HANDOFF, None), _scope(_CONVERTED, None), _scope(_CALL_ID, cid):
             return await self._aauthorize(call, session, refuse)

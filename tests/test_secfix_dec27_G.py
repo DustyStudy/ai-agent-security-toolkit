@@ -993,7 +993,9 @@ def test_one_long_except_line_costs_linear_time(unit):
         text_calls([_py(code)], known={"run_shell"}, declared=True)
 
     base = per_call_cpu(lambda: read(20_000), rounds=2)
-    with cpu_budget(max(12 * base, 0.5)):  # 4x the code
+    # 4x the code. Past _PY_MAX tokens the slower tokenizer reads it, which the base does not
+    # include: 1.5 s on CI with Python 3.11 and coverage.
+    with cpu_budget(max(12 * base, 1.0)):
         read(80_000)
 
 

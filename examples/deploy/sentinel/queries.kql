@@ -3,7 +3,8 @@
 
 // ---- Custom table AgentSec_CL (OCSF through the Logs Ingestion API) ----
 
-// Refused tool calls, with why.
+// Tool calls the tool guard refused, with why. Calls with malformed arguments that the gateway or the
+// LiteLLM plugin withheld are not here: see gateway_tool_call_malformed and litellm_tool_call_malformed.
 AgentSec_CL
 | where Activity == "tool_decision" and Action == "Denied"
 | project TimeGenerated, Actor, SessionId, Tool, ReasonCode, Reasons = Data.reasons

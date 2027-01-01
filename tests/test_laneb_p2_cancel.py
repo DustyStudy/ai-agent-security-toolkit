@@ -32,9 +32,10 @@ from tests.test_litellm_policy import (
 from tests.timing import BUDGET_SCALE
 
 TINY = "limits:\n  dlp_check_timeout_s: 0.2\n  dlp_check_s_per_char: 0.000000001\n"
-# The work before an outbound Spin (input screen, outbound screen/joined) is ~16 ms of CPU on a
-# dev box, but a gen-2 GC on a noisy Windows runner can charge it the whole 0.2 s.
-OUTBOUND_TIMEOUT_S = 0.2 * BUDGET_SCALE
+# The work before a Spin (the input screen, and for outbound the outbound screen/joined) is ~16 ms
+# of CPU on a dev box, but a gen-2 GC on a noisy Windows runner can charge it the whole 0.2 s.
+SPIN_TIMEOUT_S = 0.2 * BUDGET_SCALE
+SPIN_LIMITS = TINY.replace("_timeout_s: 0.2", f"_timeout_s: {SPIN_TIMEOUT_S}")
 
 
 class Spin:
@@ -108,14 +109,14 @@ def test_gateway_outbound_timeout_follows_the_outbound_policy(
     unchecked, even in a monitor group; where outbound only audits, the request goes on."""
     spin = Spin()
     monkeypatch.setattr(gateway_app.screening, "labelled", spin)  # inside the outbound screen
-    app, up, sink = app_for(tmp_path, mode, on_secret, timeout_s=OUTBOUND_TIMEOUT_S)
+    app, up, sink = app_for(tmp_path, mode, on_secret, timeout_s=SPIN_TIMEOUT_S)
     start = time.monotonic()
     status, body = call(app, body=chat(SECRET))
     timeouts = [r["data"] for r in sink.records if r["event"] == "gateway_check_timeout"]
     assert spin.started.is_set(), (status, timeouts)  # else: deadline hit before the outbound spin
     # The worker stopped looping within ~1 s of the deadline.
     assert spin.exited.is_set()
-    assert spin.exit_at - start < OUTBOUND_TIMEOUT_S + 1.0 * BUDGET_SCALE
+    assert spin.exit_at - start < SPIN_TIMEOUT_S + 1.0 * BUDGET_SCALE
     closed = on_secret != "off"
     assert timeouts == [{"stage": "outbound", "upstream": "local", "enforced": closed}]
     if closed:
@@ -258,14 +259,17 @@ def test_buffered_output_check_past_its_deadline(tmp_path, monkeypatch, mode):
     monkeypatch.setattr(OutputGuard, "process", spin)
     answer = "model text " * 200
     app, _ = gateway(
-        tmp_path, FakeUpstream({"role": "assistant", "content": answer}), extra=TINY, mode=mode
+        tmp_path,
+        FakeUpstream({"role": "assistant", "content": answer}),
+        extra=SPIN_LIMITS,
+        mode=mode,
     )
     status, body = call(app, body=chat("hi"))
     # A slow runner can spend the budget before the output check is reached (then it never
     # runs) or answer before its thread first runs: once running, it stops in time.
     if spin.started.wait(1.0 * BUDGET_SCALE):
         assert spin.exited.wait(1.0 * BUDGET_SCALE)
-        assert spin.exit_at - _started(spin) < 0.2 + 1.0 * BUDGET_SCALE
+        assert spin.exit_at - _started(spin) < SPIN_TIMEOUT_S + 1.0 * BUDGET_SCALE
     if mode == "enforce":
         assert status == 503 and body["error"]["code"] == "check_timeout"
     else:
@@ -280,13 +284,13 @@ def test_holdback_output_check_past_its_deadline(tmp_path, monkeypatch, mode):
     spin = Spin()
     monkeypatch.setattr(OutputGuard, "process", spin)
     pieces = words(300)
-    app, sink = gateway_holdback(tmp_path, FakeStream(pieces), HOLDBACK + TINY, mode)
+    app, sink = gateway_holdback(tmp_path, FakeStream(pieces), HOLDBACK + SPIN_LIMITS, mode)
     status, body = call(app, body=chat(stream=True))
     # A slow runner can spend the budget before the output check is reached (then it never
     # runs) or answer before its thread first runs: once running, it stops in time.
     if spin.started.wait(1.0 * BUDGET_SCALE):
         assert spin.exited.wait(1.0 * BUDGET_SCALE)
-        assert spin.exit_at - _started(spin) < 0.2 + 1.0 * BUDGET_SCALE
+        assert spin.exit_at - _started(spin) < SPIN_TIMEOUT_S + 1.0 * BUDGET_SCALE
     assert _output_timeouts(sink) == [{"stage": "output", "enforced": mode == "enforce"}]
     if mode == "enforce":  # before any text was released: a plain 503
         assert status == 503 and body["error"]["code"] == "check_timeout"
@@ -308,7 +312,9 @@ def test_holdback_budget_does_not_reset_per_chunk(tmp_path, monkeypatch):
         return real(self, text)
 
     monkeypatch.setattr(OutputGuard, "process", slow)
-    app, sink = gateway_holdback(tmp_path, FakeStream(words_(400)), HOLDBACK + TINY, "enforce")
+    app, sink = gateway_holdback(
+        tmp_path, FakeStream(words_(400)), HOLDBACK + SPIN_LIMITS, "enforce"
+    )
     status, body = call(app, body=chat(stream=True))
     assert _output_timeouts(sink) == [{"stage": "output", "enforced": True}]
     assert "check_timeout" in json.dumps(body)

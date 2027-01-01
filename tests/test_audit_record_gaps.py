@@ -286,3 +286,29 @@ def test_malformed_arguments_of_a_tool_without_url_arguments_stay_in_the_log():
     guard, sink = _guard({"tools": {"send": {}}})
     guard.authorize(ToolCall("send", "text"), Session())  # type: ignore[arg-type]
     assert sink.records[0]["data"]["arguments"] == ["text"]
+
+
+# ------------------------------------------------ malformed calls of the helpers, both changes
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("registered", [True, False])
+@pytest.mark.parametrize("profile", ["monitor", "balanced"])
+def test_a_url_in_converted_or_refused_arguments_is_not_logged(profile, registered, is_async):
+    tools = {"fetch": {"args": {"url": {"type": "url", "hosts": ["files.example"]}}}}
+    guard, sink = _guard({"profile": profile, "tools": tools})
+    ran = []
+    registry = {"fetch": lambda url: ran.append(url)} if registered else {}
+    block = {"type": "tool_use", "id": "c", "name": "fetch", "input": [["url", URL]]}
+    out = (arun_anthropic_tool_uses if is_async else run_anthropic_tool_uses)(
+        guard, Session(), [block], registry
+    )
+    if is_async:
+        asyncio.run(out)
+    runs = profile == "monitor" and registered
+    assert ran == ([URL] if runs else [])
+    record = _decision(sink)
+    assert (record["action"], record["reason_code"]) == (
+        "log" if runs else "block",
+        "tool.malformed",
+    )
+    assert "jane-doe" not in json.dumps(sink.records)
+    assert learn(sink.records)["tools"] == {}

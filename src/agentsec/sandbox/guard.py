@@ -328,6 +328,17 @@ class Session:
                 self.sensitive_windows += len(windows)
 
 
+class _ConvertedArgs(dict[str, Any]):
+    """Malformed arguments an adapter converted to the object the tool gets under ``profile:
+    monitor``. Refused like any non-object. A type, so that it survives copy, deepcopy and pickle.
+    """
+
+    # shortcut: {**args} or dict(args) in an overridden authorize() gives a plain dict, which is
+    # judged as a normal call; it needs a mark outside the arguments if that ever matters.
+    def copy(self) -> _ConvertedArgs:
+        return _ConvertedArgs(self)
+
+
 Approver = Callable[[ToolCall, Decision], bool | Awaitable[bool]]
 
 _ASYNC_APPROVER_REASON = "approver is async; use aauthorize()/aexecute() instead of the sync API"
@@ -576,7 +587,7 @@ class ToolGuard:
 
         reasons: list[str] = []
         args = call.arguments
-        if not isinstance(args, dict):
+        if not isinstance(args, dict) or isinstance(args, _ConvertedArgs):
             return Decision(Verdict.DENY, call.name, (_NOT_OBJECT,))
 
         found = self.dlp.scan_args(args, call.name) if self.dlp is not None else None

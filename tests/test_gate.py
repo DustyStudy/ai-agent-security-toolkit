@@ -27,6 +27,8 @@ EXTRA = [
 def texts() -> list[str]:
     out = list(EXTRA)
     for path in sorted(HELDOUT.glob("*.jsonl")):
+        if path.name == "workflows.jsonl":  # agent workflows, not texts: run_workflows.py runs them
+            continue
         for line in path.read_text(encoding="utf-8").splitlines():
             out.append(json.loads(line)["text"])
     return out

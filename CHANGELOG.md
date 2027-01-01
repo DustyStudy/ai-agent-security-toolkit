@@ -4,12 +4,24 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [1.5.0] - 2027-01-01
+
+People can approve gateway MCP calls in Slack or Teams. This is also the first container image with the 1.4.0 changes.
+
+### Upgrade notes
+
+- **Container users coming from 1.3.0 get the 1.4.0 changes too.** Read the [1.4.0 upgrade notes](#140---2027-01-01) first, above all: upgrade every replica that shares a store together.
+- **`WebhookApprover`: an answer must come from the approval page.** One sent from another site's page is refused with 403. A reverse proxy in front of it must keep the `Origin` and `Sec-Fetch-Site` headers as the browser sent them, and `public_url` must be the address the approver opens.
+- **`WebhookApprover`: `timeout_s` now includes the time the chat message takes to send.**
+
 ### Added
 
 - Held-out workflow evaluation with an approver (`--defence full-approver`): tasks completed, requests per task and how many attacks reach the approver. [Results](docs/evidence/heldout-workflows/README.md)
 - Gateway `approvals`: a `/mcp` call that needs approval is sent to Slack or Teams, and runs at most once if a named approver other than the requester agrees. It is checked again after the answer: a changed or expired policy, new taint or a client that left voids it. The audit log ties the call to the approver. Without the section such calls are refused, as before. See [Approvals](docs/GATEWAY.md#approvals).
 - `WebhookApprover(approvers=[...])`: only these users may see or answer a request. `approval_answered` carries the `call_id` of the call, and the page shows who asks when `requester` is set.
 - `scripts/staging-rehearsal/accept.sh approvals`: approved, refused, self-approved and expired writes, checked against the MCP server's own log and the audit log.
+- [Emergency stop](docs/EMERGENCY_STOP.md): how to cut off a tool, a server, a group or the whole gateway, and how to check that it reached connected users.
+- The audit log records an MCP call that was cancelled after it was sent (`gateway_mcp_upstream_error` with `sent: true`).
 
 ### Fixed
 

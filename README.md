@@ -75,7 +75,7 @@ jobs:
 
 The action can also [fuzz your agent in the same job](docs/EVAL.md#github-action); hosted models bill every call. Inputs and outputs are in [action.yml](action.yml).
 
-**New in 1.4.0:** gateway replicas share what each user has read, so a failover no longer drops data-flow checks; `agentsec policy-drift` compares replicas with the intended policy; and a [blind evaluation of 40 agent workflows](docs/evidence/heldout-workflows/README.md). Audit records change for some calls, so read the [upgrade notes](CHANGELOG.md#140---2027-01-01) before you upgrade.
+**New in 1.5.0:** the gateway can [ask a person in Slack or Teams](docs/GATEWAY.md#approvals) before an MCP call runs, and an [emergency-stop runbook](docs/EMERGENCY_STOP.md) shows how to cut off a tool, a server or a group. 1.4.0 had no container image, so container users coming from 1.3.0 should read both [upgrade notes](CHANGELOG.md#150---2027-01-01) first.
 
 <a name="what-you-can-do"></a>
 

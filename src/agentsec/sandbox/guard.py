@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from agentsec import metrics, plugins, profiles
 from agentsec.flow.check import FlowFinding, ValueLabels
-from agentsec.middleware.audit import AuditLogger, MemorySink, unique_keys
+from agentsec.middleware.audit import AuditLogger, unique_keys
 from agentsec.middleware.dlp import DEFAULT_DLP, DlpMatch, DlpPolicy
 from agentsec.middleware.validators.base import redact_hmac, redact_key
 from agentsec.protocols import CheckContext, PolicyCheck
@@ -1203,23 +1203,23 @@ class ToolGuard:
         if all(k in declared for k in args):
             return args
 
-        def cut(cleaned: Any, whole: bool) -> Any:
+        def cut(cleaned: Any) -> Any:
             if not isinstance(cleaned, dict) or len(cleaned) != len(args):  # cut short: too large
-                return _cut_urls(cleaned, whole)
+                return _cut_urls(cleaned)
             return unique_keys(
-                (_cut_urls(name, whole), v if k in declared else _cut_urls(v, whole))
+                (_cut_urls(name), v if k in declared else _cut_urls(v))
                 for k, (name, v) in zip(args, cleaned.items(), strict=True)
             )
 
         return self._cut_logged(args, cut)
 
-    def _cut_logged(self, args: Any, cut: Callable[[Any, bool], Any]) -> Any:
-        """``cut`` of ``args`` as the audit log cleans them; ``args`` if that has nothing to cut.
-        A caller's own logger may hash long text: it gets no text that the cut made shorter."""
-        own = self.audit is not None and not isinstance(self.audit, AuditLogger)
-        audit = self.audit if isinstance(self.audit, AuditLogger) else AuditLogger(MemorySink())
-        cleaned = audit._cleaned("arguments", args)
-        return args if (out := cut(cleaned, own)) == cleaned else out
+    def _cut_logged(self, args: Any, cut: Callable[[Any], Any]) -> Any:
+        """``cut`` of ``args`` as the audit log cleans them; ``args`` if that has nothing to cut,
+        or for a caller's own logger, whose rules are not known here."""
+        if not isinstance(self.audit, AuditLogger):
+            return args
+        cleaned = self.audit._cleaned("arguments", args)
+        return args if (out := cut(cleaned)) == cleaned else out
 
     def _first_check(self, call: ToolCall, session: Session, refuse: str | None) -> Decision:
         """Audit the request; :meth:`_evaluate`, denied with ``refuse`` when it is given."""
@@ -1652,21 +1652,19 @@ def _cut_url(m: re.Match[str]) -> str:
     return f"{scheme}{host if _PLAIN_HOST.fullmatch(host) else ''}/[url withheld]"
 
 
-def _cut_urls(value: Any, whole: bool = False) -> Any:
+def _cut_urls(value: Any) -> Any:
     """``value`` (cleaned for the log: only dicts, lists and scalars) with each
     ``scheme://host/path`` in its text, keys included, cut to ``scheme://host/[url withheld]``,
-    or to ``scheme:///[url withheld]`` when the host is not plain (userinfo). ``whole``: text
-    with more in it than that one URL is withheld whole."""
+    or to ``scheme:///[url withheld]`` when the host is not plain (userinfo)."""
     if isinstance(value, str):
-        cut = _URL.sub(_cut_url, value)
-        return _URL_WITHHELD if whole and cut != value and not _URL.fullmatch(value) else cut
+        return _URL.sub(_cut_url, value)
     if isinstance(value, dict):
-        out = unique_keys((_cut_urls(k, whole), _cut_urls(v, whole)) for k, v in value.items())
+        out = unique_keys((_cut_urls(k), _cut_urls(v)) for k, v in value.items())
         if value.keys() == {"truncated", "sha256", "length"} and isinstance(out["truncated"], str):
             # Text the log cut to its limit: a marker longer than its path must not pass it again.
             out["truncated"] = out["truncated"][: len(str(value["truncated"]))]
         return out
-    return [_cut_urls(v, whole) for v in value] if isinstance(value, list) else value
+    return [_cut_urls(v) for v in value] if isinstance(value, list) else value
 
 
 def _cut_name(name: Any) -> Any:

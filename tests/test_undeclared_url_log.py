@@ -144,16 +144,20 @@ def test_text_the_log_would_hash_is_not_shown_because_the_cut_made_it_short():
     assert set(logged["a"]) == {"sha256", "length"} and logged["b"] == CUT
 
 
-def test_a_callers_own_logger_gets_no_text_the_cut_made_short():
+def test_a_callers_own_logger_gets_undeclared_arguments_as_sent():
     class Own:
         def log(self, event, top=None, /, **data):
-            logger.log(event, top, **data)
+            records.append((event, data))
 
-    sink = MemorySink()
-    logger = AuditLogger(sink, log_content=False)
-    guard = ToolGuard(Policy.from_dict({"tools": {}}), audit=Own())
-    guard.authorize(ToolCall("t", {"a": f"{URL}{'x' * 300} private", "b": URL, "c": "d"}))
-    assert sink.records[0]["data"]["arguments"] == {"a": GONE, "b": CUT, "c": "d"}
+    class Odd:
+        def __repr__(self):
+            raise RuntimeError
+
+    for arguments in ({"a": f"{URL} private", "b": [URL], URL: 1}, {"x": Odd()}):
+        records = []
+        guard = ToolGuard(Policy.from_dict({"tools": {}}), audit=Own())
+        assert not guard.authorize(ToolCall("t", arguments)).allowed
+        assert records[0][0] == "tool_request" and records[0][1]["arguments"] == arguments
 
 
 def test_a_kept_field_is_cut_too():

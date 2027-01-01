@@ -4,7 +4,6 @@ fail closed on what they cannot represent or show."""
 from __future__ import annotations
 
 import asyncio
-import threading
 from pathlib import Path
 from typing import Any
 
@@ -174,8 +173,8 @@ def approver():
 
 
 def _pend(ap: WebhookApprover, call: ToolCall) -> dict[str, Any]:
-    entry = {"event": threading.Event(), "answer": None, "call": call, "reasons": []}
-    ap._pending["t"] = entry
+    token, entry = ap._open(call, None, lambda: None, None, None)
+    ap._pending["t"] = ap._pending.pop(token)
     return entry
 
 

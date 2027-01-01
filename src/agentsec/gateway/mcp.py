@@ -126,6 +126,8 @@ class _Call:
     rev: Rev
     guard: ToolGuard
     audit: AuditLogger
+    upstream: str
+    client: GuardedMCPClient
     approved_by: str | None = None
     call_id: str | None = None  # the guard's, on its records and the approver's answer
     sent: bool = False  # the request went out: the upstream may have run it
@@ -220,7 +222,9 @@ class UpstreamTooLarge(Exception):
     pass
 
 
-Send = Callable[[Callable[[], Awaitable[Any]]], Awaitable[Any]]
+# Called with True to send once: without what mcp.Client does by itself (see _send).
+Attempt = Callable[[bool], Awaitable[Any]]
+Send = Callable[[Attempt], Awaitable[Any]]
 
 
 class _Namespaced:
@@ -228,7 +232,7 @@ class _Namespaced:
 
     def __init__(self, client: Any, prefix: str, send: Send | None = None) -> None:
         self._client = client
-        self._send = send or (lambda call: call())
+        self._send = send or (lambda call: call(False))
         self._prefix = prefix + NAMESPACE
         self._listed = 0  # tools received in the current listing, across its pages
 
@@ -245,7 +249,13 @@ class _Namespaced:
         if not name.startswith(self._prefix):
             raise ValueError("tool is not on this upstream")
         tool = name[len(self._prefix) :]
-        return await self._send(lambda: self._client.call_tool(tool, arguments, **kwargs))
+
+        def wire(once: bool) -> Awaitable[Any]:
+            client = self._client.session if once else self._client
+            result: Awaitable[Any] = client.call_tool(tool, arguments, **kwargs)
+            return result
+
+        return await self._send(wire)
 
 
 class _Connection:
@@ -756,15 +766,17 @@ class McpGateway:
         state.clients[key] = client
         return client
 
-    async def _send(self, upstream: str, call: Callable[[], Awaitable[Any]]) -> Any:
-        """Send one tool call to its upstream, once: nothing here or above tries again."""
+    async def _send(self, upstream: str, call: Attempt) -> Any:
+        """Send one tool call to its upstream; an approved one goes out once. ``mcp.Client`` sends
+        a call again when the upstream asks for input or refuses its headers: one approval is
+        not for that, so an approved call bypasses it and such an answer is an error."""
         current = _CALL.get()
 
         async def once() -> Any:
             if current.approved_by is not None and current.caller.gone.is_set():
                 raise ApprovalVoid("the client is gone")
             current.sent = True
-            return await call()
+            return await call(current.approved_by is not None)
 
         self._calling[upstream] += 1
         try:
@@ -821,6 +833,12 @@ class McpGateway:
             return f"no policy serves the user now ({_reason(e)})"
         if (policies.revision, gp.group) != current.rev:
             return "the policy changed"
+        # Another request may have listed the tools again: the definition may have changed.
+        latest = current.state.clients.get((current.rev, current.upstream))
+        if any(
+            c is not None and c.refusal(call.name) for c in (current.client, latest)
+        ) or call.name in current.state.split.get(current.rev, {call.name}):
+            return "the tool definition failed a check"
         # What other replicas, and newer feeds, learned while the person was thinking.
         await asyncio.to_thread(self._load, current.state)
         current.guard.blocklist = self._blocklist()
@@ -991,7 +1009,7 @@ class McpGateway:
             log = state.audit.bind(
                 email_key=caller.gp.dlp.fingerprint_key, detectors=caller.gp.dlp.detectors
             )
-            current = _Call(caller, state, rev, guard, log)
+            current = _Call(caller, state, rev, guard, log, upstream, client)
             _CALL.set(current)
 
             def deliver(raw: Any) -> Any:
@@ -1011,8 +1029,21 @@ class McpGateway:
                 tool=name,
                 allowed=False,
                 reason=str(e),
+                **_approval(current),
             )
             return self._error(f"denied by policy: {e}")
+        except asyncio.CancelledError:
+            # The client cancelled it, or the gateway stops: the upstream may still run it.
+            if current is not None and current.sent:
+                state.audit.log(
+                    "gateway_mcp_upstream_error",
+                    upstream=upstream,
+                    error="CancelledError",
+                    tool=name,
+                    sent=True,
+                    **_approval(current),
+                )
+            raise
         except Exception as e:  # noqa: BLE001 - an MCP error result, never a crash or a leak
             state.failed((rev, upstream), client)
             tie = _approval(current)

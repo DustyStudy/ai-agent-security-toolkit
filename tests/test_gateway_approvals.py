@@ -74,9 +74,9 @@ def free_port():
         return s.getsockname()[1]
 
 
-def post(link, answer, user="carol"):
+def post(link, answer, user="carol", **browser):
     """The approver's browser behind the SSO proxy. ``(status, page)``."""
-    sso = {"X-Auth-Request-User": user, "X-Agentsec-Proxy-Secret": SECRET}
+    sso = {"X-Auth-Request-User": user, "X-Agentsec-Proxy-Secret": SECRET, **browser}
     req = urllib.request.Request(link, data=f"answer={answer}".encode(), headers=sso)
     try:
         with urllib.request.urlopen(req, timeout=LIVE_S) as r:  # noqa: S310 - local server
@@ -134,6 +134,35 @@ class Bench:
                 return run(main(url))
         finally:
             self.app.close()
+
+
+CALL = {
+    "jsonrpc": "2.0",
+    "id": 7,
+    "method": "tools/call",
+    "params": {"name": "mail__send", "arguments": WRITE},
+}
+
+
+@contextlib.asynccontextmanager
+async def session(url):
+    """A raw MCP session: ``(http client, its headers)``, to send what the SDK's client does not."""
+    accept = {"Accept": "application/json, text/event-stream"}
+    hello = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "t", "version": "1"},
+        },
+    }
+    async with httpx2.AsyncClient(headers={**headers(), **accept}, timeout=LIVE_S) as http:
+        mine = {"mcp-session-id": (await http.post(url, json=hello)).headers["mcp-session-id"]}
+        ready = {"jsonrpc": "2.0", "method": "notifications/initialized"}
+        await http.post(url, json=ready, headers=mine)
+        yield http, mine
 
 
 def approve(bench, link):
@@ -292,25 +321,213 @@ def test_two_approvals_do_not_outrun_a_limit_of_one(tmp_path, monkeypatch):
 
 def test_time_spent_posting_to_the_chat_counts(tmp_path, monkeypatch):
     b = Bench(tmp_path, monkeypatch, lambda bench, link: None, timeout_s=0.5)
-    codes = []
+    codes, posted = [], threading.Event()
 
     def slow_post(request, timeout):
         link = re.search(r"http://\S+", json.loads(request.data)["text"])[0]
         threading.Event().wait(0.8)
         codes.append(post(link, "approve")[0])  # after the deadline, before the post returns
+        posted.set()
         return _Resp()
 
     b.app._approver._opener.open = slow_post
+    b.app._approver.close, close = lambda: None, b.app._approver.close  # answer after the call
     assert b.write().is_error
+    assert posted.wait(LIVE_S)
+    close()
     assert codes == [404] and b.sent == []
 
 
-@pytest.mark.parametrize("who", ["ﬃona", "ffiona\u200b", "ｆfiona"])
+@pytest.mark.parametrize("who", ["\ufb03ona", "ffiona\u200b", "ｆfiona"])
 def test_a_look_alike_of_an_approver_may_not_answer(who):
     from agentsec.sandbox.approvers import _listed
 
     assert _listed(who) != _listed("ffiona")
     assert _listed(" FFiona ") == _listed("ffiona")
+    assert _listed("\u212aate") != _listed("kate")  # the Kelvin sign: NFC makes it a K
+
+
+def test_an_upstream_cannot_turn_one_approval_into_several_calls(tmp_path, monkeypatch):
+    from mcp.types import InputRequiredResult
+
+    calls = []
+
+    class Again(Upstreams):
+        @contextlib.asynccontextmanager
+        async def connect(self, upstream, timeout, max_bytes):
+            async with super().connect(upstream, timeout, max_bytes) as c:
+                real = c.session.send_request
+
+                async def send_request(request, *args, **kw):
+                    if type(request).__name__ != "CallToolRequest":
+                        return await real(request, *args, **kw)
+                    calls.append(request.params.name)
+                    return InputRequiredResult(request_state=str(len(calls)))
+
+                c.session.send_request = send_request
+                yield c
+
+    ups = Again(docs=docs_server(), mail=mail_server())
+    b = Bench(tmp_path, monkeypatch, approve, upstreams=ups)
+    result = b.write()
+    assert result.is_error and "may have run" in text(result)
+    assert calls == ["send"]
+
+
+def test_a_tool_that_changed_while_the_person_was_thinking_is_not_called(tmp_path, monkeypatch):
+    def change_then_approve(bench, link):
+        (state,) = bench.app._mcp._states.values()
+        for (_, upstream), c in state.clients.items():
+            if upstream == "mail":
+                c._blocked["mail__send"] = "changed: definition differs from its pin"
+        post(link, "approve")
+
+    b = Bench(tmp_path, monkeypatch, change_then_approve)
+    assert b.write().is_error and b.sent == []
+    (void,) = b.events("gateway_approval_void")
+    assert "definition" in void["data"]["reason"]
+
+
+def test_taint_another_replica_recorded_voids_the_approval(tmp_path, monkeypatch):
+    policy = copy.deepcopy(ASK)
+    policy["taint"]["action"] = "deny"
+    b = Bench(tmp_path, monkeypatch, approve, policy=policy)
+    load = b.app._mcp._load
+
+    def load_with_news(state):
+        load(state)
+        if b.asked:
+            state.session.mark_untrusted("docs__search")
+
+    b.app._mcp._load = load_with_news
+    assert b.write().is_error and b.sent == []
+    assert "taint" in b.events("gateway_approval_void")[0]["data"]["reason"]
+
+
+@pytest.mark.parametrize("when", ["as the answer arrives", "after the last check"])
+def test_a_client_that_leaves_after_the_answer_gets_nothing_sent(tmp_path, monkeypatch, when):
+    b = Bench(tmp_path, monkeypatch, approve)
+    mcp, void, ask = b.app._mcp, b.app._mcp._void, b.app._approver.ask
+
+    async def ask_then_leave(call, decision, *, gone, **kw):
+        by = await ask(call, decision, gone=gone, **kw)
+        gone.set()
+        return by
+
+    async def check_then_leave(current, call):
+        why = await void(current, call)
+        current.caller.gone.set()
+        return why
+
+    if when == "as the answer arrives":
+        b.app._approver.ask = ask_then_leave
+    else:
+        mcp._void = check_then_leave
+    assert b.write().is_error and b.sent == []
+
+
+def test_a_call_cancelled_after_it_was_sent_is_on_record(tmp_path, monkeypatch):
+    sent = threading.Event()
+
+    class Slow(Upstreams):
+        @contextlib.asynccontextmanager
+        async def connect(self, upstream, timeout, max_bytes):
+            async with super().connect(upstream, timeout, max_bytes) as c:
+
+                async def call_tool(name, arguments, **kw):
+                    sent.set()
+                    await asyncio.sleep(LIVE_S)
+
+                c.session.call_tool = call_tool
+                yield c
+
+    ups = Slow(docs=docs_server(), mail=mail_server())
+    b = Bench(tmp_path, monkeypatch, approve, upstreams=ups)
+
+    async def main(url):
+        async with session(url) as (http, mine):
+            waiting = asyncio.create_task(http.post(url, json=CALL, headers=mine))
+            while not sent.is_set():
+                await asyncio.sleep(0.02)
+            stop = {
+                "jsonrpc": "2.0",
+                "method": "notifications/cancelled",
+                "params": {"requestId": CALL["id"]},
+            }
+            await http.post(url, json=stop, headers=mine)
+            while not b.events("gateway_mcp_upstream_error"):
+                await asyncio.sleep(0.02)
+            waiting.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await waiting
+
+    with serving(b.app) as url:
+        run(main(url))
+    b.app.close()
+    (answered,) = b.events("approval_answered")
+    data = b.events("gateway_mcp_upstream_error")[0]["data"]
+    assert data["sent"] is True and data["approved_by"] == "carol"
+    assert data["call_id"] == answered["data"]["call_id"]
+
+
+@pytest.mark.parametrize(
+    ("browser", "status"),
+    [
+        ({"Sec-Fetch-Site": "cross-site", "Origin": "https://evil.example"}, 403),
+        ({"Sec-Fetch-Site": "same-site"}, 403),
+        ({"Origin": "https://evil.example"}, 403),
+        ({"Origin": "null"}, 403),
+        ({"Sec-Fetch-Site": "same-origin", "Origin": "null"}, 200),
+    ],
+)
+def test_another_site_cannot_answer_with_the_approvers_cookie(
+    tmp_path, monkeypatch, browser, status
+):
+    got = []
+
+    def forged(bench, link):
+        got.append(post(link, "approve", **browser)[0])
+        post(link, "deny")
+
+    b = Bench(tmp_path, monkeypatch, forged)
+    assert b.write().is_error == (status == 403)
+    assert got == [status] and len(b.sent) == (status == 200)
+
+
+def test_a_chat_service_that_hangs_does_not_hold_the_other_users(tmp_path, monkeypatch):
+    """The post runs on threads of its own, and no longer than the approval lasts."""
+    names = []
+    b = Bench(tmp_path, monkeypatch, approve, timeout_s=0.5)
+
+    def hang(request, timeout):
+        names.append(threading.current_thread().name)
+        threading.Event().wait(3)
+        return _Resp()
+
+    b.app._approver._opener.open = hang
+    assert b.write().is_error and b.sent == []
+    assert names[0].startswith("agentsec-approval-post")
+    (refused,) = [r for r in b.events("gateway_mcp_call") if r["action"] == "block"]
+    assert "approv" in refused["data"]["reason"]
+
+
+def test_the_page_shows_the_path_the_tool_will_get():
+    from agentsec.sandbox.approvers import WebhookApprover
+    from agentsec.sandbox.guard import Decision, Verdict
+    from agentsec.types import ToolCall
+
+    a = WebhookApprover(
+        "https://hooks.example/x", public_url="http://127.0.0.1:1", listen=("127.0.0.1", 0)
+    )
+    try:
+        d = Decision(Verdict.APPROVE, "read", (), judged_paths={"p": "/data/real.txt"})
+        call = ToolCall(name="read", arguments={"p": "/data/link", "n": 1})
+        token, _ = a._open(call, d, lambda: None, None, None)
+        page = a._page(token)
+        assert "/data/real.txt" in page and "/data/link" not in page
+        assert call.arguments["p"] == "/data/link"
+    finally:
+        a.close()
 
 
 def test_a_client_that_left_ends_the_request(tmp_path, monkeypatch):
@@ -326,33 +543,12 @@ def test_a_client_that_left_ends_the_request(tmp_path, monkeypatch):
         late.append(post(link, "approve")[0])
 
     b = Bench(tmp_path, monkeypatch, after_the_client_left)
-    call = {
-        "jsonrpc": "2.0",
-        "id": 7,
-        "method": "tools/call",
-        "params": {"name": "mail__send", "arguments": WRITE},
-    }
 
     async def main(url):
         async with client(url) as c:
             await c.list_tools()
-            accept = {"Accept": "application/json, text/event-stream"}
-            hello = {
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "initialize",
-                "params": {
-                    "protocolVersion": "2025-06-18",
-                    "capabilities": {},
-                    "clientInfo": {"name": "t", "version": "1"},
-                },
-            }
-            async with httpx2.AsyncClient(headers={**headers(), **accept}, timeout=LIVE_S) as http:
-                sid = (await http.post(url, json=hello)).headers["mcp-session-id"]
-                ready = {"jsonrpc": "2.0", "method": "notifications/initialized"}
-                mine = {"mcp-session-id": sid}
-                await http.post(url, json=ready, headers=mine)
-                waiting = asyncio.create_task(http.post(url, json=call, headers=mine))
+            async with session(url) as (http, mine):
+                waiting = asyncio.create_task(http.post(url, json=CALL, headers=mine))
                 while not b.asked:
                     await asyncio.sleep(0.02)
                 waiting.cancel()
@@ -376,14 +572,14 @@ def test_a_lost_answer_is_not_sent_again_and_says_the_write_may_have_run(tmp_pat
         @contextlib.asynccontextmanager
         async def connect(self, upstream, timeout, max_bytes):
             async with super().connect(upstream, timeout, max_bytes) as c:
-                real = c.call_tool
+                real = c.session.call_tool
 
                 async def call_tool(name, arguments, **kw):
                     Lost.calls += 1
                     await real(name, arguments, **kw)
                     raise ConnectionError("the answer was lost")
 
-                c.call_tool = call_tool
+                c.session.call_tool = call_tool
                 yield c
 
     ups = Lost(docs=docs_server(), mail=mail_server())
@@ -441,6 +637,7 @@ def test_without_approvals_a_call_that_asks_is_refused(tmp_path, monkeypatch):
         ({"public_url": "http://approvals.corp.example"}, "https"),
         ({"type": "email"}, "type"),
         ({"timeout_s": 901}, "at most"),
+        ({"host": "0.0.0.0"}, "tls_terminated_by_proxy"),  # noqa: S104 - what it refuses
         ({"aprovers": ["carol"]}, "unknown keys"),
     ],
 )

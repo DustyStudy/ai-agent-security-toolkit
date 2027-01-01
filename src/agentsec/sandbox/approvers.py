@@ -34,6 +34,7 @@ import time
 import unicodedata
 import urllib.request
 from collections.abc import Callable, Iterable
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
@@ -124,6 +125,8 @@ class WebhookApprover:
         self._public = public_url.rstrip("/")
         self._pending: dict[str, dict[str, Any]] = {}
         self._lock = threading.Lock()
+        # Its own threads: a chat service that hangs must not use up the event loop's pool.
+        self._posts = ThreadPoolExecutor(8, thread_name_prefix="agentsec-approval-post")
         self._server = CappedServer(
             listen, _handler(self), max_concurrent=MAX_CONNECTIONS, busy=True
         )
@@ -140,6 +143,7 @@ class WebhookApprover:
     def close(self) -> None:
         self._server.shutdown()
         self._server.server_close()
+        self._posts.shutdown(wait=False, cancel_futures=True)
 
     def __call__(self, call: ToolCall, decision: Any) -> bool:
         answered = threading.Event()
@@ -166,7 +170,8 @@ class WebhookApprover:
         waits = [asyncio.ensure_future(e.wait()) for e in (answered, gone)]
         try:
             link = f"{self._public}/approval/{token}"
-            await asyncio.to_thread(self._post, call, entry["reasons"], link)
+            post = loop.run_in_executor(self._posts, self._post, call, entry["reasons"], link)
+            await asyncio.wait_for(post, _left(entry))
             await asyncio.wait(waits, timeout=_left(entry), return_when=asyncio.FIRST_COMPLETED)
             ok = answered.is_set() and not gone.is_set() and entry["answer"] is True
             return entry["who"] if ok else None
@@ -188,7 +193,11 @@ class WebhookApprover:
             "notify": notify,
             "answer": None,
             "who": None,
-            "call": call,
+            # A path as the tool will get it: the guard sends the resolved one.
+            "call": ToolCall(
+                name=call.name,
+                arguments={**call.arguments, **(getattr(decision, "judged_paths", None) or {})},
+            ),
             "call_id": _CALL_ID.get(),
             "reasons": list(getattr(decision, "reasons", ())),
             "requester": requester,
@@ -247,6 +256,17 @@ class WebhookApprover:
             except Exception:  # noqa: BLE001 - TokenRejected or a bad token: not proven
                 return None, False
         return None, True  # loopback, no identity configured (local development)
+
+    def _from_our_page(self, headers: Any) -> bool:
+        """Whether a POST is not another site's form, sent with the approver's SSO cookie."""
+        sites = headers.get_all("Sec-Fetch-Site")
+        if sites:  # a browser; what another site cannot set
+            return bool(sites == ["same-origin"])
+        ours = urlsplit(self._public)
+        return all(
+            (o.scheme, o.netloc.lower()) == (ours.scheme, ours.netloc.lower())
+            for o in map(urlsplit, headers.get_all("Origin") or [])
+        )
 
     def _may_answer(self, who: str | None) -> bool:
         return self._approvers is None or (who is not None and _listed(who) in self._approvers)
@@ -338,7 +358,10 @@ def _same_user(a: str, b: str) -> bool:
 def _listed(name: str) -> str:
     """The form a name is matched in against ``approvers``: any letter case, but never another
     name that only looks alike (:func:`_norm`, which refuses, joins those on purpose)."""
-    nfc = unicodedata.normalize("NFC", name.strip())
+    name = name.strip()
+    if any(len(n := unicodedata.normalize("NFC", c)) == 1 and n != c for c in name):
+        return name  # NFC turns the Kelvin sign into K: such a name matches only itself
+    nfc = unicodedata.normalize("NFC", name)
     return unicodedata.normalize("NFC", nfc.lower())
 
 
@@ -421,7 +444,7 @@ def _handler(approver: WebhookApprover) -> type[BaseHTTPRequestHandler]:
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")
-            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Referrer-Policy", "same-origin")
             self.send_header(
                 "Content-Security-Policy",
                 f"default-src 'none'; style-src {_STYLE_CSP}; form-action 'self'",
@@ -460,6 +483,9 @@ def _handler(approver: WebhookApprover) -> type[BaseHTTPRequestHandler]:
                 return
             form = parse_qs(raw.decode("latin-1"))
             answer = (form.get("answer") or [""])[0]
+            if not approver._from_our_page(self.headers):
+                self._send(403, "answer from the approval page itself")
+                return
             who, ok = approver._who(self.headers)
             if not ok:  # neither the arguments nor an answer without a proven approver
                 self._send(403, "sign in through your SSO proxy to answer")

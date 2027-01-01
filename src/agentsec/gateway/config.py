@@ -392,6 +392,7 @@ _SECTIONS: dict[str, set[str]] = {
         "identity",
         "approvers",
         "timeout_s",
+        "tls_terminated_by_proxy",
     },
 }
 
@@ -786,6 +787,15 @@ def _approvals(data: dict[str, Any], replica_id: str, mcp: bool) -> ApprovalSett
     approvers = _strs(section.get("approvers", []), "approvals.approvers")
     if not approvers or not all(a.strip() for a in approvers):
         raise ConfigError("approvals.approvers must name at least one user")
+    host = _typed(section.get("host", "127.0.0.1"), str, "approvals.host")
+    behind = _typed(
+        section.get("tls_terminated_by_proxy", False), bool, "approvals.tls_terminated_by_proxy"
+    )
+    if not _is_loopback(host) and not behind:
+        raise ConfigError(
+            "a non-loopback approvals.host serves plain HTTP (arguments, the proxy's secret): keep "
+            "it on a network only your SSO proxy reaches and set tls_terminated_by_proxy: true"
+        )
     port = _positive(section, "port", 8787)
     timeout_s = _positive(section, "timeout_s", 120.0, float)
     if timeout_s > MAX_APPROVAL_S:
@@ -796,7 +806,7 @@ def _approvals(data: dict[str, Any], replica_id: str, mcp: bool) -> ApprovalSett
         public_url=url,
         identity=identity,
         approvers=approvers,
-        host=_typed(section.get("host", "127.0.0.1"), str, "approvals.host"),
+        host=host,
         port=port,
         timeout_s=timeout_s,
     )

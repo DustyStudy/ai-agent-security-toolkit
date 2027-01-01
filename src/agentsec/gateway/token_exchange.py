@@ -118,8 +118,8 @@ def _checked(answer: dict[str, object], assertion: str, scope: str) -> tuple[str
         raise CredentialRefused("the token service sent no bearer token")
     if not isinstance(token, str) or not _TOKEN.fullmatch(token):
         raise CredentialRefused("the token service sent no usable token")
-    issued = answer.get("issued_token_type", TOKEN_TYPE + "access_token")
-    if issued not in (TOKEN_TYPE + "access_token", TOKEN_TYPE + "jwt"):
+    wanted = TOKEN_TYPE + "access_token"
+    if answer.get("issued_token_type", wanted) != wanted:
         raise CredentialRefused("the token service sent another type of token")
     if token == assertion:
         # Passing the user's own assertion on would let the upstream act as them anywhere.

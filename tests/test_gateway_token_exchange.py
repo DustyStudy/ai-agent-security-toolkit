@@ -380,6 +380,7 @@ GOOD = {"access_token": "minted", "token_type": "Bearer", "scope": "a"}
         (200, {**GOOD, "scope": "a b admin"}, {}),
         (200, {**GOOD, "scope": ["a"]}, {}),
         (200, {**GOOD, "issued_token_type": "urn:ietf:params:oauth:token-type:refresh_token"}, {}),
+        (200, {**GOOD, "issued_token_type": "urn:ietf:params:oauth:token-type:jwt"}, {}),
         (200, {**GOOD, "pad": "x" * 70000}, {}),
         (200, ["minted"], {}),
         (200, GOOD, {"Content-Encoding": "br"}),

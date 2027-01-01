@@ -290,6 +290,8 @@ Every decision has `action` (`allow | log | ask | block`), `reason_code` (`tool.
 
 ## Asking a human: Slack and Teams
 
+For MCP tools behind the gateway, set [`approvals`](GATEWAY.md#approvals) there instead.
+
 ```python
 from agentsec.sandbox import ToolGuard, WebhookApprover
 

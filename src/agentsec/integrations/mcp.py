@@ -706,6 +706,16 @@ class GuardedMCPClient:
         return rule is not None and rule.allow
 
     # ------------------------------------------------------------------- calling
+    def refusal(self, name: str) -> str | None:
+        """Why the latest listing rules this tool out; None when its definition passed."""
+        if name in self._blocked:
+            return f"tool definition failed a check ({self._blocked[name]})"
+        if name not in self._verified:
+            # Without this, a tool never listed (or on a page not fetched) runs with a
+            # definition that was never scanned or pinned.
+            return "tool has not passed the checks in a listing; call list_tools() first"
+        return None
+
     async def call_tool(
         self,
         name: str,
@@ -723,14 +733,7 @@ class GuardedMCPClient:
         unless it withholds the result: what nobody reads must not refuse the session's later
         calls.
         """
-        if name in self._blocked:
-            reason = f"tool definition failed a check ({self._blocked[name]})"
-            self._audit("mcp_tool_blocked", tool=name, reason=reason)
-            raise ToolDenied(Decision(Verdict.DENY, name, (reason,)))
-        if name not in self._verified:
-            # Without this, a tool never listed (or on a page not fetched) runs with a
-            # definition that was never scanned or pinned.
-            reason = "tool has not passed the checks in a listing; call list_tools() first"
+        if (reason := self.refusal(name)) is not None:
             self._audit("mcp_tool_blocked", tool=name, reason=reason)
             raise ToolDenied(Decision(Verdict.DENY, name, (reason,)))
         if kwargs:

@@ -1,4 +1,5 @@
-"""HTTPS SIEM collector stub: appends each POST body to /log/siem.jsonl."""
+"""HTTPS SIEM collector stub: appends each POST body to /log/siem.jsonl. POST /chat is the chat
+webhook that approval requests go to: /log/chat.jsonl."""
 
 import ssl
 import sys
@@ -11,6 +12,13 @@ class H(BaseHTTPRequestHandler):
 
     def do_POST(self):
         b = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        if self.path == "/chat":
+            with open("/log/chat.jsonl", "ab") as f:
+                f.write(b.rstrip(b"\n") + b"\n")
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         ok = self.headers.get("Authorization") == "Bearer siem-staging-token-0123456789"
         with open("/log/siem.jsonl", "ab") as f:
             f.write(b.rstrip(b"\n") + b"\n")

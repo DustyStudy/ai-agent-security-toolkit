@@ -192,7 +192,7 @@ CLI: `agentsec serve --config gateway.yaml [--check]`, `agentsec bundle sign|ver
 | Upstream model down or timeout | 502/504; no automatic fallback to another model | Fallback could change policy context |
 | Client disconnects mid-stream | Holdback: close the upstream connection at the next chunk and audit `gateway_client_disconnected`. Buffer: the upstream call is not cancelled | Avoid wasted compute and orphaned streams where it can be done |
 | Violation found after release (streaming) | Terminate stream, no `[DONE]`, high-severity audit | Cannot recall bytes; make it visible |
-| Tool needs approval | Denied | No human loop in the model path |
+| Tool needs approval | Denied; on `/mcp` a person is asked if `approvals` is set | No human loop in the model path |
 | MCP upstream tool definition changed | Dropped from listing (`ToolPins`, or the first listing this process saw when the upstream has no pins), finding audited | Existing rug-pull defence |
 | MCP tool result flagged, too large or unscannable | MCP error result instead of the content; audited | Fail closed |
 | MCP upstream down | Its tools are omitted from `tools/list`; calls return an MCP error | Isolate one bad upstream |
@@ -223,13 +223,13 @@ From PRODUCTION.md: about 1.3 ms to scan 10 KB, about 1 ms for `OutputGuard` on 
 - **MVP (phase 1), the smallest useful slice**: non-streaming and `buffer`-mode streaming chat completions; one or more upstreams; trusted-header identity; one bundle-less policy set from a local file whose SHA-256 is recorded as `policy_rev`; tool-call stripping, request tool filtering, input screening and output guard; per-replica limits; audit to file and CEF; `/healthz`, `/readyz`; loopback bind and TLS; monitor mode. This already makes the gateway the only path to Ollama, with central audit.
 - **Phase 2**: per-group policy, signed bundles with hot reload, `/metrics`, `holdback` mode, `OpenAICompatTarget`. (Its OIDC bearer-token identity was replaced in 0.26.0 by `proxy_jwt`, a proxy's signed assertion.)
 - **Phase 3**: the MCP gateway (streamable HTTP facade over `GuardedMCPClient`, namespacing, pins in bundles) (0.7.0). Its access tokens for IDE clients were **removed in 0.26.0**: IDE clients go through the identity proxy.
-- **Phase 4**: a shared limit store for multi-replica (0.26.0: Redis, replica leases, Helm chart). Not built: approval workflow, embeddings.
+- **Phase 4**: a shared limit store for multi-replica (0.26.0: Redis, replica leases, Helm chart). Not built: embeddings.
 
 ## Open questions
 
 1. **IDE client credentials.** Gateway-minted access tokens (0.7.0) were removed in 0.26.0, so this is now the proxy's question: use a proxy that accepts the IDE's own credential (oauth2-proxy with a bearer token or JWT, say), or a local sidecar. See docs/GATEWAY.md.
 2. **Users in several groups.** First match wins is predictable. The intersection of policies is safer but harder to reason about. Which do security teams expect?
-3. **Approvals.** Deny is safe but blunt. Could MCP elicitation, or an out-of-band approval with a resumable call, work on the MCP path?
+3. **Approvals.** Answered for `/mcp`: an out-of-band approval while the request stays open ([Approvals](../GATEWAY.md#approvals)). MCP elicitation was not used, because it asks the requesting user's own client. Open: a resumable call, for answers that take longer than an HTTP request should.
 4. **Signing key custody.** Should `bundle sign` call into a KMS or HSM, or use Sigstore/cosign offline, or something else? `--key` is `env:NAME` or `file:/path` today; this decides whether a KMS or HSM reference is added.
 5. **Rewriting `role: tool` content** (spotlighting) changes what the model sees. Should it be the default, or opt-in per group?
 6. **Prompt retention.** With `log_content: false`, strings of 64 characters or fewer (`preview_chars`) are still stored in full after redaction, so a short prompt is kept verbatim. Is that acceptable under the company's data classification, or should `preview_chars` be 0?

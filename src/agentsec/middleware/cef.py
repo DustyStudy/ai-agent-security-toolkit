@@ -132,6 +132,7 @@ _SEVERITY: dict[str, int] = {
     "audit_anchor_failed": 5,
     "profile_downgrade": 5,  # monitor allowed by --allow-monitor / AGENTSEC_ALLOW_MONITOR
     "approval_answered": 3,
+    "approval_void": 5,  # as a refused approval: blocked after a person agreed
     "injection_signal": 4,
     "upstream_error": 4,
     "mcp_upstream_error": 4,

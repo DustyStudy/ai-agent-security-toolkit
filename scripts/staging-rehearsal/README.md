@@ -9,6 +9,7 @@ export GW_IMAGE=ghcr.io/dustystudy/ai-agent-security-toolkit@sha256:<digest>   #
 ./setup.sh                    # CA, keys, signed bundles rev 1 and 2, gateway.yaml -> ./work
 ./up.sh bundle-v1             # stand-ins, gateway (read-only, no capabilities), identity proxy as its sidecar
 ./accept.sh controls          # the minimum evidence, in one run
+./accept.sh approvals         # approved, refused, self-approved and expired writes
 ./up.sh bundle-v1 replica-b && ./accept.sh failover   # kills replica A; ./up.sh bundle-v1 gw-only brings it back
 ./client.sh identity; ./client.sh network; ./client.sh tools; ./client.sh secrets
 # remove erin from work/idp/users.json, then:
@@ -33,6 +34,8 @@ It exits 1 unless every check passes, and writes `work/log/<check>-evidence.json
 | | From the employee side, the gateway and the upstreams refuse a direct connection. From the gateway side the upstream addresses the employee side tried must answer, so a mistyped one fails. The gateway address has no such control: check `DIRECT_URL` yourself. |
 | | The audit records of each call, read from the log pipeline: the decision, in enforce mode, with the approved policy revision, from a replica that runs the approved image digest. |
 | `failover` | Replica B serves the user, replica A returns a sensitive value, A is stopped, and the value is sent to a `public_sink` tool on B. B must deny it with no downstream call, and still accept harmless text. The audit records must show two different replicas. Both need the same [`state.url`](../../docs/STATE.md); 1.3.0 and older fail this check. |
+
+`approvals` (`MODE=local` only: it plays the approver too) sends four writes after an untrusted read. The approved one must reach the MCP server exactly once; the refused, self-approved and unanswered ones never. Someone who is no approver must see nothing, a used link must be dead, and the audit log must tie each write to who answered it by call id.
 
 `/mcp` answers carry no `x-request-id`, so the client sends a `/v1/models` request before and after each call, and the decision must be the only one of that user between the two. Use a test account that nothing else uses.
 

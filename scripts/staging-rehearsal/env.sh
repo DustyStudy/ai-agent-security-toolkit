@@ -23,7 +23,7 @@ if [ "$MODE" = local ]; then
   APPROVALS_URL=${APPROVALS_URL:-http://$EDGE_NET.10:8081}
   UPSTREAM_URLS=${UPSTREAM_URLS:-model-a=https://$BACKEND_NET.30:8443,mcp=https://$BACKEND_NET.31:8443,model by name=https://models.stg.internal:8443}
 fi
-if [ "$MODE" != own ]; then  # the accounts of conf/coverage-cases.json
+if [ "$MODE" = local ]; then  # the accounts of conf/coverage-cases.json
   for u in bob carol grace judy; do export "COVERAGE_USER_$(echo $u | tr a-z A-Z)=Cookie: sso=$u@stg.example"; done
 fi
 # What the helper containers are given, when set (accept.sh; README lists them).

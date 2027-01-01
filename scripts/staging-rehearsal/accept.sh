@@ -11,11 +11,21 @@ set -uo pipefail
 CHECK=${1:-}; PART=${2:-both}; CALLS=$WORK/log/$CHECK-client.jsonl
 [[ "$CHECK $PART" =~ ^(controls|failover|approvals|coverage)\ (calls|evidence|both)$ ]] || { sed -n 2,8p "$0" >&2; exit 2; }
 [ "$CHECK" != approvals ] || [ "$MODE" = local ] || { echo "approvals answers its own requests, so it needs the stand-ins: MODE=local" >&2; exit 2; }
+[ "$CHECK $MODE" != "coverage aws" ] || { echo "coverage runs with MODE=local or MODE=own" >&2; exit 2; }
 mkdir -p "$WORK/log"; chmod a+rwX "$WORK/log"; rm -f "$WORK/log/$CHECK-evidence.json"
 
+policy=()
 if [ "$CHECK" = coverage ]; then
-  [ "$MODE" = own ] || COVERAGE_CASES=${COVERAGE_CASES:-$KIT/conf/coverage-cases.json}
-  cp "${COVERAGE_CASES:?set it to your cases file}" "$WORK/log/coverage-cases.json" && chmod a+r "$WORK/log/coverage-cases.json" || exit 1
+  [ "$MODE" != local ] || { COVERAGE_CASES=${COVERAGE_CASES:-$KIT/conf/coverage-cases.json}; BUNDLE_DIR=$WORK/conf/${BUNDLE:-bundle-v1}; BUNDLE_KEY=$WORK/conf/bundle-signing.pub; }
+  if [ "$PART" != evidence ]; then
+    cat "${COVERAGE_CASES:?set it to your cases file}" > "$WORK/log/.cases" && mv "$WORK/log/.cases" "$WORK/log/coverage-cases.json" && chmod a+r "$WORK/log/coverage-cases.json" || exit 1
+  fi
+  if [ "$PART" != calls ]; then  # before any call is made
+    [ -f "${BUNDLE_DIR:?set it to the approved bundle}/manifest.sig" ] && [ -f "${BUNDLE_KEY:?set it to the bundle public key}" ] || { echo "no signed bundle in BUNDLE_DIR, or no BUNDLE_KEY" >&2; exit 2; }
+    [[ $BUNDLE_DIR == /* || $BUNDLE_DIR == ?:* ]] || BUNDLE_DIR=$PWD/$BUNDLE_DIR  # Docker takes a bare name for a volume
+    [[ $BUNDLE_KEY == /* || $BUNDLE_KEY == ?:* ]] || BUNDLE_KEY=$PWD/$BUNDLE_KEY
+    policy=(-v "$BUNDLE_DIR:/policy/bundle:ro" -v "$BUNDLE_KEY:/policy/key.pub:ro" -e BUNDLE_PATH=/policy/bundle -e BUNDLE_KEY_FILE=/policy/key.pub)
+  fi
 fi
 
 if [ "$PART" != evidence ]; then
@@ -48,14 +58,8 @@ if [ "$PART" != calls ]; then
   fi
   : "${IMAGE_DIGEST:?set it to the approved digest, sha256:...}" "${POLICY_REV:?set it to the approved policy revision}"
   export REPLICA_IMAGES IMAGE_DIGEST POLICY_REV
-  policy=()
-  if [ "$CHECK" = coverage ]; then
-    if [ "$MODE" != own ]; then BUNDLE_DIR=$WORK/conf/${BUNDLE:-bundle-v1}; BUNDLE_KEY=$WORK/conf/bundle-signing.pub; fi
-    policy=(-v "${BUNDLE_DIR:?set it to the approved bundle}:/policy/bundle:ro" -v "${BUNDLE_KEY:?set it to the bundle public key}:/policy/key.pub:ro" \
-      -e BUNDLE_PATH=/policy/bundle -e BUNDLE_KEY_FILE=/policy/key.pub)
-  fi
   net=""; [ "$MODE" = local ] && net="--network stg-backend --ip $BACKEND_NET.50"
-  docker run --rm $net --read-only --cap-drop ALL -v "$KIT/helpers:/helpers:ro" -v "$WORK/log:/log" "${policy[@]}" $SETTINGS \
+  docker run --rm $net --read-only --cap-drop ALL -v "$KIT/helpers:/helpers:ro" -v "$WORK/log:/log" ${policy[@]+"${policy[@]}"} $SETTINGS \
     --entrypoint python "$HELPER_IMAGE" /helpers/evidence.py /log/$CHECK-client.jsonl /log/$CHECK-evidence.json
 else
   ! grep -q '"pass": false' "$CALLS"

@@ -243,11 +243,13 @@ def tool_calls(base, header, steps, answers=None, timeout=30):
 
 def coverage():
     """accept.sh coverage: list every account's tools, then make the calls of the cases file."""
-    from cases import read_cases
+    from cases import check_cases
 
     from agentsec.integrations.mcp import tool_fingerprint
 
-    spec = read_cases("/log/coverage-cases.json")
+    with open("/log/coverage-cases.json", encoding="utf-8") as f:
+        spec = check_cases(json.load(f))
+    out("C0 the cases of this run", True, spec=spec)  # what the evidence side compares with
     header = {}
     for account, variable in spec["accounts"].items():
         if not os.environ.get(variable):
@@ -288,7 +290,10 @@ def coverage():
                 return await c.call_tool(back["tool"], args)
 
             r = session(back["account"], one)
-            return not r.is_error, back["expect"].replace("{marker}", marker) in text(r)
+            # A refusal may repeat the id, so only a read that succeeded can show the change.
+            return not r.is_error, not r.is_error and back["expect"].replace(
+                "{marker}", marker
+            ) in text(r)
 
         before = read() if back else None
         who = case.get("approver")
@@ -307,6 +312,8 @@ def coverage():
             out(
                 f"C2 {case['name']}: the write shows in the record, and did not before",
                 ok and after and not before[1],
+                read_back=case["name"],
+                record_before=before[0],
                 readback_before=before[1],
                 readback_after=after,
             )

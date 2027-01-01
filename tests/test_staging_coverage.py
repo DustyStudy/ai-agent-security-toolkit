@@ -45,9 +45,10 @@ class Run:
             "accounts": {"a": "COVERAGE_USER_A"},
             "read_only": {},
             "waived": {},
-            "cases": [case("yes", "allow", readback=BACK), case("no", "deny")],
+            "cases": [case("no", "deny"), case("yes", "allow", readback=BACK)],
         }
         self.group = "ops"
+        self.read_back = {"yes"}  # the cases whose change the client saw
 
     def assess(self) -> tuple[list[dict[str, Any]], list[str]]:
         calls = [
@@ -59,6 +60,7 @@ class Run:
             self.pins,
             self.live,
             calls,
+            self.read_back,
             self.spec,
             looks_state_changing,
         )
@@ -80,33 +82,49 @@ def _tool(run: Run, name: str, rule: ToolRule, seen: dict[str, Any] | None) -> N
 
 
 GAPS = {
-    "no denied case": (lambda r: r.spec["cases"].pop(1), "no case for deny"),
-    "no allowed case": (lambda r: r.spec["cases"].pop(0), "no case for allow"),
+    "no denied case": (lambda r: r.spec["cases"].pop(0), "no passing case for deny"),
+    "no allowed case": (lambda r: r.spec["cases"].pop(1), "no passing case for allow"),
     "the cases ran as another group": (lambda r: setattr(r, "group", "other"), "allow or deny"),
+    "a write that needs approval": (
+        lambda r: _tool(r, "t__x", ToolRule(require_approval=True), READ),
+        "t__x: no passing case",
+    ),
+    "a read-only review of an older definition": (
+        lambda r: (
+            _tool(r, "t__sync", ToolRule(), WRITE),
+            r.spec["read_only"].update({"t__sync": {"sha256": "old", "reason": "reviewed"}}),
+        ),
+        "changed since it was reviewed",
+    ),
+    "a read-only review of a tool that is gone": (
+        lambda r: r.spec["read_only"].update({"t__x": {"sha256": "w", "reason": "reviewed"}}),
+        "lists no such tool",
+    ),
+    "the change was not seen": (lambda r: r.read_back.clear(), "does not read back"),
     "an allowed write is not read back": (
-        lambda r: r.spec["cases"][0].pop("readback"),
+        lambda r: (r.spec["cases"][1].pop("readback"), r.read_back.clear()),
         "does not read back",
     ),
     "a new write tool": (
         lambda r: _tool(r, "t__refund", ToolRule(side_effects=True), WRITE),
-        "t__refund: no case for allow or deny",
+        "t__refund: no passing case for allow or deny",
     ),
     "a public sink": (
         lambda r: _tool(r, "t__x", ToolRule(public_sink=True), READ),
-        "t__x: no case",
+        "t__x: no passing case",
     ),
     "a tool named like a write": (
         lambda r: _tool(r, "t__delete_all", ToolRule(), READ),
-        "t__delete_all: no case",
+        "t__delete_all: no passing case",
     ),
     "a tool nobody called read-only": (
         lambda r: _tool(r, "t__sync", ToolRule(), WRITE),
-        "t__sync: no case",
+        "t__sync: no passing case",
     ),
     "the server says it writes": (
         lambda r: (
             _tool(r, "t__sync", ToolRule(), {"sha256": "", "annotations": {"readOnlyHint": False}}),
-            r.spec["read_only"].update({"t__sync": "reviewed"}),
+            r.spec["read_only"].update({"t__sync": {"sha256": "", "reason": "reviewed"}}),
         ),
         "the policy does not",
     ),
@@ -119,8 +137,8 @@ GAPS = {
         "not served on /mcp",
     ),
     "a waiver for a tool that is served": (
-        lambda r: (r.spec["waived"].update({"ops/t__close": "later"}), r.spec["cases"].pop(1)),
-        "no case for deny",
+        lambda r: (r.spec["waived"].update({"ops/t__close": "later"}), r.spec["cases"].pop(0)),
+        "no passing case for deny",
     ),
     "a waiver nothing uses": (
         lambda r: r.spec["waived"].update({"ops/t__close": "later"}),
@@ -146,7 +164,7 @@ def test_a_reviewed_read_only_tool_and_a_waived_client_tool_are_no_gaps() -> Non
     _tool(run, "t__sync", ToolRule(), WRITE)
     _tool(run, "send_email", ToolRule(side_effects=True), None)
     _tool(run, "t__off", ToolRule(allow=False, side_effects=True), None)
-    run.spec["read_only"]["t__sync"] = "reviewed"
+    run.spec["read_only"]["t__sync"] = {"sha256": "w", "reason": "reviewed"}
     run.spec["waived"]["ops/send_email"] = "the client runs it"
     rows, problems = run.assess()
     assert problems == []
@@ -157,13 +175,13 @@ def test_a_reviewed_read_only_tool_and_a_waived_client_tool_are_no_gaps() -> Non
 def test_a_case_that_did_not_run_is_a_gap() -> None:
     run = Run()
     rows, problems = coverage.assess(
-        [("ops", {"t"}, run.rules)], {}, run.live, [], run.spec, looks_state_changing
+        [("ops", {"t"}, run.rules)], {}, run.live, [], set(), run.spec, looks_state_changing
     )
-    assert "did not run: ['no', 'yes']" in problems[0]
+    assert "did not pass: ['no', 'yes']" in problems[0]
 
 
 def test_the_kits_own_cases_load() -> None:
-    assert coverage.read_cases(KIT / "conf/coverage-cases.json")["cases"]
+    coverage.check_cases(json.loads((KIT / "conf/coverage-cases.json").read_text()))
 
 
 @pytest.mark.parametrize(
@@ -178,16 +196,28 @@ def test_the_kits_own_cases_load() -> None:
         {"readback": {**BACK, "expect": ""}},
         {"readback": {**BACK, "args": {"id": "1"}}},
         {"readback": {**BACK, "account": "nobody"}},
+        {"readback": None},
         {"no_readback": "none"},
         {"want": "deny"},
+        {"args": {"note": "{marker}"}},  # the denied case marks an argument nobody saw logged
     ],
 )
-def test_a_case_that_would_test_less_than_it_says_is_refused(tmp_path: Path, change: Any) -> None:
+def test_a_case_that_would_test_less_than_it_says_is_refused(change: Any) -> None:
     spec = copy.deepcopy(Run().spec)
-    path = tmp_path / "cases.json"
-    path.write_text(json.dumps(spec))
-    coverage.read_cases(path)
-    spec["cases"][0].update(change)
-    path.write_text(json.dumps(spec))
+    coverage.check_cases(spec)
+    spec["cases"][1].update(change)
     with pytest.raises(SystemExit):
-        coverage.read_cases(path)
+        coverage.check_cases(spec)
+
+
+def test_an_empty_reason_and_a_denied_last_case_are_refused() -> None:
+    for break_ in (
+        lambda s: (s["cases"][1].pop("readback"), s["cases"][1].update(no_readback=" ")),
+        lambda s: s["cases"].reverse(),
+        lambda s: s["waived"].update({"ops/x": ""}),
+        lambda s: s["read_only"].update({"t__get": "reviewed"}),
+    ):
+        spec = copy.deepcopy(Run().spec)
+        break_(spec)
+        with pytest.raises(SystemExit):
+            coverage.check_cases(spec)

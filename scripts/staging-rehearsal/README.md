@@ -44,22 +44,24 @@ It exits 1 unless every check passes, and writes `work/log/<check>-evidence.json
 
 ## Coverage: the release gate
 
-`controls` tries the one write you name. `coverage` fails as long as any write-capable tool is untested, so a tool added to the policy cannot ship without cases. Run it in the pipeline that releases the policy, the image or an MCP server, and release only on exit code 0.
+`controls` tries the one write you name. `coverage` fails as long as any write-capable tool is untested, so a tool added to the policy cannot ship without cases. Run it in the pipeline that releases the policy, the image or an MCP server, and release only on exit code 0 of the `evidence` half (or of a run without halves).
 
 It lists the tools each test account gets from the running gateway, runs the cases of a file (`COVERAGE_CASES`; the stand-ins use [conf/coverage-cases.json](conf/coverage-cases.json)), and compares both with the signed bundle:
 
-- **What counts as a write:** a tool with `side_effects` or `public_sink`, one whose name has a verb such as `delete`, and any tool whose server does not set `readOnlyHint: true`. If a tool only reads but its server does not say so, list it under `read_only` with the reason. A tool whose server says it writes fails until the policy says so too.
-- **What each write needs:** an `allow` and a `deny` case in every group that may call it. The allowed call must appear in the MCP server's log exactly once and the denied one never. The group comes from the audit record, not from the file.
-- **The right record:** an allowed write names a `readback`, a read by another account whose result must hold `expect` after the write and not before. Where nothing can read it back, give the reason as `no_readback`.
+- **What counts as a write:** a tool with `side_effects` or `public_sink`, one whose name has a verb such as `delete`, one with `require_approval`, and any tool whose server does not set `readOnlyHint: true`. If a tool only reads but its server does not say so, review it and list it under `read_only` with the `reason` and the `sha256` of its definition from the evidence file; a changed definition needs a new review. A tool whose server says it writes fails until the policy says so too. The gate believes a server that wrongly says a tool only reads, so give every write `side_effects` in the policy.
+- **What each write needs:** an `allow` and a `deny` case in every group that may call it. The allowed call must appear in the MCP server's log exactly once and the denied one never. The group comes from the audit record, not from the file. A denied case carries `{marker}` in the same argument as an allowed case of that tool, which shows that the server logs it; read the `reason` in the evidence to see that the refusal is the one you meant.
+- **The right record:** an allowed write names a `readback`, a read whose result must hold `expect` after the write and not before. Use another account for it, since a read taints its user. Where nothing can read it back, give the reason as `no_readback`; the report lists it.
 - **Waivers:** only for a tool the client runs itself, which no case here can reach: `"<group>/<tool>": "<reason>"` under `waived`. A tool served on `/mcp` cannot be waived.
 
-`{marker}` in `args` and `readback` becomes a random text, so each case touches a record of its own. A case with an `approver` waits for that person: in `MODE=own` the run prints who must press what. The last case must be an allowed one. After its first MCP call a user is tainted, so give a write that needs a clean session its own account, one that was not used before or whose state was [cleared](../../docs/STATE.md).
+`{marker}` in `args` and `readback` becomes a random text, so each case touches a record of its own. A case with an `approver` waits for that person: in `MODE=own` the run prints who must press what. The last case for each MCP server must be an allowed one. After its first MCP call a user is tainted, so give a write that needs a clean session its own account, one that was not used before or whose state was [cleared](../../docs/STATE.md).
 
 `work/log/coverage-evidence.json` has, per group and tool, the SHA-256 of the tool definition, whether a pin in the bundle matches it, the cases, and above them the policy revision and image digest. Without pins a server can change a definition after the run: pin the tools, and run this again when a pin changes. Not covered: tools a server offers that no policy names (the gateway refuses them), and whether a case's arguments are the ones that matter for your business.
 
+The MCP servers' log (`DOWNSTREAM_LOG`, all servers in one) needs exactly one record per call, on one line or as an item of one JSON array, with the tool's own name and its arguments.
+
 ## Your own staging
 
-`MODE=own` starts nothing and needs only Docker and `GW_IMAGE` (the published image, as the place the checks run). Run `accept.sh controls calls` on the employee network, copy `work/log/controls-client.jsonl` to a host that reaches the upstreams and the logs, and run `accept.sh controls evidence` there. The same goes for `failover`. `calls` needs the settings above the line of `STOP_A` and `STOP_A` itself, `evidence` those below it; `WAIT_S` and `SSL_CERT_FILE` serve both.
+`MODE=own` starts nothing and needs only Docker and `GW_IMAGE` (the published image, as the place the checks run). Run `accept.sh controls calls` on the employee network, copy `work/log/controls-client.jsonl` to a host that reaches the upstreams and the logs, and run `accept.sh controls evidence` there. The same goes for `failover` and `coverage`. `calls` needs the settings above the line of `STOP_A`, `STOP_A` itself and the cases with their accounts, `evidence` the others below it; `WAIT_S` and `SSL_CERT_FILE` serve both.
 
 | Setting | Value |
 | --- | --- |
@@ -75,7 +77,7 @@ It lists the tools each test account gets from the running gateway, runs the cas
 | `AUDIT_LOG_HEADER`, `DOWNSTREAM_LOG_HEADER` | A header for that URL, such as `Authorization: Bearer ...`. Redirects are not followed, so the header reaches no other host |
 | `POLICY_REV` | The approved revision, whole: what `agentsec bundle verify <dir> --public-key <file>` prints for the approved bundle (`bundle:1:...:...`); for a single policy file, `sha256:` and the first 32 characters of its SHA-256 |
 | `REPLICA_IMAGES`, `IMAGE_DIGEST` | `replica=image@sha256:...,...` as the platform reports it (on Kubernetes, the pod name and its `imageID`), and the digest you approved (`sha256:...`). Without it the run stops |
-| `COVERAGE_CASES` | For `coverage`: the cases file. Each of its `accounts` names a variable, `COVERAGE_USER_<NAME>`, that holds the account's session header |
+| `COVERAGE_CASES` | For `coverage`: the cases file. The client run carries it to the evidence side. Each of its `accounts` names a variable, `COVERAGE_USER_<NAME>`, that holds the account's session header |
 | `BUNDLE_DIR`, `BUNDLE_KEY` | For `coverage`: the approved signed bundle and its public key file. Its revision must be `POLICY_REV`. A single `policy:` file is not supported |
 | `WAIT_S`, `SSL_CERT_FILE` | Seconds the log pipeline may lag (default 60); a CA file for your endpoints, in `work/log`, named as `/log/<file>` |
 

@@ -14,7 +14,7 @@ from agentsec.integrations.litellm_textcalls import text_calls
 from tests.test_dec26_r1_textcalls import _offered
 from tests.test_litellm_policy import _data, setup  # noqa: F401  (fixture)
 from tests.test_rev_d_textcalls import F3, POLICY, _delivered, _sys, _withheld
-from tests.timing import BUDGET_SCALE, cpu_budget, per_call_cpu
+from tests.timing import cpu_budget, per_call_cpu
 
 
 def _system(text: str) -> dict[str, Any]:
@@ -981,8 +981,8 @@ def test_code_that_does_not_parse_costs_linear_time(unit):
         text_calls([_py("a b\n" + code)], known={"run_shell"}, declared=True)
 
     base = per_call_cpu(lambda: read(25_000), rounds=2)
-    # 4x the code; best of two like the base, so one stall of the runner is not read as cost
-    assert per_call_cpu(lambda: read(100_000), rounds=2) < max(12 * base, 0.5) * BUDGET_SCALE
+    with cpu_budget(max(12 * base, 0.5)):  # 4x the code
+        read(100_000)
 
 
 # ---------------------------------------------------- fourth pass (atk3): the fixes above, attacked
@@ -993,8 +993,10 @@ def test_one_long_except_line_costs_linear_time(unit):
         text_calls([_py(code)], known={"run_shell"}, declared=True)
 
     base = per_call_cpu(lambda: read(20_000), rounds=2)
-    # 4x the code; best of two like the base, so one stall of the runner is not read as cost
-    assert per_call_cpu(lambda: read(80_000), rounds=2) < max(12 * base, 0.5) * BUDGET_SCALE
+    # 4x the code. Past _PY_MAX tokens the slower tokenizer reads it, which the base does not
+    # include: 1.5 s on CI with Python 3.11 and coverage.
+    with cpu_budget(max(12 * base, 1.0)):
+        read(80_000)
 
 
 # atk3-G-2: a name bound first, then imported again

@@ -23,9 +23,13 @@ if [ "$MODE" = local ]; then
   APPROVALS_URL=${APPROVALS_URL:-http://$EDGE_NET.10:8081}
   UPSTREAM_URLS=${UPSTREAM_URLS:-model-a=https://$BACKEND_NET.30:8443,mcp=https://$BACKEND_NET.31:8443,model by name=https://models.stg.internal:8443}
 fi
+if [ "$MODE" = local ]; then  # the accounts of conf/coverage-cases.json
+  for u in bob carol grace judy; do export "COVERAGE_USER_$(echo $u | tr a-z A-Z)=Cookie: sso=$u@stg.example"; done
+fi
 # What the helper containers are given, when set (accept.sh; README lists them).
 SETTINGS="-e PROXY_URL -e APPROVALS_URL -e PROXY_B_URL -e DIRECT_URL -e DIRECT_HEADERS -e UPSTREAM_URLS -e SSL_CERT_FILE -e USER_HEADER -e READ_TOOL -e READ_ARGS -e DENY_TOOL -e DENY_ARGS \
   -e FLOW_USER_HEADER -e FLOW_READ_TOOL -e FLOW_READ_ARGS -e FLOW_VALUE -e FLOW_SINK_TOOL -e FLOW_SINK_ARGS \
   -e AUDIT_LOG -e AUDIT_LOG_HEADER -e DOWNSTREAM_LOG -e DOWNSTREAM_LOG_HEADER -e REPLICA_IMAGES -e IMAGE_DIGEST -e POLICY_REV -e WAIT_S"
+for v in "${!COVERAGE_USER_@}"; do SETTINGS="$SETTINGS -e $v"; done
 export PROXY_URL APPROVALS_URL DIRECT_URL PROXY_B_URL UPSTREAM_URLS EDGE_NET BACKEND_NET
 export BIND_ADDR KIT WORK MODE GW_IMAGE HELPER_IMAGE PROXY_PORT PORT_MODEL_A PORT_MODEL_B PORT_ROGUE PORT_MCP PORT_SIEM

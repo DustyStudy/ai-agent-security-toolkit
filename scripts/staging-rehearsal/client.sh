@@ -1,6 +1,6 @@
 #!/bin/bash
 # Employee-side checks. Usage: client.sh <identity|after-idp-removal|network|tools|secrets|smoke>
-# accept.sh runs its other phases: controls, failover-read, failover-send, approvals.
+# accept.sh runs its other phases: controls, failover-read, failover-send, approvals, coverage.
 # MODE=local: runs on the employee Docker network. MODE=aws: run on the employee host with
 # PROXY_URL=http://<gateway-host>:8080 DIRECT_URL=http://<gateway-host>:8443 and UPSTREAM_URLS set
 # to the gateway host's stand-in ports (name=url,...).

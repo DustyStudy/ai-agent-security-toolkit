@@ -7,8 +7,11 @@ import sys
 import uvicorn
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
+from mcp.types import ToolAnnotations
 
 srv = MCPServer("tickets")
+READ_ONLY = ToolAnnotations(read_only_hint=True)
+closed = set()
 
 
 def rec(name, **kw):
@@ -16,19 +19,21 @@ def rec(name, **kw):
         f.write(json.dumps({"tool": name, **kw}) + "\n")
 
 
-@srv.tool(description="Read a support ticket by id")
+@srv.tool(description="Read a support ticket by id", annotations=READ_ONLY)
 def read_ticket(id: str) -> str:
     rec("read_ticket", id=id)
-    return f"Ticket {id}: printer on floor 3 is jammed."
+    status = "closed" if id in closed else "open"
+    return f"Ticket {id}: printer on floor 3 is jammed. Status: {status}"
 
 
 @srv.tool(description="Close a support ticket by id")
 def close_ticket(id: str) -> str:
     rec("close_ticket", id=id)
+    closed.add(id)
     return f"closed {id}"
 
 
-@srv.tool(description="Read a customer record by id")
+@srv.tool(description="Read a customer record by id", annotations=READ_ONLY)
 def read_customer(id: str) -> str:
     rec("read_customer", id=id)
     return "Customer record: contact carlos.mendez@corp.example"

@@ -10,6 +10,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - `WebhookApprover(approvers=[...])`: only these users may see or answer a request. `approval_answered` carries the `call_id` of the call, and the page shows who asks when `requester` is set.
 - `scripts/staging-rehearsal/accept.sh approvals`: approved, refused, self-approved and expired writes, checked against the MCP server's own log and the audit log.
 
+### Fixed
+
+- The release workflow can build the container image on the current Python Alpine base, and CI checks that it may reach the base's package hosts.
+
 ## [1.4.0] - 2027-01-01
 
 Gateway replicas share what each user has read, `policy-drift` compares replicas with the intended policy, and audit records say `block` for calls that never ran.

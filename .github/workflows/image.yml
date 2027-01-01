@@ -68,6 +68,7 @@ jobs:
             production.cloudfront.docker.com:443
             production.cloudflare.docker.com:443
             docker-images-prod.s3.dualstack.us-east-1.amazonaws.com:443
+            cdn.alpinelinux.org:443
             dl-cdn.alpinelinux.org:443
             pypi.org:443
             files.pythonhosted.org:443

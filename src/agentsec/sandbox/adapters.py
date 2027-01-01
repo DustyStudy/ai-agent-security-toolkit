@@ -22,6 +22,8 @@ from agentsec import metrics
 from agentsec.middleware.redact import redact_text
 from agentsec.sandbox.guard import (
     _CALL_ID,
+    _CONVERTED,
+    _NOT_OBJECT,
     Decision,
     Session,
     ToolDenied,
@@ -65,7 +67,6 @@ def _tool_name(value: Any) -> str:
 
 
 _NO_NAME = "tool name must be a non-empty string"
-_NOT_OBJECT = "arguments must be an object"
 
 
 def _as_object(guard: ToolGuard, registry: ToolRegistry, call: ToolCall) -> ToolCall:
@@ -138,9 +139,8 @@ def _run(
     try:
         if why is not None:
             raise ToolDenied(_refuse(guard, session, call, why))
-        # A converted call runs, but the record still says that the other profiles refuse it.
-        extra: dict[str, Any] = {} if call is raw else {"refuse": _NOT_OBJECT}
-        return _to_text(guard.execute(call, fn, session, **extra)), False
+        with _scope(_CONVERTED, None if call is raw else call):
+            return _to_text(guard.execute(call, fn, session)), False
     except ToolDenied as exc:
         return _refusal(exc)
     except Exception as exc:  # noqa: BLE001 - tool failures are reported to the model, not raised
@@ -165,9 +165,8 @@ async def _arun(
     try:
         if why is not None:
             raise ToolDenied(await asyncio.to_thread(_refuse, guard, session, call, why))
-        # A converted call runs, but the record still says that the other profiles refuse it.
-        extra: dict[str, Any] = {} if call is raw else {"refuse": _NOT_OBJECT}
-        return _to_text(await guard.aexecute(call, fn, session, **extra)), False
+        with _scope(_CONVERTED, None if call is raw else call):
+            return _to_text(await guard.aexecute(call, fn, session)), False
     except ToolDenied as exc:
         return _refusal(exc)
     except Exception as exc:  # noqa: BLE001 - tool failures are reported to the model, not raised

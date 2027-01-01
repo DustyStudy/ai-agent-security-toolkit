@@ -347,10 +347,43 @@ def test_a_call_refused_inside_an_approver_has_its_own_call_id():
     assert ids["look"] != ids["send"]
 
 
-def test_execute_still_works_when_a_subclass_overrides_authorize_without_refuse():
-    class Custom(ToolGuard):
-        def authorize(self, call, session=None):  # type: ignore[override]
-            return super().authorize(call, session)
+class _OldAuthorize(ToolGuard):
+    def authorize(self, call, session=None):  # type: ignore[override]
+        return super().authorize(ToolCall(call.name, call.arguments, call.id), session)
 
-    guard = Custom(Policy.from_dict({"tools": {"fetch": {}}}))
-    assert guard.execute(ToolCall("fetch", {}), lambda: "page") == "page"
+
+class _OldExecute(ToolGuard):
+    def execute(self, call, fn, session=None):
+        return super().execute(call, fn, session)
+
+    async def aexecute(self, call, fn, session=None):  # type: ignore[override]
+        return await super().aexecute(call, fn, session)
+
+
+@pytest.mark.parametrize("raw", ["", [], [["a", 1]]])
+@pytest.mark.parametrize(
+    ("cls", "is_async"),
+    [(_OldAuthorize, False), (_OldAuthorize, True), (_OldExecute, False), (_OldExecute, True)],
+)
+def test_converted_input_runs_through_a_subclass_with_the_old_signatures(cls, is_async, raw):
+    sink, ran = MemorySink(), []
+    policy = Policy.from_dict({"profile": "monitor", "tools": {"send": {"allow_extra_args": True}}})
+    guard = cls(policy, audit=AuditLogger(sink))
+    registry = {"send": lambda **kw: ran.append(kw)}
+    _anthropic(guard, Session(), [_tool_use("send", raw)], registry, is_async)
+    assert ran == [dict(raw)]
+    (record,) = [r for r in sink.records if r["event"] == "tool_decision"]
+    assert (record["action"], record["reason_code"]) == ("log", "tool.malformed")
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+def test_the_converted_mark_does_not_reach_a_call_the_tool_makes(is_async):
+    sink, session = MemorySink(), Session()
+    policy = Policy.from_dict({"profile": "monitor", "tools": {"send": {}}})
+    guard = ToolGuard(policy, audit=AuditLogger(sink))
+    inner = ToolCall("send", {}, "send")  # the same name and id as the outer call
+    registry = {"send": lambda: guard.execute(inner, lambda: "inner", session)}
+    (out,) = _anthropic(guard, session, [_tool_use("send", [])], registry, is_async)
+    assert out["content"] == "inner"
+    actions = [r["action"] for r in sink.records if r["event"] == "tool_decision"]
+    assert actions == ["log", "allow"]

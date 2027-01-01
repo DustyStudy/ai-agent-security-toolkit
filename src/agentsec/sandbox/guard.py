@@ -332,10 +332,23 @@ _CALL_ID: contextvars.ContextVar[str | None] = contextvars.ContextVar(
 _HANDOFF: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "agentsec_call_handoff", default=None
 )
+_NOT_OBJECT = "arguments must be an object"
+# A call whose malformed arguments an adapter converted to an object (``profile: monitor`` only),
+# for the authorize() that decides it: it runs, but is recorded as a call other profiles refuse.
+# Not an argument of execute() or authorize(), which a subclass may override without it.
+_CONVERTED: contextvars.ContextVar[ToolCall | None] = contextvars.ContextVar(
+    "agentsec_converted_call", default=None
+)
+
+
+def _was_converted(call: ToolCall) -> bool:
+    # By name and id: execute() and an overridden authorize() pass on a copy.
+    marked = _CONVERTED.get()
+    return marked is not None and (marked.name, marked.id) == (call.name, call.id)
 
 
 @contextlib.contextmanager
-def _scope(var: contextvars.ContextVar[str | None], value: str | None) -> Iterator[None]:
+def _scope(var: contextvars.ContextVar[Any], value: Any) -> Iterator[None]:
     token = var.set(value)
     try:
         yield
@@ -554,7 +567,7 @@ class ToolGuard:
         reasons: list[str] = []
         args = call.arguments
         if not isinstance(args, dict):
-            return Decision(Verdict.DENY, call.name, ("arguments must be an object",))
+            return Decision(Verdict.DENY, call.name, (_NOT_OBJECT,))
 
         found = self.dlp.scan_args(args, call.name) if self.dlp is not None else None
         dlp = found.matches if found is not None else ()
@@ -945,7 +958,9 @@ class ToolGuard:
         evaluated and audited, but neither the hook, the approver nor DNS is asked.
         """
         cid = _HANDOFF.get() or uuid.uuid4().hex
-        with _scope(_HANDOFF, None), _scope(_CALL_ID, cid):
+        if refuse is None and _was_converted(call):
+            refuse = _NOT_OBJECT
+        with _scope(_HANDOFF, None), _scope(_CONVERTED, None), _scope(_CALL_ID, cid):
             return self._authorize(call, session, refuse)
 
     def _authorize(self, call: ToolCall, session: Session | None, refuse: str | None) -> Decision:
@@ -979,7 +994,9 @@ class ToolGuard:
     ) -> Decision:
         """Async :meth:`authorize`. The approver may be a plain function or a coroutine function."""
         cid = _HANDOFF.get() or uuid.uuid4().hex
-        with _scope(_HANDOFF, None), _scope(_CALL_ID, cid):
+        if refuse is None and _was_converted(call):
+            refuse = _NOT_OBJECT
+        with _scope(_HANDOFF, None), _scope(_CONVERTED, None), _scope(_CALL_ID, cid):
             return await self._aauthorize(call, session, refuse)
 
     async def _aauthorize(
@@ -1307,18 +1324,13 @@ class ToolGuard:
         call: ToolCall,
         fn: Callable[..., Any],
         session: Session | None = None,
-        refuse: str | None = None,
     ) -> Any:
-        """Authorize then run ``fn(**call.arguments)``. Raises :class:`ToolDenied`.
-
-        ``refuse``: as for :meth:`authorize`."""
+        """Authorize then run ``fn(**call.arguments)``. Raises :class:`ToolDenied`."""
         session = session or self.default_session
         call = self._snapshot(call)
         cid = uuid.uuid4().hex
         with _scope(_HANDOFF, cid):
-            # Passed only when set: a subclass may override authorize(call, session).
-            extra = {} if refuse is None else {"refuse": refuse}
-            decision = self.authorize(call, session, **extra)
+            decision = self.authorize(call, session)
         if not decision.allowed:
             raise ToolDenied(decision)
         rule = self._rule(call.name)
@@ -1326,7 +1338,8 @@ class ToolGuard:
             with _scope(_CALL_ID, cid):
                 call = self._pin_paths(call, rule, session)
         try:
-            result = fn(**call.arguments)
+            with _scope(_CONVERTED, None):  # not for a call the tool itself makes
+                result = fn(**call.arguments)
         except Exception as exc:
             self._record_failure(call.name, exc, session)
             raise
@@ -1369,12 +1382,13 @@ class ToolGuard:
             with _scope(_CALL_ID, cid):
                 call = self._pin_paths(call, rule, session)
         try:
-            if _is_coroutine_callable(fn):
-                result = await fn(**call.arguments)
-            else:
-                result = await asyncio.to_thread(fn, **call.arguments)
-                if inspect.isawaitable(result):
-                    result = await result
+            with _scope(_CONVERTED, None):  # not for a call the tool itself makes
+                if _is_coroutine_callable(fn):
+                    result = await fn(**call.arguments)
+                else:
+                    result = await asyncio.to_thread(fn, **call.arguments)
+                    if inspect.isawaitable(result):
+                        result = await result
         except Exception as exc:
             await asyncio.to_thread(self._record_failure, call.name, exc, session)
             raise

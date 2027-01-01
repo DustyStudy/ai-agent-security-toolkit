@@ -2,8 +2,8 @@ apiVersion: v2
 name: agentsec-pdp
 description: The agentsec policy decision point (agentsec pdp serve), an HTTP API for tool, input and output checks.
 type: application
-version: 1.3.0
-appVersion: "1.3.0"
+version: 1.4.0
+appVersion: "1.4.0"
 annotations:
   licenses: MIT
 home: https://github.com/DustyStudy/ai-agent-security-toolkit

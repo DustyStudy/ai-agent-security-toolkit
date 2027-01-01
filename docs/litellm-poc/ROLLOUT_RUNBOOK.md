@@ -202,6 +202,12 @@ filter event = "tool_decision" and data.verdict = "deny"
 ```
 
 ```
+filter event = "litellm_tool_call_malformed"
+| stats count(*) as n by data.tool, data.reason
+| sort n desc
+```
+
+```
 filter event = "litellm_tool_calls_withheld"
 | stats count(*) as n by data.enforced, data.streamed
 ```

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -67,7 +68,8 @@ def test_a_pii_custom_detector_and_per_kind_overrides():
 
 def test_allowlisting_a_custom_kind_needs_a_keyed_hash_for_credentials():
     entry = {
-        "id": "fixture", "reason": "test fixture", "owner": "sec", "expires": "2026-12-31",
+        "id": "fixture", "reason": "test fixture", "owner": "sec",
+        "expires": (datetime.now(UTC).date() + timedelta(days=30)).isoformat(),
         "kinds": ["acme_service_token"],
         "match": {"hmac_sha256": allow_digest(b"k" * 32, TOKEN)},
     }  # fmt: skip

@@ -1,6 +1,7 @@
 """Audit records of calls that never run, and logs whose arguments are not an object."""
 
 import asyncio
+import json
 
 import pytest
 
@@ -71,14 +72,70 @@ def test_unregistered_tool_is_recorded_as_blocked(api, is_async, profile, name, 
     assert session.tainted == (let_through and name != "ask")
 
 
+def _openai(name, **arguments):
+    return {"id": "c", "function": {"name": name, "arguments": json.dumps(arguments)}}
+
+
+class _Override(ToolGuard):
+    """A subclass from before: the signatures of 1.x, a copied call, another call asked first."""
+
+    def authorize(self, call, session=None, refuse=None):
+        super().authorize(ToolCall("seen", {}, id="other"), session)
+        return super().authorize(ToolCall(call.name, call.arguments, call.id), session, refuse)
+
+    async def aauthorize(self, call, session=None, refuse=None):
+        await super().aauthorize(ToolCall("seen", {}, id="other"), session)
+        return await super().aauthorize(
+            ToolCall(call.name, call.arguments, call.id), session, refuse
+        )
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("profile", ["monitor", "balanced"])
+def test_a_subclass_that_overrides_authorize_still_works(profile, is_async):
+    sink = MemorySink()
+    policy = Policy.from_dict({"profile": profile, "tools": {"seen": {}, "fetch": {}}})
+    guard = _Override(policy, audit=AuditLogger(sink))
+    calls, registry = [_openai("fetch"), _openai("seen")], {"seen": lambda: "ran"}
+    if is_async:
+        out = asyncio.run(arun_openai_tool_calls(guard, Session(), calls, registry))
+    else:
+        out = run_openai_tool_calls(guard, Session(), calls, registry)
+    refused = "Tool call refused: no implementation registered"
+    assert [m["content"] for m in out] == [refused, "ran"]
+    got = [(r["data"]["tool"], r["action"]) for r in sink.records if r["event"] == "tool_decision"]
+    assert got == [("seen", "allow"), ("fetch", "block"), ("seen", "allow"), ("seen", "allow")]
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+def test_a_call_the_approver_makes_is_not_marked_unregistered(is_async):
+    ran = []
+
+    def approver(call, decision):
+        ran.append(guard.execute(ToolCall("ask", {}, id="c"), lambda: "ran", Session()))
+        return True
+
+    tools = {"ask": {"require_approval": True}}
+    guard, sink = _guard({"tools": tools})
+    inner_done = []
+    guard.approver = lambda c, d: True if inner_done else (inner_done.append(1), approver(c, d))[1]
+    if is_async:
+        asyncio.run(arun_openai_tool_calls(guard, Session(), [_openai("ask")], {}))
+    else:
+        run_openai_tool_calls(guard, Session(), [_openai("ask")], {})
+    assert ran == ["ran"]
+    actions = [r["action"] for r in sink.records if r["event"] == "tool_decision"]
+    assert actions == ["allow", "block"]
+
+
 def test_unregistered_tool_keeps_the_policys_own_reason_code():
     tools = {"ask": {"require_approval": True, "allow_extra_args": True}}
     policy = {"profile": "monitor", "tools": tools}
     guard, sink = _guard(policy, policy_hook=lambda c, d: False)
-    guard.authorize(ToolCall("ask", {}), Session(), registered=False)
+    run_openai_tool_calls(guard, Session(), [_openai("ask")], {})
     assert _decision(sink)["reason_code"] == "policy.external_deny"
     guard, sink = _guard(policy)
-    guard.authorize(ToolCall("ask", {"a": "../../etc/passwd"}), Session(), registered=False)
+    run_openai_tool_calls(guard, Session(), [_openai("ask", a="../../etc/passwd")], {})
     assert _decision(sink)["reason_code"] == "arg.traversal"
 
 

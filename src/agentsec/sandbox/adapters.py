@@ -17,7 +17,14 @@ from collections.abc import Callable, Iterator, Mapping
 from typing import Any
 
 from agentsec.middleware.redact import redact_text
-from agentsec.sandbox.guard import Decision, Session, ToolDenied, ToolGuard
+from agentsec.sandbox.guard import (
+    _NO_FUNCTION,
+    Decision,
+    Session,
+    ToolDenied,
+    ToolGuard,
+    _scope,
+)
 from agentsec.types import ToolCall
 
 ToolRegistry = Mapping[str, Callable[..., Any]]
@@ -44,7 +51,7 @@ def _failure(exc: Exception) -> tuple[str, bool]:
 
 def _unregistered(decision: Decision) -> tuple[str, bool]:
     missing = "no implementation registered"
-    reason = missing if missing in decision.reasons else decision.message()
+    reason = missing if decision.allowed or missing in decision.reasons else decision.message()
     return f"Tool call refused: {reason}", True
 
 
@@ -64,7 +71,8 @@ def _run(
     fn = registry.get(call.name)
     if fn is None:
         # Still authorize so unknown tools are audited and denied by policy.
-        return _unregistered(guard.authorize(call, session, registered=False))
+        with _scope(_NO_FUNCTION, call):
+            return _unregistered(guard.authorize(call, session))
     try:
         return _to_text(guard.execute(call, fn, session)), False
     except ToolDenied as exc:
@@ -82,7 +90,8 @@ async def _arun(
     """Async form of :func:`_run`."""
     fn = registry.get(call.name)
     if fn is None:
-        return _unregistered(await guard.aauthorize(call, session, registered=False))
+        with _scope(_NO_FUNCTION, call):
+            return _unregistered(await guard.aauthorize(call, session))
     try:
         return _to_text(await guard.aexecute(call, fn, session)), False
     except ToolDenied as exc:

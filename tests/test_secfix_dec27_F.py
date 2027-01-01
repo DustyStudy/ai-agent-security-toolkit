@@ -15,6 +15,7 @@ import pytest
 uvicorn = pytest.importorskip("uvicorn")
 
 from agentsec.gateway import header_timeout_protocol  # noqa: E402
+from tests._http_helpers import wait_started  # noqa: E402
 from tests.test_gateway import USER, call, gateway  # noqa: E402
 
 # ------------------------------------------------------------------------ r1-F1: CL+TE
@@ -34,8 +35,7 @@ def live(tmp_path):
     server = uvicorn.Server(config)
     thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
     thread.start()
-    while not server.started:
-        thread.join(0.05)
+    wait_started(server, thread)
     try:
         yield sock.getsockname()[1], sink
     finally:

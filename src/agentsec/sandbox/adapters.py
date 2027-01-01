@@ -22,13 +22,12 @@ from agentsec import metrics
 from agentsec.middleware.redact import redact_text
 from agentsec.sandbox.guard import (
     _CALL_ID,
-    _CONVERTED,
-    _NOT_OBJECT,
     Decision,
     Session,
     ToolDenied,
     ToolGuard,
     Verdict,
+    _ConvertedArgs,
     _scope,
 )
 from agentsec.types import ToolCall
@@ -67,11 +66,13 @@ def _tool_name(value: Any) -> str:
 
 
 _NO_NAME = "tool name must be a non-empty string"
+_NOT_OBJECT = "arguments must be an object"
 
 
 def _as_object(guard: ToolGuard, registry: ToolRegistry, call: ToolCall) -> ToolCall:
     """``profile: monitor`` never blocks, so arguments ``dict()`` accepts (``""``, ``[]``, pairs)
-    become the object the tool gets, and the guard judges that. Any other ``call`` as it is."""
+    become the object the tool gets, which the guard's data-flow checks can read. The guard still
+    records the call as malformed. Any other ``call`` is returned as it is."""
     if (
         isinstance(call.arguments, Mapping)
         or not guard.policy.monitor
@@ -80,7 +81,7 @@ def _as_object(guard: ToolGuard, registry: ToolRegistry, call: ToolCall) -> Tool
     ):
         return call
     try:
-        arguments = dict(call.arguments)
+        arguments = _ConvertedArgs(call.arguments)
     except (TypeError, ValueError):
         return call
     if not all(isinstance(key, str) for key in arguments):
@@ -128,7 +129,7 @@ def _run(
 ) -> tuple[str, bool]:
     """Return ``(content, is_error)``. Denials become error text the model can read."""
     session = session or guard.default_session
-    raw, call = call, _as_object(guard, registry, call)
+    call = _as_object(guard, registry, call)
     why = _malformed(registry, call)
     fn = registry.get(call.name)
     if fn is None:
@@ -139,8 +140,7 @@ def _run(
     try:
         if why is not None:
             raise ToolDenied(_refuse(guard, session, call, why))
-        with _scope(_CONVERTED, None if call is raw else call):
-            return _to_text(guard.execute(call, fn, session)), False
+        return _to_text(guard.execute(call, fn, session)), False
     except ToolDenied as exc:
         return _refusal(exc)
     except Exception as exc:  # noqa: BLE001 - tool failures are reported to the model, not raised
@@ -155,7 +155,7 @@ async def _arun(
 ) -> tuple[str, bool]:
     """Async form of :func:`_run`."""
     session = session or guard.default_session
-    raw, call = call, _as_object(guard, registry, call)
+    call = _as_object(guard, registry, call)
     why = _malformed(registry, call)
     fn = registry.get(call.name)
     if fn is None:
@@ -165,8 +165,7 @@ async def _arun(
     try:
         if why is not None:
             raise ToolDenied(await asyncio.to_thread(_refuse, guard, session, call, why))
-        with _scope(_CONVERTED, None if call is raw else call):
-            return _to_text(await guard.aexecute(call, fn, session)), False
+        return _to_text(await guard.aexecute(call, fn, session)), False
     except ToolDenied as exc:
         return _refusal(exc)
     except Exception as exc:  # noqa: BLE001 - tool failures are reported to the model, not raised

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -292,17 +293,7 @@ def test_policy_learn_does_not_learn_from_converted_input(raw, extra, is_async):
     _anthropic(guard, Session(), [_tool_use("send", raw)], {"send": lambda **kw: "ok"}, is_async)
     (record,) = [r for r in sink.records if r["event"] == "tool_decision"]
     assert (record["action"], record["reason_code"]) == ("log", "tool.malformed")
-    assert len(record["data"]["reasons"]) == 2  # the other reason is kept
     assert learn(sink.records)["tools"] == {}
-
-
-@pytest.mark.parametrize(("name", "code"), [("nope", "tool.undeclared"), ("off", "tool.disabled")])
-def test_another_callers_refusal_does_not_hide_the_policys_reason_in_monitor(name, code):
-    sink = MemorySink()
-    policy = Policy.from_dict({"profile": "monitor", "tools": {"off": {"allow": False}}})
-    guard = ToolGuard(policy, audit=AuditLogger(sink))
-    guard.authorize(ToolCall(name, {}), Session(), refuse="argument check: secret_leak")
-    assert sink.records[-1]["reason_code"] == code
 
 
 @pytest.mark.parametrize("is_async", [False, True])
@@ -360,12 +351,28 @@ class _OldExecute(ToolGuard):
         return await super().aexecute(call, fn, session)
 
 
+class _DropsId(ToolGuard):
+    def authorize(self, call, session=None, refuse=None):
+        return super().authorize(ToolCall(call.name, call.arguments), session, refuse)
+
+    async def aauthorize(self, call, session=None, refuse=None):
+        return await super().aauthorize(ToolCall(call.name, call.arguments), session, refuse)
+
+
+class _OtherThread(ToolGuard):
+    def execute(self, call, fn, session=None):
+        with ThreadPoolExecutor(1) as pool:  # does not copy the context
+            return pool.submit(super().execute, call, fn, session).result()
+
+    async def aexecute(self, call, fn, session=None):  # type: ignore[override]
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(None, super().execute, call, fn, session)
+
+
 @pytest.mark.parametrize("raw", ["", [], [["a", 1]]])
-@pytest.mark.parametrize(
-    ("cls", "is_async"),
-    [(_OldAuthorize, False), (_OldAuthorize, True), (_OldExecute, False), (_OldExecute, True)],
-)
-def test_converted_input_runs_through_a_subclass_with_the_old_signatures(cls, is_async, raw):
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("cls", [_OldAuthorize, _OldExecute, _DropsId, _OtherThread])
+def test_converted_input_through_a_subclass_runs_and_stays_malformed(cls, is_async, raw):
     sink, ran = MemorySink(), []
     policy = Policy.from_dict({"profile": "monitor", "tools": {"send": {"allow_extra_args": True}}})
     guard = cls(policy, audit=AuditLogger(sink))
@@ -377,23 +384,45 @@ def test_converted_input_runs_through_a_subclass_with_the_old_signatures(cls, is
 
 
 @pytest.mark.parametrize("is_async", [False, True])
-def test_the_converted_mark_does_not_deny_a_call_through_an_enforcing_guard(is_async):
-    tools = {"tools": {"send": {}}}
-    second, ran = ToolGuard(Policy.from_dict({"profile": "balanced", **tools})), []
+@pytest.mark.parametrize("raw", ["", [], [["a", 1]]])
+def test_an_enforcing_guard_asked_about_converted_input_refuses_it(raw, is_async):
+    sink, ran = MemorySink(), []
+    tools = {"tools": {"send": {"allow_extra_args": True}}}
+    second = ToolGuard(Policy.from_dict({"profile": "balanced", **tools}), audit=AuditLogger(sink))
 
-    class Mirrored(ToolGuard):  # asks a second guard about the same call first
-        def execute(self, call, fn, session=None):
-            second.execute(call, lambda: ran.append("second"), Session())
-            return super().execute(call, fn, session)
+    class Chained(ToolGuard):  # asks the second guard first and returns its refusal
+        def authorize(self, call, session=None, refuse=None):
+            first = second.authorize(call, Session())
+            return super().authorize(call, session, refuse) if first.allowed else first
 
-        async def aexecute(self, call, fn, session=None):  # type: ignore[override]
-            await second.aexecute(call, lambda: ran.append("second"), Session())
-            return await super().aexecute(call, fn, session)
+        async def aauthorize(self, call, session=None, refuse=None):
+            first = await second.aauthorize(call, Session())
+            return await super().aauthorize(call, session, refuse) if first.allowed else first
 
-    guard = Mirrored(Policy.from_dict({"profile": "monitor", **tools}))
-    registry = {"send": lambda: ran.append("first")}
-    _anthropic(guard, Session(), [_tool_use("send", [])], registry, is_async)
-    assert ran == ["second", "first"]
+    guard = Chained(Policy.from_dict({"profile": "monitor", **tools}))
+    registry = {"send": lambda **kw: ran.append(kw)}
+    (out,) = _anthropic(guard, Session(), [_tool_use("send", raw)], registry, is_async)
+    assert ran == [] and out["is_error"]
+    record = sink.records[-1]
+    assert (record["action"], record["reason_code"]) == ("block", "tool.malformed")
+    assert learn(sink.records)["tools"] == {}
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+def test_the_rest_of_a_batch_runs_after_a_malformed_call_in_monitor(is_async):
+    ran: list[str] = []
+    tools = {"send": {"side_effects": True}, "look": {}}
+    guard = ToolGuard(Policy.from_dict({"profile": "monitor", "tools": tools}))
+    registry = {name: lambda name=name: ran.append(name) for name in tools}
+    calls = [
+        {"id": "1", "function": {"name": "send", "arguments": "[1]"}},
+        {"id": "2", "function": {"name": "look", "arguments": "{}"}},
+    ]
+    if is_async:
+        out = asyncio.run(arun_openai_tool_calls(guard, Session(), calls, registry))
+    else:
+        out = run_openai_tool_calls(guard, Session(), calls, registry)
+    assert ran == ["look"] and len(out) == 2
 
 
 @pytest.mark.parametrize("is_async", [False, True])

@@ -4,6 +4,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Added
+
+- Gateway: every `/mcp` answer carries `x-request-id`, as the model path's answers do. It is the `session_id` of that request's `gateway_mcp_request` audit record.
+
 ### Security
 
 - Gateway `/mcp`: with `state.url` set, the data-flow records (`returns_sensitive`, `dataflow.dlp_results`, `flow.value_labels`) are kept in the state store, as taint already was. Before, a restart or another replica did not know what a user had read, so a `public_sink` tool without `side_effects` accepted a value it should have refused. **Behaviour change:** a restart no longer clears these records, including a user's "too much was recorded" state; see [Clearing a gateway user](docs/STATE.md#clearing-a-gateway-user). Upgrade every replica that shares a store: an older one neither writes nor reads the records. Run Redis with `maxmemory-policy noeviction`. Without `state.url` nothing changes.
@@ -16,6 +20,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 ### Fixed
 
 - LiteLLM plugin: a tool call with malformed arguments (not JSON, not an object, a repeated key) no longer writes `tool_request` and `tool_decision`. The call was withheld, but `tool_decision` could say `allow`, or `would_block: true` under a policy file with `profile: monitor`, so `policy-learn` could learn from it and `policy-replay` counted it as allowed. `litellm_tool_call_malformed` records the refusal, as on the gateway, without the arguments; a secret in them, or arguments too long to scan, is now also recorded, in `litellm_tool_call_output_violation`. Because the guard no longer sees such a call, it writes no `dlp_match`, looks up no host from its URLs, and in monitor mode does not count toward limits or taint the calls after it. Searches that read refusals from `tool_decision` should also read `litellm_tool_call_malformed`. What is delivered does not change.
+- Gateway: under `mode: enforce` with a tool policy that sets `profile: monitor`, a tool call with a secret or protected string in its arguments is let through, but `gateway_tool_call_output_violation` said `action: block` and `enforced: true`. It now says `action: log`, `would_block: true` and `enforced: false`; a malformed call is still withheld and recorded as a block. The LiteLLM plugin had the same fault for a secret, in `litellm_tool_call_output_violation`, when `agentsec_mode` is not set. Which calls are let through does not change.
 - Gateway `/readyz` (`monitor_groups`) and the metric `agentsec_gateway_monitor_groups` also count a group with `mode: enforce` whose tool policy sets `profile: monitor`. Before, they showed no such group, although calls its tool policy refuses were not blocked outside `/mcp`. The example alert `AgentsecGatewayMonitorMode` can fire for these groups after the upgrade.
 - GitHub Action: `bedrock:` targets work. For them the action now installs boto3 from a hash-pinned lock (`requirements/requirements-bedrock.txt`); before, boto3 was missing and the job failed. The job still supplies the AWS credentials.
 - The Envoy example (`examples/deploy/envoy-istio`) starts again: its PDP exited because it could not write its audit chain key to a read-only home. The example now runs Envoy 1.40.

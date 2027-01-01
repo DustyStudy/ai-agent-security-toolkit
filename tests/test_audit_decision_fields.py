@@ -166,6 +166,51 @@ def test_gateway_records_say_what_was_decided(tmp_path, case, mode):
     check_exports(sink.records, mode)
 
 
+@pytest.mark.parametrize("stream", [False, "buffer", "holdback"])
+@pytest.mark.parametrize("policy_profile", ["balanced", "monitor"])
+def test_a_secret_in_a_call_is_a_block_only_if_the_call_was_withheld(
+    tmp_path, monkeypatch, policy_profile, stream
+):
+    """A tool policy's own ``profile: monitor`` lets the call out under ``mode: enforce`` too."""
+    monkeypatch.setenv("AGENTSEC_ALLOW_MONITOR", "1")
+    (tmp_path / "tools.yaml").write_text(
+        f"version: 1\nprofile: {policy_profile}\ntools:\n  search: {{}}\n"
+    )
+    extra = "policy: tools.yaml\n" + (HOLDBACK if stream == "holdback" else "")
+    secret = fake_aws_key()
+    message = _model_calls("search", json.dumps({"q": secret}))
+    if stream == "holdback":
+        app, sink = app_for(tmp_path, FakeStream([], tool_calls=message["tool_calls"]), extra)
+    else:
+        app, sink = gateway(tmp_path, FakeUpstream(message), extra=extra)
+    status, out = call(app, body=chat(stream=bool(stream)))
+    assert status == 200
+    delivered = policy_profile == "monitor"
+    assert (secret in (out if stream else json.dumps(out))) == delivered
+    mode = "monitor" if delivered else "enforce"
+    record = one(sink.records, "gateway_tool_call_output_violation")
+    assert top(record) == expected("dlp.secret", mode)
+    assert record["data"]["enforced"] is not delivered
+    assert top(one(sink.records, "tool_decision")) == expected("dlp.secret", mode)
+    check_exports(sink.records, mode)
+
+
+def test_a_malformed_call_with_a_secret_is_a_block_under_a_monitor_policy(tmp_path, monkeypatch):
+    """``mode: enforce`` withholds a call nobody can parse, whatever the tool policy's profile."""
+    monkeypatch.setenv("AGENTSEC_ALLOW_MONITOR", "1")
+    (tmp_path / "tools.yaml").write_text("version: 1\nprofile: monitor\ntools: {}\n")
+    secret = fake_aws_key()
+    message = _model_calls("search", json.dumps([secret]))  # not an object: malformed
+    app, sink = gateway(tmp_path, FakeUpstream(message), extra="policy: tools.yaml\n")
+    _, out = call(app, body=chat())
+    assert secret not in json.dumps(out)
+    for event, code in (
+        ("gateway_tool_call_output_violation", "dlp.secret"),
+        ("gateway_tool_call_malformed", "tool.malformed"),
+    ):
+        assert top(one(sink.records, event)) == expected(code, "enforce"), event
+
+
 @pytest.mark.parametrize("mode", ["enforce", "monitor"])
 def test_a_remote_image_is_a_block_in_monitor_mode_too(tmp_path, mode):
     """Refused in both modes. In monitor mode it is the reason, not the injection before it,
@@ -582,6 +627,23 @@ def test_litellm_does_not_ask_the_guard_about_a_malformed_call(
     records = _records(tmp_path)
     assert top(one(records, "tool_decision")) == ("allow", None, None)  # the good call's
     assert top(one(records, "litellm_tool_call_malformed")) == expected("tool.malformed", mode)
+
+
+def test_litellm_secret_in_a_call_a_monitor_policy_let_out_is_would_block(
+    setup,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+):
+    """Without ``agentsec_mode`` the mode is enforce, whatever ``profile`` the policy file sets."""
+    monkeypatch.setenv("AGENTSEC_ALLOW_MONITOR", "1")
+    checker = setup("version: 1\nprofile: monitor\ntools:\n  search: {}\n")
+    assert checker.enforce
+    body, answer, want = LITELLM["secret in a call"]
+    assert _check(checker, json.loads(json.dumps(body)), answer)  # delivered
+    records = _records(tmp_path)
+    for event, code in want.items():
+        assert top(one(records, event)) == expected(code, "monitor"), event
+    check_exports(records, "monitor")
 
 
 @pytest.mark.parametrize("mode", ["enforce", "monitor"])

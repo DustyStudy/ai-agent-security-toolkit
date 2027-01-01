@@ -11,7 +11,7 @@ People can approve gateway MCP calls in Slack or Teams. This is also the first c
 ### Upgrade notes
 
 - **Container users coming from 1.3.0 get the 1.4.0 changes too.** Read the [1.4.0 upgrade notes](#140---2027-01-01) first, above all: upgrade every replica that shares a store together.
-- **`WebhookApprover`: an answer must come from the approval page.** One sent from another site's page is refused with 403. A reverse proxy in front of it must keep the `Origin` and `Sec-Fetch-Site` headers as the browser sent them, and `public_url` must be the address the approver opens.
+- **`WebhookApprover`: an answer must come from the approval page.** One sent from another site's page, or without the headers that show where it came from, is refused with 403. A script that posts answers must send `Origin`. A reverse proxy in front of it must pass the `Origin` and `Sec-Fetch-Site` headers as the browser sent them, and `public_url` must be the address the approver opens.
 - **`WebhookApprover`: `timeout_s` now includes the time the chat message takes to send.**
 
 ### Added
@@ -2205,7 +2205,8 @@ Tagged but never released; use 0.4.1.
 ### Security
 - Closed bypasses found in a security review of the toolkit (see the commit history for details).
 
-[Unreleased]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v1.4.0...HEAD
+[Unreleased]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v1.5.0...HEAD
+[1.5.0]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v1.4.0...v1.5.0
 [1.4.0]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v1.1.0...v1.2.0

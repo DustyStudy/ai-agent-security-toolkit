@@ -263,9 +263,11 @@ class WebhookApprover:
         if sites:  # a browser; what another site cannot set
             return bool(sites == ["same-origin"])
         ours = urlsplit(self._public)
-        return all(
+        # Neither header: a proxy dropped them, so nothing shows where the form came from.
+        origins = headers.get_all("Origin") or []
+        return bool(origins) and all(
             (o.scheme, o.netloc.lower()) == (ours.scheme, ours.netloc.lower())
-            for o in map(urlsplit, headers.get_all("Origin") or [])
+            for o in map(urlsplit, origins)
         )
 
     def _may_answer(self, who: str | None) -> bool:

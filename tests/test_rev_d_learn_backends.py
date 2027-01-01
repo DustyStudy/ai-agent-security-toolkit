@@ -232,7 +232,9 @@ def _post(ap: WebhookApprover, answer: str) -> tuple[str, Any]:
 
     host, port = ap.address
     req = urllib.request.Request(
-        f"http://{host}:{port}/approval/t", data=f"answer={answer}".encode()
+        f"http://{host}:{port}/approval/t",
+        data=f"answer={answer}".encode(),
+        headers={"Sec-Fetch-Site": "same-origin"},
     )
     with urllib.request.urlopen(req, timeout=10) as resp:  # noqa: S310 - local test server
         return resp.read().decode(), resp.headers

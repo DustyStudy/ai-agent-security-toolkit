@@ -74,8 +74,9 @@ def free_port():
         return s.getsockname()[1]
 
 
-def post(link, answer, user="carol", **browser):
+def post(link, answer, user="carol", browser=None):
     """The approver's browser behind the SSO proxy. ``(status, page)``."""
+    browser = {"Sec-Fetch-Site": "same-origin"} if browser is None else browser
     sso = {"X-Auth-Request-User": user, "X-Agentsec-Proxy-Secret": SECRET, **browser}
     req = urllib.request.Request(link, data=f"answer={answer}".encode(), headers=sso)
     try:
@@ -493,6 +494,7 @@ def test_a_call_cancelled_after_it_was_sent_is_on_record(tmp_path, monkeypatch):
         ({"Sec-Fetch-Site": "same-site"}, 403),
         ({"Origin": "https://evil.example"}, 403),
         ({"Origin": "null"}, 403),
+        ({}, 403),  # a proxy dropped both headers
         ({"Sec-Fetch-Site": "same-origin", "Origin": "null"}, 200),
     ],
 )
@@ -502,7 +504,7 @@ def test_another_site_cannot_answer_with_the_approvers_cookie(
     got = []
 
     def forged(bench, link):
-        got.append(post(link, "approve", **browser)[0])
+        got.append(post(link, "approve", browser=browser)[0])
         post(link, "deny")
 
     b = Bench(tmp_path, monkeypatch, forged)

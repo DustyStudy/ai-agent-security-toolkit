@@ -80,6 +80,11 @@ def _link(approver: WebhookApprover) -> str:
     return re.search(r"(http://\S+/approval/\S+)", text).group(1)  # type: ignore[union-attr]
 
 
+def _press(link: str, data: bytes) -> Any:
+    own = {"Sec-Fetch-Site": "same-origin"}  # a button on the approval page
+    return urllib.request.urlopen(urllib.request.Request(link, data=data, headers=own))
+
+
 def _ask(approver: WebhookApprover, call: ToolCall) -> dict[str, Any]:
     out: dict[str, Any] = {}
     decision = ToolGuard(Policy.from_dict({"tools": TOOLS})).evaluate(call)
@@ -96,19 +101,19 @@ def test_webhook_approver_needs_a_post_and_keeps_args_out_of_chat(approver):
     assert "SECRET-BODY" not in approver.posted[0]["text"]  # type: ignore[attr-defined]
     page = urllib.request.urlopen(link).read().decode()  # a link preview: GET only
     assert "SECRET-BODY" not in page and "Approve" not in page  # previews see nothing
-    page = urllib.request.urlopen(link, data=b"answer=view").read().decode()
+    page = _press(link, b"answer=view").read().decode()
     assert "SECRET-BODY" in page and "Approve" in page
     assert out["thread"].is_alive()  # neither answered
-    urllib.request.urlopen(link, data=b"answer=approve").read()
+    _press(link, b"answer=approve").read()
     out["thread"].join(LIVE_S)
     assert out["answer"] is True
     with pytest.raises(urllib.error.HTTPError):  # single use
-        urllib.request.urlopen(link, data=b"answer=approve")
+        _press(link, b"answer=approve")
 
 
 def test_webhook_approver_deny_and_timeout(approver):
     out = _ask(approver, _call("send_mail", to="bob", body="x"))
-    urllib.request.urlopen(_link(approver), data=b"answer=deny").read()
+    _press(_link(approver), b"answer=deny").read()
     out["thread"].join(LIVE_S)
     assert out["answer"] is False
     approver.timeout_s = 0.2

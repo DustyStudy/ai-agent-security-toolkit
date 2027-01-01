@@ -1370,7 +1370,7 @@ class ToolGuard:
         session = session or self.default_session
         call = self._snapshot(call)
         cid = uuid.uuid4().hex
-        with _scope(_HANDOFF, cid):
+        with _scope(_HANDOFF, cid), _scope(_NO_FUNCTION, None):  # this call has one
             decision = self.authorize(call, session)
         if not decision.allowed:
             raise ToolDenied(decision)
@@ -1413,7 +1413,7 @@ class ToolGuard:
         session = session or self.default_session
         call = self._snapshot(call)
         cid = uuid.uuid4().hex
-        with _scope(_HANDOFF, cid):
+        with _scope(_HANDOFF, cid), _scope(_NO_FUNCTION, None):  # this call has one
             decision = await self.aauthorize(call, session, refuse)
         if not decision.allowed:
             raise ToolDenied(decision)

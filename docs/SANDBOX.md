@@ -280,7 +280,7 @@ A path argument without its own `roots` gets the folder rules. One with its own 
 
 `monitor` uses the strict settings but never blocks: every call runs, the approver is never asked, and a call that would have been refused or asked about is audited with `action: log`, `would_block: true` and its `reason_code`. Roll out with `monitor`, check the log with `agentsec policy-replay`, then switch to `balanced`. A `Policy` built in Python code (not `from_dict`/`from_yaml`) gets no profile.
 
-These calls are recorded as `block` under `monitor` too: a tool missing from the registry of the `run_*`/`arun_*` helpers (`tool.unregistered`, or the policy's own code), and arguments that are not an object when a data-flow check must read them (`tool.malformed`).
+These calls are recorded as `block` under `monitor` too: a tool missing from the registry of the `run_*`/`arun_*` helpers (`tool.unregistered`, or the policy's own code), and arguments that are not an object, passed directly to `ToolGuard`, when a data-flow check must read them (`tool.malformed`).
 
 Every decision has `action` (`allow | log | ask | block`), `reason_code` (`tool.undeclared`, `arg.ssrf`, `taint.side_effects`, `budget.rate_limited`, `approval.refused`, ...) and a one-line `remediation`; the `tool_decision` audit record carries the first two.
 

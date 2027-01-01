@@ -128,6 +128,43 @@ def test_a_call_the_approver_makes_is_not_marked_unregistered(is_async):
     assert actions == ["allow", "block"]
 
 
+class _Nesting(ToolGuard):
+    """Before its own answer, it runs the same tool (same name and id) through a guard, and asks
+    about that tool under another id."""
+
+    ran: list[str] = []
+
+    def authorize(self, call, session=None, refuse=None):
+        other = ToolGuard(self.policy)
+        self.ran.append(other.execute(call, lambda: "sync", Session()))
+        assert other.authorize(ToolCall(call.name, {}, id="other"), Session()).allowed
+        return super().authorize(call, session, refuse)
+
+    async def aauthorize(self, call, session=None, refuse=None):
+        self.ran.append(await ToolGuard(self.policy).aexecute(call, lambda: "async", Session()))
+        return await super().aauthorize(call, session, refuse)
+
+
+def test_a_call_with_a_function_runs_inside_the_check_of_one_without():
+    guard = _Nesting(Policy.from_dict({"tools": {"fetch": {}}}), audit=AuditLogger(MemorySink()))
+    guard.ran = []
+    run_openai_tool_calls(guard, Session(), [_openai("fetch")], {})
+    asyncio.run(arun_openai_tool_calls(guard, Session(), [_openai("fetch")], {}))
+    assert guard.ran == ["sync", "async"]
+
+
+def test_an_approver_that_raises_leaves_a_block_record_for_an_unregistered_tool():
+    def approver(call, decision):
+        raise RuntimeError
+
+    guard, sink = _guard({"tools": {"ask": {"require_approval": True}}}, approver=approver)
+    run_openai_tool_calls(guard, Session(), [_openai("ask")], {})
+    assert (_decision(sink)["action"], _decision(sink)["reason_code"]) == (
+        "block",
+        "approval.failed",
+    )
+
+
 def test_unregistered_tool_keeps_the_policys_own_reason_code():
     tools = {"ask": {"require_approval": True, "allow_extra_args": True}}
     policy = {"profile": "monitor", "tools": tools}

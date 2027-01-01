@@ -19,6 +19,10 @@ You receive agentsec's records and need to trust them, alert on them and investi
 - Honeytoken hits (`agentsec honeytoken`) are high-signal: a planted value left the agent.
 - A broken chain, a missing checkpoint or an unanchored log is a finding, not a formatting problem.
 
+## Stop something
+
+[Emergency stop](../EMERGENCY_STOP.md): stop a tool, a user or an MCP server at the gateway, and find out which calls had already run.
+
 ## Know the limits
 
 The audit log proves records were not altered after the fact; it cannot prove the agent host was not compromised before a record was written. Write the log where the agent cannot, or send it to a PDP.

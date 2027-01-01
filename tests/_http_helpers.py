@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import re
 import socket
+import threading
+import time
+from typing import Any
 
 
 def status_lines(data: bytes) -> list[bytes]:
@@ -19,3 +22,17 @@ def connect(address: tuple[str, int], timeout: float) -> socket.socket:
         return socket.create_connection(address, timeout=timeout)
     except TimeoutError:
         return socket.create_connection(address, timeout=timeout)
+
+
+def wait_started(server: Any, thread: threading.Thread, timeout: float = 30.0) -> None:
+    """Wait until the uvicorn ``server`` run by ``thread`` is up. Fail at once if the thread
+    died; pytest then reports the thread's own exception as a warning on the test."""
+    deadline = time.monotonic() + timeout
+    while not server.started and thread.is_alive() and time.monotonic() < deadline:
+        thread.join(0.05)
+    if not server.started:
+        died = not thread.is_alive()
+        server.should_exit = True
+        raise AssertionError(
+            "the server thread died at start" if died else f"no server after {timeout:g} s"
+        )

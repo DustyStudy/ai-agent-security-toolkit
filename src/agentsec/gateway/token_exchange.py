@@ -42,7 +42,7 @@ class CredentialRefused(Exception):
 
 
 # (settings, the caller's assertion, scope) -> an access token
-Exchange = Callable[[TokenExchangeSettings, str | None, str], Awaitable[str]]
+Exchange = Callable[[TokenExchangeSettings, str | None, str], Awaitable[tuple[str, str]]]
 
 
 async def exchange(
@@ -51,8 +51,9 @@ async def exchange(
     scope: str,
     *,
     transport: httpx2.AsyncBaseTransport | None = None,
-) -> str:
-    """An access token for the user ``assertion`` names, limited to ``scope``."""
+) -> tuple[str, str]:
+    """An access token for the user ``assertion`` names, limited to ``scope``, and the scope
+    that was granted."""
     import httpx2
 
     if not assertion:
@@ -111,7 +112,7 @@ async def exchange(
     return _checked(answer, assertion, scope)
 
 
-def _checked(answer: dict[str, object], assertion: str, scope: str) -> str:
+def _checked(answer: dict[str, object], assertion: str, scope: str) -> tuple[str, str]:
     token, kind = answer.get("access_token"), answer.get("token_type")
     if not isinstance(kind, str) or kind.lower() != "bearer":
         raise CredentialRefused("the token service sent no bearer token")
@@ -126,4 +127,4 @@ def _checked(answer: dict[str, object], assertion: str, scope: str) -> str:
     granted = answer.get("scope", scope)  # RFC 8693: left out when it is what was asked for
     if not isinstance(granted, str) or not set(granted.split()) <= set(scope.split()):
         raise CredentialRefused("the token service granted more than was asked for")
-    return token
+    return token, granted

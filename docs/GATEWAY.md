@@ -165,7 +165,7 @@ mcp: {require_pins: true}   # refuse to start while an upstream (jira, here) has
 
 ### A credential per caller
 
-With `auth`, every caller reaches the upstream with the same token, so the upstream cannot tell them apart and a mistake in the tool policy exposes all that token can reach. With `token_exchange` the gateway holds no token for the upstream. For each request it trades the caller's own assertion at your token service (OAuth 2.0 Token Exchange, [RFC 8693](https://www.rfc-editor.org/rfc/rfc8693)) for a short-lived token that names the user, this upstream and a scope. The upstream can then enforce which customer and record the user may touch.
+With `auth`, every caller reaches the upstream with the same token, so the upstream cannot tell them apart and a mistake in the tool policy exposes all that token can reach. With `token_exchange` the gateway holds no token for the upstream. For each listing and each call it trades the caller's own assertion at your token service (OAuth 2.0 Token Exchange, [RFC 8693](https://www.rfc-editor.org/rfc/rfc8693)) for a short-lived token that names the user, this upstream and a scope. The upstream can then enforce which customer and record the user may touch.
 
 ```yaml
 identity: {mode: proxy_jwt, proxy_jwt: {...}}   # required: plain headers hold no proof of the user
@@ -182,11 +182,11 @@ mcp_upstreams:
       tool_scopes: {close_ticket: tickets.close}   # the upstream's own tool names
 ```
 
-- **When.** Each tool call gets its own token after the policy, and a person's answer if it needs one, allowed it. Listing the tools gets one too. Nothing is cached, so plan for one request to the token service per call and per listing.
-- **Fail closed.** If the service refuses, fails, takes over 10 seconds, grants a scope that was not asked for or returns the assertion itself, nothing is sent. `gateway_mcp_call` then has `reason_code: identity.no_upstream_credential`. There is no shared token to fall back to, and a config with both is refused.
+- **When.** Each tool call gets its own token after the policy, and a person's answer if it needs one, allowed it. Listing the tools gets one too. Nothing is cached, so plan for one request to the token service per call and per listing (some clients list before each call). When a session with an upstream is closed, the request that ends it carries the token of the listing that opened it.
+- **Fail closed.** If the service refuses, fails, takes over 10 seconds, says it granted a scope that was not asked for or returns the assertion itself, nothing is sent. For a call, `gateway_mcp_call` then has `reason_code: identity.no_upstream_credential`; for a listing, the caller sees no tools of this upstream and `gateway_mcp_upstream_error` has the reason. There is no shared token to fall back to, and a config with both is refused.
 - **What the upstream must do.** Check the signature, audience, expiry and scope of the token on every request, and the customer or record against the user it names. The gateway cannot see whether it does: test with two customers' accounts that neither can reach the other's records.
 - **What the token service must do.** Keep the tokens short-lived: the gateway does not check how long one lasts. Accept your proxy's assertion as a subject token, and let the gateway's client ask for these audiences and scopes only. An assertion that expires while a person decides on an approval is refused, and the call must be made again.
-- **Audit.** An allowed `gateway_mcp_call` has `data.credential_scope`. Tokens are never logged.
+- **Audit.** An allowed `gateway_mcp_call` has the granted scope in `data.credential_scope`. A call that the upstream refused is a `gateway_mcp_upstream_error` with `data.tool` and the same field. Tokens are never logged.
 - **Not covered.** Token services that offer only another grant (Microsoft Entra's on-behalf-of flow), and binding a token to the arguments of one call.
 
 If your token service cannot do this, give each customer its own `mcp_upstreams` entry with its own `auth` token, and list only that entry in the customer's group (`mcp: [tickets-acme]`).

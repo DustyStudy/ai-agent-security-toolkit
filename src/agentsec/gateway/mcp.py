@@ -45,7 +45,13 @@ from agentsec.gateway.mcp_flow import FlowSession, user_hash
 from agentsec.gateway.names import name_key, owner_key
 from agentsec.gateway.outbound import join_budget
 from agentsec.gateway.policyset import GroupPolicy, PolicySet
-from agentsec.gateway.token_exchange import BEARER, CredentialRefused, Exchange, exchange
+from agentsec.gateway.token_exchange import (
+    BEARER,
+    TIMEOUT_S,
+    CredentialRefused,
+    Exchange,
+    exchange,
+)
 from agentsec.integrations.litellm_policy import Stop as _Stop
 from agentsec.integrations.litellm_policy import cross_matches as _cross_matches
 from agentsec.integrations.mcp import (
@@ -211,7 +217,7 @@ def _capped_transport(httpx2: Any, inner: Any, max_bytes: int, exchanged: bool =
                     # offer: it would reconnect with the first listing's token for as long as the
                     # connection lasts. 405 is how a server says it has none.
                     return httpx2.Response(405, request=request)
-                if (token := BEARER.get()) is None:  # a bug here or in the SDK: nothing goes out
+                if (token := BEARER.get()) is None:  # opened without a credential: nothing goes out
                     return httpx2.Response(401, request=request)
                 request.headers["Authorization"] = f"Bearer {token}"
             try:
@@ -738,14 +744,15 @@ class McpGateway:
             raise
 
     async def _credential(self, caller: Caller, upstream: str, tool: str | None = None) -> str:
-        """Get the caller a credential for what this task sends next. Returns its scope, empty
-        for an upstream that has one shared token or none."""
+        """Get the caller a credential for what this task sends next. Returns the scope it was
+        granted, empty for an upstream that has one shared token or none."""
         settings = self._config.mcp_upstreams[upstream].token_exchange
         if settings is None:
             return ""
         scope = settings.scope if tool is None else settings.tool_scopes.get(tool, settings.scope)
-        BEARER.set(await self._exchange(settings, caller.assertion, scope))
-        return scope
+        token, granted = await self._exchange(settings, caller.assertion, scope)
+        BEARER.set(token)
+        return granted
 
     async def _connect(
         self, caller: Caller, state: _State, rev: Rev, name: str, wire: Wire
@@ -802,13 +809,14 @@ class McpGateway:
         current = _CALL.get()
 
         async def once() -> Any:
-            # After every check and a person's answer: a refused call never gets a credential.
-            current.scope = await self._credential(current.caller, upstream, tool) or None
             if current.approved_by is not None and current.caller.gone.is_set():
                 raise ApprovalVoid("the client is gone")
             current.sent = True
             return await call(current.approved_by is not None)
 
+        # After every check and a person's answer: a refused call never gets a credential. It has
+        # its own time limit: a slow token service says nothing about the upstream.
+        current.scope = await self._credential(current.caller, upstream, tool) or None
         self._calling[upstream] += 1
         try:
             return await asyncio.wait_for(once(), self._config.upstream_timeout_s)
@@ -1052,10 +1060,13 @@ class McpGateway:
                 record = functools.partial(guard.record_result, name, seen, state.session)
                 return self._screen(raw, caller.gp, name, log, record)
 
+            own = self._config.mcp_upstreams[upstream].token_exchange is not None
             with state.connections[rev, upstream].calling():
                 result = await asyncio.wait_for(
                     client.call_tool(name, arguments, refuse=refuse, deliver=deliver),
-                    self._config.upstream_timeout_s + self._config.approval_wait_s,
+                    self._config.upstream_timeout_s
+                    + self._config.approval_wait_s
+                    + (TIMEOUT_S if own else 0),
                 )
         except ToolDenied as e:
             state.audit.log(
@@ -1099,6 +1110,12 @@ class McpGateway:
                 upstream=upstream,
                 error=_reason(e),
                 **({"tool": name, "sent": unknown, **tie} if tie else {}),
+                # The upstream keeping one customer from another's record ends here.
+                **(
+                    {"tool": name, "credential_scope": current.scope}
+                    if current is not None and current.scope
+                    else {}
+                ),
             )
             if unknown:
                 return self._error(

@@ -696,13 +696,13 @@ def _token_exchange(upstream: dict[str, Any], where: str) -> TokenExchangeSettin
     kind = s.get("subject_token_type", "jwt")
     if kind not in ("jwt", "access_token", "id_token"):
         raise ConfigError(f"{where}.subject_token_type must be jwt, access_token or id_token")
-    tools = s.get("tool_scopes", {})
+    tools, prefix = s.get("tool_scopes", {}), where.split(".")[1] + NAMESPACE
     if not isinstance(tools, dict):
         raise ConfigError(f"{where}.tool_scopes must map tool names to scopes")
     for key, scope in [("scope", s.get("scope")), *tools.items()]:
         if not isinstance(key, str) or not isinstance(scope, str) or not _SCOPE.fullmatch(scope):
             raise ConfigError(f"{where}: the scope for {key!r} must be space-separated scopes")
-        if NAMESPACE in key:
+        if key.startswith(prefix):
             raise ConfigError(f"{where}.tool_scopes takes the upstream's tool names, not {key!r}")
     return TokenExchangeSettings(
         url=url,

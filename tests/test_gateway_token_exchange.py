@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import json
 import time
 from types import SimpleNamespace
@@ -28,6 +29,7 @@ from agentsec.gateway import mcp as gwmcp  # noqa: E402
 from agentsec.gateway.config import TokenExchangeSettings  # noqa: E402
 from agentsec.gateway.token_exchange import CredentialRefused, exchange  # noqa: E402
 from agentsec.middleware.audit import MemorySink  # noqa: E402
+from tests.test_gateway_approvals import Bench, post  # noqa: E402
 from tests.test_gateway_mcp import run, serving, text  # noqa: E402
 from tests.test_l1_proxy_jwt import AUD, HEADER, ISS, JWKS, RSA_KEY, Fetcher, token  # noqa: E402
 
@@ -188,7 +190,7 @@ def stack(request, tmp_path, monkeypatch):
         app = Gateway(load_config(tmp_path / "gateway.yaml"), sink=sink, jwks_fetch=Fetcher(JWKS))
         with serving(app) as gateway:
             yield SimpleNamespace(
-                url=gateway, upstream=url, broker=broker, tickets=tickets, sink=sink
+                app=app, url=gateway, upstream=url, broker=broker, tickets=tickets, sink=sink
             )
 
 
@@ -213,6 +215,11 @@ def test_one_tenant_cannot_touch_the_other(stack):
     assert text(call(stack, "bob", "close", "globex-2")) == "closed globex-2"
     assert call(stack, "bob", "read", "acme-1").is_error
     assert stack.tickets.closed == ["acme-1", "globex-2"]
+    errors = [r["data"] for r in stack.sink.records if r["event"] == "gateway_mcp_upstream_error"]
+    assert [(e["tool"], e["credential_scope"]) for e in errors] == [
+        ("tickets__close", "tickets.close"),
+        ("tickets__read", "tickets.read"),
+    ]
 
     # Not because of anything in the gateway: alice's own credential, taken to the server.
     stolen = next(s.token for s in stack.tickets.seen if s.user == "alice" and s.id == "acme-1")
@@ -293,8 +300,49 @@ def test_no_credential_means_no_call(stack):
 
 
 def test_a_call_the_policy_refuses_never_gets_a_credential(stack):
-    assert call(stack, "alice", "delete", "acme-1").is_error
-    assert {a["scope"] for a in stack.broker.asked} <= {"tickets.read"}
+    async def main():
+        async with client(stack.url, "alice") as c:
+            await c.list_tools()
+            return await c.call_tool("tickets__close", {"id": 7})  # the policy wants a string
+
+    assert "denied by policy" in text(run(main()))
+    assert {a["scope"] for a in stack.broker.asked} == {"tickets.read"}
+
+
+def test_a_credential_is_asked_for_only_after_a_persons_answer(tmp_path, monkeypatch):
+    for button in ("approve", "deny"):
+        order = []
+
+        def answer(bench, link, button=button, order=order):
+            order.append("asked")
+            post(link, button)
+
+        (tmp_path / button).mkdir()
+        b = Bench(tmp_path / button, monkeypatch, answer)
+
+        async def credential(caller, upstream, tool=None, order=order):
+            order.extend([tool] if tool else [])
+            return ""
+
+        b.app._mcp._credential = credential
+        assert b.write().is_error is (button == "deny")
+        assert order == (["asked", "send"] if button == "approve" else ["asked"])
+
+
+def test_a_slow_token_service_is_not_an_upstream_error(stack, monkeypatch):
+    async def slow(*_):
+        await asyncio.sleep(0.3)
+        raise CredentialRefused("slow")
+
+    async def main():
+        async with client(stack.url, "alice") as c:
+            await c.list_tools()
+            mcp = stack.app._mcp
+            mcp._config = dataclasses.replace(mcp._config, upstream_timeout_s=0.1)
+            mcp._exchange = slow
+            return await c.call_tool("tickets__close", {"id": "acme-1"})
+
+    assert "no credential" in text(run(main()))
 
 
 def test_a_request_sent_without_a_credential_never_leaves():
@@ -365,7 +413,10 @@ def test_a_good_answer_and_a_dead_service(monkeypatch):
     def dead(request):
         raise httpx2.ConnectError("secret detail")
 
-    assert run(exchange(SETTINGS, "jwt", "a b", transport=httpx2.MockTransport(good))) == "minted"
+    assert run(exchange(SETTINGS, "jwt", "a b", transport=httpx2.MockTransport(good))) == (
+        "minted",
+        "a",
+    )
     with pytest.raises(CredentialRefused, match=r"failed \(ConnectError\)"):
         run(exchange(SETTINGS, "jwt", "a", transport=httpx2.MockTransport(dead)))
     with pytest.raises(CredentialRefused, match="no assertion"):

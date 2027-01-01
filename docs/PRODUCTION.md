@@ -35,6 +35,8 @@ Use test accounts and synthetic data on the network paths employees will use. Re
 | Replica failover (several replicas) | With a shared `state.url`, read a sensitive value through one replica, stop it, and send the value to a `public_sink` tool on another. Confirm a denial and no downstream call (`accept.sh failover`). 1.3.0 and older fail this. |
 | Rollback | Restore a compatible approved image in staging. For signed bundles, reissue the approved policy at a higher revision so rollback protection stays active. Verify that the audit trail remains verifiable across the restart. |
 
+To stop a tool, a user or a server during an incident, follow [Emergency stop](EMERGENCY_STOP.md), and rehearse it here first.
+
 ## Several gateway replicas
 
 Run the gateway as a StatefulSet from `deploy/helm/agentsec-gateway` (per-replica volume, locked-down pod, sidecar slot for the auth proxy, optional NetworkPolicy and PDB). Set `state.url` so MCP taint and data-flow records survive a failover ([STATE.md](STATE.md)). Set `shared_state.redis` so per-user rate limits, concurrency and token budgets are shared; if Redis does not answer the gateway fails closed (503 `shared_state_unavailable`). Each replica writes its own audit chain, named by `shared_state.replica_id`, `AGENTSEC_REPLICA_ID` or the host name; with Redis the id is leased so two live replicas never share a chain, and `/readyz` returns 503 `replica_lease_lost` if the lease is lost. Verify each replica's chain separately. Without Redis, limits are per replica. Details: [GATEWAY.md](GATEWAY.md).
@@ -115,6 +117,7 @@ The gateway's [egress blocklist](GATEWAY.md#egress-blocklist) catches tool calls
 - [ ] Agent runs with least-privilege credentials inside a container or microVM; IMDSv2 with hop limit 1 on cloud hosts
 - [ ] With the gateway: `agentsec probe-isolation --config gateway.yaml --gateway-host <gateway>` exits 0 from a client workstation after each deployment and on a schedule in CI (see [Check that nothing can go around the gateway](GATEWAY.md#check-that-nothing-can-go-around-the-gateway)). The gateway is a control only if model and MCP servers accept connections from it alone
 - [ ] With the gateway: every upstream run by a third party (a hosted model API) has `outbound.on_secret: block`, and `outbound.on_pii` is set to match your data-handling agreement with that provider
+- [ ] With the gateway: the [emergency stop](EMERGENCY_STOP.md) has been rehearsed and timed, and whoever is on call can sign a bundle
 - [ ] The [known limitations](REFERENCE.md#honest-limitations) have been read and accepted
 
 ## Reporting a vulnerability

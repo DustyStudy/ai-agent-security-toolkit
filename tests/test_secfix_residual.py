@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
+
 import pytest
 
 from agentsec.middleware.dlp import DEFAULT_DLP, DlpPolicy
@@ -158,7 +160,7 @@ def test_allowlisted_email_does_not_hide_an_ssn_inside_it():
                     "id": "ex",
                     "reason": "test",
                     "owner": "sec",
-                    "expires": "2027-01-01",
+                    "expires": datetime.now(UTC).date() + timedelta(days=1),
                     "kinds": ["email"],
                     "match": {"email_domain": "example.org"},
                 }

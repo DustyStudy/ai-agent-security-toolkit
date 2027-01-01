@@ -165,7 +165,7 @@ Read the [full limitations](docs/REFERENCE.md#honest-limitations) and the [produ
 
 ## Documentation
 
-- **Start:** [five-minute tour](docs/TOUR.md), [command and integration reference](docs/REFERENCE.md), [production guide](docs/PRODUCTION.md), [architecture](docs/ARCHITECTURE.md)
+- **Start:** [five-minute tour](docs/TOUR.md), [command and integration reference](docs/REFERENCE.md), [production guide](docs/PRODUCTION.md), [emergency stop](docs/EMERGENCY_STOP.md), [architecture](docs/ARCHITECTURE.md)
 - **Go deeper:** [multi-agent flow](docs/MULTI_AGENT.md), [shared state, tenants and quotas](docs/STATE.md), [signing keys, rotation and KMS](docs/KEYS.md), [CI workflow checks](docs/REFERENCE.md#check-ci-workflows-that-run-an-agent)
 - **Compliance:** [crosswalk](docs/threat-model/frameworks.md) to OWASP LLM and Agentic Top 10, MITRE ATLAS, NIST AI RMF, ISO/IEC 42001 and EU AI Act, with what is not mitigated; [NIST SP 800-53 AU controls](docs/threat-model/nist-800-53-au.md) for the audit log
 - **Releases:** [changelog](CHANGELOG.md), [test evidence](docs/evidence/README.md), [release checks](RELEASE_CHECKLIST.md), [support](SUPPORT.md)

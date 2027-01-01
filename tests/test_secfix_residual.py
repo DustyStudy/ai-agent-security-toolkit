@@ -160,7 +160,7 @@ def test_allowlisted_email_does_not_hide_an_ssn_inside_it():
                     "id": "ex",
                     "reason": "test",
                     "owner": "sec",
-                    "expires": (datetime.now(UTC).date() + timedelta(days=30)).isoformat(),
+                    "expires": datetime.now(UTC).date() + timedelta(days=1),
                     "kinds": ["email"],
                     "match": {"email_domain": "example.org"},
                 }

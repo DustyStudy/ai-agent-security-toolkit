@@ -185,7 +185,7 @@ mcp_upstreams:
 - **When.** Each tool call gets its own token after the policy, and a person's answer if it needs one, allowed it. Listing the tools gets one too. Nothing is cached, so plan for one request to the token service per call and per listing.
 - **Fail closed.** If the service refuses, fails, takes over 10 seconds, grants a scope that was not asked for or returns the assertion itself, nothing is sent. `gateway_mcp_call` then has `reason_code: identity.no_upstream_credential`. There is no shared token to fall back to, and a config with both is refused.
 - **What the upstream must do.** Check the signature, audience, expiry and scope of the token on every request, and the customer or record against the user it names. The gateway cannot see whether it does: test with two customers' accounts that neither can reach the other's records.
-- **What the token service must do.** Accept your proxy's assertion as a subject token, and let the gateway's client ask for these audiences and scopes only. An assertion that expires while a person decides on an approval is refused, and the call must be made again.
+- **What the token service must do.** Keep the tokens short-lived: the gateway does not check how long one lasts. Accept your proxy's assertion as a subject token, and let the gateway's client ask for these audiences and scopes only. An assertion that expires while a person decides on an approval is refused, and the call must be made again.
 - **Audit.** An allowed `gateway_mcp_call` has `data.credential_scope`. Tokens are never logged.
 - **Not covered.** Token services that offer only another grant (Microsoft Entra's on-behalf-of flow), and binding a token to the arguments of one call.
 

@@ -206,6 +206,11 @@ def _capped_transport(httpx2: Any, inner: Any, max_bytes: int, exchanged: bool =
 
         async def handle_async_request(self, request: Any) -> Any:
             if exchanged:
+                if request.method == "GET" and "last-event-id" not in request.headers:
+                    # The standing stream for server-initiated messages, which the gateway does not
+                    # offer: it would reconnect with the first listing's token for as long as the
+                    # connection lasts. 405 is how a server says it has none.
+                    return httpx2.Response(405, request=request)
                 if (token := BEARER.get()) is None:  # a bug here or in the SDK: nothing goes out
                     return httpx2.Response(401, request=request)
                 request.headers["Authorization"] = f"Bearer {token}"

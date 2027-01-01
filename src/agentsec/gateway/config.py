@@ -696,7 +696,7 @@ def _token_exchange(upstream: dict[str, Any], where: str) -> TokenExchangeSettin
     kind = s.get("subject_token_type", "jwt")
     if kind not in ("jwt", "access_token", "id_token"):
         raise ConfigError(f"{where}.subject_token_type must be jwt, access_token or id_token")
-    tools = s.get("tool_scopes") or {}
+    tools = s.get("tool_scopes", {})
     if not isinstance(tools, dict):
         raise ConfigError(f"{where}.tool_scopes must map tool names to scopes")
     for key, scope in [("scope", s.get("scope")), *tools.items()]:

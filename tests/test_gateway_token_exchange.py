@@ -121,12 +121,15 @@ class Tickets:
         try:
             claims = jwt.decode(raw, MINT_KEY, algorithms=["HS256"], audience=UPSTREAM)
         except jwt.PyJWTError:
-            self.seen.append(SimpleNamespace(user=None, method=message.get("method"), token=raw))
+            self.seen.append(
+                SimpleNamespace(user=None, method=None, token=raw, id=None, http=scope["method"])
+            )
             return await _answer(send, 401, {"error": "invalid_token"})
         self.seen.append(
             SimpleNamespace(
                 user=claims["sub"], method=message.get("method"), token=raw, scope=claims["scope"],
                 id=(params.get("arguments") or {}).get("id"),
+                http=scope["method"],
             )
         )  # fmt: skip
         if message.get("method") == "tools/call":
@@ -231,6 +234,9 @@ def test_each_call_has_its_own_scope_and_the_assertion_stays_here(stack):
     assert {s.scope for s in stack.tickets.seen if s.method != "tools/call"} == {"tickets.read"}
     assertions = {a["subject_token"] for a in stack.broker.asked}
     assert None not in {s.user for s in stack.tickets.seen}
+    assert "GET" not in {
+        s.http for s in stack.tickets.seen
+    }  # no standing stream on a listing token
     assert not assertions & {s.token for s in stack.tickets.seen}
     import base64
 
@@ -322,6 +328,7 @@ GOOD = {"access_token": "minted", "token_type": "Bearer", "scope": "a"}
         (200, {"access_token": "minted"}, {}),
         (200, {**GOOD, "scope": "a b admin"}, {}),
         (200, {**GOOD, "scope": ["a"]}, {}),
+        (200, {**GOOD, "issued_token_type": "urn:ietf:params:oauth:token-type:refresh_token"}, {}),
         (200, {**GOOD, "pad": "x" * 70000}, {}),
         (200, ["minted"], {}),
         (200, GOOD, {"Content-Encoding": "br"}),
@@ -376,6 +383,8 @@ def test_a_good_answer_and_a_dead_service(monkeypatch):
         ("scope: tickets.read", "scope: ''", "scope"),
         ("{close: tickets.close}", "{tickets__close: x}", "tool names"),
         ("{close: tickets.close}", "{close: [x]}", "scope"),
+        ("{close: tickets.close}", "[]", "must map"),
+        ("{close: tickets.close}", "false", "must map"),
         ("client_id: agentsec gateway", "client: x", "unknown keys"),
     ],
 )

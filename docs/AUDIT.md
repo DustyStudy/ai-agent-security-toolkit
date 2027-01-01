@@ -368,7 +368,7 @@ storing the value, `Violation.detail` can carry a fingerprint:
   (userinfo, `h;user=x`), and `https:///[url withheld]` for the whole value of an argument whose name is that of
   a declared URL argument in another letter case (`URL` for `url`). A deny reason or a `dlp_match` location that
   quotes such a name ends at the cut. Only an `AuditLogger` cuts URLs in
-  undeclared arguments: a logger of your own gets them as sent.
+  undeclared arguments: a logger of your own gets them as sent, except one withheld for its name.
   - The host stays, unhashed: `policy-learn` proposes `hosts` from it.
   - A URL ends at a blank, a double quote or an angle bracket; what follows is logged. The host of a second URL
     joined to the first without one of these (`https://a/x,https://b/y`) is not shown.

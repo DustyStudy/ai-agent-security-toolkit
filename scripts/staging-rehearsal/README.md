@@ -10,6 +10,7 @@ export GW_IMAGE=ghcr.io/dustystudy/ai-agent-security-toolkit@sha256:<digest>   #
 ./up.sh bundle-v1             # stand-ins, gateway (read-only, no capabilities), identity proxy as its sidecar
 ./accept.sh controls          # the minimum evidence, in one run
 ./accept.sh approvals         # approved, refused, self-approved and expired writes
+./accept.sh coverage          # an allowed and a denied case for every write-capable tool (fresh stack)
 ./up.sh bundle-v1 replica-b && ./accept.sh failover   # kills replica A; ./up.sh bundle-v1 gw-only brings it back
 ./client.sh identity; ./client.sh network; ./client.sh tools; ./client.sh secrets
 # remove erin from work/idp/users.json, then:
@@ -35,9 +36,26 @@ It exits 1 unless every check passes, and writes `work/log/<check>-evidence.json
 | | The audit records of each call, read from the log pipeline: the decision, in enforce mode, with the approved policy revision, from a replica that runs the approved image digest. |
 | `failover` | Replica B serves the user, replica A returns a sensitive value, A is stopped, and the value is sent to a `public_sink` tool on B. B must deny it with no downstream call, and still accept harmless text. The audit records must show two different replicas. Both need the same [`state.url`](../../docs/STATE.md); 1.3.0 and older fail this check. |
 
+| `coverage` | Every write-capable tool in the signed bundle has an allowed and a denied case, per group. Details [below](#coverage-the-release-gate). |
+
 `approvals` (`MODE=local` only: it plays the approver too) sends four writes after an untrusted read. The approved one must reach the MCP server exactly once; the refused, self-approved and unanswered ones never. Someone who is no approver must see nothing, a used link must be dead, and the audit log must tie each write to who answered it by call id.
 
 `/mcp` answers carry no `x-request-id`, so the client sends a `/v1/models` request before and after each call, and the decision must be the only one of that user between the two. Use a test account that nothing else uses.
+
+## Coverage: the release gate
+
+`controls` tries the one write you name. `coverage` fails as long as any write-capable tool is untested, so a tool added to the policy cannot ship without cases. Run it in the pipeline that releases the policy, the image or an MCP server, and release only on exit code 0.
+
+It lists the tools each test account gets from the running gateway, runs the cases of a file (`COVERAGE_CASES`; the stand-ins use [conf/coverage-cases.json](conf/coverage-cases.json)), and compares both with the signed bundle:
+
+- **What counts as a write:** a tool with `side_effects` or `public_sink`, one whose name has a verb such as `delete`, and any tool whose server does not set `readOnlyHint: true`. If a tool only reads but its server does not say so, list it under `read_only` with the reason. A tool whose server says it writes fails until the policy says so too.
+- **What each write needs:** an `allow` and a `deny` case in every group that may call it. The allowed call must appear in the MCP server's log exactly once and the denied one never. The group comes from the audit record, not from the file.
+- **The right record:** an allowed write names a `readback`, a read by another account whose result must hold `expect` after the write and not before. Where nothing can read it back, give the reason as `no_readback`.
+- **Waivers:** only for a tool the client runs itself, which no case here can reach: `"<group>/<tool>": "<reason>"` under `waived`. A tool served on `/mcp` cannot be waived.
+
+`{marker}` in `args` and `readback` becomes a random text, so each case touches a record of its own. A case with an `approver` waits for that person: in `MODE=own` the run prints who must press what. The last case must be an allowed one. After its first MCP call a user is tainted, so give a write that needs a clean session its own account, one that was not used before or whose state was [cleared](../../docs/STATE.md).
+
+`work/log/coverage-evidence.json` has, per group and tool, the SHA-256 of the tool definition, whether a pin in the bundle matches it, the cases, and above them the policy revision and image digest. Without pins a server can change a definition after the run: pin the tools, and run this again when a pin changes. Not covered: tools a server offers that no policy names (the gateway refuses them), and whether a case's arguments are the ones that matter for your business.
 
 ## Your own staging
 
@@ -57,6 +75,8 @@ It exits 1 unless every check passes, and writes `work/log/<check>-evidence.json
 | `AUDIT_LOG_HEADER`, `DOWNSTREAM_LOG_HEADER` | A header for that URL, such as `Authorization: Bearer ...`. Redirects are not followed, so the header reaches no other host |
 | `POLICY_REV` | The approved revision, whole: what `agentsec bundle verify <dir> --public-key <file>` prints for the approved bundle (`bundle:1:...:...`); for a single policy file, `sha256:` and the first 32 characters of its SHA-256 |
 | `REPLICA_IMAGES`, `IMAGE_DIGEST` | `replica=image@sha256:...,...` as the platform reports it (on Kubernetes, the pod name and its `imageID`), and the digest you approved (`sha256:...`). Without it the run stops |
+| `COVERAGE_CASES` | For `coverage`: the cases file. Each of its `accounts` names a variable, `COVERAGE_USER_<NAME>`, that holds the account's session header |
+| `BUNDLE_DIR`, `BUNDLE_KEY` | For `coverage`: the approved signed bundle and its public key file. Its revision must be `POLICY_REV`. A single `policy:` file is not supported |
 | `WAIT_S`, `SSL_CERT_FILE` | Seconds the log pipeline may lag (default 60); a CA file for your endpoints, in `work/log`, named as `/log/<file>` |
 
 The session headers and tokens are passed to the containers by name and are not written to the evidence. Use synthetic data: the evidence holds the first 160 characters of a refusal, and what the MCP server says when a call fails.

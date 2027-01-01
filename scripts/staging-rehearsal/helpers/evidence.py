@@ -6,6 +6,7 @@ Run it where the upstreams are reachable. Exits 1 if any check fails, on either 
 
 import json
 import os
+import re
 import socket
 import sys
 import time
@@ -106,9 +107,23 @@ while True:
         break
     time.sleep(2)
 
+
+def ran(call):
+    """How often the MCP server's log has this call. A read-back names the same record, so for
+    coverage only the log records that also name the called tool count."""
+    if call["phase"] != "coverage":
+        return downstream.count(call["marker"])
+    try:
+        entries = [json.dumps(r) for r in records(downstream)]
+    except ValueError:  # the server's own format: one record per line
+        entries = downstream.splitlines()
+    tool = re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(call['tool'].partition('__')[2])}(?![\w-])")
+    return sum(call["marker"] in e and bool(tool.search(e)) for e in entries)
+
+
 for c in allowed:
-    n = downstream.count(c["marker"])
-    if "approver" in c:  # a write: one approval is one write
+    n = ran(c)
+    if "approver" in c or c["phase"] == "coverage":  # one approval, or one case, is one call
         out(f"E1 {c['step']}: reached the MCP server exactly once", n == 1, downstream=n)
         continue
     out(f"E1 {c['step']}: reached the MCP server", n > 0, downstream=n)
@@ -163,7 +178,9 @@ for c, (_, decision) in zip(calls, found, strict=True):
     ids = {
         r["data"]["call_id"]
         for r in mine
-        if r["event"] == "tool_request" and c["marker"] in json.dumps(r["data"])
+        if r["event"] == "tool_request"
+        and r["data"].get("tool") == c["tool"]  # not a read-back of the same record
+        and c["marker"] in json.dumps(r["data"])
     }
     answers = [
         r for r in mine if r["event"] == "approval_answered" and r["data"].get("call_id") in ids
@@ -182,6 +199,32 @@ if calls[0]["phase"] == "failover-read":
     a, b = on.get("sensitive read on A"), on.get("sensitive value to a public sink on B")
     out("E3 the value was read on one replica and sent on another", a and b and a != b, a=a, b=b)
 
+coverage = {}
+if calls[0]["phase"] == "coverage":
+    from cases import assess, read_cases
+
+    from agentsec.gateway.bundle import load_bundle, load_public_key
+    from agentsec.gateway.config import placeholder_key_resolver
+    from agentsec.sandbox.policy import looks_state_changing
+
+    with open(os.environ["BUNDLE_KEY_FILE"], "rb") as f:
+        bundle = load_bundle(
+            os.environ["BUNDLE_PATH"],
+            load_public_key(f.read()),
+            resolve_secret=placeholder_key_resolver([]),
+        )
+    out("E6 the bundle read here is the approved one", bundle.revision == want_rev)
+    rows, problems = assess(
+        [(g.group, g.mcp or (), (g.mcp_policy or g.policy).tools) for g in bundle.groups],
+        bundle.mcp_pins,
+        {c["account"]: c["tools"] for c in client if "tools" in c},
+        [(r and r["data"]["policy_group"], c) for c, (r, _) in zip(calls, found, strict=True)],
+        read_cases("/log/coverage-cases.json"),
+        looks_state_changing,
+    )
+    out("E6 every write-capable tool has an allowed and a denied case", not problems, gaps=problems)
+    coverage = {"policy_rev": bundle.revision, "image_digest": want_image, "tools": rows}
+
 # Control for the client's "cannot reach" checks: a wrong address is unreachable from everywhere.
 for c in client:
     if not c["check"].startswith("N2 "):
@@ -196,6 +239,7 @@ for c in client:
 
 ok = all(c["pass"] for c in client + checks)
 with open(sys.argv[2], "w", encoding="utf-8") as f:
-    json.dump({"pass": ok, "client": client, "evidence": checks}, f, indent=1)
+    report = {"pass": ok, **({"coverage": coverage} if coverage else {})}
+    json.dump({**report, "client": client, "evidence": checks}, f, indent=1)
 print(json.dumps({"accepted": ok, "checks": len(client + checks)}))
 sys.exit(not ok)

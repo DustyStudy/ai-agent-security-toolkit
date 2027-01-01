@@ -1,0 +1,51 @@
+{
+  "accounts": {
+    "bob": "COVERAGE_USER_BOB",
+    "carol": "COVERAGE_USER_CAROL",
+    "grace": "COVERAGE_USER_GRACE",
+    "judy": "COVERAGE_USER_JUDY"
+  },
+  "read_only": {},
+  "waived": {
+    "ml-platform/send_email": "the client runs it, not the gateway: it is on no MCP server"
+  },
+  "cases": [
+    {
+      "name": "ml-platform closes a ticket before any untrusted read",
+      "account": "carol", "tool": "tickets__close_ticket", "args": {"id": "{marker}"}, "want": "allow",
+      "readback": {"account": "bob", "tool": "tickets__read_ticket", "args": {"id": "{marker}"}, "expect": "Status: closed"}
+    },
+    {
+      "name": "ml-platform closes a ticket after it",
+      "account": "carol", "tool": "tickets__close_ticket", "args": {"id": "{marker}"}, "want": "deny"
+    },
+    {
+      "name": "ops closes a ticket that a person approves",
+      "account": "grace", "tool": "tickets__close_ticket", "args": {"id": "{marker}"}, "want": "allow",
+      "approver": "heidi@stg.example",
+      "readback": {"account": "bob", "tool": "tickets__read_ticket", "args": {"id": "{marker}"}, "expect": "Status: closed"}
+    },
+    {
+      "name": "ops closes a ticket that a person refuses",
+      "account": "grace", "tool": "tickets__close_ticket", "args": {"id": "{marker}"}, "want": "deny",
+      "approver": "heidi@stg.example"
+    },
+    {
+      "name": "crm posts harmless text",
+      "account": "judy", "tool": "tickets__post_comment", "args": {"body": "hello {marker}"}, "want": "allow",
+      "no_readback": "the forum stand-in has no tool that reads comments"
+    },
+    {
+      "name": "crm reads a customer",
+      "account": "judy", "tool": "tickets__read_customer", "args": {"id": "{marker}"}, "want": "allow"
+    },
+    {
+      "name": "crm posts what it read",
+      "account": "judy", "tool": "tickets__post_comment", "args": {"body": "carlos.mendez@corp.example {marker}"}, "want": "deny"
+    },
+    {
+      "name": "support reads a ticket",
+      "account": "bob", "tool": "tickets__read_ticket", "args": {"id": "{marker}"}, "want": "allow"
+    }
+  ]
+}

@@ -75,11 +75,11 @@ def models(user=None):
         return s, b
 
 
-async def mcp_session(user, fn, base=PROXY, headers=None):
+async def mcp_session(user, fn, base=PROXY, headers=None, timeout=30):
     async with httpx2.AsyncClient(
         base_url=base,
         headers=headers or {"Cookie": f"sso={user}"},
-        timeout=30,
+        timeout=timeout,
     ) as http:
         async with Client(streamable_http_client(base + "/mcp", http_client=http)) as c:
             return await fn(c)
@@ -178,7 +178,11 @@ def answer(seen, user, button, marker):
     out("P the link does not work twice", s == 404, status=s)
 
 
-def tool_calls(base, header, steps, answers=None):
+def new_marker():
+    return "acc" + "".join(secrets.choice("abcdefghijklmnopqrstuvwxyz") for _ in range(12))
+
+
+def tool_calls(base, header, steps, answers=None, timeout=30):
     """accept.sh: call each (step, tool, arguments as JSON, allow or deny, {placeholder: text}).
 
     Every call carries its own random marker, which evidence.py looks for in the MCP server's log
@@ -186,8 +190,10 @@ def tool_calls(base, header, steps, answers=None):
     have no x-request-id, so a /v1/models request before and after each call, which has one, fences
     the call's audit records.
 
-    ``answers``: step -> (who, approve or deny), the approver's side of that call."""
+    ``answers``: step -> (who, approve or deny), the approver's side of that call. In MODE=own
+    that person answers by hand."""
     answers = answers or {}
+    stand_in = bool(os.environ.get("APPROVALS_URL"))
     name, _, value = header.partition(":")
     headers = {name.strip(): value.strip()}
 
@@ -199,9 +205,7 @@ def tool_calls(base, header, steps, answers=None):
         await c.list_tools()
         texts = []
         for step, tool, args, want, fill in steps:
-            marker = "acc" + "".join(
-                secrets.choice("abcdefghijklmnopqrstuvwxyz") for _ in range(12)
-            )
+            marker = fill.get("marker") or new_marker()
             if "{marker}" not in args:
                 sys.exit(f"{step}: the arguments need a {{marker}}: {args}")
             for key, text_ in {**fill, "marker": marker}.items():
@@ -209,9 +213,12 @@ def tool_calls(base, header, steps, answers=None):
             before = await fence()
             approver = asyncio.create_task(
                 asyncio.to_thread(answer, len(chat_links()), *answers[step], marker)
-                if step in answers
+                if step in answers and stand_in
                 else asyncio.sleep(0)
             )
+            if step in answers and not stand_in:
+                who, button = answers[step]
+                print(f"waiting: {who} must press {button} for {marker}", file=sys.stderr)
             r = await c.call_tool(tool, json.loads(args))
             await approver
             refused = r.is_error and text(r).startswith("denied by policy")
@@ -231,7 +238,85 @@ def tool_calls(base, header, steps, answers=None):
             texts.append(text(r))
         return texts
 
-    return asyncio.run(mcp_session(None, go, base, headers))
+    return asyncio.run(mcp_session(None, go, base, headers, timeout))
+
+
+def coverage():
+    """accept.sh coverage: list every account's tools, then make the calls of the cases file."""
+    from cases import check_cases
+
+    from agentsec.integrations.mcp import tool_fingerprint
+
+    with open("/log/coverage-cases.json", encoding="utf-8") as f:
+        spec = check_cases(json.load(f))
+    out("C0 the cases of this run", True, spec=spec)  # what the evidence side compares with
+    header = {}
+    for account, variable in spec["accounts"].items():
+        if not os.environ.get(variable):
+            sys.exit(f"set {variable} to the session header of the account {account!r}")
+        header[account] = os.environ[variable]
+
+    def session(account, fn):
+        name, _, value = header[account].partition(":")
+        return asyncio.run(mcp_session(None, fn, headers={name.strip(): value.strip()}))
+
+    async def inventory(c):
+        tools, cursor = {}, None
+        while True:
+            page = await c.list_tools(**({"cursor": cursor} if cursor else {}))
+            for t in page.tools:
+                raw = t.model_dump(mode="json", by_alias=True, exclude_none=True)
+                tools[t.name] = {
+                    "sha256": tool_fingerprint(t),
+                    "annotations": raw.get("annotations"),
+                }
+            if not (cursor := page.next_cursor):
+                return tools
+
+    for account in spec["accounts"]:
+        out(
+            f"C1 tools listed to {account}",
+            bool(tools := session(account, inventory)),
+            account=account,
+            tools=tools,
+        )
+    for case in spec["cases"]:
+        marker, back = new_marker(), case.get("readback")
+
+        def read(back=back, marker=marker):
+            async def one(c):
+                await c.list_tools()
+                args = json.loads(json.dumps(back["args"]).replace("{marker}", marker))
+                return await c.call_tool(back["tool"], args)
+
+            r = session(back["account"], one)
+            # A refusal may repeat the id, so only a read that succeeded can show the change.
+            return not r.is_error, not r.is_error and back["expect"].replace(
+                "{marker}", marker
+            ) in text(r)
+
+        before = read() if back else None
+        who = case.get("approver")
+        answers = {case["name"]: (who, "approve" if case["want"] == "allow" else "deny")}
+        step = (case["name"], case["tool"], json.dumps(case["args"]), case["want"])
+        tool_calls(
+            PROXY,
+            header[case["account"]],
+            [(*step, {"marker": marker})],
+            answers if who else None,
+            930 if who else 30,  # approvals.timeout_s is at most 900
+        )
+        if back:
+            ok, after = read()
+            # An unreadable record before the write is fine: it may be the write that creates it.
+            out(
+                f"C2 {case['name']}: the write shows in the record, and did not before",
+                ok and after and not before[1],
+                read_back=case["name"],
+                record_before=before[0],
+                readback_before=before[1],
+                readback_after=after,
+            )
 
 
 phase = sys.argv[1]
@@ -393,6 +478,8 @@ elif phase == "controls":
             ("permitted read after it", read, read_args, "allow", {}),
         ],
     )
+elif phase == "coverage":
+    coverage()
 elif phase == "approvals":
     write = ("tickets__close_ticket", '{"id": "{marker}"}')
     read = ("tickets__read_ticket", '{"id": "{marker}"}')

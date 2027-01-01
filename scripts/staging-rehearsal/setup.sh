@@ -29,7 +29,7 @@ for rev in 1 2; do
   docker run --rm --user 0 -v "$WORK/conf:/c" -v "$WORK/host:/h:ro" --entrypoint agentsec "$GW_IMAGE" \
     bundle sign /c/bundle-v$rev --key file:/h/bundle-signing.pem
 done
-echo '{"alice@stg.example": ["ml-platform"], "bob@stg.example": ["support"], "dave@stg.example": ["contractors"], "erin@stg.example": ["ml-platform"], "frank@stg.example": ["crm"], "grace@stg.example": ["ops"], "heidi@stg.example": ["support"]}' > "$WORK/idp/users.json"
+echo '{"alice@stg.example": ["ml-platform"], "bob@stg.example": ["support"], "dave@stg.example": ["contractors"], "erin@stg.example": ["ml-platform"], "frank@stg.example": ["crm"], "grace@stg.example": ["ops"], "heidi@stg.example": ["support"], "carol@stg.example": ["ml-platform"], "judy@stg.example": ["crm"]}' > "$WORK/idp/users.json"
 touch "$WORK"/log/{mcp_calls.jsonl,siem.jsonl,siem-auth.log,chat.jsonl}
 chmod -R a+rX "$WORK"; chmod -R a+rwX "$WORK/log" "$WORK/idp"
 echo "setup done in $WORK (MODE=$MODE)"

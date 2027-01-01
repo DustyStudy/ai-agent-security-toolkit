@@ -4,6 +4,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Added
+
+- Held-out workflow evaluation with an approver (`--defence full-approver`): tasks completed, requests per task and how many attacks reach the approver. [Results](docs/evidence/heldout-workflows/README.md)
+
 ## [1.4.0] - 2027-01-01
 
 Gateway replicas share what each user has read, `policy-drift` compares replicas with the intended policy, and audit records say `block` for calls that never ran.

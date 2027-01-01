@@ -319,7 +319,13 @@ class Session:
 
 class _ConvertedArgs(dict[str, Any]):
     """Malformed arguments an adapter converted to the object the tool gets under ``profile:
-    monitor``. Refused like any non-object. A type, so that it survives a copy of the call."""
+    monitor``. Refused like any non-object. A type, so that it survives copy, deepcopy and pickle.
+    """
+
+    # shortcut: {**args} or dict(args) in an overridden authorize() gives a plain dict, which is
+    # judged as a normal call; it needs a mark outside the arguments if that ever matters.
+    def copy(self) -> _ConvertedArgs:
+        return _ConvertedArgs(self)
 
 
 Approver = Callable[[ToolCall, Decision], bool | Awaitable[bool]]

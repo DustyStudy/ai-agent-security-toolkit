@@ -82,7 +82,7 @@ def _as_object(guard: ToolGuard, registry: ToolRegistry, call: ToolCall) -> Tool
         return call
     try:
         arguments = _ConvertedArgs(call.arguments)
-    except (TypeError, ValueError):
+    except Exception:  # noqa: BLE001 - not JSON but an object whose iteration raises: refused
         return call
     if not all(isinstance(key, str) for key in arguments):
         return call

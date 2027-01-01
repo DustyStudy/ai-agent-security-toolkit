@@ -369,9 +369,59 @@ class _OtherThread(ToolGuard):
         return await loop.run_in_executor(None, super().execute, call, fn, session)
 
 
+class _CopiesArguments(ToolGuard):
+    def authorize(self, call, session=None, refuse=None):
+        return super().authorize(ToolCall(call.name, call.arguments.copy()), session, refuse)
+
+    async def aauthorize(self, call, session=None, refuse=None):
+        copied = ToolCall(call.name, call.arguments.copy())
+        return await super().aauthorize(copied, session, refuse)
+
+
+class _Raises:
+    def __iter__(self):
+        raise RuntimeError("boom")
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize(
+    ("name", "raw"),
+    [
+        ("undeclared", ""),  # registered, but not in the policy
+        ("unregistered", ""),  # in the policy, but without a function
+        ("send", [[1, 2]]),  # a key that is not a string
+        ("send", _Raises()),
+    ],
+)
+def test_monitor_refuses_input_it_cannot_run(name, raw, is_async):
+    sink, ran = MemorySink(), []
+    tools = {"send": {"allow_extra_args": True}, "unregistered": {}}
+    guard = ToolGuard(
+        Policy.from_dict({"profile": "monitor", "tools": tools}), audit=AuditLogger(sink)
+    )
+    registry = dict.fromkeys(["send", "undeclared"], lambda **kw: ran.append(kw))
+    (out,) = _anthropic(guard, Session(), [_tool_use(name, raw)], registry, is_async)
+    assert ran == [] and out["is_error"]
+    (record,) = sink.records
+    assert (record["action"], record["reason_code"]) == ("block", "tool.malformed")
+
+
+def test_a_url_in_a_refused_call_is_not_logged():
+    sink = MemorySink()
+    tools = {"get": {"args": {"u": {"type": "url"}}}}
+    guard = ToolGuard(Policy.from_dict({"tools": tools}), audit=AuditLogger(sink))
+    url = "https://files.example/?session=abc123def"
+    call = {"id": "1", "function": {"name": "get", "arguments": {"u": url}}}
+    run_openai_tool_calls(guard, Session(), [call], {"get": lambda u: u})
+    (record,) = sink.records
+    assert record["data"]["arguments"] == {"u": "[url withheld]"}
+
+
 @pytest.mark.parametrize("raw", ["", [], [["a", 1]]])
 @pytest.mark.parametrize("is_async", [False, True])
-@pytest.mark.parametrize("cls", [_OldAuthorize, _OldExecute, _DropsId, _OtherThread])
+@pytest.mark.parametrize(
+    "cls", [_OldAuthorize, _OldExecute, _DropsId, _CopiesArguments, _OtherThread]
+)
 def test_converted_input_through_a_subclass_runs_and_stays_malformed(cls, is_async, raw):
     sink, ran = MemorySink(), []
     policy = Policy.from_dict({"profile": "monitor", "tools": {"send": {"allow_extra_args": True}}})

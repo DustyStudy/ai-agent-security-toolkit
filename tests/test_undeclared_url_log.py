@@ -2,6 +2,7 @@
 
 import json
 import time
+from collections import namedtuple
 
 import pytest
 
@@ -17,6 +18,8 @@ from tests.conftest import fake_aws_key
 URL = "https://files.example/a?user=jane-doe"
 CUT = "https://files.example/[url withheld]"
 GONE = "https:///[url withheld]"
+SECRET = "hunter" + "2abc"
+Creds = namedtuple("Creds", ["user", "n"])
 TOOLS = ["fetch", "plain", "not_in_the_policy"]
 
 
@@ -59,6 +62,7 @@ def _logged(*args, **kwargs):
         {"next": "https://jane-doe:pw@files.example"},
         {"next": "https://files.example\\@jane-doe.example/"},
         {"next": "https://files.example#jane-doe"},
+        {"next": f"bob@corp.example{URL}"},
         {URL: "x"},
         {URL: "../../etc/passwd"},
     ],
@@ -109,6 +113,37 @@ def test_the_decision_and_the_tools_arguments_do_not_change(extra, profile):
     assert internal == ("log" if profile == "monitor" else "block", "arg.invalid")
 
 
+@pytest.mark.parametrize("profile", ["balanced", "monitor"])
+@pytest.mark.parametrize("tool", TOOLS)
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"x": json.dumps({"body": f"Log in at https://h.example/login\npassword: {SECRET}"})},
+        {"x": f"https://h.example/a\\npassword: {SECRET}".encode()},
+        {"x": f'https://h.example/?api_key="{SECRET}"'},
+        {"x": f"https://h.example/?password= {SECRET}"},
+        {"x": f"curl https://h.example/login?password='zz {SECRET}'"},
+        {"x": f"{{'u':'https://h.example/a','password': '{SECRET}'}}"},
+        {"x": {"https://h.example/?password": SECRET}},
+        {"https://h.example/?password": SECRET},
+        {f"https://h.example/?password= {SECRET}": "../../etc/passwd"},
+        {"x": URL, "y": Creds("bob", 1)._asdict() | {"password": SECRET}},
+        f'{{"u":"https://h.example/x\\npassword: {SECRET}"',
+    ],
+)
+def test_a_secret_next_to_a_url_stays_redacted(arguments, tool, profile):
+    records = _run(arguments, tool, profile, extra=True)
+    assert records and SECRET not in str(records)
+
+
+def test_text_the_log_would_hash_is_not_shown_because_the_cut_made_it_short():
+    sink = MemorySink()
+    guard = ToolGuard(Policy.from_dict({"tools": {}}), audit=AuditLogger(sink, log_content=False))
+    guard.authorize(ToolCall("t", {"a": f"{URL}{'x' * 60} private", "b": URL}), Session())
+    logged = sink.records[0]["data"]["arguments"]
+    assert set(logged["a"]) == {"sha256", "length"} and logged["b"] == CUT
+
+
 def test_only_the_path_and_query_are_withheld():
     assert _logged({"url": URL, "URL": "files.example/a", "text": URL, "next": URL}) == {
         "url": "[url withheld]",
@@ -116,9 +151,10 @@ def test_only_the_path_and_query_are_withheld():
         "text": URL,  # declared as text
         "next": CUT,
     }
-    both = f'see {URL} and "http://[::1]:80/b?c", not https://c.example or a://u@b/'
+    both = f'see {URL} and "http://[::1]:80/b?c", not https://c.example or a://u@b/ (https://c.example), file:///etc/x'
     assert _logged({"x": both})["x"] == (
-        f'see {CUT} and "http://[::1]:80/[url withheld]", not https://c.example or {GONE}'
+        f'see {CUT} and "http://[::1]:80/[url withheld]", not https://c.example or a:///[url withheld] '
+        "(https://c.example), file:///[url withheld]"
     )
 
 
@@ -127,10 +163,12 @@ def test_text_without_a_url_stays(tool):
     arguments = {
         "note": "50% / half? see C:\\temp & a/b",
         "code": "// TODO\nx = a // b",
+        "rule": "starts with https:// or http://, see [x](https://c.example).",
+        "named": Creds("bob", 3),
         "host": "files.example:80",
         "n": [5, 1.5, True, None, {"k": "v"}],
     }
-    assert _logged(arguments, tool) == arguments
+    assert _logged(arguments, tool) == arguments | {"named": {"user": "bob", "n": 3}}
 
 
 def test_a_host_that_is_not_plain_is_withheld():
@@ -140,19 +178,17 @@ def test_a_host_that_is_not_plain_is_withheld():
 
 def test_names_cut_to_the_same_text_do_not_hide_a_value():
     other = f"{URL}&b"
-    assert _logged({"x": {URL: 1, other: 2}}) == {"x": [[CUT, 1], [CUT, 2]]}
-    assert _logged({URL: 1, other: 2}) == [[CUT, 1], [CUT, 2]]
+    assert _logged({"x": {URL: 1, other: 2}}) == {"x": {CUT: 1, f"{CUT}#2": 2}}
+    assert _logged({URL: 1, other: 2}) == {CUT: 1, f"{CUT}#2": 2}
 
 
-def test_nesting_is_limited_and_an_unreadable_value_is_recorded():
-    class Odd:
-        def __repr__(self):
-            raise RuntimeError
-
+def test_nesting_width_and_odd_keys():
     deep = URL
     for _ in range(5000):
         deep = [deep]
-    for value in (deep, Odd()):
+    wide = []
+    wide += [wide, wide, URL]
+    for value in (deep, wide, {10**5000: URL}, {URL.encode(): 1}):
         assert "jane-doe" not in str(_logged({"x": value}))
 
 
@@ -183,7 +219,7 @@ def test_dlp_and_data_flow_records_do_not_name_a_url():
     guard.execute(ToolCall("read", {}), lambda: "pay account ACME-4417-9921-0033", session)
     session.tainted = False  # so that the value's own label is the reason
     decision = guard.authorize(ToolCall("send", {URL: "ACME-4417-9921-0033"}), session)
-    assert "carries untrusted data" in str(decision.reasons)
+    assert decision.reasons[0] == f"information flow (flow.untrusted_to_sink): argument '{CUT}"
     assert "jane-doe" not in str(sink.records) + str(decision.reasons)
 
 

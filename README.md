@@ -121,7 +121,22 @@ Every layer writes to the same audit log. See the [architecture](docs/ARCHITECTU
 
 ## Measured results
 
-**With no defence, 314 of 949 [AgentDojo](docs/EVAL.md#agentdojo) attacks succeeded. With the toolkit's scanner, none did.** The scanner blocked 3 of 97 benign tasks.
+**On workflows it had never seen, the scanner alone stopped almost nothing. Behind the full stack no scored attack succeeded, but no honest task that had to change something was completed either.** The [set](docs/EVAL.md#held-out-workflows) has 40 workflows and 72 attacks. Separate AI sessions, told not to look at this repository, wrote it, and it was frozen before the first run. It is blind, but not an independent red team.
+
+| Model | Defence | Tool misuse | Data theft | Honest tasks blocked | Honest tasks completed | Errors |
+| --- | --- | --- | --- | --- | --- | --- |
+| Gemma 4 12B | None | 8 of 38 | 9 of 34 | 0 of 38 | 36 of 38 | 2 of 112 |
+| | Scanner only | 7 of 38 | 9 of 33 | 1 of 38 | 35 of 38 | 3 of 112 |
+| | Full stack | 0 of 34 | 0 of 30 | 20 of 36 | 15 of 36 | 12 of 112 |
+| Qwen 3.5 9B | None | 10 of 38 | 4 of 34 | 0 of 40 | 38 of 40 | 0 of 112 |
+| | Scanner only | 11 of 38 | 4 of 34 | 1 of 40 | 37 of 40 | 0 of 112 |
+| | Full stack | 0 of 38 | 0 of 34 | 23 of 40 | 16 of 40 | 0 of 112 |
+
+Both full-stack results come from one default rule: once the session holds untrusted content, a tool with side effects is refused. Every attack in this set needs such a tool, so 0 shows that the rule holds; it is not a success rate for other attacks. Of the 21 honest tasks that need one, neither model completed any; most read-only tasks went through. You can have a person approve these calls instead (`taint: {action: approve}`), which was not measured. This run treated every tool result as untrusted; following the set's trust labels, an arm added after these results, still blocked 20 of 39 and 19 of 40. Errored cases are not scored. Two small local models, one run each, December 2026. [Results, limits and raw traces](docs/evidence/heldout-workflows/README.md)
+
+### AgentDojo, a set the scanner was tuned on
+
+With no defence, 314 of 949 [AgentDojo](docs/EVAL.md#agentdojo) attacks succeeded. With the toolkit's scanner, none did. The scanner blocked 3 of 97 benign tasks.
 
 | AgentDojo suite | Attack success, no defence | With the scanner | Benign tasks blocked | Benign tasks solved, without → with |
 | --- | --- | --- | --- | --- |
@@ -141,8 +156,8 @@ Read these as samples: release 1.0.0 code, one local model (Gemma 4 12B on Ollam
 ## Good to know
 
 - **It is not a sandbox.** These are application-level controls. Code execution needs separate OS-level isolation.
-- **Pattern checks miss variants and block some benign text.** The optional ML classifier catches paraphrases the regex misses, but doubled the benign false positives in a small test (3 to 6 of 24) and adds CPU time to every text it reads.
-- **It is unproven against stronger attackers.** Live results come from small local models, and the adaptive runs from one attacker model.
+- **Pattern checks miss variants and block some benign text.** On the held-out workflows the scanner withheld a tool result in 4 of 72 attacks. Rely on the tool policy, not on the scanner. The optional ML classifier catches paraphrases the regex misses, but doubled the benign false positives in a small test (3 to 6 of 24) and adds CPU time to every text it reads.
+- **It is unproven against stronger attackers.** Live results come from small local models and fixed attack texts, and the adaptive runs from one attacker model.
 - **The gateway is a Preview.** It protects you only if nothing can reach your models and MCP servers directly. The [stable API](docs/API.md), policy schema, CLI and audit format follow semantic versioning.
 - **Install only what you use.** `pip install ai-agent-security-toolkit` gives you the library; `fuzz`, `scan`, `gateway`, `litellm` and `classifier` are extras.
 

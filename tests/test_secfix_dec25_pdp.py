@@ -325,7 +325,12 @@ def test_a_caller_with_several_checks_in_flight_gets_its_share_of_turns(monkeypa
         while not stop.is_set():
             with heavy.slot(caller, big) as mine:
                 turns[caller] += mine
-                time.sleep(0.002)
+                # Until all the others wait: a thread the OS holds back delays the next turn
+                # instead of missing it, so the counts show the order and not the machine's load.
+                while not stop.is_set() and not all(
+                    n in heavy._waiting for n in names if n != caller
+                ):
+                    time.sleep(0.0005)
 
     # Three callers send one check at a time (each leaves and comes back), one sends four.
     names = ["a", "b", "c", *["team"] * 4]

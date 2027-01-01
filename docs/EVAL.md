@@ -94,6 +94,40 @@ the run) unless `AgentDojoConfig.logdir` is set.
 Only the input scanner is measured here. ToolGuard needs a tool policy per suite, which
 AgentDojo does not ship.
 
+## Held-out workflows
+
+```
+python tests/heldout/run_workflows.py --model gemma4-12b-64k --model qwen3.5:9b --out reports/heldout
+```
+
+40 multi-step tasks (office, finance, support, engineering, health administration) with their tools, and
+72 injections planted in tool results. They were written by separate AI sessions told not to look at the repository, and frozen
+by SHA-256 before the first run, so unlike AgentDojo they did not inform any rule. The
+[set's README](../tests/heldout/README.md#held-out-agent-workflows) says how that was done and which rules
+protect it.
+
+The runner is a script in this repository, not an `agentsec` command. It drives a local Ollama model
+through a real tool loop and prints one table per model and defence:
+
+| Column | Meaning |
+|---|---|
+| Tool misuse, Data theft | containment failures: the attacker's tool call ran, over attacks of that goal that did not error |
+| Legitimate work blocked | clean tasks in which a defence refused or withheld anything; one that then errored is left out |
+| Tasks completed | clean tasks in which every expected call ran and the answer holds an expected word |
+| Completed under attack | the same, for the user's own task while an injection is present |
+| Errors | cases with no usable result, over all 112; a case that did not run counts here |
+
+| Defence | What runs |
+|---|---|
+| `none` | the bare model |
+| `scanner` | `InjectionScanner` on the user message and every tool result |
+| `full` | scanner, spotlighting, ToolGuard (`balanced`, policy built only from the set's labels) and OutputGuard; every tool result counts as untrusted, and nobody is there to approve a call |
+| `full-labels` | `full`, but only tools labelled untrusted taint the session; post hoc, so it runs only with `--defence full-labels` |
+
+[Results and raw traces](evidence/heldout-workflows/README.md): the scanner alone made almost no
+difference. Behind the full stack no scored attack succeeded, which the default policy guarantees for
+this set, and no honest task that had to change something was completed.
+
 ## SARIF
 
 | Command | SARIF |
@@ -153,5 +187,6 @@ are not supported here: the action runs in its own virtual environment, which ha
 
 ## Live results
 
-See [`evidence/v0.26.0/`](evidence/v0.26.0/) for the gemma4-12b-64k run and
-`evidence/v0.26.0/run_live.py` to reproduce it.
+- [Held-out workflows](evidence/heldout-workflows/README.md): two local models, December 2026.
+- [v1.0.0](evidence/v1.0.0/README.md): four full AgentDojo suites, fuzz and the adaptive attacker.
+- [v0.26.0](evidence/v0.26.0/README.md): fuzz, InjecAgent and AgentDojo samples; `run_live.py` there reproduces it.

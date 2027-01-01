@@ -3,7 +3,9 @@
 
 // --- OCSF (sourcetype agentsec:ocsf) ---
 
-// Every refused tool call, newest first, with why.
+// Every tool call the tool guard refused, newest first, with why. Calls with malformed arguments
+// that the gateway or the LiteLLM plugin withheld are not here: see gateway_tool_call_malformed and
+// litellm_tool_call_malformed.
 index=agentsec sourcetype=agentsec:ocsf activity_name=tool_decision action=Denied
 | table _time, user, session_id, "resources{}.name", unmapped.data.reason_code, unmapped.data.reasons{}
 

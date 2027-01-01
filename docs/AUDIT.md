@@ -358,8 +358,10 @@ storing the value, `Violation.detail` can carry a fingerprint:
 - `url_hmac` (`egress_blocked` records): of the whole listed URL, as it appears in the answer
   (`source: "model_text"`) or as the tool's URL argument (`source: "tool_call"`, keyed with the
   `ToolGuard`'s `dlp=` policy). It replaces the earlier unkeyed `url_sha256`.
-- `tool_request` records log each `type: url` argument as `url_hmac:<16 hex>` (the same value),
+- `tool_request` records, and the `tool_decision` of a malformed call whose arguments are an object, log each `type: url` argument as `url_hmac:<16 hex>` (the same value),
   or as `[url withheld]` without a key, in place of the earlier `sha256:<64 hex>`.
+  Arguments that are not an object, or a URL argument that is a list, an object or bytes, are always withheld.
+  For a tool without URL arguments, text sent in place of an object is logged in a list (`["text"]`).
 
 Each is the first 16 hex characters of HMAC-SHA256 under a key derived from `dlp.fingerprint_key`:
 `HMAC-SHA256(fingerprint_key, "agentsec-redact-v1")`. The separate label means they never equal the DLP

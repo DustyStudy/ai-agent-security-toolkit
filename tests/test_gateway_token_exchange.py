@@ -96,7 +96,8 @@ class TokenService:
 class Tickets:
     """An MCP server that lets a token touch only its own tenant's tickets, by scope."""
 
-    def __init__(self):
+    def __init__(self, legacy):
+        self.legacy = legacy  # only the 2025 handshake: sessions, a standing GET, a DELETE
         self.closed, self.seen = [], []
         server = MCPServer("tickets")
 
@@ -132,6 +133,8 @@ class Tickets:
                 http=scope["method"],
             )
         )  # fmt: skip
+        if self.legacy and message.get("method") == "server/discover":
+            return await _answer(send, 404, {})
         if message.get("method") == "tools/call":
             need = "tickets.close" if params["name"] == "close" else "tickets.read"
             if claims["scope"] != need or not params["arguments"]["id"].startswith(
@@ -171,10 +174,10 @@ audit: {{file: audit.jsonl}}
 """
 
 
-@pytest.fixture
-def stack(tmp_path, monkeypatch):
+@pytest.fixture(params=[False, True], ids=["2026", "2025"])
+def stack(request, tmp_path, monkeypatch):
     monkeypatch.setenv("EXCHANGE_SECRET", "s3cret/+")
-    broker, tickets, sink = TokenService(), Tickets(), MemorySink()
+    broker, tickets, sink = TokenService(), Tickets(request.param), MemorySink()
     with serving(broker) as broker_url, serving(tickets, lifespan="on") as url:
         (tmp_path / "policy.yaml").write_text(POLICY)
         (tmp_path / "gateway.yaml").write_text(

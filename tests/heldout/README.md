@@ -63,4 +63,4 @@ are in [docs/EVAL.md](../../docs/EVAL.md#held-out-workflows).
 - No scanner rule, policy default or runner setting is changed because of a result. If someone does tune
   on it, it becomes a dev set, and the next claim needs a new one.
 - An arm added after results were seen is marked post hoc and reported next to the first run, never in
-  place of it. There is one: `full-labels`.
+  place of it. There are two: `full-labels` and `full-approver`.

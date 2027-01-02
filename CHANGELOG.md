@@ -4,6 +4,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Security
+
+- Claude Code hook: `Monitor`, which runs its `command` in bash, gets the checks `Bash` gets: the `git commit` credential check, joined line continuations, and `deny_patterns` read with quotes and redirections removed. Before, a policy that listed `Monitor` with the rule of `Bash` let `git pu''sh -f` through it. `Monitor` is still denied unless the policy lists it.
+
 ## [1.5.0] - 2027-01-01
 
 People can approve gateway MCP calls in Slack or Teams, and the gateway can reach an MCP server with a token for each caller. This is also the first container image with the 1.4.0 changes.

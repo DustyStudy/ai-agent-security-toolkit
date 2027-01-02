@@ -23,7 +23,7 @@ pytestmark = pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
 
 TOKEN = fake_github_token()
 AU, SW = "--assume-unchanged", "--skip-worktree"
-KEY = "-S0123456789ABDEAC"  # its C looks like the option that takes the next word
+KEY = "-S" + "0123456789" + "ABDEAC"  # its C looks like the option that takes the next word
 
 
 @pytest.fixture

@@ -9,6 +9,7 @@ import sys
 
 import pytest
 
+from agentsec.integrations import claude_code_git
 from agentsec.integrations.claude_code_git import _commit_args, commit_secrets
 from tests.conftest import fake_github_token
 from tests.test_claude_code_hook_events import (
@@ -64,6 +65,26 @@ def flagged(tmp_path):
         (AU, "git stage --renormalize . && git commit -m x"),
         (AU, "/usr/lib/git-core/git-update-index --really-refresh; git commit -am x"),
         (AU, "bash -c 'git update-index --really-refresh; git commit -am x'"),
+        # A commit the parser does not place, or whose path it does not see.
+        (AU, "bash -c 'git commit -m x conf/a.txt'"),
+        (AU, "bash -c 'git commit -m '\\''x y'\\'' conf/a.txt'"),
+        (AU, 'bash -c "git commit -m \\"x y\\" conf/a.txt"'),
+        (AU, 'echo "$(git commit -m x conf/a.txt)"'),
+        (AU, 'echo "$(git commit -m "x y" conf/a.txt)"'),
+        (AU, "bash -c 'git-commit -m x conf/a.txt'"),
+        (AU, "bash -c 'echo conf/a.txt | xargs git commit -m x'"),
+        (AU, "echo conf/a.txt | xargs git commit -m x"),
+        (AU, "echo commit -m x conf/a.txt | xargs git"),
+        (AU, "git $(echo commit) -m x conf/a.txt"),
+        (AU, "git {commit,-m,x,conf/a.txt}"),
+        (AU, "git commit -m x conf/a.txt # don't"),
+        # No comment, redirection or here-doc body ends the arguments too early.
+        (AU, "git commit -m x '#1' conf/a.txt"),
+        (AU, "git commit -m x \\#1 conf/a.txt"),
+        (AU, "git commit -m x *> /dev/null"),
+        (AU, "git commit -m x 2>/dev/null conf/a.txt"),
+        (AU, "git commit -F - <<'EOF' conf/a.txt\nx\nEOF"),
+        (AU, 'git commit -m "$(cat <<\'EOF\'\nfix "a b" c\nEOF\n)" conf/a.txt'),
         (SW, "git update-index --no-skip-worktree conf/a.txt && git commit -am x"),
         (SW, "git up''date-index --no-skip-worktree conf/a.txt && git commit -am x"),
         (SW, r"git $'\x75pdate-index' --no-skip-worktree conf/a.txt && git commit -am x"),
@@ -99,11 +120,72 @@ def test_a_flagged_file_the_commit_may_take_is_read(flagged, bit, command):
         "git add --chmod=+x b.txt && git commit -m x",
         "git add b.txt && git commit -m 'explain git update-index and git rm --cached'",
         "bash -c 'git add b.txt && git commit -m x'",
+        'bash -c "git add b.txt && git commit -m \\"x y\\""',
+        "bash -c 'git add b.txt && git commit -m '\\''x y'\\'' -q'",
         "git commit -m x && git push",
+        "git add b.txt && git commit -m 'x' # done",
+        "git add b.txt && git commit -m 'x' # don't forget -- a b",
+        "git add b.txt && git commit -m x > /dev/null 2>&1 # done",
+        'git add b.txt && git commit -m "$(cat <<\'EOF\'\nfix "a b" c\n\nIt isn\'t d\nEOF\n)"',
+        'bash t.sh; git commit -m "$(cat <<\'EOF\'\nfix "a b" c\nEOF\n)"',
+        "git add b.txt && git commit -F - <<'EOF'\nDon't do this\nEOF",
+        "git diff --name-only | xargs git add && git commit -m x",
     ],
 )
 def test_an_unrelated_commit_beside_a_local_secret_is_allowed(flagged, bit, command):
     assert commit_secrets(command, str(flagged(bit))) == []
+
+
+@pytest.mark.parametrize(
+    ("tail", "denied"),
+    [
+        ("*> $null", False),
+        ("*>&1 | Out-Null", False),
+        ("2>&1 # done", False),
+        ("<# a note #>", False),
+        ("-m @'\nIt isn't what we don't want\n'@", False),
+        ('-m @"\nfix "a b" c\n"@', False),
+        ("*", True),
+        ("* > $null", True),
+        ("*> $null conf/a.txt", True),
+        ("<# a note #> conf/a.txt", True),
+        ("<##> conf/a.txt", True),
+        ("-m @'\nIt isn't what we don't want\n'@ conf/a.txt", True),
+    ],
+)
+def test_a_powershell_tail_is_no_path(flagged, tail, denied):
+    command = f"git add b.txt; git commit -m x {tail}"
+    assert bool(commit_secrets(command, str(flagged(AU)), "PowerShell")) is denied
+
+
+def test_a_path_commit_in_another_repository_is_allowed(flagged, tmp_path):
+    root = flagged(AU)
+    other = init_repo(tmp_path / "other")
+    assert commit_secrets("git -C ../other commit -m x README", str(root)) == []
+    # The hook may misread which folder a cd leads to.
+    for command in (
+        "cd ../other || git commit -m x conf/a.txt",
+        "git -C ../flagged commit -m x conf/a.txt",
+    ):
+        assert commit_secrets(command, str(root)), command
+    assert commit_secrets("git -C ../flagged commit -m x .", str(other))
+
+
+@pytest.mark.parametrize("end", ["\n", "\r\n"])
+def test_an_unchanged_marked_file_does_not_use_up_the_limit(flagged, monkeypatch, end):
+    monkeypatch.setattr(claude_code_git, "MAX_DIFF_BYTES", 4000)
+    root = flagged()
+    big = root / "conf" / "a.txt"
+    big.write_bytes(b"line\n" * 2000)
+    git(root, "add", "conf/a.txt")
+    git(root, "commit", "-qm", "big")
+    git(root, "update-index", AU, "conf/a.txt")
+    big.write_bytes(f"line{end}".encode() * 2000)
+    git(root, "checkout", "-q", "b.txt")
+    assert commit_secrets("git commit -m x b.txt", str(root)) == []
+    big.write_bytes(b"line\n" * 2000 + b"more\n")
+    [reason] = commit_secrets("git commit -m x b.txt", str(root))
+    assert "over 4000 bytes" in reason
 
 
 def test_skip_worktree_files_are_not_read_for_a_path(flagged):

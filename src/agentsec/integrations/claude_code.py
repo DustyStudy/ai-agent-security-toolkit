@@ -81,7 +81,8 @@ DNS_TIMEOUT = 5.0  # seconds per host
 MAX_EVENT_BYTES = 8 << 20
 _MAX_PIECES = 4  # more pieces of a long tool result scanned after the first (see _scan_result)
 _OVERLAP = 2_000  # characters shared by neighbouring pieces, so an order across a cut is read
-SHELL_TOOLS = frozenset({"Bash", "PowerShell"})  # their git commits are checked for secrets
+# The tools that run a shell command, and the shell that reads it (Monitor: bash on Windows too).
+SHELL_TOOLS = {"Bash": "Bash", "Monitor": "Bash", "PowerShell": "PowerShell"}
 
 
 # A redirection and its file, which may stand anywhere in a command: >x, 2>/dev/null, &>>x, 2>&1,
@@ -164,11 +165,12 @@ def _other_readings(policy: Policy, name: str, raw: str, joined: str) -> list[st
     arg = rule.args.get("command") if rule is not None else None
     if arg is None:
         return []
-    views = comment_views(raw, name)
+    shell = SHELL_TOOLS[name]
+    views = comment_views(raw, shell)
     if views is None:
         return [f"more than {MAX_COMMENT_JOINS} line continuations that may not join"]
     errors = [f"{e} (with a line break kept)" for v in views for e in _rule_errors(v, arg)]
-    if name == "Bash":
+    if shell == "Bash":
         texts = dict.fromkeys([joined, *views])
         split = dict.fromkeys(re.sub(r"(\\\\)|\\(?=[ \t])", r"\1", t) for t in texts)
         plain, bare = (
@@ -709,7 +711,7 @@ def handle_remote(
     raw = arguments.get("command") if isinstance(arguments, dict) else None
     if name in SHELL_TOOLS and isinstance(raw, str):
         cwd = event.get("cwd") if isinstance(event.get("cwd"), str) else None
-        blocked = commit_secrets(raw, cwd, name)
+        blocked = commit_secrets(raw, cwd, SHELL_TOOLS[name])
         if blocked:
             return HookResult(BLOCK, stderr=f"agentsec policy: {'; '.join(blocked)}")
     answer = client.check(
@@ -805,7 +807,7 @@ def handle(
         # (git \<newline>push), so the policy's patterns see the command without them. Each
         # shell's own only: in bash \\<newline> is an escaped backslash and a newline, and
         # PowerShell joins only after a backtick; a newline wrongly removed hides a command.
-        command = join_lines(raw, name)
+        command = join_lines(raw, SHELL_TOOLS[name])
         call = ToolCall(name, {**call.arguments, "command": command}, id=call.id)
     resolver = _resolve_urls(policy, name, None)  # replays no answers: any lookup fails
     cwd = event.get("cwd") if isinstance(event.get("cwd"), str) else None
@@ -820,7 +822,7 @@ def handle(
         else:
             # Git runs outside the lock: it can take seconds, and every other hook would wait.
             if command is not None and local_checks:
-                blocked += commit_secrets(str(raw), cwd, name)
+                blocked += commit_secrets(str(raw), cwd, SHELL_TOOLS[name])
             if command is not None and not ToolGuard(policy).scan_limited(call):
                 blocked += _other_readings(policy, name, str(raw), command)
             if own_remote and cwd is not None and not path.exists():

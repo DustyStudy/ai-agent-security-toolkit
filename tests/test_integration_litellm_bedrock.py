@@ -124,7 +124,11 @@ def _drive(spec_file: str, out_file: str) -> None:
         ],
         "guardrails": [{"guardrail_name": "agentsec", "litellm_params": guardrail}],
         "litellm_settings": {"turn_off_message_logging": True},
-        "router_settings": {"num_retries": 0, "fallbacks": [{"down": ["invoke-headers"]}]},
+        "router_settings": {
+            "num_retries": 0,
+            "fallbacks": [{"down": ["invoke-headers"]}],
+            "default_litellm_params": {"extra_headers": ROUTER_HEADERS},
+        },
     }
     (work / "config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
     os.environ.update(
@@ -226,6 +230,7 @@ GUARDRAIL_HEADERS = {
     "X-Amzn-Bedrock-GuardrailIdentifier": GUARDRAIL["guardrailIdentifier"],
     "X-Amzn-Bedrock-GuardrailVersion": GUARDRAIL["guardrailVersion"],
 }
+ROUTER_HEADERS = {"X-Router-Default": "operator"}
 NATIVE = {
     "guardrailConfig": GUARDRAIL,
     "requestMetadata": {"team": "poc"},
@@ -732,6 +737,13 @@ CLIENT_HEADERS = {
     **_on_routes("headers_own", "invoke-headers", extra_headers={"X-Request-Id": "r1"}),
     **_on_routes("headers_after_fallback", "down", extra_headers={"X-Request-Id": "r1"}),
 }
+# The same for the router's default_litellm_params, on a deployment with no map of its own.
+CLIENT_HEADERS_OVER_DEFAULT = {
+    **_on_routes("default_empty", "invoke-claude", extra_headers={}),
+    **_on_routes("default_null", "invoke-claude", extra_headers=None),
+    **_on_routes("default_own", "invoke-claude", extra_headers={"x-router-default": "client"}),
+    **_on_routes("default_other_map", "invoke-claude", headers={"x-router-default": "client"}),
+}
 REFUSED_ROUTES = {
     "passthrough_converse": {
         "path": "/bedrock/model/converse-claude/converse",
@@ -770,6 +782,7 @@ REQUESTS = {
     **NATIVE_FROM_CLIENT,
     **DROPPED_BY_CLIENT,
     **CLIENT_HEADERS,
+    **CLIENT_HEADERS_OVER_DEFAULT,
     **REFUSED_ROUTES,
 }
 
@@ -1125,9 +1138,18 @@ def test_client_headers_do_not_replace_the_deployments(run: Run, name: str) -> N
     r = run[name]
     assert r["status"] == 200 and "agentsec" not in r["text"], r["text"][:400]
     headers = {k.lower(): v for k, v in r["upstream"][-1]["headers"].items()}
-    assert {k: headers.get(k.lower()) for k in GUARDRAIL_HEADERS} == GUARDRAIL_HEADERS
+    ours = {**GUARDRAIL_HEADERS, **ROUTER_HEADERS}
+    assert {k: headers.get(k.lower()) for k in ours} == ours
     for key, value in (run.requests[name]["body"]["extra_headers"] or {}).items():
         assert headers[key.lower()] == value
+
+
+@pytest.mark.parametrize("name", CLIENT_HEADERS_OVER_DEFAULT)
+def test_client_headers_do_not_replace_the_routers_defaults(run: Run, name: str) -> None:
+    r = run[name]
+    assert r["status"] == 200 and "agentsec" not in r["text"], r["text"][:400]
+    headers = {k.lower(): v for k, v in r["upstream"][-1]["headers"].items()}
+    assert headers.get("x-router-default") == "operator"
 
 
 @pytest.mark.parametrize("name", [*NATIVE_FROM_CLIENT, *DROPPED_BY_CLIENT])

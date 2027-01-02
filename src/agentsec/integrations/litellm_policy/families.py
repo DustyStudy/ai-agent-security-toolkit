@@ -134,11 +134,16 @@ def _served_models(data: Mapping[str, Any]) -> list[Any]:
 _MAPS = ("extra_body", "extra_headers", "headers")
 
 
+def _without(entries: Mapping[str, Any] | None, names: set[str]) -> dict[str, Any]:
+    return {k: v for k, v in (entries or {}).items() if k.lower() not in names}
+
+
 def operator_maps(kwargs: Mapping[str, Any]) -> dict[str, Any]:
     """What one deployment's call must send for the maps its operator configured: LiteLLM lets a
-    request's ``extra_body``, ``extra_headers`` or ``headers``, even an empty one, replace the
-    deployment's whole map. Here the request's entries are added to the operator's, which win
-    where both set a name. Raises if the router does not know the deployment (fail closed)."""
+    request's ``extra_body``, ``extra_headers`` or ``headers``, even an empty one, replace the whole
+    map of the deployment and of the router's ``default_litellm_params``. Here the request's entries
+    are added to the operator's (the deployment's over the router's), which win where both set a
+    name; a header's name counts in both header maps. Raises if the router does not know the deployment (fail closed)."""
     info = kwargs.get("model_info")
     # A caller's own provider key gets a deployment id of its own, which the router cannot look up.
     ident = (info.get("original_model_id") or info.get("id")) if isinstance(info, Mapping) else None
@@ -148,12 +153,17 @@ def operator_maps(kwargs: Mapping[str, Any]) -> dict[str, Any]:
     deployment = router.registry().deployment_dict(ident)
     if deployment is None:
         raise RuntimeError("agentsec: the deployment is not in LiteLLM's router")
+    defaults = router.settings().default_litellm_params or {}
+    ours: dict[str, dict[str, Any]] = {}
+    for key in _MAPS:
+        own = deployment["litellm_params"].get(key) or {}
+        ours[key] = {**_without(defaults.get(key), {n.lower() for n in own}), **own}
+    headers = {n.lower() for key in ("extra_headers", "headers") for n in ours[key]}
     out: dict[str, Any] = {}
     for key in _MAPS:
-        if key in kwargs and (ours := deployment["litellm_params"].get(key)):
-            names = {name.lower() for name in ours}
-            theirs = {k: v for k, v in (kwargs[key] or {}).items() if k.lower() not in names}
-            out[key] = {**theirs, **ours}
+        names = {n.lower() for n in ours[key]} if key == "extra_body" else headers
+        if key in kwargs and names:
+            out[key] = {**_without(kwargs[key], names), **ours[key]}
     return out
 
 

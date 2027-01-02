@@ -265,7 +265,10 @@ def _retrieved(g: AgentsecGuardrail, request_data: dict[str, Any], text: str) ->
 def test_deployment_maps_are_kept_in_enforce_mode_only(guard, monkeypatch) -> None:
     ours = {"X-Team": "a"}
     row = {"litellm_params": {"extra_headers": ours}}
-    router = SimpleNamespace(registry=lambda: SimpleNamespace(deployment_dict={"d1": row}.get))
+    router = SimpleNamespace(
+        registry=lambda: SimpleNamespace(deployment_dict={"d1": row}.get),
+        settings=lambda: SimpleNamespace(default_litellm_params={}),
+    )
     proxy = SimpleNamespace(llm_router=router)
     monkeypatch.setitem(sys.modules, "litellm.proxy.proxy_server", proxy)
     data = {"model": "m", "extra_headers": {}, "model_info": {"id": "d1"}}

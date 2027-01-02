@@ -27,12 +27,15 @@ from agentsec.sandbox.blocklist import Blocklist  # noqa: E402
 from agentsec.sandbox.policy import Policy  # noqa: E402
 from tests.test_gateway_mcp import (  # noqa: E402
     LIVE_S,
+    SLOW_SCHEMA,
     Upstreams,
     client,
     docs_server,
     headers,
     mail_server,
+    raw_call,
     run,
+    schema_server,
     serving,
     text,
     write_config,
@@ -439,6 +442,20 @@ def test_an_upstream_cannot_turn_one_approval_into_several_calls(tmp_path, monke
     result = b.write()
     assert result.is_error and "may have run" in text(result)
     assert calls == ["send"]
+
+
+def test_an_approved_call_does_not_stall_on_its_output_schema(tmp_path, monkeypatch):
+    sent = []
+    mail = schema_server(SLOW_SCHEMA, {"id": "x"}, name="send", sent=sent)
+    b = Bench(tmp_path, monkeypatch, approve, upstreams=Upstreams(docs=docs_server(), mail=mail))
+    try:
+        with serving(b.app) as url:
+            result, worst = run(raw_call(url, "mail__send", WRITE))
+    finally:
+        b.app.close()
+    assert not result["isError"] and result["structuredContent"] == {"id": "x"}
+    assert sent == [WRITE] and len(b.asked) == 1
+    assert worst < 5
 
 
 def test_a_tool_that_changed_while_the_person_was_thinking_is_not_called(tmp_path, monkeypatch):

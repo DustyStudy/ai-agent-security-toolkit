@@ -19,6 +19,7 @@ import uuid
 import warnings
 from collections import Counter, deque
 from collections.abc import Awaitable, Callable, Iterator, Mapping
+from concurrent.futures import Future
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, cast
@@ -421,6 +422,28 @@ async def _bounded(aw: Awaitable[Any], limit: float | None, what: str) -> Any:
         task.add_done_callback(_retrieve)
         raise TimeoutError(f"{what} did not answer within {limit:g}s")
     return task.result()
+
+
+def _on_own_thread(
+    approver: Approver, call: ToolCall, decision: Decision
+) -> Future[tuple[Any, BaseException | None]]:
+    """``(answer, error)`` of ``approver(call, decision)``, run in a daemon thread of its own."""
+    out: Future[tuple[Any, BaseException | None]] = Future()
+    out.set_running_or_notify_cancel()  # a caller that gives up cannot cancel it under the thread
+
+    def ask() -> None:
+        try:
+            result = approver(call, decision), None
+        except BaseException as exc:  # noqa: BLE001 - re-raised where the answer is awaited
+            # As a result: an asyncio future does not take every exception (StopIteration).
+            out.set_result((None, exc))
+        else:
+            out.set_result(result)
+
+    # With the caller's context, as asyncio.to_thread does: the approver records the call's id.
+    run = contextvars.copy_context().run
+    threading.Thread(target=run, args=(ask,), name="agentsec-ask", daemon=True).start()
+    return out
 
 
 class ToolGuard:
@@ -1104,32 +1127,24 @@ class ToolGuard:
         """``approver(call, decision)``; TimeoutError past ``limit`` seconds (None: no limit)."""
         if limit is None:
             return approver(call, decision)
-        out: dict[str, Any] = {}
-
-        def ask() -> None:
-            try:
-                out["answer"] = approver(call, decision)
-            except BaseException as exc:  # noqa: BLE001 - re-raised in the caller's thread
-                out["error"] = exc
-
-        worker = threading.Thread(
-            target=ask, name=f"agentsec-{what.replace(' ', '-')}", daemon=True
-        )
-        worker.start()
-        worker.join(limit)
-        if worker.is_alive():
-            raise TimeoutError(f"{what} did not answer within {limit:g}s")
-        if "error" in out:
-            raise out["error"]
-        return out["answer"]
+        try:
+            answer, error = _on_own_thread(approver, call, decision).result(limit)
+        except TimeoutError:
+            raise TimeoutError(f"{what} did not answer within {limit:g}s") from None
+        if error is not None:
+            raise error
+        return answer
 
     @staticmethod
     async def _aask(approver: Approver, call: ToolCall, decision: Decision) -> Any:
         if inspect.iscoroutinefunction(approver):
             return await approver(call, decision)
-        # A plain approver usually blocks (a prompt, an HTTP round trip), so run it in a worker
-        # thread rather than stalling every task on the loop.
-        answer = await asyncio.to_thread(approver, call, decision)
+        # A plain approver usually blocks (a prompt, an HTTP round trip), so it runs off the loop.
+        # Not in the loop's pool: the guard's own checks need that, and a few people who have not
+        # answered yet would hold every thread of it.
+        answer, error = await asyncio.wrap_future(_on_own_thread(approver, call, decision))
+        if error is not None:
+            raise error
         if inspect.isawaitable(answer):
             answer = await answer
         return answer

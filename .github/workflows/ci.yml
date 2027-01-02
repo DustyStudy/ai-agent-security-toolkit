@@ -605,6 +605,18 @@ jobs:
       - name: Build the image
         run: docker build -t agentsec-gateway:ci .
 
+      - name: The release build may reach the image's Alpine package hosts
+        # image.yml blocks all other hosts and only runs on a tag, so check its list here.
+        run: |
+          hosts="$(docker run --rm --entrypoint cat agentsec-gateway:ci /etc/apk/repositories | sed -nE 's#^https://([^/]+)/.*#\1:443#p; s#^http://([^/]+)/.*#\1:80#p' | sort -u)"
+          test -n "$hosts"
+          for host in $hosts; do
+            if ! grep -qxF "            $host" .github/workflows/image.yml; then
+              echo "::error::add $host to allowed-endpoints in image.yml"
+              exit 1
+            fi
+          done
+
       - name: A throwaway proxy secret for the example's header mode (1.0 requires one)
         run: |
           secret="$(openssl rand -hex 32)"

@@ -21,6 +21,7 @@ pytest.importorskip("uvicorn")
 httpx2 = pytest.importorskip("httpx2")
 
 from agentsec.gateway import ConfigError, Gateway  # noqa: E402
+from agentsec.gateway.token_exchange import BEARER, CredentialRefused  # noqa: E402
 from agentsec.middleware.audit import MemorySink  # noqa: E402
 from agentsec.sandbox.blocklist import Blocklist  # noqa: E402
 from agentsec.sandbox.policy import Policy  # noqa: E402
@@ -74,8 +75,9 @@ def free_port():
         return s.getsockname()[1]
 
 
-def post(link, answer, user="carol", **browser):
+def post(link, answer, user="carol", browser=None):
     """The approver's browser behind the SSO proxy. ``(status, page)``."""
+    browser = {"Sec-Fetch-Site": "same-origin"} if browser is None else browser
     sso = {"X-Auth-Request-User": user, "X-Agentsec-Proxy-Secret": SECRET, **browser}
     req = urllib.request.Request(link, data=f"answer={answer}".encode(), headers=sso)
     try:
@@ -255,6 +257,71 @@ def test_an_approval_given_under_an_older_policy_is_void(tmp_path, monkeypatch, 
     assert b.sent == []
     (void,) = b.events("gateway_approval_void")
     assert void["action"] == "block" and void["data"]["approved_by"] == "carol"
+
+
+@pytest.mark.parametrize("happens", ["policy changes", "no token"])
+def test_what_happens_while_the_token_service_answers_voids_the_approval(
+    tmp_path, monkeypatch, happens
+):
+    b = Bench(tmp_path, monkeypatch, approve)
+
+    async def credential(caller, upstream, tool=None):
+        if tool is None:
+            return ""
+        assert (upstream, tool) == ("mail", "send")
+        if happens == "no token":
+            raise CredentialRefused("the token service refused (invalid_grant)")
+        change_policy(b)
+        return "mail.send"
+
+    b.app._mcp._credential = credential
+    result = b.write()
+    assert result.is_error and b.sent == []
+    (void,) = b.events("gateway_approval_void")
+    assert void["data"]["approved_by"] == "carol" and void["data"]["call_id"]
+    why = "policy changed" if happens == "policy changes" else "invalid_grant"
+    assert why in void["data"]["reason"]
+
+
+def test_an_approval_cancelled_while_the_token_service_answers_is_on_record(tmp_path, monkeypatch):
+    b = Bench(tmp_path, monkeypatch, approve)
+
+    async def credential(caller, upstream, tool=None):
+        if tool:
+            raise asyncio.CancelledError
+        return ""
+
+    b.app._mcp._credential = credential
+    with contextlib.suppress(Exception):
+        b.write()
+    assert b.sent == []
+    (void,) = b.events("gateway_approval_void")
+    assert "cancelled" in void["data"]["reason"] and void["data"]["approved_by"] == "carol"
+
+
+def test_an_approved_call_goes_out_with_its_own_token(tmp_path, monkeypatch):
+    b = Bench(tmp_path, monkeypatch, approve)
+    got, used = [], []
+
+    async def credential(caller, upstream, tool=None):
+        if tool:
+            got.append(tool)
+            BEARER.set("for-this-call")
+        return f"mail.{tool}" if tool else ""
+
+    send = b.app._mcp._send
+
+    async def watch(upstream, tool, call):
+        async def attempt(once):
+            used.append(BEARER.get())
+            return await call(once)
+
+        return await send(upstream, tool, attempt)
+
+    b.app._mcp._credential, b.app._mcp._send = credential, watch
+    assert not b.write().is_error
+    assert got == ["send"] and used == ["for-this-call"] and len(b.sent) == 1
+    assert b.events("gateway_mcp_call")[-1]["data"]["credential_scope"] == "mail.send"
 
 
 def test_an_approval_is_void_once_the_policy_would_deny_the_call(tmp_path, monkeypatch):
@@ -493,6 +560,7 @@ def test_a_call_cancelled_after_it_was_sent_is_on_record(tmp_path, monkeypatch):
         ({"Sec-Fetch-Site": "same-site"}, 403),
         ({"Origin": "https://evil.example"}, 403),
         ({"Origin": "null"}, 403),
+        ({}, 403),  # a proxy dropped both headers
         ({"Sec-Fetch-Site": "same-origin", "Origin": "null"}, 200),
     ],
 )
@@ -502,7 +570,7 @@ def test_another_site_cannot_answer_with_the_approvers_cookie(
     got = []
 
     def forged(bench, link):
-        got.append(post(link, "approve", **browser)[0])
+        got.append(post(link, "approve", browser=browser)[0])
         post(link, "deny")
 
     b = Bench(tmp_path, monkeypatch, forged)

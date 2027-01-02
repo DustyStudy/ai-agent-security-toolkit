@@ -147,7 +147,7 @@ def chat_links():
 
 
 def press(link, user, button):
-    sso = {"Cookie": f"sso={user}"}
+    sso = {"Cookie": f"sso={user}", "Sec-Fetch-Site": "same-origin"}
     r = urllib.request.Request(link, data=f"answer={button}".encode(), headers=sso)  # noqa: S310 (staging stand-in)
     try:
         with OPEN(r, timeout=30) as resp:  # noqa: S310 (staging stand-in)

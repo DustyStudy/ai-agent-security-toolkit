@@ -70,12 +70,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: DustyStudy/ai-agent-security-toolkit@b78b33a5e631942179b793d527c18dc18a8c0a79 # v1.3.0
+      - uses: DustyStudy/ai-agent-security-toolkit@4f7556770afbe3a8079570a46fd31386832b4661 # v1.4.0
 ```
 
 The action can also [fuzz your agent in the same job](docs/EVAL.md#github-action); hosted models bill every call. Inputs and outputs are in [action.yml](action.yml).
 
-**New in 1.4.0:** gateway replicas share what each user has read, so a failover no longer drops data-flow checks; `agentsec policy-drift` compares replicas with the intended policy; and a [blind evaluation of 40 agent workflows](docs/evidence/heldout-workflows/README.md). Audit records change for some calls, so read the [upgrade notes](CHANGELOG.md#140---2027-01-01) before you upgrade.
+**New in 1.5.0:** the gateway can [ask a person in Slack or Teams](docs/GATEWAY.md#approvals) before an MCP call runs, and [reach an MCP server with a token for each caller](docs/GATEWAY.md#a-credential-per-caller) instead of a shared one. An [emergency-stop runbook](docs/EMERGENCY_STOP.md) shows how to cut off a tool, a server or a group. 1.4.0 had no container image, so container users coming from 1.3.0 should read both [upgrade notes](CHANGELOG.md#150---2027-01-01) first.
 
 <a name="what-you-can-do"></a>
 

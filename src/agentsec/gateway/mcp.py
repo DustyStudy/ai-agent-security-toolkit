@@ -141,6 +141,8 @@ class _Call:
     call_id: str | None = None  # the guard's, on its records and the approver's answer
     sent: bool = False  # the request went out: the upstream may have run it
     scope: str | None = None  # of the credential it went out with (token_exchange)
+    # An approved call's token and scope, got before the last check (see _approve).
+    credential: tuple[str | None, str] | None = field(default=None, repr=False)
 
 
 _CALL: contextvars.ContextVar[_Call] = contextvars.ContextVar("agentsec_gateway_call")
@@ -814,9 +816,13 @@ class McpGateway:
             current.sent = True
             return await call(current.approved_by is not None)
 
-        # After every check and a person's answer: a refused call never gets a credential. It has
-        # its own time limit: a slow token service says nothing about the upstream.
-        current.scope = await self._credential(current.caller, upstream, tool) or None
+        # After the policy and a person's answer: a call they refuse never gets a credential. It has its own time limit:
+        # a slow token service says nothing about the upstream.
+        if current.credential is None:
+            current.scope = await self._credential(current.caller, upstream, tool) or None
+        else:
+            BEARER.set(current.credential[0])
+            current.scope = current.credential[1] or None
         self._calling[upstream] += 1
         try:
             return await asyncio.wait_for(once(), self._config.upstream_timeout_s)
@@ -827,7 +833,9 @@ class McpGateway:
         settings = self._config.approvals
         if self._approver is None or settings is None:
             return {}
-        return {"approver": self._approve, "approval_timeout_s": self._config.approval_wait_s}
+        own = any(u.token_exchange for u in self._config.mcp_upstreams.values())
+        limit = self._config.approval_wait_s + (TIMEOUT_S if own else 0)
+        return {"approver": self._approve, "approval_timeout_s": limit}
 
     async def _approve(self, call: ToolCall, decision: Decision) -> bool:
         """The guard's approver: ask a person, then check again that the call may still run."""
@@ -849,20 +857,28 @@ class McpGateway:
             _decrement(self._asking, who)
         if by is None:
             return False
-        why: str | None
+        why: str | None = "cancelled before it was sent"  # also when this task is cancelled
         try:
+            # Before the check: the token service may take seconds, in which the policy can change.
+            tool = call.name.removeprefix(current.upstream + NAMESPACE)
+            granted = await self._credential(caller, current.upstream, tool)
+            current.credential = (BEARER.get(), granted)  # the guard may run this in its own task
             why = await self._void(current, call)
+        except CredentialRefused as e:
+            why = f"no credential for the upstream: {e}"
         except Exception as e:  # noqa: BLE001 - a store that is down: refused, and on record
             why = f"it could not be checked again ({_reason(e)})"
+        finally:
+            if why is not None:
+                audit.log(
+                    "gateway_approval_void",
+                    decided("approval.failed", True),
+                    tool=call.name,
+                    approved_by=by,
+                    call_id=_CALL_ID.get(),
+                    reason=why,
+                )
         if why is not None:
-            audit.log(
-                "gateway_approval_void",
-                decided("approval.failed", True),
-                tool=call.name,
-                approved_by=by,
-                call_id=_CALL_ID.get(),
-                reason=why,
-            )
             raise ApprovalVoid(why)
         current.approved_by, current.call_id = by, _CALL_ID.get()
         return True

@@ -4,6 +4,17 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [1.5.0] - 2027-01-01
+
+People can approve gateway MCP calls in Slack or Teams, and the gateway can reach an MCP server with a token for each caller. This is also the first container image with the 1.4.0 changes.
+
+### Upgrade notes
+
+- **Container users coming from 1.3.0 get the 1.4.0 changes too.** Read the [1.4.0 upgrade notes](#140---2027-01-01) first, above all: upgrade every replica that shares a store together.
+- **`WebhookApprover`: an answer must come from the approval page.** One sent from another site's page, or without the headers that show where it came from, is refused with 403. A script that posts answers must send `Origin`. A reverse proxy in front of it must pass the `Origin` and `Sec-Fetch-Site` headers as the browser sent them, and `public_url` must be the address the approver opens.
+- **`WebhookApprover`: `timeout_s` now includes the time the chat message takes to send.**
+- **Rolling back: remove `approvals` and `token_exchange` from the gateway config first.** An older gateway refuses to start with a setting it does not know.
+
 ### Added
 
 - Gateway `mcp_upstreams.<name>.token_exchange`: each `/mcp` call reaches the upstream with a short-lived token for its own caller and tool scope (OAuth 2.0 Token Exchange, RFC 8693) instead of one shared token, so the upstream can keep customers apart. It needs `identity.mode: proxy_jwt`. Without a token nothing is sent. See [A credential per caller](docs/GATEWAY.md#a-credential-per-caller).
@@ -12,6 +23,12 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - Gateway `approvals`: a `/mcp` call that needs approval is sent to Slack or Teams, and runs at most once if a named approver other than the requester agrees. It is checked again after the answer: a changed or expired policy, new taint or a client that left voids it. The audit log ties the call to the approver. Without the section such calls are refused, as before. See [Approvals](docs/GATEWAY.md#approvals).
 - `WebhookApprover(approvers=[...])`: only these users may see or answer a request. `approval_answered` carries the `call_id` of the call, and the page shows who asks when `requester` is set.
 - `scripts/staging-rehearsal/accept.sh approvals`: approved, refused, self-approved and expired writes, checked against the MCP server's own log and the audit log.
+- [Emergency stop](docs/EMERGENCY_STOP.md): how to cut off a tool, a server, a group or the whole gateway, and how to check that it reached connected users.
+- The audit log records an MCP call that was cancelled after it was sent (`gateway_mcp_upstream_error` with `sent: true`).
+
+### Fixed
+
+- The release workflow can build the container image on the current Python Alpine base, and CI checks that it may reach the base's package hosts.
 
 ## [1.4.0] - 2027-01-01
 
@@ -19,6 +36,7 @@ Gateway replicas share what each user has read, `policy-drift` compares replicas
 
 ### Upgrade notes
 
+- **1.4.0 has no container image on ghcr.io.** Install the gateway from PyPI, or build the image from the `v1.4.0` tag.
 - **Gateway with `state.url`: upgrade every replica that shares a store together.** An older replica neither writes nor reads the data-flow records, so a value read through it is not checked on the others. Run Redis with `maxmemory-policy noeviction`.
 - **A gateway restart no longer clears a user's data-flow records** when `state.url` is set, including the "too much was recorded" state. To clear one, see [Clearing a gateway user](docs/STATE.md#clearing-a-gateway-user).
 - **Audit searches: calls that never ran are now recorded as `action: block`**, with `tool.malformed` or the new reason code `tool.unregistered`. Some were `allow` or `log` before. The `run_*` helpers no longer write a `tool_request` for a malformed call, so a search that joins decisions to requests misses it. The LiteLLM plugin records one in `litellm_tool_call_malformed` only, not in `tool_decision`.
@@ -2190,7 +2208,8 @@ Tagged but never released; use 0.4.1.
 ### Security
 - Closed bypasses found in a security review of the toolkit (see the commit history for details).
 
-[Unreleased]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v1.4.0...HEAD
+[Unreleased]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v1.5.0...HEAD
+[1.5.0]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v1.4.0...v1.5.0
 [1.4.0]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v1.1.0...v1.2.0

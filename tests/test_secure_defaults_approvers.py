@@ -51,9 +51,9 @@ SSO = {"header": "X-Auth-Request-User", "secret": "env:AGENTSEC_TEST_APPROVER_SE
 
 
 def _post(link, answer, user=None, secret=SECRET):
-    headers = {}
+    headers = {"Sec-Fetch-Site": "same-origin"}
     if user is not None:
-        headers = {"X-Auth-Request-User": user, "X-Agentsec-Proxy-Secret": secret}
+        headers |= {"X-Auth-Request-User": user, "X-Agentsec-Proxy-Secret": secret}
     req = urllib.request.Request(link, data=f"answer={answer}".encode(), headers=headers)
     return urllib.request.urlopen(req, timeout=LIVE_S).read().decode()  # noqa: S310 - local server
 
@@ -281,7 +281,9 @@ def test_signed_identity_approves(monkeypatch):
         with pytest.raises(urllib.error.HTTPError):
             urllib.request.urlopen(bad, timeout=LIVE_S)  # noqa: S310 - local server
         good = urllib.request.Request(
-            link, data=b"answer=approve", headers={HEADER: token(sub="bob")}
+            link,
+            data=b"answer=approve",
+            headers={HEADER: token(sub="bob"), "Sec-Fetch-Site": "same-origin"},
         )
         urllib.request.urlopen(good, timeout=LIVE_S).read()  # noqa: S310 - local server
         out["thread"].join(LIVE_S)

@@ -46,6 +46,7 @@ from agentsec.integrations.litellm_policy import (
     PluginConfig,
     apply_edits,
     identity,
+    operator_maps,
     remember,
 )
 from agentsec.integrations.litellm_policy import (
@@ -346,6 +347,12 @@ class AgentsecGuardrail(CustomGuardrail):
 
         await self._guarded(data, "request", work, who)
         return data
+
+    async def async_pre_call_deployment_hook(self, kwargs: Any, call_type: Any) -> Any:
+        """Once LiteLLM has picked a deployment, and again for a retry or fallback: a client's
+        header or ``extra_body`` map adds to the operator's instead of replacing it."""
+        kwargs = await super().async_pre_call_deployment_hook(kwargs, call_type) or kwargs
+        return {**kwargs, **operator_maps(kwargs)} if self._checker.enforce else kwargs
 
     async def async_pre_call_hook_on_messages(
         self, request_data: Mapping[str, Any], messages: Sequence[Any]

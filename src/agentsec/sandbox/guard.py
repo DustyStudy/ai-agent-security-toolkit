@@ -424,16 +424,29 @@ async def _bounded(aw: Awaitable[Any], limit: float | None, what: str) -> Any:
     return task.result()
 
 
+# Threads of approvers and hooks that have not returned, for the whole process: one that hangs
+# keeps its thread past the timeout.
+_MAX_OPEN_QUESTIONS = 1000
+_ASK_SLOTS = threading.BoundedSemaphore(_MAX_OPEN_QUESTIONS)
+
+
 def _on_own_thread(
     approver: Approver, call: ToolCall, decision: Decision
 ) -> Future[tuple[Any, BaseException | None]]:
-    """``(answer, error)`` of ``approver(call, decision)``, run in a daemon thread of its own."""
+    """``(answer, error)`` of ``approver(call, decision)``, run in a daemon thread of its own.
+
+    RuntimeError, and nobody is asked, while ``_MAX_OPEN_QUESTIONS`` such threads are open."""
+    if not _ASK_SLOTS.acquire(blocking=False):
+        raise RuntimeError(f"{_MAX_OPEN_QUESTIONS} approver or hook questions are still open")
     out: Future[tuple[Any, BaseException | None]] = Future()
     out.set_running_or_notify_cancel()  # a caller that gives up cannot cancel it under the thread
 
     def ask() -> None:
         try:
-            result = approver(call, decision), None
+            try:
+                result = approver(call, decision), None
+            finally:
+                _ASK_SLOTS.release()  # before the answer is handed over: the next question needs it
         except BaseException as exc:  # noqa: BLE001 - re-raised where the answer is awaited
             # As a result: an asyncio future does not take every exception (StopIteration).
             out.set_result((None, exc))
@@ -442,7 +455,11 @@ def _on_own_thread(
 
     # With the caller's context, as asyncio.to_thread does: the approver records the call's id.
     run = contextvars.copy_context().run
-    threading.Thread(target=run, args=(ask,), name="agentsec-ask", daemon=True).start()
+    try:
+        threading.Thread(target=run, args=(ask,), name="agentsec-ask", daemon=True).start()
+    except Exception:
+        _ASK_SLOTS.release()
+        raise
     return out
 
 

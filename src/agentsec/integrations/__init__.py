@@ -20,7 +20,8 @@ def authorize_call(guard: ToolGuard, call: ToolCall, session: Session | None = N
     decision = guard.authorize(call, session)
     if not decision.allowed:
         raise ToolDenied(decision)
-    return guard._pin_paths(call, guard.policy.tools[call.name], session)
+    rule = guard._rule(call.name)  # None: an unlisted tool, let through by the monitor profile
+    return call if rule is None else guard._pin_paths(call, rule, session)
 
 
 def record_call_result(

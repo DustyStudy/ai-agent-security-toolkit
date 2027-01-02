@@ -47,7 +47,7 @@ from agentsec.integrations.litellm import (  # noqa: E402
     AgentsecGuardrail,
 )
 from agentsec.integrations.litellm_gate import CHECKED, PASSED  # noqa: E402
-from agentsec.integrations.litellm_policy import Checker, Edit  # noqa: E402
+from agentsec.integrations.litellm_policy import Checker, Edit, mark  # noqa: E402
 from tests.conftest import fake_aws_key, fake_github_token, fake_jwt  # noqa: E402
 from tests.timing import BUDGET_SCALE  # noqa: E402
 
@@ -308,13 +308,35 @@ def test_retrieved_context_is_checked_alone_and_taints(guard) -> None:
     assert _retrieved(g, merged, "Paris is the capital of France.")[0]["content"].startswith(
         "Context:"
     )
-    assert data["metadata"]["agentsec_taint"] == ("acompletion", "retrieved:vector_store")
+    assert mark(data) == ("acompletion", "retrieved:vector_store")
     redacted = _retrieved(g, merged, f"key {fake_aws_key()} here")[0]["content"]
     assert fake_aws_key() not in redacted and "[REDACTED:" in redacted
     _http("injection", 400, _retrieved, g, merged, INJECTION)
     # No record of the request hook on the call (or a client's JSON in its place): refused.
     for call in (_sent(), {"_agentsec_caller": {}}):
         _http("internal_error", 500, _retrieved, g, {**merged, "litellm_logging_obj": call}, "hi")
+
+
+def test_only_the_routers_next_attempt_drops_the_last_ones_taint(guard) -> None:
+    def deploy(**params: Any) -> tuple[str, ...]:
+        asyncio.run(g.async_pre_call_deployment_hook({**data, **params}, None))
+        found = mark(data)
+        assert found is not None
+        return found.sources
+
+    g = guard()
+    stamps = {"attempted_fallbacks": 0, "attempted_retries": 0, "model_info": {"id": "a"}}
+    for model, kept in (("m", ()), ("m,n", ("retrieved:vector_store",))):
+        data = {**_chat("hello"), "model": model}
+        _pre(g, data)
+        bucket = {**data["metadata"], **stamps}
+        assert deploy(metadata=bucket) == ()
+        _retrieved(g, {**data, "metadata": dict(bucket)}, "Paris is the capital of France.")
+        # The same attempt's inner call, and a client's own metadata: nothing is dropped.
+        for meta in (bucket, {**stamps, "attempted_retries": 1}, {**stamps, "agentsec_taint": []}):
+            assert deploy(metadata=meta) == ("retrieved:vector_store",), meta
+        # A retry. Models in a comma list run in parallel, and every answer goes back.
+        assert deploy(metadata={**bucket, "attempted_retries": 1}) == kept
 
 
 def _failed(g: AgentsecGuardrail, exc: Exception) -> Any:

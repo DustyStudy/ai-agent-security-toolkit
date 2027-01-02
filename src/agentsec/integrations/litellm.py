@@ -39,7 +39,7 @@ from agentsec.integrations import litellm_gate
 from agentsec.integrations.litellm_policy import (
     CALLER,
     CANCEL,
-    TAINT_KEY,
+    RETRIEVED,
     AgentsecConfigError,
     Blocked,
     Checker,
@@ -48,9 +48,6 @@ from agentsec.integrations.litellm_policy import (
     identity,
     operator_maps,
     remember,
-)
-from agentsec.integrations.litellm_policy import (
-    Mark as _Mark,
 )
 from agentsec.integrations.litellm_policy import (
     mark as _mark,
@@ -352,6 +349,7 @@ class AgentsecGuardrail(CustomGuardrail):
         uses a vector store skips LiteLLM's response cache (looked up after this hook): a cache
         hit retrieves nothing, so neither the chunks' access check nor the taint would run."""
         kwargs = await super().async_pre_call_deployment_hook(kwargs, call_type) or kwargs
+        litellm_gate.new_attempt(kwargs)
         if uses_vector_store(kwargs):
             kwargs = {**kwargs, "cache": {"no-cache": True, "no-store": True}}
         return {**kwargs, **operator_maps(kwargs)} if self._checker.enforce else kwargs
@@ -406,14 +404,8 @@ class AgentsecGuardrail(CustomGuardrail):
             check = functools.partial(self._checker.check_request, source="retrieved")
             edits, _ = await self._thread(check, data, "acompletion", who, size=_chars(data))
             apply_edits(data, edits)
-            # The proxy's own metadata dict, which the answer check reads the mark from.
-            for key in ("litellm_metadata", "metadata"):
-                bucket = request_data.get(key)
-                if isinstance(bucket, dict) and isinstance(mark := bucket.get(TAINT_KEY), _Mark):
-                    sources = ("retrieved:vector_store", *retrieval_taint(call))
-                    bucket[TAINT_KEY] = _Mark((*mark, *sources), mark.offered)
-                    return
-            raise RuntimeError("retrieved context for a request with no agentsec mark")
+            sources = ("retrieved:vector_store", *retrieval_taint(call))
+            setattr(call, RETRIEVED, (*getattr(call, RETRIEVED, ()), *sources))
 
         await self._guarded(data, "request", work, who if isinstance(who, dict) else {})
         return tuple(data["messages"])

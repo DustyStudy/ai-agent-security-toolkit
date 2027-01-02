@@ -59,6 +59,12 @@ def _drive(spec_file: str, out_file: str) -> None:
                 found["attributes"] = {"allowed_users": acl["user"]}
                 page = {"object": "vector_store.search_results.page", "data": [found]}
                 return self._json(200, {**page, "search_query": ["q"], "has_more": False})
+            if (failure := self.path.split("/")[1]) in FAILURES:  # a deployment that fails
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                with open(fake_upstream.LOG, "a", encoding="utf-8") as f:
+                    f.write(json.dumps({"path": self.path}) + "\n")
+                status, error = FAILURES[failure]
+                return self._json(status, {"error": error})
             routes = ("/api/chat", "/api/embed", "/api/generate", "/petals", "/invoke")
             if not self.path.endswith(routes):
                 return super().do_POST()
@@ -152,7 +158,27 @@ def _drive(spec_file: str, out_file: str) -> None:
         config["model_list"] = [
             model("kb", "hosted_vllm/m", base + "/v1", vector_store_ids=["vs_1"]),
             model("no-kb", "hosted_vllm/m", base + "/v1"),
+            model("unchecked", "unchecked/model", base),
         ]
+        router = config["router_settings"]
+        router["disable_cooldowns"] = True  # a failed deployment is tried every time
+        for failure in FAILURES:
+            at, store_ids = f"{base}/{failure}/v1", {"vector_store_ids": ["vs_1"]}
+            config["model_list"] += [
+                model(failure, "hosted_vllm/m", at),
+                model(f"{failure}-kb", "hosted_vllm/m", at, **store_ids),
+            ]
+            kind = {"down": "fallbacks"}.get(failure, f"{failure}_fallbacks")
+            router[kind] = [{failure: ["kb"]}, {f"{failure}-kb": ["no-kb"]}]
+        config["model_list"] += [
+            model("down-unchecked", "hosted_vllm/m", base + "/down/v1"),
+            # one group, tried in order
+            model("order", "hosted_vllm/m", base + "/down/v1", order=1),
+            model("order", "hosted_vllm/m", base + "/v1", order=2, vector_store_ids=["vs_1"]),
+            model("order-kb", "hosted_vllm/m", base + "/down/v1", order=1, **store_ids),
+            model("order-kb", "hosted_vllm/m", base + "/v1", order=2),
+        ]
+        router["fallbacks"].append({"down-unchecked": ["unchecked"]})
         store = {"vector_store_id": "vs_1", "custom_llm_provider": "openai"}
         store |= {"api_key": "sk-upstream", "api_base": base + "/v1"}
         config["vector_store_registry"] = [{"vector_store_name": "kb", "litellm_params": store}]
@@ -467,6 +493,9 @@ STREAMS = {
         "path": "/v1/responses",
         "body": {"model": "gpt", "input": "capital of Spain?", "stream": True},
     },
+    # LiteLLM's Rust Messages bridge, which reads the cache itself
+    "messages": _messages("claude"),
+    "messages_stream": _messages("claude", stream=True),
 }
 CACHED = {f"{name}_{n}": req for name, req in STREAMS.items() for n in (1, 2)}  # 2: a hit
 # LiteLLM caches each embeddings input apart: a list can be answered partly from the cache.
@@ -538,6 +567,29 @@ KB_ACCESS = {
     "alice_again": _falcon("alice"),
     "alice_revoked": _falcon("alice", reader="carol"),
 }
+# Upstreams that refuse every call, by LiteLLM's kind of fallback.
+FAILURES = {
+    "down": (500, {"message": "down"}),
+    "context_window": (400, {"message": "This model's maximum context length is 5 tokens"}),
+    "content_policy": (
+        400,
+        {"message": "content_policy_violation", "type": "invalid_request_error"},
+    ),
+}
+# The first deployment fails: the answer comes from one with the vector store, or without it.
+KB_FALLBACK = {
+    f"{path} {stream} {model}": _mail(path, model, stream)
+    for path in KB_ROUTES
+    for stream in (False, True)
+    for failure in (*FAILURES, "order")
+    for model in (failure, f"{failure}-kb")
+}
+KB_PARALLEL = {
+    # "down" falls back to kb, "down-kb" to no-kb: the other model's answer stays in the list
+    name: _mail(KB_ROUTES[0], name, False)
+    for name in ("down,no-kb", "kb,down-kb")
+}
+TO_UNCHECKED = {"to_unchecked": {**_chat("down-unchecked", CLEAN), "user": "alice"}}
 SECRET_EMBED = {"secret_embed_ollama": _embed("ollama-embed", f"deploy with {KEY}")}
 DLP_MONITOR = "categories:\n" + "".join(
     f"  {c}: {{upstream: monitor}}\n" for c in ("credentials", "nhi", "pii")
@@ -628,6 +680,12 @@ def runs(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Run]:
         ),
         "kb_monitor": Run(
             base / "kb_monitor", KB_TWICE, mode="monitor", cache=True, scope="team", kb=True
+        ),
+        "fallback": Run(
+            base / "fallback",
+            {**KB_FALLBACK, **KB_PARALLEL, **TO_UNCHECKED},
+            mode="enforce",
+            kb=True,
         ),
         "forged": Run(base / "forged", FORGED, mode="enforce", gate_only=True),
     }
@@ -753,6 +811,32 @@ def test_a_cached_answer_does_not_skip_the_chunk_access_check(runs) -> None:
     for name in KB_ACCESS:
         assert run[name]["status"] == 200 and _searches(run[name]) == 1, name
         assert (CHUNK in run[name]["text"]) is shown[name], name
+
+
+def test_retrieval_taint_follows_the_attempt_that_answers(runs) -> None:
+    run = runs["fallback"]
+    for name in KB_FALLBACK:
+        r = run[name]
+        paths = [u["path"] for u in r["upstream"]]
+        if name.endswith("-kb"):  # the retrieval was for the attempt that failed
+            assert [p.endswith("/search") for p in paths] == [True, False, False], (name, paths)
+            assert r["status"] == 200 and "ann@corp.example" in r["text"], (name, r["text"][:300])
+            assert "withheld" not in r["text"], name
+        else:
+            assert [p.endswith("/search") for p in paths] == [False, True, False], (name, paths)
+            assert "withheld" in r["text"] and "ann@corp.example" not in r["text"], name
+
+
+def test_parallel_models_keep_every_retrievals_taint(runs) -> None:
+    for name in KB_PARALLEL:  # a comma list: each model's answer goes back
+        r = runs["fallback"][name]
+        assert _searches(r) >= 1 and len(r["upstream"]) >= 4, (name, r["upstream"])
+        assert "withheld" in r["text"] and "ann@corp.example" not in r["text"], name
+
+
+def test_a_fallback_sent_without_the_gate_does_not_keep_the_first_attempts_mark(runs) -> None:
+    r = runs["fallback"]["to_unchecked"]
+    assert r["status"] == 500 and "[agentsec:final_body_unchecked]" in r["text"], r["text"][:300]
 
 
 def test_gate_applies_a_guardrail_class_litellm_loaded_from_next_to_the_config(runs) -> None:

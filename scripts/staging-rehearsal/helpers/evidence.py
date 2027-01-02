@@ -6,6 +6,7 @@ Run it where the upstreams are reachable. Exits 1 if any check fails, on either 
 
 import json
 import os
+import re
 import socket
 import sys
 import time
@@ -86,6 +87,20 @@ def find(audit, call):
     return (requests[-1], decisions[0]) if requests else (None, None)
 
 
+def ran(call, downstream):
+    """How often the MCP server's log has this call. A read-back names the same record, so for
+    coverage only the log records that also name the called tool count."""
+    if call["phase"] != "coverage":
+        return downstream.count(call["marker"])
+    try:
+        entries = [json.dumps(r) for r in records(downstream)]
+    except ValueError:  # the server's own format: one record per line
+        entries = downstream.splitlines()
+    tool = re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(call['tool'].partition('__')[2])}(?![\w-])")
+    # The lower count, so that several calls in one record are not counted as one.
+    return sum(min(e.count(call["marker"]), len(tool.findall(e))) for e in entries)
+
+
 with open(sys.argv[1], encoding="utf-8") as f:
     client = records(f.read())
 calls = [c for c in client if "marker" in c]
@@ -100,15 +115,15 @@ while True:
     downstream = fetch("DOWNSTREAM_LOG", "/log/mcp_calls.jsonl")
     audit = audit_records()
     found = [find(audit, c) for c in calls]
-    if all(c["marker"] in downstream for c in allowed) and all(d for _, d in found):
+    if all(ran(c, downstream) for c in allowed) and all(d for _, d in found):
         break
     if time.monotonic() > deadline:
         break
     time.sleep(2)
 
 for c in allowed:
-    n = downstream.count(c["marker"])
-    if "approver" in c:  # a write: one approval is one write
+    n = ran(c, downstream)
+    if "approver" in c or c["phase"] == "coverage":  # one approval, or one case, is one call
         out(f"E1 {c['step']}: reached the MCP server exactly once", n == 1, downstream=n)
         continue
     out(f"E1 {c['step']}: reached the MCP server", n > 0, downstream=n)
@@ -163,13 +178,17 @@ for c, (_, decision) in zip(calls, found, strict=True):
     ids = {
         r["data"]["call_id"]
         for r in mine
-        if r["event"] == "tool_request" and c["marker"] in json.dumps(r["data"])
+        if r["event"] == "tool_request"
+        and r["data"].get("tool") == c["tool"]  # not a read-back of the same record
+        and c["marker"] in json.dumps(r["data"])
     }
     answers = [
         r for r in mine if r["event"] == "approval_answered" and r["data"].get("call_id") in ids
     ]
     said = [(r["actor"], r["action"]) for r in answers]
-    expired = not answers and c["want"] == "deny" and "nobody" in c["step"]
+    expired = (
+        not answers and c["want"] == "deny" and "nobody" in c["step"] and c["phase"] == "approvals"
+    )
     out(
         f"E5 {c['step']}: the log ties it to who answered",
         len(ids) == 1
@@ -181,6 +200,41 @@ if calls[0]["phase"] == "failover-read":
     on = {c["step"]: r and r["replica_id"] for c, (r, _) in zip(calls, found, strict=True)}
     a, b = on.get("sensitive read on A"), on.get("sensitive value to a public sink on B")
     out("E3 the value was read on one replica and sent on another", a and b and a != b, a=a, b=b)
+
+coverage = {}
+if calls[0]["phase"] == "coverage":
+    from cases import assess, check_cases
+
+    from agentsec.gateway.bundle import load_bundle, load_public_key
+    from agentsec.gateway.config import placeholder_key_resolver
+    from agentsec.sandbox.policy import looks_state_changing
+
+    with open(os.environ["BUNDLE_KEY_FILE"], "rb") as f:
+        bundle = load_bundle(
+            os.environ["BUNDLE_PATH"],
+            load_public_key(f.read()),
+            resolve_secret=placeholder_key_resolver([]),
+        )
+    out("E6 the bundle read here is the approved one", bundle.revision == want_rev)
+    specs = [c["spec"] for c in client if "spec" in c]
+    if len(specs) != 1:
+        sys.exit("the client run is incomplete: it does not say which cases it had")
+    failed = [c["check"] for c in client + checks if not c["pass"]]
+    rows, problems = assess(
+        [(g.group, g.mcp or (), (g.mcp_policy or g.policy).tools) for g in bundle.groups],
+        bundle.mcp_pins,
+        {c["account"]: c["tools"] for c in client if "tools" in c},
+        [
+            (req["data"]["policy_group"], c)
+            for c, (req, _) in zip(calls, found, strict=True)
+            if req and not any(f" {c['step']}" in name for name in failed)
+        ],
+        {c["read_back"] for c in client if "read_back" in c and c["pass"]},
+        check_cases(specs[0]),
+        looks_state_changing,
+    )
+    out("E6 every write-capable tool has an allowed and a denied case", not problems, gaps=problems)
+    coverage = {"policy_rev": bundle.revision, "image_digest": want_image, "tools": rows}
 
 # Control for the client's "cannot reach" checks: a wrong address is unreachable from everywhere.
 for c in client:
@@ -196,6 +250,7 @@ for c in client:
 
 ok = all(c["pass"] for c in client + checks)
 with open(sys.argv[2], "w", encoding="utf-8") as f:
-    json.dump({"pass": ok, "client": client, "evidence": checks}, f, indent=1)
+    report = {"pass": ok, **({"coverage": coverage} if coverage else {})}
+    json.dump({**report, "client": client, "evidence": checks}, f, indent=1)
 print(json.dumps({"accepted": ok, "checks": len(client + checks)}))
 sys.exit(not ok)

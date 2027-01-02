@@ -304,7 +304,7 @@ _EMIT = re.compile(
     r'(?:\.log|\.record|_audit|_log_request)\s*[(,]\s*"([a-z][a-z_]+)"'
     r'|\(\s*"([a-z]+_[a-z_]+)",\s*(?:\{|expired\b|soon\b)'
 )
-_NOT_EVENTS = {"agentsec_team_policies", "detectors", "tool_input"}
+_NOT_EVENTS = {"agentsec_team_policies", "detectors", "tool_input", "tool_scopes"}
 
 
 def test_every_event_emitted_under_src_has_an_explicit_severity():

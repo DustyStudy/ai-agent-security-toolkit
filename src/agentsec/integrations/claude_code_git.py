@@ -631,6 +631,7 @@ class _Hidden(NamedTuple):
 _REACH = 2000  # how much is read after a git word; options that go on past it count as a commit
 _REACH_BACK = 400
 _MAX_GIT_WORDS = 500  # past it the rest is not read, which counts as a commit
+_MAX_COMMITS = 50  # commits of a line whose arguments are read past a backtick
 _Q = r"""["'\\]*"""  # quotes and escapes inside a word: g''it, c\ommit
 # Also $(which git 2>/dev/null | head -1), `which git` and PowerShell's
 # (gcm git -ErrorAction Stop)[0].Source, up to their end.
@@ -954,7 +955,8 @@ def _hidden_commits(text: str, tool: str = "Bash") -> list[_Hidden]:
                 continue
         # One that names a path is enough, so the others are not read. {git,commit,-m,x,f}:
         listed = m.re is _DARK_WORD and "{" in m[0]
-        by_path = by_path or listed or _names_path(text, begin, m.end(), tool, hidden=True)
+        by_path = by_path or listed or len(found) >= _MAX_COMMITS
+        by_path = by_path or _takes(text, begin, m.end(), tool, hidden=True)[1]
         found.append(_Hidden(bool(starts), folders, unknown or moves, m.span(), far, by_path))
     return found + submodules if found else []  # foreach "$x" alone names no commit
 
@@ -1684,16 +1686,17 @@ _BODY = re.compile(
 _GIVES_ARGS = re.compile(r"(?<![\w-])(?:xargs|parallel)(?:\.exe)?(?![\w-])[^\n;&|()]*\Z")
 
 
-def _names_path(text: str, git: int, at: int, tool: str, hidden: bool = False) -> bool:
-    """Whether a commit names a path, or may get one from xargs. Its word git begins at ``git``
-    of ``text`` and its arguments at ``at``, or what follows git if the commit is ``hidden``,
-    perhaps in a string. Read up to the first thing that is no word: an operator, a comment,
+def _takes(text: str, git: int, at: int, tool: str, hidden: bool = False) -> tuple[bool, bool]:
+    """(whether a commit takes tracked changes beyond the index, whether it names a path or may
+    get one from xargs), read past a `..` substitution, where the parser's arguments end. Its
+    word git begins at ``git`` of ``text`` and its arguments at ``at``, or what follows git if
+    the commit is ``hidden``, perhaps in a string. Read up to the first thing that is no word: an operator, a comment,
     the quote that ends the string it is in.
 
     shortcut: a path after more than 64,000 characters of message is not seen, or 2,000 when
-    hidden (up to _MAX_GIT_WORDS of them are read)."""
+    hidden. Past _MAX_COMMITS of them, one counts as naming a path."""
     if _GIVES_ARGS.search(text[max(0, git - _REACH_BACK) : git]):
-        return True
+        return True, True
     tail = text[at : at + (_REACH if hidden else 32 * _REACH)]
     if hidden:  # a quote in a string in the same quotes: bash -c "git commit -m \"a b\""
         for quote, nested in (('"', '\\"'), ("'", "'\\''")):
@@ -1714,9 +1717,9 @@ def _names_path(text: str, git: int, at: int, tool: str, hidden: bool = False) -
             key=lambda i: (words[i] != "commit", "commit" not in words[i], words[i][:1] == "-", i),
         )
         if "{" in words[first]:
-            return True  # {commit,-m,x,f}
+            return True, True  # {commit,-m,x,f}
         words = words[first + 1 :]
-    return _commit_args(words)[1]
+    return _commit_args(words)[:2]
 
 
 # The tags of git ls-files -v for files git diff takes for unmodified, by what can commit their
@@ -1928,7 +1931,7 @@ def _commit_secrets(command: str, cwd: str | None, tool: str) -> list[str]:
     unsure = _UNSURE[tool].search(command) is not None if tool in _UNSURE else True
     sure = not unsure and (joins or literals is not None)
     unpaired = False
-    commits: list[tuple[_Call, bool]] = []  # whether it names a path
+    commits: list[tuple[_Call, tuple[bool, bool]]] = []  # what _takes says
     hidden: list[_Hidden] = []
     for reading in dict.fromkeys(_shell_text(v, tool) for v in (command, *views)):
         parsed = _parsed_text(reading, tool)
@@ -1945,7 +1948,9 @@ def _commit_secrets(command: str, cwd: str | None, tool: str) -> list[str]:
             if call.args[:1] == ["commit"]:
                 at = call.args[0].end or call.git.end  # git-commit has no word commit
                 at -= parsed[at - 1] in " \t\r\n;&|()<>`"  # the separator read with the word
-                commits.append((call, _names_path(parsed, call.git.begin, at, tool)))
+                few = len(commits) < _MAX_COMMITS  # past that, each may take everything
+                takes = _takes(parsed, call.git.begin, at, tool) if few else (True, True)
+                commits.append((call, takes))
         # Of the same length, or what the parser placed is elsewhere in it.
         same = not joins and len(parsed) == len(no_messages)
         rest = _unplaced(no_messages if same else parsed, calls, sure)
@@ -1993,7 +1998,7 @@ def _commit_secrets(command: str, cwd: str | None, tool: str) -> list[str]:
     primary: list[tuple[str, bool, bool, str, list[tuple[str, str]]]] = []
     seen_commits: set[tuple[str, bool, bool, str, tuple[str, ...]]] = set()
     unmarked = _UNMARKED if _UNMARKS.search(f"{_bare(said)}\n{_bare(_one_word(said))}") else ""
-    for call, by_path in commits:
+    for call, (widens, by_path) in commits:
         if call.here is None:
             reasons.append(_UNFOLLOWED)
             continue
@@ -2005,6 +2010,7 @@ def _commit_secrets(command: str, cwd: str | None, tool: str) -> list[str]:
             reasons.append(f"git commit with {', '.join(moved)} is not checked for secrets")
             continue
         beyond, _, messages = _commit_args(call.args[1:])
+        beyond |= widens
         marked = unmarked or (_BY_PATH if by_path else "")
         places = [f"commit message -m #{i + 1}" for i in range(len(messages))]
         # Recorded in the commit, as its message is.

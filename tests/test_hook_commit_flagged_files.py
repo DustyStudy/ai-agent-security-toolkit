@@ -271,3 +271,37 @@ def test_git_records_what_the_check_reads(flagged):
         subprocess.run(["bash", "-c", command], cwd=root, check=False, capture_output=True)
         assert (TOKEN in git(root, "log", "-p")) is recorded, command
         shutil.rmtree(root)
+
+
+@pytest.mark.parametrize(
+    ("command", "denied"),
+    [
+        ("git commit -m x `echo b.txt`", True),
+        ("git commit -m x -- `echo b.txt`", True),
+        ("git commit -m `date` b.txt", True),
+        ("git commit -m `date` -a", True),
+        ("git commit `echo -a` -m x", True),
+        ("git commit -m `date`", False),
+        ('git commit -m "a `date` b"', False),
+        ("git commit -m x; echo `date` b.txt", False),
+    ],
+)
+def test_a_backtick_substitution_does_not_end_the_arguments(tmp_path, command, denied):
+    root = tmp_path / "ticks"
+    init_repo(root)
+    stage(root, "b.txt", "x\n")
+    git(root, "commit", "-qm", "b")
+    assert commit_secrets(command, str(root)) == []
+    (root / "b.txt").write_text(f"key = {TOKEN}\n", "utf-8")
+    assert bool(commit_secrets(command, str(root))) is denied
+
+
+def test_only_so_many_commits_of_a_line_are_read_past_a_backtick(tmp_path, monkeypatch):
+    root = tmp_path / "many"
+    init_repo(root)
+    stage(root, "b.txt", "x\n")
+    git(root, "commit", "-qm", "b")
+    (root / "b.txt").write_text(f"key = {TOKEN}\n", "utf-8")
+    assert commit_secrets("git commit -m x", str(root)) == []
+    monkeypatch.setattr(claude_code_git, "_MAX_COMMITS", 0)
+    assert commit_secrets("git commit -m x", str(root))  # not read: it may take everything

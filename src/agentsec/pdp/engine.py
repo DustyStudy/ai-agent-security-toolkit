@@ -430,7 +430,8 @@ class Engine:
         if session is not None and claimed is not None and claimed != session:
             raise BadRequest("'session_id' is not the session this credential is bound to")
 
-    def _finish(self, caller: str, check: str, out: dict[str, Any]) -> dict[str, Any]:
+    def _finish(self, caller: str, check: str, out: dict[str, Any], **call: str) -> dict[str, Any]:
+        """``call``: a tool check's ``tool`` and ``tool_session``, as its guard logs them."""
         if not profiles.enforcing(self.rules(caller).profile):
             out = {**out, **outcome_of(out).monitored().to_dict()}
         if self.audit:
@@ -447,6 +448,7 @@ class Engine:
                 reason_code=out["reason_code"],
                 risk=out["risk"],
                 would_block=out.get("would_block", False),
+                **call,
             )
         return out
 
@@ -497,6 +499,7 @@ class Engine:
             raise BadRequest("'arguments' must be an object")
         rules = self.rules(caller)
         key = self._session(caller, session)
+        call = {"tool": tool, "tool_session": key}
         event = {
             "hook_event_name": "PreToolUse",
             "session_id": key,
@@ -520,13 +523,13 @@ class Engine:
             reason = result.stderr.removeprefix("agentsec policy: ")
             reasons = [r for r in reason.split("; ") if r]
             return self._finish(
-                caller, "tool-call", decision("block", _tool_reason_code(reasons), reasons)
+                caller, "tool-call", decision("block", _tool_reason_code(reasons), reasons), **call
             )
         if result.stdout:
             reason = json.loads(result.stdout)["hookSpecificOutput"]["permissionDecisionReason"]
             reasons = [r for r in reason.removeprefix("agentsec policy: ").split("; ") if r]
             return self._finish(
-                caller, "tool-call", decision("ask", _tool_reason_code(reasons), reasons)
+                caller, "tool-call", decision("ask", _tool_reason_code(reasons), reasons), **call
             )
         out = decision("allow", None, [])
         if self.signing_key is not None:
@@ -543,7 +546,7 @@ class Engine:
             except ValueError as exc:
                 # Allowed, but nothing to bind: a tool server that requires credentials refuses.
                 out["reasons"] = [f"no credential: {exc}"]
-        return self._finish(caller, "tool-call", out)
+        return self._finish(caller, "tool-call", out, **call)
 
     @_own_faults()
     def check_tool_result(
@@ -554,9 +557,11 @@ class Engine:
         self._bound(body, session)
         if "result" not in body:
             raise BadRequest("'result' is required")
+        key = self._session(caller, session)
+        call = {"tool": tool, "tool_session": key}
         event = {
             "hook_event_name": "PostToolUse",
-            "session_id": self._session(caller, session),
+            "session_id": key,
             "tool_name": tool,
             "tool_response": body["result"],
         }
@@ -582,7 +587,6 @@ class Engine:
         rule = rules.policy.tools.get(tool)
         untrusted = rule is None or rule.returns_untrusted
         if untrusted or results.found or fresh.found:
-            key = event["session_id"]
             turn = self.sessions.labels_turn(key) if fresh.found else nullcontext()
             with turn, self.sessions.locked(key):
                 if untrusted:
@@ -604,9 +608,9 @@ class Engine:
         if result.stdout:
             context = json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"]
             return self._finish(
-                caller, "tool-result", decision("block", "injection.tool_result", [context])
+                caller, "tool-result", decision("block", "injection.tool_result", [context]), **call
             )
-        return self._finish(caller, "tool-result", decision("allow", None, []))
+        return self._finish(caller, "tool-result", decision("allow", None, []), **call)
 
     @_own_faults()
     def check_output(

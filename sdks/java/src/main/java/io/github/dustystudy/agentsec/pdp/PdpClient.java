@@ -6,7 +6,6 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
-import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -163,7 +162,7 @@ public final class PdpClient {
         if (res.statusCode() != 200) return unavailable("HTTP " + res.statusCode());
         byte[] raw = in.readNBytes(MAX_ANSWER_BYTES + 1);
         if (raw.length > MAX_ANSWER_BYTES) return unavailable("answer too large");
-        return decode(Json.parse(new String(raw, StandardCharsets.UTF_8)));
+        return decode(Json.parse(raw, false));
       }
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();

@@ -91,8 +91,9 @@ agentsec pdp serve --policy policy.yaml --state-dir /var/lib/agentsec-pdp \
 
 Every client in this repo answers `block` (`reason_code: pdp.unavailable`) when the PDP cannot be
 reached, times out, redirects, answers anything but 200 (another 2xx included), oversized,
-malformed or not UTF-8, or with an unknown action. The PDP's own faults, such as a damaged audit
-log, are a 500 `block` with no detail (`pdp.error`); the cause is in its log.
+malformed (a repeated JSON key included) or not UTF-8, or with an unknown action. The PDP's own
+faults, such as a damaged audit log, are a 500 `block` with no detail (`pdp.error`); the cause is
+in its log.
 
 | Language | Client | Credential verifier |
 |---|---|---|

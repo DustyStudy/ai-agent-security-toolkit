@@ -61,8 +61,9 @@ def _audit_summary(args: argparse.Namespace) -> int:
     decisions: Counter[str] = Counter()
     denied_tools: Counter[str] = Counter()
     denied_actors: Counter[str] = Counter()
-    # The guard's last decisions (verdict, actor, tool), for the PDP's record of the same call.
-    guarded: deque[tuple[str, str, str | None]] = deque(maxlen=1000)
+    # The guard's last decisions (verdict, actor, tool, session), for the PDP's record of the
+    # same call.
+    guarded: deque[tuple[str, str, str | None, str | None]] = deque(maxlen=1000)
     total = 0
 
     def count(decision: str, actor: str, tool: str | None, n: int = 1) -> None:
@@ -102,15 +103,23 @@ def _audit_summary(args: argparse.Namespace) -> int:
             if decision is None:
                 continue
             tool = clean(data["tool"]) if isinstance(data.get("tool"), str) else None
+            sid = data.get("tool_session")
+            session = clean(sid) if isinstance(sid, str) else None
             if rec.get("event") == "pdp_decision" and data.get("check") == "tool-call":
-                # The PDP's answer replaces its guard's tool_decision, logged just before: the
+                # The PDP's answer replaces its guard's tool_decision, logged before it: the
                 # profile may block what needed approval, or let a denied call go on (monitor).
-                if guarded:
-                    old = guarded.pop()
-                    count(*old, n=-1)
-                    tool = old[2]
+                # Other calls' records can lie between the two.
+                if session is not None:
+                    old = next((g for g in reversed(guarded) if g[2:] == (tool, session)), None)
+                    if old is not None:
+                        guarded.remove(old)  # an equal entry counts the same
+                else:  # up to 1.5.0 the PDP's record had no tool and session: the last one
+                    old = guarded.pop() if guarded else None
+                    tool = old[2] if old is not None else tool
+                if old is not None:
+                    count(*old[:3], n=-1)
             elif rec.get("event") == "tool_decision":
-                guarded.append((clean(decision), actor, tool))
+                guarded.append((clean(decision), actor, tool, session))
             count(clean(decision), actor, tool)
 
     if args.no_verify and (

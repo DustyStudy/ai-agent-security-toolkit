@@ -47,6 +47,11 @@ public final class Json {
    * bytes the tool reads differently. Every number must be exactly the double it reads as.
    */
   public static Object parse(byte[] raw) {
+    return parse(raw, true);
+  }
+
+  /** {@code exact} false: numbers need not be exactly the double they read as. */
+  static Object parse(byte[] raw, boolean exact) {
     String text;
     try {
       text =
@@ -59,7 +64,7 @@ public final class Json {
     } catch (CharacterCodingException e) {
       throw new IllegalArgumentException("JSON: not valid UTF-8");
     }
-    return parse(text, true);
+    return parse(text, exact);
   }
 
   private IllegalArgumentException err(String why) {

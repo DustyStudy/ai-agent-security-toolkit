@@ -52,7 +52,7 @@ Code: `gateway/app/core.py` (`_log_rejection`), `pdp/engine.py` (`_finish`), `pd
 - **AU-3(3), limit PII:** secrets and PII that a rule matches are redacted before the record is hashed. The gateway and LiteLLM also replace strings over 64 characters with a hash and length unless you turn content logging on, except in decision fields such as `reasons`, `error` and `signals`. The PDP, the hook and `AuditLogger` in your code keep redacted text, up to 4,000 characters a field, less when a cut field may end in part of a secret ([details](../AUDIT.md)). `log_content=False` changes that for a logger you make.
 - **You:** give agentsec an identity it can trust: `actor` is what your proxy, token or code says it is. Set `AGENTSEC_REPLICA_ID` for the PDP, the hook, LiteLLM and your own code.
 - **Not covered:**
-  - **Who, for the hook and the PDP (AU-3f).** Their tool records have the actor `claude-code`, never the person or the caller. In the PDP, `pdp_decision` names the caller but not the tool, `tool_decision` names the tool but not the caller, and no shared id joins the two ([how to match them](#au-6-review-analysis-and-reporting)).
+  - **Who, for the hook and the PDP (AU-3f).** Their tool records have the actor `claude-code`, never the person or the caller. In the PDP, `pdp_decision` names the caller and, for a tool check, the tool; `tool_decision` names only the tool. No id joins one call's two records ([how to match them](#au-6-review-analysis-and-reporting)).
   - **Where (AU-3c).** Only the gateway always writes `replica_id`. Elsewhere, without `AGENTSEC_REPLICA_ID`, a record does not say which host it came from.
   - **Source (AU-3d).** The client's address is only on refused, failed sign-in and error records of the gateway.
   - With `--block-approvals`, a call the hook blocked still has the verdict `needs_approval`. Alert on `action`.
@@ -103,12 +103,12 @@ Code: `gateway/app/core.py` (`_log_rejection`), `pdp/engine.py` (`_finish`), `pd
   | Gateway | One request. On `/mcp`, the list, call and result records of one user share an id until a restart or eviction, and each `gateway_mcp_request` has its own | `actor` and time |
   | LiteLLM | One model call (a hash of the key and call id) | `actor` and time |
   | Hook | Random for each run | `data.tool_session` on tool records: Claude Code's session id |
-  | PDP | Random for each record group | `data.tool_session` on tool records: a hash of the caller and its bound session. `pdp_decision` has none |
+  | PDP | Random for each record group | `data.tool_session` on tool records: a hash of the caller and its bound session. `pdp_decision` has it for tool calls and tool results |
   | Your code | One `AuditLogger`, or the id you pass | The same |
 
   The gateway's [risk window](../GATEWAY.md#cross-request-risk-window) counts one user's flagged requests over time.
 - **You:** decide who reviews, how often and what counts as unusual, then do it, report findings and adjust the level of review when the risk changes (AU-6c). Start with [the SOC page](../start/SOC.md).
-- **Not covered:** agentsec reviews nothing, opens no case and does not correlate with non-agentsec logs. A `pdp_decision` has no id of its `tool_decision`: match them by time and by `data.tool_session`, the SHA-256 of the caller's name (with a bound session: of the caller, a NUL byte and the session, which `pdp_decision` does not hold).
+- **Not covered:** agentsec reviews nothing, opens no case and does not correlate with non-agentsec logs. A `pdp_decision` has no id of its `tool_decision`: match them by `data.tool_session`, `data.tool` and time. Parallel calls of one session to one tool cannot be told apart. `data.tool_session` is the SHA-256 of the caller's name (with a bound session: of the caller, a NUL byte and the session). A `pdp_decision` written by 1.5.0 or older has neither field: match it by time.
 
 ## AU-7 Audit record reduction and report generation
 

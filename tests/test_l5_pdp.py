@@ -268,6 +268,24 @@ def test_audit_records_decisions(tmp_path):
     assert verify_file(log)
 
 
+@pytest.mark.parametrize("session", [None, "bound-session"])
+def test_audit_ties_the_pdp_record_to_its_guards(tmp_path, session):
+    log = tmp_path / "audit.jsonl"
+    eng = Engine(Policy.from_dict(POLICY), tmp_path / "st", audit=log)
+    body = {"tool": "rm_rf", "session_id": session or "s"}
+    eng.check_tool_call("ci", body, session=session)
+    eng.check_tool_result("ci", {**body, "result": INJECTION}, session=session)
+    eng.check_input("ci", {"text": "hi"}, session=session)
+    records = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+    guard = next(r["data"] for r in records if r["event"] == "tool_decision")
+    pdp = {r["data"]["check"]: r["data"] for r in records if r["event"] == "pdp_decision"}
+    for check in ("tool-call", "tool-result"):
+        assert pdp[check]["tool"] == "rm_rf"
+        assert pdp[check]["tool_session"] == guard["tool_session"]
+    assert not {"tool", "tool_session"} & set(pdp["input"])
+    assert "bound-session" not in log.read_text(encoding="utf-8")  # only its hash
+
+
 # ------------------------------------------------------------------------ server
 
 

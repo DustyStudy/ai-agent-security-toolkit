@@ -208,6 +208,74 @@ def test_summary_counts_events_decisions_and_denials(tmp_path, capsys):
     assert "Top 10 denied tools:\n  shell   2\n  search  1\n" in out
 
 
+def _pdp_log(path, *records):
+    """("guard" or "pdp", caller, tool, verdict or action) records, as the PDP writes them."""
+    for who, caller, tool, decided in records:
+        actor = "claude-code" if who == "guard" else caller
+        log = AuditLogger(FileSink(path), actor=actor)
+        call = {"tool": tool, "tool_session": f"session-of-{caller}"}
+        if who == "guard":
+            log.log("tool_decision", verdict=decided, reasons=[], **call)
+        else:
+            log.log("pdp_decision", check="tool-call", action=decided, **call)
+    return str(path)
+
+
+def _pdp_summary(capsys, *argv):
+    code, out, _ = _summary(capsys, *argv, "--json")
+    assert code == 0
+    got = json.loads(out)
+    return got["decisions"], got["denied_tools"], got["denied_actors"]
+
+
+@pytest.mark.parametrize("other", ["good", "bad"])  # two callers, or one with parallel calls
+@pytest.mark.parametrize("pdp_order", [(0, 1), (1, 0)])
+def test_summary_names_the_denied_tool_when_pdp_calls_overlap(tmp_path, capsys, other, pdp_order):
+    pdp = [("pdp", "bad", "delete_db", "block"), ("pdp", other, "search", "allow")]
+    path = _pdp_log(
+        tmp_path / "audit.jsonl",
+        ("guard", "bad", "delete_db", "deny"),
+        ("guard", other, "search", "allow"),
+        *(pdp[i] for i in pdp_order),
+    )
+    expected = ({"deny": 1, "allow": 1}, {"delete_db": 1}, {"bad": 1})
+    assert _pdp_summary(capsys, path) == expected
+
+
+def test_summary_takes_the_tool_from_the_pdps_own_record(tmp_path, capsys):
+    path = _pdp_log(
+        tmp_path / "audit.jsonl",
+        ("guard", "bad", "deploy", "needs_approval"),
+        ("guard", "good", "search", "allow"),
+        ("pdp", "bad", "deploy", "block"),  # the profile blocks what needs approval
+        ("pdp", "good", "search", "allow"),
+        ("guard", "bad", "rm", "deny"),
+        ("pdp", "bad", "rm", "log"),  # monitor lets it go on
+    )
+    assert _pdp_summary(capsys, path) == ({"allow": 2, "deny": 1}, {"deploy": 1}, {"bad": 1})
+    denied = ({"deny": 1, "allow": 1}, {"deploy": 1}, {"bad": 1})
+    assert _pdp_summary(capsys, path, "--actor", "bad") == denied
+
+
+def test_summary_counts_a_pdp_record_alone_when_its_guards_is_missing(tmp_path, capsys):
+    """Its guard's record is outside --since, say: no other call's entry makes way for it."""
+    path = _pdp_log(
+        tmp_path / "audit.jsonl",
+        ("guard", "bad", "delete_db", "deny"),
+        ("pdp", "good", "search", "allow"),
+    )
+    expected = ({"deny": 1, "allow": 1}, {"delete_db": 1}, {"claude-code": 1})
+    assert _pdp_summary(capsys, path) == expected
+
+
+def test_summary_pairs_older_pdp_records_by_position(tmp_path, capsys):
+    """Until 1.5.0 a pdp_decision named no tool and no session."""
+    path = tmp_path / "audit.jsonl"
+    _pdp_log(path, ("guard", "bad", "delete_db", "needs_approval"))
+    AuditLogger(FileSink(path), actor="bad").log("pdp_decision", check="tool-call", action="block")
+    assert _pdp_summary(capsys, str(path)) == ({"deny": 1}, {"delete_db": 1}, {"bad": 1})
+
+
 def test_summary_filters(tmp_path, capsys):
     path = _summary_log(tmp_path / "audit.jsonl")
 

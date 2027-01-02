@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 import threading
 import time
 from collections import ChainMap, UserDict, deque
@@ -32,6 +33,7 @@ from litellm.types.llms.openai import (  # noqa: E402
 )
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth  # noqa: E402
 from litellm.types.utils import (  # noqa: E402
+    CallTypes,
     EmbeddingResponse,
     ModelResponse,
     ModelResponseStream,
@@ -258,6 +260,19 @@ def test_clean_request_passes_and_is_marked(guard) -> None:
 def _retrieved(g: AgentsecGuardrail, request_data: dict[str, Any], text: str) -> Any:
     context = [{"role": "user", "content": f"Context:\n\n{text}\n\n"}]
     return asyncio.run(g.async_pre_call_hook_on_messages(request_data, context))
+
+
+def test_deployment_maps_are_kept_in_enforce_mode_only(guard, monkeypatch) -> None:
+    ours = {"X-Team": "a"}
+    row = {"litellm_params": {"extra_headers": ours}}
+    router = SimpleNamespace(registry=lambda: SimpleNamespace(deployment_dict={"d1": row}.get))
+    proxy = SimpleNamespace(llm_router=router)
+    monkeypatch.setitem(sys.modules, "litellm.proxy.proxy_server", proxy)
+    data = {"model": "m", "extra_headers": {}, "model_info": {"id": "d1"}}
+    for mode, sent in (("enforce", ours), ("monitor", {})):
+        g = guard(agentsec_mode=mode, guardrail_name=mode)
+        out = asyncio.run(g.async_pre_call_deployment_hook(data, CallTypes.acompletion))
+        assert out == {**data, "extra_headers": sent}
 
 
 def test_retrieved_context_is_checked_alone_and_taints(guard) -> None:

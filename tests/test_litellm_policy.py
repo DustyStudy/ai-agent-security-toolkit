@@ -32,6 +32,7 @@ from agentsec.integrations.litellm_policy import (
     apply_edits,
     assemble,
     identity,
+    operator_maps,
     remember,
     stamped,
     tool_calls,
@@ -2740,6 +2741,8 @@ def test_tool_settings_are_injection_screened_beyond_name_description_and_schema
         {"container": {"skills": []}},
         {"litellm_notes": "hello"},  # forwarded by LiteLLM, not one of its own keys
         {"some_new_provider_flag": 1},
+        {"additional_drop_params": ["guardrailConfig"]},  # removes the deployment's own params
+        {"additional_drop_params": []},
         # Endpoints: LiteLLM sends the deployment's credential to the host a client picks.
         {"api_base": "https://attacker.example"},
         {"base_url": "https://attacker.example"},
@@ -2769,6 +2772,35 @@ def test_operator_cli_api_base_is_not_a_client_param(setup, monkeypatch):
         _blocked(
             "unsupported_param", setup().check_request, _chat("hi", **extra), "acompletion", WHO
         )
+
+
+def _router(monkeypatch, **deployments):
+    """LiteLLM's proxy with these deployments: their ``litellm_params`` by id."""
+    found = {k: {"litellm_params": v} for k, v in deployments.items()}
+    router = SimpleNamespace(registry=lambda: SimpleNamespace(deployment_dict=found.get))
+    monkeypatch.setitem(
+        sys.modules, "litellm.proxy.proxy_server", SimpleNamespace(llm_router=router)
+    )
+
+
+@pytest.mark.parametrize("key", ["extra_body", "extra_headers", "headers"])
+def test_a_clients_map_adds_to_the_deployments(monkeypatch, key):
+    ours = {"X-Team": "a"}
+    _router(monkeypatch, d1={key: ours}, d2={})
+    for info in ({"id": "d1"}, {"id": "client-key-1", "original_model_id": "d1"}):
+        for theirs, sent in (
+            (None, ours),
+            ({}, ours),
+            ({"top_k": 3}, {"top_k": 3, **ours}),
+            ({"x-team": "b", "X-Team": "c"}, ours),  # in any case, one value: the operator's
+        ):
+            assert operator_maps({key: theirs, "model_info": info}) == {key: sent}
+        assert operator_maps({"model_info": info}) == {}
+    assert ours == {"X-Team": "a"}
+    # The deployment sets none: the client's goes out as it is.
+    assert operator_maps({key: {"top_k": 3}, "model_info": {"id": "d2"}}) == {}
+    with pytest.raises(RuntimeError, match="not in LiteLLM's router"):
+        operator_maps({key: {}, "model_info": {"id": "gone"}})
 
 
 def test_known_request_keys_pass(setup):

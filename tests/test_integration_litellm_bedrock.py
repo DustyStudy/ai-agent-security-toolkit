@@ -105,6 +105,8 @@ def _drive(spec_file: str, out_file: str) -> None:
             # Bedrock-native fields belong on the deployment (docs/LITELLM.md, Amazon Bedrock).
             model("converse-guarded", f"bedrock/converse/{CLAUDE}", **NATIVE),
             model("invoke-guarded", f"bedrock/invoke/{CLAUDE}", guardrailConfig=GUARDRAIL),
+            model("invoke-headers", f"bedrock/invoke/{CLAUDE}", extra_headers=GUARDRAIL_HEADERS),
+            model("down", f"bedrock/converse/{CLAUDE}", api_base="http://127.0.0.1:9"),
             # Call types agentsec does not check: refused before anything is sent.
             model("bedrock-rerank", "bedrock/amazon.rerank-v1:0"),
             model("bedrock-image", "bedrock/stability.sd3-large-v1:0"),
@@ -122,7 +124,7 @@ def _drive(spec_file: str, out_file: str) -> None:
         ],
         "guardrails": [{"guardrail_name": "agentsec", "litellm_params": guardrail}],
         "litellm_settings": {"turn_off_message_logging": True},
-        "router_settings": {"num_retries": 0},
+        "router_settings": {"num_retries": 0, "fallbacks": [{"down": ["invoke-headers"]}]},
     }
     (work / "config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
     os.environ.update(
@@ -220,6 +222,10 @@ SEARCH = [
 
 SEND = [{"type": "function", "function": {"name": "send_email", "parameters": {"type": "object"}}}]
 GUARDRAIL = {"guardrailIdentifier": "gr-test0001", "guardrailVersion": "1"}
+GUARDRAIL_HEADERS = {
+    "X-Amzn-Bedrock-GuardrailIdentifier": GUARDRAIL["guardrailIdentifier"],
+    "X-Amzn-Bedrock-GuardrailVersion": GUARDRAIL["guardrailVersion"],
+}
 NATIVE = {
     "guardrailConfig": GUARDRAIL,
     "requestMetadata": {"team": "poc"},
@@ -699,6 +705,33 @@ NATIVE_ON_DEPLOYMENT = {
 NATIVE_FROM_CLIENT = {
     f"client_{k}": _chat("converse-claude", CLEAN, **{k: v}) for k, v in NATIVE.items()
 }
+# LiteLLM drops the named params after it merged the deployment's. The keys are in the order that
+# the injection detector does not read as an instruction.
+_DROP = {"additional_drop_params": ["guardrailConfig"], "temperature": 0.5}
+_ROUTE_BODIES: dict[str, dict[str, Any]] = {
+    "/v1/chat/completions": {"messages": CLEAN},
+    "/v1/messages": {"messages": CLEAN, "max_tokens": 64},
+    "/v1/responses": {"input": "what is the capital of France?"},
+}
+
+
+def _on_routes(name: str, model: str, **extra: Any) -> dict[str, dict[str, Any]]:
+    return {
+        f"{name}{path}": {"path": path, "body": {"model": model, **extra, **body}}
+        for path, body in _ROUTE_BODIES.items()
+    }
+
+
+DROPPED_BY_CLIENT = {
+    **_on_routes("drop_converse", "converse-guarded", **_DROP),
+    **_on_routes("drop_invoke", "invoke-guarded", **_DROP),
+}
+CLIENT_HEADERS = {
+    **_on_routes("headers_empty", "invoke-headers", extra_headers={}),
+    **_on_routes("headers_null", "invoke-headers", extra_headers=None),
+    **_on_routes("headers_own", "invoke-headers", extra_headers={"X-Request-Id": "r1"}),
+    **_on_routes("headers_after_fallback", "down", extra_headers={"X-Request-Id": "r1"}),
+}
 REFUSED_ROUTES = {
     "passthrough_converse": {
         "path": "/bedrock/model/converse-claude/converse",
@@ -735,6 +768,8 @@ REQUESTS = {
     **CLEAN_ERRORS,
     **NATIVE_ON_DEPLOYMENT,
     **NATIVE_FROM_CLIENT,
+    **DROPPED_BY_CLIENT,
+    **CLIENT_HEADERS,
     **REFUSED_ROUTES,
 }
 
@@ -1085,7 +1120,17 @@ def test_bedrock_native_fields_set_on_the_deployment_reach_bedrock(run: Run) -> 
     assert "guardrailConfig" not in sent["body"]
 
 
-@pytest.mark.parametrize("name", NATIVE_FROM_CLIENT)
+@pytest.mark.parametrize("name", CLIENT_HEADERS)
+def test_client_headers_do_not_replace_the_deployments(run: Run, name: str) -> None:
+    r = run[name]
+    assert r["status"] == 200 and "agentsec" not in r["text"], r["text"][:400]
+    headers = {k.lower(): v for k, v in r["upstream"][-1]["headers"].items()}
+    assert {k: headers.get(k.lower()) for k in GUARDRAIL_HEADERS} == GUARDRAIL_HEADERS
+    for key, value in (run.requests[name]["body"]["extra_headers"] or {}).items():
+        assert headers[key.lower()] == value
+
+
+@pytest.mark.parametrize("name", [*NATIVE_FROM_CLIENT, *DROPPED_BY_CLIENT])
 def test_bedrock_native_fields_from_a_client_are_refused(run: Run, name: str) -> None:
     r = run[name]
     assert r["status"] == 400 and "[agentsec:unsupported_param]" in r["text"], r["text"][:400]

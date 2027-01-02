@@ -131,6 +131,32 @@ def _served_models(data: Mapping[str, Any]) -> list[Any]:
     return models or [{"model": model, "api_base": data.get("api_base")}]
 
 
+_MAPS = ("extra_body", "extra_headers", "headers")
+
+
+def operator_maps(kwargs: Mapping[str, Any]) -> dict[str, Any]:
+    """What one deployment's call must send for the maps its operator configured: LiteLLM lets a
+    request's ``extra_body``, ``extra_headers`` or ``headers``, even an empty one, replace the
+    deployment's whole map. Here the request's entries are added to the operator's, which win
+    where both set a name. Raises if the router does not know the deployment (fail closed)."""
+    info = kwargs.get("model_info")
+    # A caller's own provider key gets a deployment id of its own, which the router cannot look up.
+    ident = (info.get("original_model_id") or info.get("id")) if isinstance(info, Mapping) else None
+    router = getattr(sys.modules.get("litellm.proxy.proxy_server"), "llm_router", None)
+    if router is None or ident is None or not any(k in kwargs for k in _MAPS):
+        return {}  # not a deployment of the proxy, or no map to check
+    deployment = router.registry().deployment_dict(ident)
+    if deployment is None:
+        raise RuntimeError("agentsec: the deployment is not in LiteLLM's router")
+    out: dict[str, Any] = {}
+    for key in _MAPS:
+        if key in kwargs and (ours := deployment["litellm_params"].get(key)):
+            names = {name.lower() for name in ours}
+            theirs = {k: v for k, v in (kwargs[key] or {}).items() if k.lower() not in names}
+            out[key] = {**theirs, **ours}
+    return out
+
+
 _WORD = re.compile(r"[\w.-]{1,128}")
 # The ASCII in a word of a script that puts no space around a name, or a suffix on it (Chinese,
 # Japanese, Korean). Not next to a Latin letter ("r\u00e9sum\u00e9").

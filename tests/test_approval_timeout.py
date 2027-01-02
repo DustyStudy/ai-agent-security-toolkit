@@ -11,6 +11,7 @@ import pytest
 
 from agentsec.middleware import AuditLogger, MemorySink
 from agentsec.sandbox import Policy, Session, ToolGuard
+from agentsec.sandbox import guard as guard_module
 from agentsec.sandbox.guard import _CALL_ID
 from agentsec.types import ToolCall
 
@@ -123,6 +124,58 @@ def test_more_hung_questions_than_pool_threads_are_all_refused_in_time(role):
 
     decisions = asyncio.run(main())
     assert all("(TimeoutError); refused" in d.reasons[-1] for d in decisions)
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize("role", ["approver", "policy_hook"])
+def test_hung_questions_hold_a_bounded_number_of_threads(role, use_async, monkeypatch):
+    monkeypatch.setattr(guard_module, "_ASK_SLOTS", threading.BoundedSemaphore(3))
+    release, asked = threading.Event(), []
+
+    def hang(call, decision):
+        asked.append(call)
+        release.wait(60)
+        raise SystemExit  # a thread that ends badly frees its slot too
+
+    limit = {"approver": "approval_timeout_s", "policy_hook": "policy_hook_timeout_s"}[role]
+    policy = POLICY if role == "approver" else Policy.from_dict({"tools": {"pay": {"args": {}}}})
+    sink = MemorySink()
+    guard = ToolGuard(policy, audit=AuditLogger(sink), **{role: hang, limit: 0.05})
+
+    def decide(g=guard):
+        return asyncio.run(g.aauthorize(CALL)) if use_async else g.authorize(CALL)
+
+    try:
+        decisions = [decide() for _ in range(5)]
+        assert not any(d.allowed for d in decisions)
+        failed = [d.reasons[-1].split("(")[1].split(")")[0] for d in decisions]
+        assert failed == ["TimeoutError"] * 3 + ["RuntimeError"] * 2
+        assert len(asked) == 3  # past the limit nobody is asked
+        assert len([r for r in sink.records if r["event"] == "tool_decision"]) == 5
+    finally:
+        release.set()
+    for _ in range(3):  # every slot is free again
+        assert guard_module._ASK_SLOTS.acquire(timeout=20)
+    guard_module._ASK_SLOTS.release(3)
+    fine = ToolGuard(policy, **{role: lambda c, d: True, limit: 20})
+    assert all(decide(fine).allowed for _ in range(5))
+
+
+def test_a_question_whose_thread_cannot_start_frees_its_slot(monkeypatch):
+    monkeypatch.setattr(guard_module, "_ASK_SLOTS", threading.BoundedSemaphore(1))
+
+    class NoThread:
+        def __init__(self, **kw):
+            pass
+
+        def start(self):
+            raise RuntimeError("can't start new thread")
+
+    guard = ToolGuard(POLICY, approver=lambda c, d: True, approval_timeout_s=20)
+    with monkeypatch.context() as m:
+        m.setattr(guard_module.threading, "Thread", NoThread)
+        assert not guard.authorize(CALL).allowed
+    assert guard.authorize(CALL).allowed
 
 
 @pytest.mark.parametrize("limit", [None, 30])

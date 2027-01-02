@@ -814,7 +814,7 @@ def scan_config(root: str | Path, scanner: InjectionScanner | None = None) -> Co
                     continue
                 target = os.readlink(link)
                 rel = _item_path(link, root)
-                scan._add(ConfigItem(rel, "symlink", _sha256(target.encode()), show(target)))
+                scan._add(ConfigItem(rel, "symlink", _sha256(os.fsencode(target)), show(target)))
                 # The agent opens its settings through the link, wherever the file is, so the
                 # target is scanned under the link's name. Files are classified by that name:
                 # under an agent directory every file counts, under .vscode, .github or
@@ -844,7 +844,9 @@ def scan_config(root: str | Path, scanner: InjectionScanner | None = None) -> Co
                         target = os.readlink(path)
                     except OSError:
                         target = ""
-                    scan._add(ConfigItem(rel, "symlink", _sha256(target.encode()), show(target)))
+                    scan._add(
+                        ConfigItem(rel, "symlink", _sha256(os.fsencode(target)), show(target))
+                    )
                     # A linked .claude counts too, by the settings an agent would read through it.
                     if kind or _reads_through((), (*context, *parts)):
                         detail = f"a link out of {show(str(root))}: not followed"
@@ -858,7 +860,9 @@ def scan_config(root: str | Path, scanner: InjectionScanner | None = None) -> Co
                     # listed like a symlinked directory, and flagged if an agent would read
                     # settings through it. A dangling file link fails in _scan_file instead.
                     target = os.readlink(path)
-                    scan._add(ConfigItem(rel, "symlink", _sha256(target.encode()), show(target)))
+                    scan._add(
+                        ConfigItem(rel, "symlink", _sha256(os.fsencode(target)), show(target))
+                    )
                     if not kind and _reads_through(context, parts):
                         scan.findings.append(ConfigFinding(rel, "unparsed", "link target missing"))
                 files.append(path)

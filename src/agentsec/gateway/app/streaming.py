@@ -110,7 +110,9 @@ class _Streaming(_Screening):
                         {"role": "assistant", "content": out} if first else {"content": out}
                     )
                     first = False
+            started = True  # an answer with no events is charged too, as in buffer mode
         except UpstreamError as e:
+            started = started or e.ran
             self._audit_cut_stream(held, mw, log, enforce)
             log.log(
                 "gateway_upstream_error",

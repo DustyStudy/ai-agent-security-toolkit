@@ -32,10 +32,11 @@ REDIS = (
     "networkPolicy.egress.redis[0].podSelector.matchLabels.app=redis",
 )
 BASE = SIDECAR + SECRET + PEERS
+PDP_BASE = ("tokens.existingSecret=t", "tls.existingSecret=c", PEERS[0])
 
 
-def render(*sets: str, base: tuple[str, ...] = BASE) -> list[dict]:
-    args = [HELM, "template", "t", str(CHART)]
+def render(*sets: str, base: tuple[str, ...] = BASE, chart: Path = CHART) -> list[dict]:
+    args = [HELM, "template", "t", str(chart)]
     for s in (*base, *sets):
         args += ["--set", s]
     out = subprocess.run(args, capture_output=True, text=True, check=True, timeout=60).stdout
@@ -232,3 +233,14 @@ def test_extra_volumes_reach_the_pod():
     assert vols["proxy-config"]["configMap"]["name"] == "oauth2-proxy-alpha"
     assert {"config", "policy", "tmp"} <= set(vols)  # the chart's own stay
     assert pod["containers"][1]["volumeMounts"][0]["mountPath"] == "/etc/oauth2-proxy"
+
+
+@pytest.mark.parametrize("chart", ["agentsec-gateway", "agentsec-pdp"])
+def test_a_remount_leaves_the_audit_chain_key_0600(chart):
+    # Without the policy the kubelet adds group bits to every file on each mount, and a key
+    # file the group can read is refused: the pod would not start a second time.
+    base = BASE if chart == "agentsec-gateway" else PDP_BASE
+    pod = kind(render(chart=CHART.parent / chart, base=base), "StatefulSet")["spec"]["template"]
+    context = pod["spec"]["securityContext"]
+    assert context["fsGroup"] == 10001
+    assert context["fsGroupChangePolicy"] == "OnRootMismatch"

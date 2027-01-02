@@ -301,13 +301,14 @@ class _GatewayCore:
             what="refused-identity",
             first_bypasses_total=True,
         )
-        # A 429 is the one rejection the limiter cannot bound: a user looping past it would write
-        # a record per request. Its own buckets, so a flood cannot spend the refusal budget.
+        # The rejections the limiter cannot bound: a 429, and a 503 from before any limit counted.
+        # A user looping on one would write a record per request. Their own buckets, so a flood
+        # cannot spend the refusal budget.
         self._limited_audit = _AuditBudget(
             PREAUTH_AUDIT_BURST,
             PREAUTH_AUDIT_PER_MIN,
             clock,
-            what="rate-limited",
+            what="rejected-request",
             first_bypasses_total=True,
         )
         # Two pools, so slow generations cannot starve auth and policy lookups of threads. A
@@ -604,12 +605,13 @@ class _GatewayCore:
     def _log_rejection(
         self, e: HttpError, request_id: str, user: str | None, peer: str | None
     ) -> None:
-        # A refused user is recorded (a 429 within its budget); an unidentified peer only within
-        # its budget.
+        # A refused user is recorded (within a budget where the limiter bounds nothing); an
+        # unidentified peer only within its budget.
         if user is None and not self._preauth_audit.allow(peer or ""):
             return
         if (
-            e.code in ("rate_limited", "risk_limited")
+            e.code
+            in ("rate_limited", "risk_limited", "shared_state_unavailable", "replica_lease_lost")
             and user is not None
             and not self._limited_audit.allow(user)
         ):

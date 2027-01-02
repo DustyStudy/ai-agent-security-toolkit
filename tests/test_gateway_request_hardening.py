@@ -368,7 +368,7 @@ def test_every_identified_route_is_rate_limited_and_429_records_are_budgeted(tmp
     limited = [r for r in records(sink, "gateway_rejected") if r["data"]["code"] == "rate_limited"]
     # One per round (the bucket refills between them), a burst for the flood, then nothing.
     assert len(limited) == 3 + gw.PREAUTH_AUDIT_BURST + 1
-    assert f"suppressed {flood - 2 - gw.PREAUTH_AUDIT_BURST} rate-limited" in caplog.text
+    assert f"suppressed {flood - 2 - gw.PREAUTH_AUDIT_BURST} rejected-request" in caplog.text
 
 
 def test_the_audit_budget_forgets_idle_peers(caplog):

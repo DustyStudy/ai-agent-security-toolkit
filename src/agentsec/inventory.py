@@ -290,7 +290,7 @@ def _level(kind: str) -> str:
 def _result(
     rid: str, index: dict[str, int], level: str, text: str, path: str, line: int | None = None
 ) -> dict[str, Any]:
-    location: dict[str, Any] = {"artifactLocation": {"uri": quote(path or ".")}}
+    location: dict[str, Any] = {"artifactLocation": {"uri": quote(os.fsencode(path or "."))}}
     if line:
         location["region"] = {"startLine": line}
     return {

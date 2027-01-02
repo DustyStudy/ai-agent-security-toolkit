@@ -4,6 +4,21 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [1.6.0] - 2027-01-02
+
+A security release: fixes from three rounds of review of the gateway, `ToolGuard`, the LiteLLM plugin, the Claude Code hook, the PDP clients, the Helm charts and the scanners.
+
+### Upgrade notes
+
+Each line below marked **Behaviour change** or **Action** has the details. Most setups only need to check these:
+
+- **LiteLLM:** calls that use a vector store no longer use the response cache, so they search and call the model every time. In enforce mode a client's `additional_drop_params` is refused, and its header and `extra_body` maps no longer replace the operator's.
+- **Gateway:** results are no longer checked against a tool's `outputSchema`, and a model call that fails after the model may have run counts toward the daily token budget.
+- **Helm:** a data volume whose `audit-chain.key` was made group-readable needs one `chmod 600`.
+- **Git over ssh in `SafeCommandRunner`:** keep the account's home directory outside `cwd_roots`, or git reads no ssh config file.
+- **Claude Code hook:** beside a local secret in an `assume-unchanged` file, stage the path first instead of `git commit <path>`.
+- **TypeScript, Go and Java PDP clients:** their fixes come with the next SDK releases, not with this package.
+
 ### Security
 
 - TypeScript, Go and Java PDP clients: a malformed PDP answer is a `block` (`pdp.unavailable`), as in the Python client. Before, the TypeScript and Go clients read `{"action":"block","action":"allow"}` as `allow`, the Go client also took a field's name in another case (`"ACTION"`, `"REDACTED"`) for the field, and the Go and Java clients accepted an answer that is not valid UTF-8. The agentsec PDP never sends such answers, so this matters only with another PDP or something in between that rewrites them. **Behaviour change:** the TypeScript and Go clients refuse an answer with a repeated key anywhere in it, and the Go client one with a field's name in another case. Unknown extra fields are still accepted. See [Fail closed](docs/PDP.md#fail-closed).
@@ -2240,7 +2255,8 @@ Tagged but never released; use 0.4.1.
 ### Security
 - Closed bypasses found in a security review of the toolkit (see the commit history for details).
 
-[Unreleased]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v1.5.0...HEAD
+[Unreleased]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v1.6.0...HEAD
+[1.6.0]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v1.5.0...v1.6.0
 [1.5.0]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v1.4.0...v1.5.0
 [1.4.0]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/DustyStudy/ai-agent-security-toolkit/compare/v1.2.0...v1.3.0

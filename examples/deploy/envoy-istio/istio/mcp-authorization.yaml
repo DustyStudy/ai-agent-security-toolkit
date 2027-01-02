@@ -110,7 +110,7 @@ spec:
       # digest, or mirror it into your registry. (KSV-0125 is ignored for this file in
       # .trivyignore.yaml: inline trivy:ignore comments do not apply to plain Kubernetes YAML.)
       - name: pdp
-        image: ghcr.io/dustystudy/agentsec-pdp:1.5.0  # REPLACE: built from Dockerfile.pdp
+        image: ghcr.io/dustystudy/agentsec-pdp:1.6.0  # REPLACE: built from Dockerfile.pdp
         command: ["agentsec", "pdp", "serve"]
         args:
         - --policy=/etc/agentsec/policy.yaml

@@ -16,6 +16,7 @@ from agentsec.gateway.identity import client_allowed as _client_allowed
 from agentsec.gateway.identity import peer as _peer
 from agentsec.gateway.names import owner_key
 from agentsec.gateway.policyset import GroupPolicy, PolicySet
+from agentsec.gateway.token_exchange import TIMEOUT_S
 
 
 class Gateway(IdentityMixin, _Admin, _Forwarding):
@@ -154,6 +155,8 @@ class Gateway(IdentityMixin, _Admin, _Forwarding):
         # One deadline for the whole exchange: a stalled body or upstream holds a slot otherwise.
         deadline = self.config.body_timeout_s + 2 * self.config.upstream_timeout_s
         deadline += self.config.approval_wait_s
+        if any(u.token_exchange for u in self.config.mcp_upstreams.values()):
+            deadline += 2 * TIMEOUT_S  # one token to list the tools, one for the call
         try:
             await asyncio.wait_for(self._mcp.handle(scope, receive, tracked, caller), deadline)
         except TimeoutError:

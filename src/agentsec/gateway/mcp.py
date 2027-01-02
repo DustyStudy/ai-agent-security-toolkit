@@ -816,7 +816,7 @@ class McpGateway:
             current.sent = True
             return await call(current.approved_by is not None)
 
-        # After the policy, so a refused call never gets a credential. It has its own time limit:
+        # After the policy and a person's answer: a call they refuse never gets a credential. It has its own time limit:
         # a slow token service says nothing about the upstream.
         if current.credential is None:
             current.scope = await self._credential(current.caller, upstream, tool) or None
@@ -857,7 +857,7 @@ class McpGateway:
             _decrement(self._asking, who)
         if by is None:
             return False
-        why: str | None
+        why: str | None = "cancelled before it was sent"  # also when this task is cancelled
         try:
             # Before the check: the token service may take seconds, in which the policy can change.
             tool = call.name.removeprefix(current.upstream + NAMESPACE)
@@ -868,15 +868,17 @@ class McpGateway:
             why = f"no credential for the upstream: {e}"
         except Exception as e:  # noqa: BLE001 - a store that is down: refused, and on record
             why = f"it could not be checked again ({_reason(e)})"
+        finally:
+            if why is not None:
+                audit.log(
+                    "gateway_approval_void",
+                    decided("approval.failed", True),
+                    tool=call.name,
+                    approved_by=by,
+                    call_id=_CALL_ID.get(),
+                    reason=why,
+                )
         if why is not None:
-            audit.log(
-                "gateway_approval_void",
-                decided("approval.failed", True),
-                tool=call.name,
-                approved_by=by,
-                call_id=_CALL_ID.get(),
-                reason=why,
-            )
             raise ApprovalVoid(why)
         current.approved_by, current.call_id = by, _CALL_ID.get()
         return True

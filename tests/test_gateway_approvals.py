@@ -283,6 +283,22 @@ def test_what_happens_while_the_token_service_answers_voids_the_approval(
     assert why in void["data"]["reason"]
 
 
+def test_an_approval_cancelled_while_the_token_service_answers_is_on_record(tmp_path, monkeypatch):
+    b = Bench(tmp_path, monkeypatch, approve)
+
+    async def credential(caller, upstream, tool=None):
+        if tool:
+            raise asyncio.CancelledError
+        return ""
+
+    b.app._mcp._credential = credential
+    with contextlib.suppress(Exception):
+        b.write()
+    assert b.sent == []
+    (void,) = b.events("gateway_approval_void")
+    assert "cancelled" in void["data"]["reason"] and void["data"]["approved_by"] == "carol"
+
+
 def test_an_approved_call_goes_out_with_its_own_token(tmp_path, monkeypatch):
     b = Bench(tmp_path, monkeypatch, approve)
     got, used = [], []

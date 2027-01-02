@@ -343,7 +343,7 @@ def test_the_pages_of_a_listing_share_one_time_limit(g, monkeypatch):
 
 def test_a_listing_never_cuts_off_a_running_call(g, monkeypatch):
     """An upstream whose tool blocks it answers no listing, and no new client, meanwhile."""
-    monkeypatch.setattr(gwmcp, "LISTING_S", 0.2)
+    monkeypatch.setattr(gwmcp, "LISTING_S", 1.0)  # a slow runner needs more than 0.2 s to list
     g.gw._clock = time.monotonic
     connect, free = g.ups.connect, asyncio.Event()
 

@@ -70,7 +70,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: DustyStudy/ai-agent-security-toolkit@afae7f4a9d1e01145ad12b1e34e1b7dab0cb131d # v1.5.0
+      - uses: DustyStudy/ai-agent-security-toolkit@b8a4a390a052bc693e56b2035b17d49c7804cfc1 # v1.6.0
 ```
 
 The action can also [fuzz your agent in the same job](docs/EVAL.md#github-action); hosted models bill every call. Inputs and outputs are in [action.yml](action.yml).

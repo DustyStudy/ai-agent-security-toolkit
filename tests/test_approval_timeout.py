@@ -12,7 +12,7 @@ import pytest
 from agentsec.middleware import AuditLogger, MemorySink
 from agentsec.sandbox import Policy, Session, ToolGuard
 from agentsec.sandbox import guard as guard_module
-from agentsec.sandbox.guard import _CALL_ID
+from agentsec.sandbox.guard import _CALL_ID, Decision, Verdict
 from agentsec.types import ToolCall
 
 POLICY = Policy.from_dict({"tools": {"pay": {"require_approval": True, "args": {}}}})
@@ -159,6 +159,25 @@ def test_hung_questions_hold_a_bounded_number_of_threads(role, use_async, monkey
     guard_module._ASK_SLOTS.release(3)
     fine = ToolGuard(policy, **{role: lambda c, d: True, limit: 20})
     assert all(decide(fine).allowed for _ in range(5))
+
+
+def test_a_late_answer_frees_the_slot_it_took_and_no_other(monkeypatch):
+    release, done = threading.Event(), threading.Event()
+    taken, other = threading.BoundedSemaphore(1), threading.BoundedSemaphore(1)
+    monkeypatch.setattr(guard_module, "_ASK_SLOTS", taken)
+
+    def hang(call, decision):
+        release.wait(60)
+        return True
+
+    asked = guard_module._on_own_thread(hang, CALL, Decision(Verdict.ALLOW, CALL.name))
+    asked.add_done_callback(lambda _: done.set())
+    monkeypatch.setattr(guard_module, "_ASK_SLOTS", other)
+    assert other.acquire(blocking=False)
+    release.set()
+    assert done.wait(20)
+    assert not other.acquire(blocking=False)
+    assert taken.acquire(blocking=False)
 
 
 def test_a_question_whose_thread_cannot_start_frees_its_slot(monkeypatch):

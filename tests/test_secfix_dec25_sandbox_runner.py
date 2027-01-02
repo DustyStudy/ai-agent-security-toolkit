@@ -12,6 +12,7 @@ import os
 import shutil
 import subprocess
 import threading
+import types
 
 import pytest
 
@@ -1141,6 +1142,72 @@ def test_ssh_config_locations(tmp_path):
     assert inside(USERPROFILE=root) is (os.name == "nt")
     drive, path = os.path.splitdrive(str(root))
     assert inside(HOME=out, HOMEDRIVE=drive, HOMEPATH=path) is (os.name == "nt")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no password database")
+def test_ssh_config_location_follows_the_password_database(tmp_path, monkeypatch):
+    """OpenSSH ignores HOME there, so neither unsetting nor moving HOME changes the file."""
+    import pwd
+
+    root, out = tmp_path / "root", tmp_path / "out"
+    root.mkdir()
+    out.mkdir()
+
+    def account_home(path):
+        entry = types.SimpleNamespace(pw_dir=str(path))
+        monkeypatch.setattr(pwd, "getpwuid", lambda uid: entry)
+
+    (out / "link").symlink_to(root)
+    for home in (root, root / "user", out / "link", "", "relative"):
+        account_home(home)
+        for env in ({}, {"HOME": str(out)}):
+            assert _ssh_config_in_roots(env, [str(root)]), (home, env)
+    account_home(out)  # the user's own config stays in use
+    assert not _ssh_config_in_roots({}, [str(root)])
+    assert _ssh_config_in_roots({"HOME": str(root)}, [str(root)])  # an ssh that does use HOME
+
+    def no_entry(uid):
+        raise KeyError(uid)
+
+    monkeypatch.setattr(pwd, "getpwuid", no_entry)
+    assert _ssh_config_in_roots({}, [str(root)])
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows home variables")
+def test_ssh_config_location_without_home_variables_is_the_profile(tmp_path, monkeypatch):
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    roots, other = [str(tmp_path)], str(tmp_path.parent / "other")
+    assert _ssh_config_in_roots({}, roots)
+    assert _ssh_config_in_roots({"HOMEDRIVE": "C:"}, roots)
+    assert not _ssh_config_in_roots({}, [other])
+    assert not _ssh_config_in_roots({"HOME": other}, roots)  # ssh follows the variable
+    assert not _ssh_config_in_roots({"UserProfile": other}, roots)
+
+
+@needs_git
+@pytest.mark.parametrize("caller", [{}, {"GIT_SSH_COMMAND": "ssh -v"}])
+def test_git_gets_no_ssh_config_when_the_account_home_is_in_the_roots(repo, monkeypatch, caller):
+    if os.name == "nt":
+        monkeypatch.setenv("USERPROFILE", str(repo))
+    else:
+        import pwd
+
+        entry = types.SimpleNamespace(pw_dir=str(repo))
+        monkeypatch.setattr(pwd, "getpwuid", lambda uid: entry)
+    seen: list[str | None] = []
+    real = subprocess.Popen
+
+    def popen(argv, *args, **kw):
+        if "ls-remote" in argv:
+            seen.append((kw.get("env") or {}).get("GIT_SSH_COMMAND"))
+            raise OSError("not started")
+        return real(argv, *args, **kw)
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    runner = _runner(repo, ["ls-remote"], env=caller, allowed_options=["--"])
+    with pytest.raises(OSError, match="not started"):
+        runner.run("git", ["ls-remote", "ssh://h.invalid/x"])
+    assert seen == [caller.get("GIT_SSH_COMMAND", "ssh -F /dev/null")]
 
 
 @needs_git

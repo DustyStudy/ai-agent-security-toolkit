@@ -364,3 +364,36 @@ def test_a_request_cannot_outlive_its_count(tmp_path):
     (tmp_path / "s").mkdir()
     slow = replica(tmp_path / "s", FakeRedis(), extra="limits: {upstream_timeout_s: 600}\n")
     assert slow._shared._active_ttl >= 30 + 2 * 600 + 2 * MAX_CHECK_S
+
+
+@pytest.mark.parametrize("lease_lost", [False, True])
+def test_requests_refused_before_the_limits_have_an_audit_budget(
+    tmp_path, monkeypatch, caplog, lease_lost
+):
+    """A Redis at maxmemory refuses SET and INCRBY but serves GET and EXPIRE, so the lease lives
+    on while no limit can be counted: one user must not fill the audit volume."""
+    from agentsec.gateway.app import PREAUTH_AUDIT_BURST
+
+    redis = FakeRedis()
+    app = replica(tmp_path, redis)
+    sink = app._audit.sink
+
+    def oom(*_, **__):
+        raise RuntimeError("OOM command not allowed when used memory > 'maxmemory'")
+
+    redis.set = redis.incrby = oom
+    monkeypatch.setattr(type(app._lease), "lost", lease_lost)
+    code = "replica_lease_lost" if lease_lost else "shared_state_unavailable"
+    before = len(sink.records)
+    for _ in range(PREAUTH_AUDIT_BURST + 40):
+        status, body = call(app, "/v1/models", method="GET")
+        assert status == 503 and body["error"]["code"] == code
+    bob = [(k, b"bob" if v == b"alice" else v) for k, v in USER]
+    assert call(app, "/v1/models", method="GET", headers=bob)[0] == 503
+    if lease_lost:  # the sink refuses every write, and each try logs a traceback
+        assert len(sink.records) == before
+        assert caplog.text.count("could not audit a rejected request") == PREAUTH_AUDIT_BURST + 1
+    else:
+        actors = [r["actor"] for r in sink.records[before:] if r["event"] == "gateway_rejected"]
+        assert actors == ["alice"] * PREAUTH_AUDIT_BURST + ["bob"]
+    app.close()

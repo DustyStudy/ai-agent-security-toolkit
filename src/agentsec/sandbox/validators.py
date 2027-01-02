@@ -654,6 +654,11 @@ def check_path(value: str, rule: ArgRule, *, judged: bool = False) -> tuple[list
     ok, resolved = path_within_roots(value, rule.roots)
     if not ok:
         return ["path escapes allowed roots"], resolved
+    # A tool that trims its argument (Claude Code's Grep and Glob do) opens another name than the
+    # one checked here. Both texts: a hook's tool gets ``value``, a guard's ``resolved``, which
+    # lost a "/" after the space. JavaScript's trim() also removes U+FEFF, Python's does not.
+    if any(p != p.rstrip() or p.endswith("\ufeff") for p in (value, resolved)):
+        return ["path ends in whitespace"], resolved
     if rule.files_roots:
         # Resolving the already resolved path must give it back, so the string itself is checked.
         in_files, again = path_within_roots(resolved, rule.files_roots)

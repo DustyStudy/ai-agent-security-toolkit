@@ -22,6 +22,7 @@ from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth  # noqa: E
 
 from agentsec.integrations.litellm import AgentsecGuardrail  # noqa: E402
 from agentsec.integrations.litellm_gate import CHECKED, PASSED  # noqa: E402
+from agentsec.integrations.litellm_policy import mark  # noqa: E402
 from tests.conftest import fake_aws_key  # noqa: E402
 
 POLICY = str(Path(__file__).resolve().parents[1] / "examples" / "litellm" / "policy.yaml")
@@ -320,6 +321,6 @@ def test_kept_chunks_taint_under_their_source(setup) -> None:
         )
     ]
     _, call = _run(setup("acl:\n  require: []\n"), stores)
-    taint = call.request["metadata"]["agentsec_taint"]
+    taint = mark(call.request)
     assert "retrieved:vector_store" in taint
     assert "rag:wiki" in taint and "rag:a2" in taint  # unlabelled: named by document

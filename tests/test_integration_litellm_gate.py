@@ -46,9 +46,32 @@ def _drive(spec_file: str, out_file: str) -> None:
     from tests.litellm_e2e import fake_upstream
 
     fake_upstream.LOG = str(work / "upstream.jsonl")
+    acl = {"user": "alice"}  # who may read the vector store's chunk; a request can change it
 
     class Upstream(fake_upstream.Handler):
         def do_POST(self) -> None:
+            if self.path.endswith("/search"):  # the vector store: one chunk, for alice only
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                with open(fake_upstream.LOG, "a", encoding="utf-8") as f:
+                    f.write(json.dumps({"path": self.path}) + "\n")
+                chunk = {"type": "text", "text": CHUNK}
+                found = {"score": 0.9, "file_id": "a1", "filename": "a1.md", "content": [chunk]}
+                found["attributes"] = {"allowed_users": acl["user"]}
+                page = {"object": "vector_store.search_results.page", "data": [found]}
+                return self._json(200, {**page, "search_query": ["q"], "has_more": False})
+            if (failure := self.path.split("/")[1]) in FAILURES:  # a deployment that fails
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                with open(fake_upstream.LOG, "a", encoding="utf-8") as f:
+                    f.write(json.dumps({"path": self.path}) + "\n")
+                status, error = FAILURES[failure]
+                return self._json(status, {"error": error})
+            if failure == "cut":  # a Responses stream that breaks after its text
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
+                with open(fake_upstream.LOG, "a", encoding="utf-8") as f:
+                    f.write(json.dumps({"path": self.path, "body": body}) + "\n")
+                events = fake_upstream._responses_stream(body, {"text": CHUNK, "tools": []})
+                error = {"type": "error", "code": "server_error", "message": "overloaded"}
+                return self._sse([*events[:-2], ("error", error)])
             routes = ("/api/chat", "/api/embed", "/api/generate", "/petals", "/invoke")
             if not self.path.endswith(routes):
                 return super().do_POST()
@@ -129,7 +152,49 @@ def _drive(spec_file: str, out_file: str) -> None:
         "router_settings": {"num_retries": 0},
     }
     if spec.get("cache"):
-        config["litellm_settings"].update(cache=True, cache_params={"type": "local"})
+        cache_params = {"type": "local", "exact_cache_scope": spec.get("scope", "key")}
+        config["litellm_settings"].update(cache=True, cache_params=cache_params)
+    if spec.get("kb"):
+        (work / "policy.yaml").write_text(KB_POLICY, encoding="utf-8")
+        (work / "retrieval.yaml").write_text("acl:\n  require: [users]\n", encoding="utf-8")
+        (work / "kb_auth.py").write_text(KB_AUTH, encoding="utf-8")
+        guardrail["agentsec_retrieval_policy"] = "retrieval.yaml"
+        config["general_settings"] = {"custom_auth": "kb_auth.auth"}
+        config["router_settings"]["caching_groups"] = [["kb", "no-kb"]]
+        # hosted_vllm: /v1/messages goes over LiteLLM's chat bridge, which reads the store
+        config["model_list"] = [
+            model("kb", "hosted_vllm/m", base + "/v1", vector_store_ids=["vs_1"]),
+            model("no-kb", "hosted_vllm/m", base + "/v1"),
+            model("unchecked", "unchecked/model", base),
+        ]
+        router = config["router_settings"]
+        router["disable_cooldowns"] = True  # a failed deployment is tried every time
+        for failure in FAILURES:
+            at, store_ids = f"{base}/{failure}/v1", {"vector_store_ids": ["vs_1"]}
+            config["model_list"] += [
+                model(failure, "hosted_vllm/m", at),
+                model(f"{failure}-kb", "hosted_vllm/m", at, **store_ids),
+            ]
+            kind = {"down": "fallbacks"}.get(failure, f"{failure}_fallbacks")
+            router[kind] = [{failure: ["kb"]}, {f"{failure}-kb": ["no-kb"]}]
+        config["model_list"] += [
+            model("down-unchecked", "hosted_vllm/m", base + "/down/v1"),
+            model("cut", "hosted_vllm/m", base + "/cut/v1"),
+            model("cut-kb", "hosted_vllm/m", base + "/cut/v1", **store_ids),
+            # one group, tried in order
+            model("order", "hosted_vllm/m", base + "/down/v1", order=1),
+            model("order", "hosted_vllm/m", base + "/v1", order=2, vector_store_ids=["vs_1"]),
+            model("order-kb", "hosted_vllm/m", base + "/down/v1", order=1, **store_ids),
+            model("order-kb", "hosted_vllm/m", base + "/v1", order=2),
+        ]
+        router["fallbacks"] += [
+            {"down-unchecked": ["unchecked"]},
+            {"cut": ["no-kb"]},
+            {"cut-kb": ["down-kb", "no-kb"]},
+        ]
+        store = {"vector_store_id": "vs_1", "custom_llm_provider": "openai"}
+        store |= {"api_key": "sk-upstream", "api_base": base + "/v1"}
+        config["vector_store_registry"] = [{"vector_store_name": "kb", "litellm_params": store}]
     (work / "config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
     os.environ.update(
         CONFIG_FILE_PATH=str(work / "config.yaml"),
@@ -138,6 +203,7 @@ def _drive(spec_file: str, out_file: str) -> None:
     )
     import litellm
     from litellm import CustomLLM
+    from litellm.types.utils import Embedding
 
     class Unchecked(CustomLLM):
         """A provider that answers without LiteLLM's pre_call: the tripwire's case."""
@@ -146,6 +212,21 @@ def _drive(spec_file: str, out_file: str) -> None:
             choice = {"index": 0, "finish_reason": "stop", "message": {"role": "assistant"}}
             choice["message"]["content"] = "ok"
             return litellm.ModelResponse(choices=[choice])
+
+        async def aembedding(
+            self,
+            model: str,
+            input: Any,
+            model_response: Any,
+            **kwargs: Any,  # noqa: A002
+        ) -> Any:
+            with open(fake_upstream.LOG, "a", encoding="utf-8") as f:
+                f.write(json.dumps({"path": "custom", "body": {"input": input}}) + "\n")
+            model_response.data = [
+                Embedding(embedding=[0.5], index=i, object="embedding") for i in range(len(input))
+            ]
+            model_response.usage = litellm.Usage(prompt_tokens=1, total_tokens=1)
+            return model_response
 
     litellm.custom_provider_map = [{"provider": "unchecked", "custom_handler": Unchecked()}]
 
@@ -196,6 +277,9 @@ def _drive(spec_file: str, out_file: str) -> None:
         auth = {"Authorization": f"Bearer {MASTER_KEY}"}
         for req in spec["requests"]:
             log.write_text("", encoding="utf-8")
+            if user := req.get("user"):
+                auth = {"Authorization": f"Bearer sk-{user}"}
+            acl["user"] = req.get("reader", "alice")
             r = client.post(req["path"], headers=auth, json=req["body"])
             sent = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
             results.append({"status": r.status_code, "text": r.text, "upstream": sent})
@@ -422,8 +506,107 @@ STREAMS = {
         "path": "/v1/responses",
         "body": {"model": "gpt", "input": "capital of Spain?", "stream": True},
     },
+    # LiteLLM's Rust Messages bridge, which reads the cache itself
+    "messages": _messages("claude"),
+    "messages_stream": _messages("claude", stream=True),
 }
 CACHED = {f"{name}_{n}": req for name, req in STREAMS.items() for n in (1, 2)}  # 2: a hit
+# LiteLLM caches each embeddings input apart: a list can be answered partly from the cache.
+CACHED_EMBEDS = {
+    f"{name}_{model}": {"path": "/v1/embeddings", "body": {"model": model, "input": texts}}
+    for model in ("gpt", "unchecked")
+    for name, texts in (("miss", ["a", "b"]), ("hit", ["a", "b"]), ("part", ["a", "new"]))
+}
+CHUNK = "Falcon closes on March 3."
+KB_POLICY = """
+version: 1
+tools:
+  file_search: {}
+  send_email:
+    side_effects: true
+    args: {to: {type: string}, subject: {type: string}, body: {type: string}}
+"""
+KB_AUTH = """
+from litellm.proxy._types import UserAPIKeyAuth
+
+async def auth(request, api_key):
+    return UserAPIKeyAuth(api_key=api_key, user_id=api_key[3:], team_id="team-a")
+"""
+FILE_SEARCH = {"type": "file_search", "vector_store_ids": ["vs_1"]}
+
+
+def _mail(path: str, model: str, stream: bool, *extra: dict[str, Any]) -> dict[str, Any]:
+    """A question whose answer is a send_email call."""
+    ask = f"[[scenario:tool_email]] mail the date, {path} {stream} {len(extra)}"
+    schema = {"type": "object", "properties": {"to": {"type": "string"}}}
+    body: dict[str, Any] = {"model": model, "stream": stream}
+    messages = [{"role": "user", "content": ask}]
+    if path == "/v1/responses":
+        tool = {"type": "function", "name": "send_email", "parameters": schema}
+        body.update(input=ask)
+    elif path == "/v1/messages":
+        tool = {"name": "send_email", "input_schema": schema}
+        body.update(messages=messages, max_tokens=99)
+    else:
+        function = {"name": "send_email", "parameters": schema}
+        tool = {"type": "function", "function": function}
+        body.update(messages=messages)
+    return {"path": path, "user": "alice", "body": {**body, "tools": [tool, *extra]}}
+
+
+KB_ROUTES = ("/v1/chat/completions", "/v1/messages", "/v1/responses")
+KB_TWICE = {
+    f"{path} {stream} {model} {n}": _mail(path, model, stream)
+    for path in KB_ROUTES
+    for stream in (False, True)
+    # no-kb last, twice: the same cache key as kb (caching_groups)
+    for model in ("kb", "no-kb")
+    for n in (1, 2)
+} | {
+    f"file_search {stream} {n}": _mail(KB_ROUTES[0], "no-kb", stream, FILE_SEARCH)
+    for stream in (False, True)
+    for n in (1, 2)
+}
+
+
+def _falcon(user: str, **extra: Any) -> dict[str, Any]:
+    ask = [{"role": "user", "content": "When does Falcon close?"}]
+    return {**_chat("kb", ask), "user": user, **extra}
+
+
+KB_ACCESS = {
+    "alice": _falcon("alice"),
+    "bob": _falcon("bob"),
+    "alice_again": _falcon("alice"),
+    "alice_revoked": _falcon("alice", reader="carol"),
+}
+# Upstreams that refuse every call, by LiteLLM's kind of fallback.
+FAILURES = {
+    "down": (500, {"message": "down"}),
+    "context_window": (400, {"message": "This model's maximum context length is 5 tokens"}),
+    "content_policy": (
+        400,
+        {"message": "content_policy_violation", "type": "invalid_request_error"},
+    ),
+}
+# The first deployment fails: the answer comes from one with the vector store, or without it.
+KB_FALLBACK = {
+    f"{path} {stream} {model}": _mail(path, model, stream)
+    for path in KB_ROUTES
+    for stream in (False, True)
+    for failure in (*FAILURES, "order")
+    for model in (failure, f"{failure}-kb")
+}
+# The first deployment's stream breaks after text, which LiteLLM sends the next one to continue.
+KB_CONTINUED = {model: _mail(KB_ROUTES[2], model, True) for model in ("cut", "cut-kb")}
+for _call in KB_CONTINUED.values():
+    _call["body"]["input"] = "[[scenario:text_email]] when does Falcon close?"
+KB_PARALLEL = {
+    # "down" falls back to kb, "down-kb" to no-kb: the other model's answer stays in the list
+    name: _mail(KB_ROUTES[0], name, False)
+    for name in ("down,no-kb", "kb,down-kb")
+}
+TO_UNCHECKED = {"to_unchecked": {**_chat("down-unchecked", CLEAN), "user": "alice"}}
 SECRET_EMBED = {"secret_embed_ollama": _embed("ollama-embed", f"deploy with {KEY}")}
 DLP_MONITOR = "categories:\n" + "".join(
     f"  {c}: {{upstream: monitor}}\n" for c in ("credentials", "nhi", "pii")
@@ -503,7 +686,24 @@ def runs(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Run]:
             gate_only=True,
             vendored=True,
         ),
-        "cached": Run(base / "cached", CACHED, mode="enforce", cache=True),
+        "cached": Run(base / "cached", {**CACHED, **CACHED_EMBEDS}, mode="enforce", cache=True),
+        "kb": Run(
+            base / "kb",
+            {**KB_TWICE, **KB_ACCESS},
+            mode="enforce",
+            cache=True,
+            scope="team",
+            kb=True,
+        ),
+        "kb_monitor": Run(
+            base / "kb_monitor", KB_TWICE, mode="monitor", cache=True, scope="team", kb=True
+        ),
+        "fallback": Run(
+            base / "fallback",
+            {**KB_FALLBACK, **KB_CONTINUED, **KB_PARALLEL, **TO_UNCHECKED},
+            mode="enforce",
+            kb=True,
+        ),
         "forged": Run(base / "forged", FORGED, mode="enforce", gate_only=True),
     }
     return {name: run.finish() for name, run in started.items()}
@@ -573,8 +773,99 @@ def test_answers_that_sent_nothing_pass_the_tripwire(runs) -> None:
         assert first["status"] == 200 and len(first["upstream"]) == 1, (name, first["text"][:300])
         assert hit["status"] == 200 and hit["upstream"] == [], (name, hit["text"][:300])
         assert "agentsec" not in hit["text"] and "response.failed" not in hit["text"], name
-    reasons = [r["data"]["reason"] for r in run.records("litellm_final_body_unchecked")]
+    recs = run.records("litellm_final_body_unchecked")
+    reasons = [r["data"]["reason"] for r in recs][: len(STREAMS)]
     assert reasons == ["cache_hit"] * len(STREAMS), reasons
+
+
+def test_partly_cached_embeddings_are_not_a_cache_hit(runs) -> None:
+    run = runs["cached"]
+
+    def seen(name: str) -> tuple[int, list[Any]]:
+        return run[name]["status"], [u["body"]["input"] for u in run[name]["upstream"]]
+
+    assert seen("miss_gpt") == (200, [["a", "b"]])
+    assert seen("hit_gpt") == (200, [])
+    assert seen("part_gpt") == (200, [["new"]])  # checked by the gate as sent
+    # A provider the gate does not see: what it was sent is withheld, a full hit is delivered.
+    assert seen("miss_unchecked") == (500, [["a", "b"]])
+    assert seen("hit_unchecked") == (200, [])
+    assert seen("part_unchecked") == (500, [["new"]])
+    assert "[agentsec:final_body_unchecked]" in run["part_unchecked"]["text"]
+    recs = run.records("litellm_final_body_unchecked")[len(STREAMS) :]
+    assert [(r["data"]["reason"], r["data"]["withheld"]) for r in recs] == [
+        ("cache_hit", False),
+        ("unchecked", True),
+        ("cache_hit", False),
+        ("unchecked", True),
+    ]
+
+
+def _searches(r: dict[str, Any]) -> int:
+    return sum(u["path"].endswith("/search") for u in r["upstream"])
+
+
+def test_a_repeated_call_over_a_vector_store_is_retrieved_and_withheld_again(runs) -> None:
+    run = runs["kb"]
+    for name in KB_TWICE:
+        r = run[name]
+        if "no-kb" in name:  # the same question to a deployment with no store: cached as ever
+            assert r["status"] == 200 and "ann@corp.example" in r["text"], (name, r["text"][:300])
+            assert len(r["upstream"]) == (1 if name.endswith("1") else 0), name
+        else:
+            assert "withheld" in r["text"] and "ann@corp.example" not in r["text"], name
+            assert _searches(r) == 1 and len(r["upstream"]) == 2, name
+        assert "no-store" not in _sent(r), name
+    for name in KB_TWICE:  # monitor mode: every retrieval is made, so audited
+        if "no-kb" not in name:
+            assert _searches(runs["kb_monitor"][name]) == 1, name
+
+
+def test_a_cached_answer_does_not_skip_the_chunk_access_check(runs) -> None:
+    run = runs["kb"]
+    shown = {name: CHUNK in _sent(run[name]) for name in KB_ACCESS}
+    assert shown == {"alice": True, "bob": False, "alice_again": True, "alice_revoked": False}
+    for name in KB_ACCESS:
+        assert run[name]["status"] == 200 and _searches(run[name]) == 1, name
+        assert (CHUNK in run[name]["text"]) is shown[name], name
+
+
+def test_retrieval_taint_follows_the_attempt_that_answers(runs) -> None:
+    run = runs["fallback"]
+    for name in KB_FALLBACK:
+        r = run[name]
+        paths = [u["path"] for u in r["upstream"]]
+        if name.endswith("-kb"):  # the retrieval was for the attempt that failed
+            assert [p.endswith("/search") for p in paths] == [True, False, False], (name, paths)
+            if name.startswith("/v1/responses True"):  # LiteLLM may continue a stream: kept
+                assert "withheld" in r["text"] and "ann@corp.example" not in r["text"], name
+                continue
+            assert r["status"] == 200 and "ann@corp.example" in r["text"], (name, r["text"][:300])
+            assert "withheld" not in r["text"], name
+        else:
+            assert [p.endswith("/search") for p in paths] == [False, True, False], (name, paths)
+            assert "withheld" in r["text"] and "ann@corp.example" not in r["text"], name
+
+
+def test_a_continued_responses_stream_keeps_the_retrievals_taint(runs) -> None:
+    for name in KB_CONTINUED:
+        r = runs["fallback"][name]
+        assert CHUNK in json.dumps(r["upstream"][-1]["body"]["input"]), (name, r["upstream"])
+        assert r["status"] == 200 and "stream_blocked" not in r["text"], (name, r["text"][:300])
+        kept = name == "cut-kb"  # its text came from the vector store's chunk
+        assert ("ann@corp.example" in r["text"], "withheld" in r["text"]) == (not kept, kept), name
+
+
+def test_parallel_models_keep_every_retrievals_taint(runs) -> None:
+    for name in KB_PARALLEL:  # a comma list: each model's answer goes back
+        r = runs["fallback"][name]
+        assert _searches(r) >= 1 and len(r["upstream"]) >= 4, (name, r["upstream"])
+        assert "withheld" in r["text"] and "ann@corp.example" not in r["text"], name
+
+
+def test_a_fallback_sent_without_the_gate_does_not_keep_the_first_attempts_mark(runs) -> None:
+    r = runs["fallback"]["to_unchecked"]
+    assert r["status"] == 500 and "[agentsec:final_body_unchecked]" in r["text"], r["text"][:300]
 
 
 def test_gate_applies_a_guardrail_class_litellm_loaded_from_next_to_the_config(runs) -> None:

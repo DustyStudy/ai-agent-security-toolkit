@@ -297,6 +297,12 @@ SCREENED = "_agentsec_weak_screened"
 # Attribute on the same object: the identity of the key the request hook authenticated, for the
 # gate's team policy and records (the metadata it could read instead may be the client's).
 CALLER = "_agentsec_caller"
+# Attribute on the same object: the taint of the context a vector store retrieved for the current
+# attempt. Not in the request's metadata: LiteLLM gives a fallback a copy, never read again.
+RETRIEVED = "_agentsec_retrieved"
+# Attribute on the same object: the router's stamps of the current attempt (litellm_gate's
+# new_attempt). Absent when the request's attempts run in parallel.
+ATTEMPT = "_agentsec_attempt"
 # Signals that in a tool's result (a repo file, a command's output) count for nothing: ordinary
 # code and docs have them ("You are now logged in", "Enable Developer Mode", "## System
 # requirements", a POM's <system>). Audited only (see _tool_counted); every other signal there

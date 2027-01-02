@@ -20,7 +20,14 @@ from agentsec.integrations.litellm_policy.config import (
     _Mark,
     _text,
 )
-from agentsec.integrations.litellm_policy.constants import _ARG_KEYS, _FOREIGN, TAINT_KEY, Path_
+from agentsec.integrations.litellm_policy.constants import (
+    _ARG_KEYS,
+    _FOREIGN,
+    ATTEMPT,
+    RETRIEVED,
+    TAINT_KEY,
+    Path_,
+)
 from agentsec.integrations.litellm_policy.joins import _join_signals
 from agentsec.integrations.litellm_policy.walk import _fmt
 from agentsec.integrations.mcp import poison_signals as _poison_signals
@@ -430,14 +437,20 @@ def _bucket(data: dict[str, Any]) -> dict[str, Any]:
 def remember(data: dict[str, Any], mark: _Mark) -> None:
     """Keep the request's call type and taint in its metadata for the answer check."""
     _bucket(data)[TAINT_KEY] = mark
+    call = data.get("litellm_logging_obj")
+    # LiteLLM runs a comma list of models in parallel and delivers every answer.
+    if call is not None and "," not in str(data.get("model")):
+        setattr(call, ATTEMPT, None)
 
 
 def _mark(data: Mapping[str, Any]) -> _Mark | None:
+    """The request's mark, with the taint of what a vector store retrieved for the answer."""
     for key in ("litellm_metadata", "metadata"):
         bucket = data.get(key)
         mark = bucket.get(TAINT_KEY) if isinstance(bucket, dict) else None
         if isinstance(mark, _Mark):
-            return mark
+            retrieved = getattr(data.get("litellm_logging_obj"), RETRIEVED, ())
+            return _Mark((*mark, *retrieved), mark.offered) if retrieved else mark
     return None
 
 

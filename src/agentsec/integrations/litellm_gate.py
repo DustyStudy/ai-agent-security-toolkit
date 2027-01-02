@@ -51,12 +51,17 @@ from litellm.llms.bedrock.count_tokens.mantle_handler import BedrockMantleCountT
 from litellm.llms.ollama.completion import handler as ollama
 from litellm.llms.replicate.chat import handler as replicate
 from litellm.llms.sagemaker.completion import handler as sagemaker
+from litellm.rust_bridge.host import cache as rust_cache
 
 from agentsec.integrations.litellm_policy import (
+    ATTEMPT,
     CALLER,
     PASSTHROUGH,
+    RETRIEVED,
     SCREENED,
+    TAINT_KEY,
     AgentsecConfigError,
+    Mark,
     check_runtime,
     stamped,
 )
@@ -88,6 +93,8 @@ ROUTE_MESSAGE = "[agentsec:unsupported_route] this provider route is not covered
 # Bedrock Agents and AgentCore runtimes run tools at AWS (action groups, knowledge bases, runtime
 # code) that ToolGuard never sees, and LiteLLM drops their trace and returnControl events.
 _AGENT_ROUTES = frozenset({"agent", "agentcore"})
+# Where LiteLLM's Rust Messages bridge (/v1/messages to anthropic/) delivers a cache hit.
+_RUST_HITS = ("restore_hit", "stream_hit")
 _MARK = "_agentsec_final_body_gate"
 # Marks an agentsec guardrail class. Not isinstance: LiteLLM loads the class from a file next to
 # config.yaml when one is there, a second class the gate's import never sees.
@@ -190,6 +197,15 @@ def install() -> None:
     convert = LLMCachingHandler._convert_cached_result_to_model_response
     if not getattr(convert, _MARK, False):
         setattr(LLMCachingHandler, convert.__name__, _cache_hit(convert))
+    embedded = LLMCachingHandler._process_async_embedding_cached_response
+    if not getattr(embedded, _MARK, False):
+        setattr(LLMCachingHandler, embedded.__name__, _embedding_hit(embedded))
+    for name in _RUST_HITS:
+        if not getattr(getattr(rust_cache, name), _MARK, False):
+            setattr(rust_cache, name, _rust_hit(getattr(rust_cache, name)))
+    reads = LLMCachingHandler.reads_cache
+    if not getattr(reads, _MARK, False):
+        setattr(LLMCachingHandler, reads.__name__, _hook_cache_controls(reads))
     wrapped = [
         Logging.pre_call,
         *(getattr(ollama, name) for name in _OLLAMA),
@@ -197,6 +213,9 @@ def install() -> None:
         config.transform_request,
         *(getattr(module, name) for module, name, _ in _MOCKS),
         LLMCachingHandler._convert_cached_result_to_model_response,
+        LLMCachingHandler._process_async_embedding_cached_response,
+        LLMCachingHandler.reads_cache,
+        *(getattr(rust_cache, name) for name in _RUST_HITS),
         *(counter.handle_count_tokens_request for counter in _COUNTERS),
         BedrockCountTokensHandler.transform_bedrock_response_to_anthropic,
     ]
@@ -286,6 +305,48 @@ def _cache_hit(convert: Callable[..., Any]) -> Callable[..., Any]:
 
     setattr(converted, _MARK, True)
     return converted
+
+
+def _rust_hit(deliver: Callable[..., Any]) -> Callable[..., Any]:
+    """The Rust Messages bridge's delivery of a cache hit, which also marks the call for the
+    tripwire: only when this call read a stored answer and that answer is what goes back."""
+
+    def delivered(*args: Any) -> Any:  # (response, logger), or (logger) for a stream
+        read = args[-1] in rust_cache._HITS
+        stream = deliver(*args)
+        if read and (stream is not None or isinstance(args[0], dict)):
+            _mark(args[-1], CACHE_HIT)
+        return stream
+
+    setattr(delivered, _MARK, True)
+    return delivered
+
+
+def _embedding_hit(merge: Callable[..., Any]) -> Callable[..., Any]:
+    """LiteLLM's cache lookup for a list of embedding inputs, which also marks the call for the
+    tripwire when every input was cached: on a partial hit LiteLLM sends the rest."""
+
+    def merged(self: Any, *args: Any, **kwargs: Any) -> Any:
+        answer, every_input = merge(self, *args, **kwargs)
+        if every_input is True:
+            _mark(kwargs.get("logging_obj"), CACHE_HIT)
+        return answer, every_input
+
+    setattr(merged, _MARK, True)
+    return merged
+
+
+def _hook_cache_controls(reads: Callable[..., Any]) -> Callable[..., Any]:
+    """LiteLLM stores a streamed answer by the call's params from before its deployment hooks
+    ran: the ``cache`` controls those hooks set (no-store) are carried over to them."""
+
+    def checked(self: Any, model: Any, kwargs: Any) -> Any:
+        if "cache" in kwargs:
+            self.request_kwargs = {**self.request_kwargs, "cache": kwargs["cache"]}
+        return reads(self, model=model, kwargs=kwargs)
+
+    setattr(checked, _MARK, True)
+    return checked
 
 
 def _count_checked(count: Callable[..., Any]) -> Callable[..., Any]:
@@ -406,6 +467,35 @@ def _mark(logging_obj: Any, value: str) -> None:
     details = getattr(logging_obj, "model_call_details", None)
     if isinstance(details, dict) and not isinstance(details.get(CHECKED), _Checked):
         details[CHECKED] = value
+
+
+def new_attempt(kwargs: Mapping[str, Any]) -> None:
+    """Forget what the request's last attempt left on its logging object, which LiteLLM's retries
+    and fallbacks share: the final-body mark and the retrieval taint are about the answer to one
+    attempt, and LiteLLM dropped that one. Not so for a streamed Responses call, which keeps its
+    taint: LiteLLM sends the text of a stream that broke to the next deployment to continue, and
+    no longer says so when this runs. Called for each deployment LiteLLM tries, and again
+    inside an attempt (a /v1/messages call sent over chat), where the router's stamps are the
+    same. They are read next to agentsec's own mark, so never from a client's metadata."""
+    call = kwargs.get("litellm_logging_obj")
+    for key in ("litellm_metadata", "metadata"):
+        stamps = kwargs.get(key)
+        if isinstance(stamps, Mapping) and isinstance(stamps.get(TAINT_KEY), Mark):
+            break
+    else:
+        return
+    if call is None or not hasattr(call, ATTEMPT):
+        return  # parallel attempts: every answer is delivered, so nothing is forgotten
+    info = stamps.get("model_info")
+    deployment = info.get("id") if isinstance(info, Mapping) else None
+    attempt = (stamps.get("attempted_fallbacks"), stamps.get("attempted_retries"), deployment)
+    if getattr(call, ATTEMPT) != attempt:
+        setattr(call, ATTEMPT, attempt)
+        if not (
+            kwargs.get("stream") and stamps[TAINT_KEY].call_type in ("aresponses", "responses")
+        ):
+            setattr(call, RETRIEVED, ())
+        call.model_call_details.pop(CHECKED, None)
 
 
 def _gate(
@@ -619,7 +709,10 @@ def unchecked(data: Mapping[str, Any], response: Any) -> str | None:
         return None
     if mark == NO_UPSTREAM:
         return "no_upstream"
+    # LiteLLM also sets cache_hit on an embeddings answer it cached only in part and sent the
+    # rest of: there only agentsec's own mark counts.
+    partial = isinstance(response, litellm.EmbeddingResponse)
     hidden = get_hidden_params_dict(response) if response is not None else {}
-    if mark == CACHE_HIT or hidden.get("cache_hit") is True:
+    if mark == CACHE_HIT or (hidden.get("cache_hit") is True and not partial):
         return "cache_hit"
     return "unchecked"

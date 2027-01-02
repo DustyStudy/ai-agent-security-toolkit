@@ -176,11 +176,12 @@ def _open(req: urllib.request.Request, timeout: float, deadline: _Deadline) -> A
         _DEADLINE.current = None
 
 
-def _upstream_failure(e: Exception, deadline: _Deadline) -> Exception:
+def _upstream_failure(e: Exception, deadline: _Deadline, answered: bool) -> Exception:
     """The error to raise for a failed upstream call: never the upstream's own text.
 
     Messages from urllib and http.client can quote what the upstream sent or the request
-    headers (the API key), so only the exception type is kept.
+    headers (the API key), so only the exception type is kept. ``answered``: the upstream had
+    sent its 200, so the model was at work.
     """
     if deadline.expired:
         return TimeoutError()  # the watchdog cut the call; whatever broke next is its doing
@@ -192,7 +193,8 @@ def _upstream_failure(e: Exception, deadline: _Deadline) -> Exception:
             return UpstreamRateLimited(
                 _retry_after(e.headers.get("Retry-After") if e.headers else None)
             )
-        return UpstreamError(f"upstream returned HTTP {e.code}")
+        # 504 and 408: a proxy in front of the model, not the model, gave up waiting.
+        return UpstreamError(f"upstream returned HTTP {e.code}", ran=e.code in (408, 504))
     if isinstance(e, urllib.error.URLError):
         reason = e.reason
         if isinstance(reason, TimeoutError):
@@ -201,11 +203,11 @@ def _upstream_failure(e: Exception, deadline: _Deadline) -> Exception:
         return UpstreamError(f"upstream unreachable: {kind}")
     if isinstance(e, http.client.HTTPException):
         # A bad status line, a cut chunked body (IncompleteRead), an oversized header line.
-        return UpstreamError(f"upstream protocol error: {type(e).__name__}")
+        return UpstreamError(f"upstream protocol error: {type(e).__name__}", ran=answered)
     if isinstance(e, OSError):
-        return UpstreamError(f"upstream unreachable: {type(e).__name__}")
+        return UpstreamError(f"upstream unreachable: {type(e).__name__}", ran=answered)
     if isinstance(e, ValueError):
-        return UpstreamError(f"upstream request failed: {type(e).__name__}")
+        return UpstreamError(f"upstream request failed: {type(e).__name__}", ran=answered)
     return e
 
 
@@ -216,10 +218,12 @@ def http_transport(upstream: Upstream, body: bytes, timeout: float, max_bytes: i
     # Each read is bounded by the socket timeout and the whole call by the deadline, which
     # shuts the socket when it passes (worst case about ``timeout`` plus one read).
     deadline = _Deadline(timeout)
+    answered = False
     try:
         with _open(req, timeout, deadline) as resp:
             if resp.status != 200:
                 raise UpstreamError(f"upstream returned HTTP {resp.status}")
+            answered = True
             buf = bytearray()
             while len(buf) <= max_bytes:
                 deadline.check()
@@ -231,18 +235,18 @@ def http_transport(upstream: Upstream, body: bytes, timeout: float, max_bytes: i
                 raise TimeoutError
             data = bytes(buf)
     except Exception as e:
-        failure = _upstream_failure(e, deadline)
+        failure = _upstream_failure(e, deadline, answered)
         if failure is e:
             raise
         raise failure from None
     finally:
         deadline.cancel()
     if len(data) > max_bytes:
-        raise UpstreamError("upstream response too large")
+        raise UpstreamError("upstream response too large", ran=True)
     try:
         return json.loads(data)
     except (ValueError, RecursionError):  # RecursionError: nesting deeper than the parser goes
-        raise UpstreamError("upstream response is not JSON") from None
+        raise UpstreamError("upstream response is not JSON", ran=True) from None
 
 
 def http_stream_transport(
@@ -251,11 +255,13 @@ def http_stream_transport(
     """Yield the upstream's SSE ``data:`` events as JSON. The same deadline and size cap."""
     req = _upstream_request(upstream, body, "text/event-stream")
     deadline = _Deadline(timeout)
+    answered = False
     try:
         # Closing this generator (client gone) closes the connection: the upstream stops.
         with _open(req, timeout, deadline) as resp:
             if resp.status != 200:
                 raise UpstreamError(f"upstream returned HTTP {resp.status}")
+            answered = True
             total, data = 0, []
             unfinished, cr = bytearray(), False  # the line so far, and whether a CR follows it
             while True:
@@ -263,13 +269,13 @@ def http_stream_transport(
                 chunk = resp.read1(65536)
                 total += len(chunk)
                 if total > max_bytes:
-                    raise UpstreamError("upstream response too large")
+                    raise UpstreamError("upstream response too large", ran=True)
                 if not chunk:
                     if deadline.expired:  # the watchdog's EOF, not the upstream's
                         raise TimeoutError
                     if not cr:
                         # A cut connection must not pass for a finished answer.
-                        raise UpstreamError("upstream stream ended without [DONE]")
+                        raise UpstreamError("upstream stream ended without [DONE]", ran=True)
                     chunk = b"\n"  # the CR kept below ended the last line (not counted)
                 if cr:
                     chunk = b"\r" + chunk
@@ -297,10 +303,10 @@ def http_stream_transport(
                     try:
                         parsed = json.loads(event)
                     except (ValueError, RecursionError):
-                        raise UpstreamError("upstream stream event is not JSON") from None
+                        raise UpstreamError("upstream stream event is not JSON", ran=True) from None
                     yield parsed
     except Exception as e:
-        failure = _upstream_failure(e, deadline)
+        failure = _upstream_failure(e, deadline, answered)
         if failure is e:
             raise
         raise failure from None

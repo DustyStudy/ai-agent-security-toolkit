@@ -90,7 +90,11 @@ class HttpError(Exception):
 
 
 class UpstreamError(Exception):
-    pass
+    """A failed upstream call. ``ran``: the model may have done the work, so it is charged."""
+
+    def __init__(self, *args: object, ran: bool = False) -> None:
+        super().__init__(*args)
+        self.ran = ran
 
 
 class UpstreamRateLimited(UpstreamError):

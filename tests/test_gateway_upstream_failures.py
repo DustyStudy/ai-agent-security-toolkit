@@ -124,7 +124,9 @@ def completion(text: str = "hello") -> bytes:
     return json.dumps({"choices": [{"index": 0, "message": msg, "finish_reason": "stop"}]}).encode()
 
 
-def real_gateway(tmp_path, monkeypatch, stub, *, holdback=False, timeout=10.0, key=KEY):
+def real_gateway(
+    tmp_path, monkeypatch, stub, *, holdback=False, timeout=10.0, key=KEY, limits="limits:\n"
+):
     # timeout: tests of a stalled upstream pass a short one; the rest must never race it
     # (0.5 s turned a slow 429 into a 504 on a loaded machine).
     monkeypatch.setenv("AGENTSEC_TEST_UPSTREAM_KEY", key)
@@ -134,7 +136,7 @@ def real_gateway(tmp_path, monkeypatch, stub, *, holdback=False, timeout=10.0, k
         f"    url: {stub.url}\n"
         "    model: m\n"
         "    api_key: env:AGENTSEC_TEST_UPSTREAM_KEY\n"
-        f"limits:\n  upstream_timeout_s: {timeout}\n"
+        f"{limits}  upstream_timeout_s: {timeout}\n"
     )
     if holdback:
         extra += HOLDBACK
@@ -601,3 +603,75 @@ def test_a_hung_name_lookup_ends_at_the_call_deadline(monkeypatch):
             assert time.monotonic() - started < 2
     finally:
         release.set()
+
+
+# -------------------------------------------------- failed calls and the daily token budget
+
+
+def partial(body: bytes) -> Handler:
+    """A 200 whose connection closes before the promised length."""
+
+    def handler(conn: socket.socket, req: bytes) -> None:
+        conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n" + body)
+
+    return handler
+
+
+PING = b": ping\n\n"
+
+
+@pytest.mark.parametrize("holdback", [False, True])
+@pytest.mark.parametrize(
+    "handler",
+    [
+        respond("504 Gateway Timeout", b"<html>"),
+        respond("408 Request Timeout", b"{}"),
+        partial(b""),
+        partial(PING),
+        respond("200 OK", b"data: " + b"x" * 5000 + b"\n\n"),  # past max_response_bytes
+        respond("200 OK", b"data: not json\n\n"),
+        respond("200 OK", PING),  # ends with no event and no [DONE]
+    ],
+    ids=["504", "408", "cut", "cut-after-ping", "oversized", "not-json", "no-event"],
+)
+def test_a_failure_after_the_model_may_have_run_is_charged_once(
+    tmp_path, monkeypatch, stub, handler, holdback
+):
+    stub.handler = handler
+    limits = "limits:\n  tokens_per_user_per_day: 100\n  max_response_bytes: 2000\n"
+    app, _ = real_gateway(tmp_path, monkeypatch, stub, holdback=holdback, limits=limits)
+    body = chat(stream=holdback, max_tokens=60)
+    # 60 is charged for each failure: a double charge would refuse the second request.
+    assert [call(app, body=body)[0] for _ in range(3)] == [502, 502, 429]
+    assert len(stub.requests) == 2
+
+
+@pytest.mark.parametrize("holdback", [False, True])
+@pytest.mark.parametrize(
+    ("handler", "status"),
+    [
+        (respond("429 Too Many Requests", b"{}"), 429),
+        (respond("400 Bad Request", b"{}"), 502),
+        (respond("500 Internal Server Error", b"{}"), 502),
+        (respond("503 Service Unavailable", b"{}"), 502),
+        (lambda conn, req: None, 502),  # a crashing server: closed with no status line
+    ],
+    ids=["429", "400", "500", "503", "no-answer"],
+)
+def test_a_failure_before_the_model_ran_is_not_charged(
+    tmp_path, monkeypatch, stub, handler, status, holdback
+):
+    stub.handler = handler
+    limits = "limits:\n  tokens_per_user_per_day: 100\n"
+    app, _ = real_gateway(tmp_path, monkeypatch, stub, holdback=holdback, limits=limits)
+    body = chat(stream=holdback, max_tokens=100)
+    assert [call(app, body=body)[0] for _ in range(3)] == [status] * 3
+    assert app._budget._totals == {}
+
+
+def test_a_refused_connection_is_not_charged(tmp_path, monkeypatch, stub):
+    stub.close()
+    limits = "limits:\n  tokens_per_user_per_day: 100\n"
+    app, _ = real_gateway(tmp_path, monkeypatch, stub, limits=limits)
+    assert call(app, body=chat(max_tokens=100))[0] == 502
+    assert app._budget._totals == {}

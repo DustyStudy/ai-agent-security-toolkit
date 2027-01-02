@@ -208,6 +208,8 @@ class _Forwarding(_Streaming):
             raw = self._transport(upstream, payload, cfg.upstream_timeout_s, cfg.max_response_bytes)
         except UpstreamError as e:
             log.log("gateway_upstream_error", upstream=upstream.name, error=str(e))
+            if self._budget is not None and e.ran:
+                self._budget.charge(owner_key(user), req["max_tokens"])  # as for a timeout
             raise _upstream_http_error(e) from None
         except TimeoutError:
             log.log("gateway_upstream_error", upstream=upstream.name, error="timeout")

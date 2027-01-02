@@ -113,11 +113,11 @@ def write_config(tmp_path, extra=""):
 
 
 @contextlib.contextmanager
-def serving(app):
+def serving(app, lifespan="off"):
     sock = socket.socket()
     sock.bind(("127.0.0.1", 0))
     port = sock.getsockname()[1]
-    srv = uvicorn.Server(uvicorn.Config(app, lifespan="off", log_level="error"))
+    srv = uvicorn.Server(uvicorn.Config(app, lifespan=lifespan, log_level="error"))
     thread = threading.Thread(target=srv.run, kwargs={"sockets": [sock]}, daemon=True)
     thread.start()
     wait_started(srv, thread)

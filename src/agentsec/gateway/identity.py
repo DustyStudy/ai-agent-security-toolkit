@@ -241,23 +241,29 @@ class IdentityMixin:
             raise e
         return user, groups
 
+    @staticmethod
+    def _assertion(verifier: ProxyJwtVerifier, scope: Scope) -> tuple[bool, str]:
+        """Whether the proxy's header is there, and the one token in it ("" if not just one)."""
+        name = verifier.settings.header.encode()
+        values = [v for k, v in scope.get("headers", []) if k.lower() == name]
+        # One assertion only: proxies and apps disagree on which of two wins.
+        token = values[0].decode("latin-1").strip() if len(values) == 1 else ""
+        if name == b"authorization":
+            scheme, _, token = token.partition(" ")
+            token = token.strip() if scheme.lower() == "bearer" else ""
+        return bool(values), token
+
     def _from_proxy_jwt(
         self, verifier: ProxyJwtVerifier, scope: Scope, request_id: str
     ) -> tuple[str, tuple[str, ...]]:
-        name = verifier.settings.header.encode()
-        values = [v for k, v in scope.get("headers", []) if k.lower() == name]
+        present, token = self._assertion(verifier, scope)
         try:
-            # One assertion only: proxies and apps disagree on which of two wins.
-            token = values[0].decode("latin-1").strip() if len(values) == 1 else ""
-            if name == b"authorization":
-                scheme, _, token = token.partition(" ")
-                token = token.strip() if scheme.lower() == "bearer" else ""
             if not token:
                 raise TokenRejected("no single proxy assertion")
             return verifier.verify(token)
         except TokenRejected:
             # A fixed reason: the verifier's message can quote the token's own header (alg).
-            reason = "proxy assertion rejected" if values else "no proxy assertion"
+            reason = "proxy assertion rejected" if present else "no proxy assertion"
             self._log_auth_failed(request_id, reason, _peer(scope))
             raise HttpError(401, "unauthenticated", "unauthenticated", audited=True) from None
 

@@ -142,7 +142,9 @@ class Gateway(IdentityMixin, _Admin, _Forwarding):
                 message = {**message, "headers": [*kept, (b"x-request-id", request_id.encode())]}
             await send(message)
 
-        caller = Caller(user, groups, policies, gp, request_id)
+        # Verified when the user was identified, from this same scope.
+        assertion = self._assertion(self._proxy_jwt, scope)[1] if self._proxy_jwt else None
+        caller = Caller(user, groups, policies, gp, request_id, assertion=assertion)
         # Initialize, session delete and the like leave no record of their own in McpGateway.
         self._log_request(
             "gateway_mcp_request", user, groups, policies, gp, request_id,

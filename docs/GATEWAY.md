@@ -163,6 +163,34 @@ mcp: {require_pins: true}   # refuse to start while an upstream (jira, here) has
 - **Identity.** The same modes as the model endpoint (see [Identity](#identity)). The gateway issues no tokens, so an IDE MCP client (Claude Code, Cursor, Continue) reaches `/mcp` through the proxy: use a proxy that accepts the IDE's own credential, such as oauth2-proxy accepting a bearer token or JWT from your IdP (with `--skip-jwt-bearer-tokens`), or a sidecar on the developer's machine that adds the identity. The gateway still sees only the proxy's identity assertion.
 - Only tools are proxied: no resources, prompts or sampling, and no server-initiated streams (`GET /mcp` is 405). `mode: monitor` and `profile: monitor` do not apply to calls: they are always enforced, because the gateway would be the one running a call the policy refuses. Under `profile: monitor` they are checked with the `balanced` settings, plus whatever the tool policy file sets itself.
 
+### A credential per caller
+
+With `auth`, every caller reaches the upstream with the same token, so the upstream cannot tell them apart and a mistake in the tool policy exposes all that token can reach. With `token_exchange` the gateway holds no token for the upstream. For each listing and each call it trades the caller's own assertion at your token service (OAuth 2.0 Token Exchange, [RFC 8693](https://www.rfc-editor.org/rfc/rfc8693)) for a short-lived token that names the user, this upstream and a scope. The upstream can then enforce which customer and record the user may touch.
+
+```yaml
+identity: {mode: proxy_jwt, proxy_jwt: {...}}   # required: plain headers hold no proof of the user
+mcp_upstreams:
+  tickets:
+    url: https://mcp-tickets.internal/mcp
+    token_exchange:
+      url: https://idp.corp.example/oauth2/token
+      client_id: agentsec-gateway
+      client_secret: env:TOKEN_EXCHANGE_SECRET   # sent as HTTP Basic
+      audience: mcp-tickets            # audience, resource or both
+      subject_token_type: jwt          # jwt (default), access_token or id_token: what your service expects
+      scope: tickets.read              # to list the tools, and for a tool not named below
+      tool_scopes: {close_ticket: tickets.close}   # the upstream's own tool names
+```
+
+- **When.** Each tool call gets its own token after the policy, and a person's answer if it needs one, allowed it. Listing the tools gets one too. Nothing is cached, so plan for one request to the token service per call and per listing (some clients list before each call). When a session with an upstream is closed, the request that ends it carries the token of the listing that opened it.
+- **Fail closed.** If the service refuses, fails, takes over 10 seconds, says it granted a scope that was not asked for or returns the assertion itself, nothing is sent. For a call, `gateway_mcp_call` then has `reason_code: identity.no_upstream_credential`; for a listing, the caller sees no tools of this upstream and `gateway_mcp_upstream_error` has the reason. There is no shared token to fall back to, and a config with both is refused.
+- **What the upstream must do.** Check the signature, audience, expiry and scope of the token on every request, and the customer or record against the user it names. The gateway cannot see whether it does: test with two customers' accounts that neither can reach the other's records.
+- **What the token service must do.** Keep the tokens short-lived: the gateway does not check how long one lasts. Accept your proxy's assertion as a subject token, and let the gateway's client ask for these audiences and scopes only. An assertion that expires while a person decides on an approval is refused, and the call must be made again.
+- **Audit.** An allowed `gateway_mcp_call` has the granted scope in `data.credential_scope`. A call that the upstream refused is a `gateway_mcp_upstream_error` with `data.tool` and the same field. Tokens are never logged.
+- **Not covered.** Token services that offer only another grant (Microsoft Entra's on-behalf-of flow), and binding a token to the arguments of one call.
+
+If your token service cannot do this, give each customer its own `mcp_upstreams` entry with its own `auth` token, and list only that entry in the customer's group (`mcp: [tickets-acme]`).
+
 ### Approvals
 
 By default the gateway refuses a `/mcp` call that the tool policy sends for approval (`require_approval`, `taint: {action: approve}`). With `approvals` set, it asks a person in Slack or Teams and sends the call once they agree.
@@ -320,7 +348,7 @@ Without `shared_state`, limits are per process as before, and the supported depl
 - A pod that runs as uid 10001 with a read-only root filesystem, all capabilities dropped, seccomp `RuntimeDefault` and no service account token.
 - **Probes.** Liveness is `GET /healthz` on the main listener. When `config.admin.port` is set, readiness runs `/readyz` on the loopback admin listener through an exec probe inside the pod (the kubelet cannot reach a loopback listener), so a lost replica lease takes the pod out of service.
 - `sidecars`: the identity proxy, as a container in the pod, so it reaches the gateway on `127.0.0.1`; `extraVolumes` adds pod volumes for it (its config file). A `podDisruptionBudget` is in `values.yaml`.
-- A **NetworkPolicy, on by default**: ingress only from `networkPolicy.ingressFrom` on `targetPort`; egress only to DNS, `egress.upstreams` (`upstreamPorts`, default 443), `egress.redis` (with Redis), `egress.jwks` (proxy_jwt) and `egress.extra` (the sidecar's IdP, SIEM, policy hook, S3/Rekor anchors, KMS). The chart refuses to render until these peers are named, and refuses a peer that matches everything. Peers are NetworkPolicy `from`/`to` entries (namespaceSelector, podSelector, ipBlock), not host names. Set `networkPolicy.enabled: false` only when another layer does this job.
+- A **NetworkPolicy, on by default**: ingress only from `networkPolicy.ingressFrom` on `targetPort`; egress only to DNS, `egress.upstreams` (`upstreamPorts`, default 443), `egress.redis` (with Redis), `egress.jwks` (proxy_jwt) and `egress.extra` (the token service of `token_exchange`, the sidecar's IdP, SIEM, policy hook, S3/Rekor anchors, KMS). The chart refuses to render until these peers are named, and refuses a peer that matches everything. Peers are NetworkPolicy `from`/`to` entries (namespaceSelector, podSelector, ipBlock), not host names. Set `networkPolicy.enabled: false` only when another layer does this job.
 - In header mode the chart requires a sidecar and `config.identity.header_secret` (the `headerMode.allowAnyLoopbackPeer` opt-out was removed in 1.0: the gateway refuses to start in header mode without the secret).
 
 Install with a Redis secret and an oauth2-proxy sidecar. This is a sketch: set the proxy's provider, redirect URL and account rules for your IdP, and check which headers your proxy version sends to its upstream (they must be the ones named in `identity.user_header` and `groups_header`).

@@ -4,6 +4,11 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Security
+
+- Tool policy and Claude Code hook: a `path` argument that ends in whitespace (space, tab, no-break space, U+FEFF and the like), as written or once resolved (`server.pem<TAB>/`), is refused on every OS. Claude Code's `Grep` and `Glob` trim the path after the hook has checked it, so `server.pem` followed by a tab got past a `\.pem$` deny pattern, and a link out of the roots got past the roots check. **Behaviour change:** a file on Linux or macOS whose name really ends in whitespace can no longer be named in a `path` argument. Spaces inside a path are still allowed.
+- LangChain `guard_tool`: the tool runs with the values the policy and the approver saw, or the call is refused. Before, a field with a default whose JSON name the schema does not read back (a nested `validation_alias`, `serialization_alias` or `exclude=True`, a top-level `AliasChoices`) could silently fall back to its default, even one that an `enum` rule refuses. Top-level `AliasChoices` and nested `serialization_alias` fields now reach the tool unchanged. **Behaviour change:** calls that cannot keep their values are refused: a nested field with a default and a `validation_alias` (add `populate_by_name=True` to the nested model), a nested `exclude=True` field set to something else than its default, a top-level `AliasPath`, a `SecretStr`, a NaN inside a value, a value of your own class with neither `__eq__` nor instance attributes, and a validator that changes its own output again (`pydantic.v1` schemas included). **Behaviour change:** a default that the schema's validation would change (`"https://a.example"` for an `HttpUrl`, `{}` for a nested model) reaches the policy and the approver as validation makes it (`https://a.example/`, the model's fields); write `enum` and `pattern` rules for that form. An argument nested too deep to check is refused with a message instead of an exception.
+
 ## [1.5.0] - 2027-01-01
 
 People can approve gateway MCP calls in Slack or Teams, and the gateway can reach an MCP server with a token for each caller. This is also the first container image with the 1.4.0 changes.

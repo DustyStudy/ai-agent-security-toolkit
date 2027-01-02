@@ -6,13 +6,14 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [1.5.0] - 2027-01-01
 
-People can approve gateway MCP calls in Slack or Teams. This is also the first container image with the 1.4.0 changes.
+People can approve gateway MCP calls in Slack or Teams, and the gateway can reach an MCP server with a token for each caller. This is also the first container image with the 1.4.0 changes.
 
 ### Upgrade notes
 
 - **Container users coming from 1.3.0 get the 1.4.0 changes too.** Read the [1.4.0 upgrade notes](#140---2027-01-01) first, above all: upgrade every replica that shares a store together.
 - **`WebhookApprover`: an answer must come from the approval page.** One sent from another site's page, or without the headers that show where it came from, is refused with 403. A script that posts answers must send `Origin`. A reverse proxy in front of it must pass the `Origin` and `Sec-Fetch-Site` headers as the browser sent them, and `public_url` must be the address the approver opens.
 - **`WebhookApprover`: `timeout_s` now includes the time the chat message takes to send.**
+- **Rolling back: remove `approvals` and `token_exchange` from the gateway config first.** An older gateway refuses to start with a setting it does not know.
 
 ### Added
 

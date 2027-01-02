@@ -1174,14 +1174,18 @@ def test_ssh_config_location_follows_the_password_database(tmp_path, monkeypatch
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows home variables")
-def test_ssh_config_location_without_home_variables_is_the_profile(tmp_path, monkeypatch):
+def test_ssh_config_location_always_counts_the_profile(tmp_path, monkeypatch):
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
     roots, other = [str(tmp_path)], str(tmp_path.parent / "other")
     assert _ssh_config_in_roots({}, roots)
     assert _ssh_config_in_roots({"HOMEDRIVE": "C:"}, roots)
     assert not _ssh_config_in_roots({}, [other])
-    assert not _ssh_config_in_roots({"HOME": other}, roots)  # ssh follows the variable
-    assert not _ssh_config_in_roots({"UserProfile": other}, roots)
+    # Windows' own OpenSSH ignores these variables, as OpenSSH elsewhere does.
+    assert _ssh_config_in_roots({"HOME": other}, roots)
+    assert _ssh_config_in_roots({"UserProfile": other}, roots)
+    assert _ssh_config_in_roots({"HOMEDRIVE": "C:", "HOMEPATH": "\\elsewhere"}, roots)
+    assert _ssh_config_in_roots({"HOME": roots[0]}, [other]) is False
+    assert _ssh_config_in_roots({"HOME": other}, [other])  # Git's bundled ssh follows HOME
 
 
 @needs_git

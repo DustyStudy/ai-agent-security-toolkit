@@ -1038,7 +1038,7 @@ def _ssh_config_in_roots(env: Mapping[str, str], roots: Sequence[str]) -> bool:
             homes.append(pwd.getpwuid(os.getuid()).pw_dir)
         except KeyError:
             return True
-    elif not homes:  # ssh then finds the account's profile itself
+    else:  # Windows' own OpenSSH takes the account's profile and ignores all of them
         homes.append(os.path.expanduser("~"))
     return not all(_safe_entry(os.path.join(h, ".ssh", "config"), roots) for h in homes)
 

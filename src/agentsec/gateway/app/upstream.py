@@ -193,8 +193,8 @@ def _upstream_failure(e: Exception, deadline: _Deadline, answered: bool) -> Exce
             return UpstreamRateLimited(
                 _retry_after(e.headers.get("Retry-After") if e.headers else None)
             )
-        # 504 and 408: a proxy in front of the model, not the model, gave up waiting.
-        return UpstreamError(f"upstream returned HTTP {e.code}", ran=e.code in (408, 504))
+        # 504, 408 and 524 (Cloudflare): a proxy in front of the model gave up waiting for it.
+        return UpstreamError(f"upstream returned HTTP {e.code}", ran=e.code in (408, 504, 524))
     if isinstance(e, urllib.error.URLError):
         reason = e.reason
         if isinstance(reason, TimeoutError):

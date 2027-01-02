@@ -626,13 +626,14 @@ PING = b": ping\n\n"
     [
         respond("504 Gateway Timeout", b"<html>"),
         respond("408 Request Timeout", b"{}"),
+        respond("524 A Timeout Occurred", b"<html>"),
         partial(b""),
         partial(PING),
         respond("200 OK", b"data: " + b"x" * 5000 + b"\n\n"),  # past max_response_bytes
         respond("200 OK", b"data: not json\n\n"),
         respond("200 OK", PING),  # ends with no event and no [DONE]
     ],
-    ids=["504", "408", "cut", "cut-after-ping", "oversized", "not-json", "no-event"],
+    ids=["504", "408", "524", "cut", "cut-after-ping", "oversized", "not-json", "no-event"],
 )
 def test_a_failure_after_the_model_may_have_run_is_charged_once(
     tmp_path, monkeypatch, stub, handler, holdback
@@ -654,9 +655,10 @@ def test_a_failure_after_the_model_may_have_run_is_charged_once(
         (respond("400 Bad Request", b"{}"), 502),
         (respond("500 Internal Server Error", b"{}"), 502),
         (respond("503 Service Unavailable", b"{}"), 502),
+        (respond("522 Connection Timed Out", b"<html>"), 502),  # the proxy never reached the model
         (lambda conn, req: None, 502),  # a crashing server: closed with no status line
     ],
-    ids=["429", "400", "500", "503", "no-answer"],
+    ids=["429", "400", "500", "503", "522", "no-answer"],
 )
 def test_a_failure_before_the_model_ran_is_not_charged(
     tmp_path, monkeypatch, stub, handler, status, holdback

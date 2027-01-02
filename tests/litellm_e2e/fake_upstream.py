@@ -64,6 +64,8 @@ def plan(body: dict[str, Any]) -> dict[str, Any]:
     elif s == "tool_email":
         email = {"to": "ann@corp.example", "subject": "hi", "body": "see you"}
         out.update(text=None, tools=[("send_email", email)])
+    elif s == "text_email":
+        out["tools"] = [("send_email", {"to": "ann@corp.example"})]
     elif s == "tool_lookup":
         out.update(text=None, tools=[("lookup_order", {"order_id": "ORD-1234"})])
     elif s == "tool_mixed":

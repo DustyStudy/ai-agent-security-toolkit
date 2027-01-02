@@ -472,7 +472,9 @@ def _mark(logging_obj: Any, value: str) -> None:
 def new_attempt(kwargs: Mapping[str, Any]) -> None:
     """Forget what the request's last attempt left on its logging object, which LiteLLM's retries
     and fallbacks share: the final-body mark and the retrieval taint are about the answer to one
-    attempt, and LiteLLM dropped that one. Called for each deployment LiteLLM tries, and again
+    attempt, and LiteLLM dropped that one. Not so for a streamed Responses call, which keeps its
+    taint: LiteLLM sends the text of a stream that broke to the next deployment to continue, and
+    no longer says so when this runs. Called for each deployment LiteLLM tries, and again
     inside an attempt (a /v1/messages call sent over chat), where the router's stamps are the
     same. They are read next to agentsec's own mark, so never from a client's metadata."""
     call = kwargs.get("litellm_logging_obj")
@@ -489,7 +491,10 @@ def new_attempt(kwargs: Mapping[str, Any]) -> None:
     attempt = (stamps.get("attempted_fallbacks"), stamps.get("attempted_retries"), deployment)
     if getattr(call, ATTEMPT) != attempt:
         setattr(call, ATTEMPT, attempt)
-        setattr(call, RETRIEVED, ())
+        if not (
+            kwargs.get("stream") and stamps[TAINT_KEY].call_type in ("aresponses", "responses")
+        ):
+            setattr(call, RETRIEVED, ())
         call.model_call_details.pop(CHECKED, None)
 
 

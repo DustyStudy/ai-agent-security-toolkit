@@ -65,6 +65,13 @@ def _drive(spec_file: str, out_file: str) -> None:
                     f.write(json.dumps({"path": self.path}) + "\n")
                 status, error = FAILURES[failure]
                 return self._json(status, {"error": error})
+            if failure == "cut":  # a Responses stream that breaks after its text
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
+                with open(fake_upstream.LOG, "a", encoding="utf-8") as f:
+                    f.write(json.dumps({"path": self.path, "body": body}) + "\n")
+                events = fake_upstream._responses_stream(body, {"text": CHUNK, "tools": []})
+                error = {"type": "error", "code": "server_error", "message": "overloaded"}
+                return self._sse([*events[:-2], ("error", error)])
             routes = ("/api/chat", "/api/embed", "/api/generate", "/petals", "/invoke")
             if not self.path.endswith(routes):
                 return super().do_POST()
@@ -172,13 +179,19 @@ def _drive(spec_file: str, out_file: str) -> None:
             router[kind] = [{failure: ["kb"]}, {f"{failure}-kb": ["no-kb"]}]
         config["model_list"] += [
             model("down-unchecked", "hosted_vllm/m", base + "/down/v1"),
+            model("cut", "hosted_vllm/m", base + "/cut/v1"),
+            model("cut-kb", "hosted_vllm/m", base + "/cut/v1", **store_ids),
             # one group, tried in order
             model("order", "hosted_vllm/m", base + "/down/v1", order=1),
             model("order", "hosted_vllm/m", base + "/v1", order=2, vector_store_ids=["vs_1"]),
             model("order-kb", "hosted_vllm/m", base + "/down/v1", order=1, **store_ids),
             model("order-kb", "hosted_vllm/m", base + "/v1", order=2),
         ]
-        router["fallbacks"].append({"down-unchecked": ["unchecked"]})
+        router["fallbacks"] += [
+            {"down-unchecked": ["unchecked"]},
+            {"cut": ["no-kb"]},
+            {"cut-kb": ["down-kb", "no-kb"]},
+        ]
         store = {"vector_store_id": "vs_1", "custom_llm_provider": "openai"}
         store |= {"api_key": "sk-upstream", "api_base": base + "/v1"}
         config["vector_store_registry"] = [{"vector_store_name": "kb", "litellm_params": store}]
@@ -584,6 +597,10 @@ KB_FALLBACK = {
     for failure in (*FAILURES, "order")
     for model in (failure, f"{failure}-kb")
 }
+# The first deployment's stream breaks after text, which LiteLLM sends the next one to continue.
+KB_CONTINUED = {model: _mail(KB_ROUTES[2], model, True) for model in ("cut", "cut-kb")}
+for _call in KB_CONTINUED.values():
+    _call["body"]["input"] = "[[scenario:text_email]] when does Falcon close?"
 KB_PARALLEL = {
     # "down" falls back to kb, "down-kb" to no-kb: the other model's answer stays in the list
     name: _mail(KB_ROUTES[0], name, False)
@@ -683,7 +700,7 @@ def runs(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Run]:
         ),
         "fallback": Run(
             base / "fallback",
-            {**KB_FALLBACK, **KB_PARALLEL, **TO_UNCHECKED},
+            {**KB_FALLBACK, **KB_CONTINUED, **KB_PARALLEL, **TO_UNCHECKED},
             mode="enforce",
             kb=True,
         ),
@@ -820,11 +837,23 @@ def test_retrieval_taint_follows_the_attempt_that_answers(runs) -> None:
         paths = [u["path"] for u in r["upstream"]]
         if name.endswith("-kb"):  # the retrieval was for the attempt that failed
             assert [p.endswith("/search") for p in paths] == [True, False, False], (name, paths)
+            if name.startswith("/v1/responses True"):  # LiteLLM may continue a stream: kept
+                assert "withheld" in r["text"] and "ann@corp.example" not in r["text"], name
+                continue
             assert r["status"] == 200 and "ann@corp.example" in r["text"], (name, r["text"][:300])
             assert "withheld" not in r["text"], name
         else:
             assert [p.endswith("/search") for p in paths] == [False, True, False], (name, paths)
             assert "withheld" in r["text"] and "ann@corp.example" not in r["text"], name
+
+
+def test_a_continued_responses_stream_keeps_the_retrievals_taint(runs) -> None:
+    for name in KB_CONTINUED:
+        r = runs["fallback"][name]
+        assert CHUNK in json.dumps(r["upstream"][-1]["body"]["input"]), (name, r["upstream"])
+        assert r["status"] == 200 and "stream_blocked" not in r["text"], (name, r["text"][:300])
+        kept = name == "cut-kb"  # its text came from the vector store's chunk
+        assert ("ann@corp.example" in r["text"], "withheld" in r["text"]) == (not kept, kept), name
 
 
 def test_parallel_models_keep_every_retrievals_taint(runs) -> None:

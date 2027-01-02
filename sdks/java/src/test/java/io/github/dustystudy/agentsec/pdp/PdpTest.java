@@ -188,7 +188,7 @@ public final class PdpTest {
     HttpServer srv = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
     srv.createContext("/", ex -> {
       boolean auth = "Bearer tok".equals(ex.getRequestHeaders().getFirst("Authorization"));
-      byte[] out = answer[1].getBytes(StandardCharsets.UTF_8);
+      byte[] out = answer[1].getBytes(StandardCharsets.ISO_8859_1); // one byte a char, so a test can send any bytes
       ex.sendResponseHeaders(auth ? Integer.parseInt(answer[0]) : 401, out.length == 0 ? -1 : out.length);
       if (out.length > 0) ex.getResponseBody().write(out);
       ex.close();
@@ -208,6 +208,19 @@ public final class PdpTest {
         PdpClient.Decision d = c.check("tool-call", req);
         check("block".equals(d.action()) && "pdp.unavailable".equals(d.reasonCode()), "fail closed on " + b[0]);
       }
+      answer[0] = "200";
+      for (String b : new String[] {
+        "{\"action\":\"block\",\"action\":\"allow\"}",
+        "{\"ACTION\":\"allow\"}",
+        "{\"action\":\"allow\",\"remediation\":\"\u00ff\"}"
+      }) {
+        answer[1] = b;
+        check("pdp.unavailable".equals(c.check("tool-call", req).reasonCode()), "fail closed on " + b);
+      }
+      // "\u00c3\u00a9" is e-acute in UTF-8; the risk is no exact double; new_field is from a newer PDP.
+      answer[1] = "{\"action\":\"log\",\"reason_code\":null,\"risk\":0.12345678901234567890,\"redacted\":\"\u00c3\u00a9\",\"new_field\":[1]}";
+      PdpClient.Decision ok = c.check("tool-call", req);
+      check(ok.allowed() && "\u00e9".equals(ok.redacted()), "a valid answer with an unknown field");
       PdpClient wrong = new PdpClient(url, "nope", Duration.ofSeconds(2));
       answer[0] = "200";
       answer[1] = "{\"action\":\"allow\"}";

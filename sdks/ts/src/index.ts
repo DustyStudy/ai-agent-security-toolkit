@@ -91,6 +91,7 @@ export class PdpClient {
       }
       if (raw === null) return unavailable("answer too large");
       const answer = JSON.parse(raw) as Decision;
+      duplicateKey(raw);
       if (typeof answer !== "object" || answer === null || !ACTIONS.has(answer.action as string)) {
         return unavailable("malformed answer");
       }
@@ -183,7 +184,8 @@ export function parseArgs(raw: Uint8Array): unknown {
 
 /**
  * Throws on an object holding one key twice: JSON.parse keeps the last copy, so a tool whose
- * parser keeps the first would run {"a":1,"a":2} as a=1, bound as a=2. `text` is valid JSON.
+ * parser keeps the first would run {"a":1,"a":2} as a=1, bound as a=2, and a PDP's answer
+ * could hold both "block" and "allow". `text` is valid JSON.
  */
 function duplicateKey(text: string): void {
   const stack: (Set<string> | null)[] = []; // a Set per object, null per array
@@ -196,7 +198,7 @@ function duplicateKey(text: string): void {
       const keys = stack[stack.length - 1];
       if (keys && expectKey) {
         const key = JSON.parse(text.slice(i, j + 1)) as string;
-        if (keys.has(key)) throw new Error("arguments with a duplicate key cannot be bound");
+        if (keys.has(key)) throw new Error("JSON with a duplicate key is refused");
         keys.add(key);
         expectKey = false;
       }

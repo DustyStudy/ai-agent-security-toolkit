@@ -48,6 +48,11 @@ type Decision struct {
 	Credential  string   `json:"credential,omitempty"`
 }
 
+// decisionFields are Decision's JSON names.
+var decisionFields = []string{
+	"action", "reason_code", "remediation", "risk", "reasons", "would_block", "redacted", "credential",
+}
+
 // Allowed reports whether to proceed with no approver: ask counts as block.
 func (d Decision) Allowed() bool { return d.Action == "allow" || d.Action == "log" }
 
@@ -149,11 +154,37 @@ func (c *Client) Check(ctx context.Context, kind string, body any) Decision {
 	if len(raw) > MaxAnswerBytes {
 		return Unavailable("answer too large")
 	}
-	var d Decision
-	if err := json.Unmarshal(raw, &d); err != nil || !actions[d.Action] {
+	d, err := decodeAnswer(raw)
+	if err != nil || !actions[d.Action] {
 		return Unavailable("malformed answer")
 	}
 	return d
+}
+
+// decodeAnswer refuses what encoding/json would let through: invalid UTF-8, a key given twice
+// (the last copy wins) and a field's name in another case (read as the field).
+func decodeAnswer(raw []byte) (d Decision, err error) {
+	if !utf8.Valid(raw) {
+		return d, errors.New("not valid UTF-8")
+	}
+	if err := json.Unmarshal(raw, &d); err != nil {
+		return d, err
+	}
+	if err := duplicateKey(raw); err != nil {
+		return d, err
+	}
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &keys); err != nil {
+		return d, err
+	}
+	for k := range keys {
+		for _, f := range decisionFields {
+			if k != f && strings.EqualFold(k, f) {
+				return d, errors.New("misspelled field")
+			}
+		}
+	}
+	return d, nil
 }
 
 // ------------------------------------------------------------------ canonical JSON

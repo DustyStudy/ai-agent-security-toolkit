@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -191,6 +193,16 @@ func TestTokenMustBeAHeaderValue(t *testing.T) {
 	}
 }
 
+func TestDecisionFieldsAreComplete(t *testing.T) {
+	d := reflect.TypeOf(Decision{})
+	for i := 0; i < d.NumField(); i++ {
+		name, _, _ := strings.Cut(d.Field(i).Tag.Get("json"), ",")
+		if !slices.Contains(decisionFields, name) {
+			t.Errorf("decisionFields lacks %q", name)
+		}
+	}
+}
+
 func TestClientFailsClosed(t *testing.T) {
 	status, answer := 200, `{"action":"allow","reason_code":null,"remediation":"","risk":0,"reasons":[]}`
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -222,6 +234,33 @@ func TestClientFailsClosed(t *testing.T) {
 		status, answer = a.s, a.b
 		if d := c.Check(ctx, "tool-call", body); d.Action != "block" || *d.ReasonCode != "pdp.unavailable" {
 			t.Errorf("%d %.20q: %+v", a.s, a.b, d)
+		}
+	}
+	status = 200
+	// Two readings of one answer: another parser may take the other copy, or the exact name.
+	for _, a := range []string{
+		`{"action":"block","action":"allow"}`,
+		`{"action":"block","\u0061ction":"allow"}`,
+		`{"action":"block","Action":"allow"}`,
+		`{"ACTION":"allow"}`,
+		`{"action":"log","redacted":"safe","REDACTED":"raw"}`,
+		"{\"action\":\"log\",\"rea\u017fons\":[\"x\"]}",
+		`{"action":"log","redacted":"safe","redacted":"raw"}`,
+		"{\"action\":\"allow\",\"remediation\":\"\xff\"}",
+		"null",
+	} {
+		answer = a
+		if d := c.Check(ctx, "tool-call", body); d.Action != "block" || *d.ReasonCode != "pdp.unavailable" {
+			t.Errorf("%q: %+v", a, d)
+		}
+	}
+	for _, a := range []string{
+		`{"action":"log","reason_code":null,"risk":0.12345678901234567890,"reasons":["caf\u00e9","é"],"redacted":"日本"}`,
+		`{"action":"allow","risk":1,"new_field":{"Action":"block","x":[{"action":1},{"action":2}]}}`,
+	} {
+		answer = a
+		if d := c.Check(ctx, "tool-call", body); !d.Allowed() {
+			t.Errorf("%q: %+v", a, d)
 		}
 	}
 	dead, _ := NewClient("http://127.0.0.1:9", "tok", time.Second)

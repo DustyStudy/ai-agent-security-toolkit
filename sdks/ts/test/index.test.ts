@@ -114,7 +114,7 @@ test("lone surrogates cannot be bound", () => {
   assert.equal(canonicalJson({ p: "\ud83d\ude00" }), '{"p":"\ud83d\ude00"}');
 });
 
-function fake(handler: (body: string, auth: string | undefined) => [number, string]): Promise<[Server, string]> {
+function fake(handler: (body: string, auth: string | undefined) => [number, string | Buffer]): Promise<[Server, string]> {
   return new Promise((resolve) => {
     const srv = createServer((req, res) => {
       let body = "";
@@ -214,7 +214,7 @@ test("a long run of slashes in the URL costs linear time", () => {
 });
 
 test("client returns decisions and fails closed", async () => {
-  let answer: [number, string] = [200, JSON.stringify({ action: "allow", reason_code: null, remediation: "", risk: 0, reasons: [] })];
+  let answer: [number, string | Buffer] = [200, JSON.stringify({ action: "allow", reason_code: null, remediation: "", risk: 0, reasons: [] })];
   const [srv, url] = await fake((body, auth) => {
     assert.equal(auth, "Bearer tok");
     assert.equal(JSON.parse(body).tool, "t");
@@ -225,11 +225,20 @@ test("client returns decisions and fails closed", async () => {
     assert.ok(allowed(await c.check("tool-call", { tool: "t", session_id: "s" })));
     answer = [200, JSON.stringify({ action: "ask" })];
     assert.ok(!allowed(await c.check("tool-call", { tool: "t", session_id: "s" })));
-    for (const a of [[500, "{}"], [200, "not json"], [200, '{"action":"ALLOW"}'], [200, "[]"], [200, "x".repeat(2 << 20)]] as [number, string][]) {
+    for (const a of [[500, "{}"], [200, "not json"], [200, '{"action":"ALLOW"}'], [200, "[]"], [200, "x".repeat(2 << 20)],
+      // Two readings of one answer: another parser may take the other copy.
+      [200, '{"action":"block","action":"allow"}'], [200, '{"action":"block","\\u0061ction":"allow"}'],
+      [200, '{"action":"log","redacted":"safe","redacted":"raw"}'], [200, '{"ACTION":"allow"}'],
+      [200, Buffer.from('{"action":"allow","remediation":"\xff"}', "latin1")]] as [number, string | Buffer][]) {
       answer = a;
       const d = await c.check("tool-call", { tool: "t", session_id: "s" });
-      assert.equal(d.action, "block");
+      assert.equal(d.action, "block", String(a[1]).slice(0, 60));
       assert.equal(d.reason_code, "pdp.unavailable");
+    }
+    for (const ok of ['{"action":"log","reason_code":null,"risk":0.12345678901234567890,"redacted":"日本"}',
+      '{"action":"allow","risk":1,"new_field":{"x":[{"action":1},{"action":2}]}}']) {
+      answer = [200, ok];
+      assert.ok(allowed(await c.check("tool-call", { tool: "t", session_id: "s" })), ok);
     }
   } finally {
     srv.close();

@@ -4,6 +4,15 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Security
+
+- TypeScript, Go and Java PDP clients: a malformed PDP answer is a `block` (`pdp.unavailable`), as in the Python client. Before, the TypeScript and Go clients read `{"action":"block","action":"allow"}` as `allow`, the Go client also took a field's name in another case (`"ACTION"`, `"REDACTED"`) for the field, and the Go and Java clients accepted an answer that is not valid UTF-8. The agentsec PDP never sends such answers, so this matters only with another PDP or something in between that rewrites them. **Behaviour change:** the TypeScript and Go clients refuse an answer with a repeated key anywhere in it, and the Go client one with a field's name in another case. Unknown extra fields are still accepted. See [Fail closed](docs/PDP.md#fail-closed).
+
+### Fixed
+
+- `agentsec audit summary`: for a PDP log, `denied_tools` names the tool that was denied, also when the PDP answered several calls at once. Before, it could list another call's tool, one that was allowed; decisions, totals and `denied_actors` were right. `--actor <caller>` and `--event pdp_decision` now name the tools too. In a log written by 1.5.0 or older the PDP's records name no tool, so there the summary still goes by their order.
+- PDP audit log: `pdp_decision` carries `tool` and `tool_session` in its `data` for tool calls and tool results, so it can be matched with the guard's `tool_decision`. `tool_session` is a hash, as on the guard's records. **Behaviour change:** the OCSF and CEF exports of these records name the tool, and `audit summary` counts a tool result the PDP blocked as a denial of its tool.
+
 ## [1.5.0] - 2027-01-01
 
 People can approve gateway MCP calls in Slack or Teams, and the gateway can reach an MCP server with a token for each caller. This is also the first container image with the 1.4.0 changes.

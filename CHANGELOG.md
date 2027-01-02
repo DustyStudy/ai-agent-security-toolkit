@@ -4,6 +4,15 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Security
+
+- Gateway `/mcp`: an upstream's `outputSchema` can no longer stall the gateway. Each result was checked against that schema on the event loop with no time limit, so a slow pattern, deeply nested references or `uniqueItems` over a few thousand objects held up every user, `/healthz` included. **Behaviour change:** the gateway no longer checks results against `outputSchema`. A result that does not match is screened (injection, secrets, size) and delivered, where it used to end as `upstream error`; clients still get the schema and can check it. See [MCP gateway](docs/GATEWAY.md#mcp-gateway).
+- `ToolGuard` async API: pending approvals no longer hold up other sessions. A plain (non-`async`) approver, such as `WebhookApprover`, or `policy_hook` held a thread of the event loop's pool until it answered, and the guard's own checks need that pool: on 2 CPUs, six open approvals stopped every guarded call in the process, and `approval_timeout_s` did not refuse in time. Each question now runs in a thread of its own. **Behaviour change:** a program no longer waits at exit for an approver or hook that has not answered.
+
+### Fixed
+
+- `WebhookApprover` with the sync `ToolGuard` API and an `approval_timeout_s` (which a profile sets by default): `approval_answered` has the `call_id` of the call it answers, as in the async API. It was empty.
+
 ## [1.5.0] - 2027-01-01
 
 People can approve gateway MCP calls in Slack or Teams, and the gateway can reach an MCP server with a token for each caller. This is also the first container image with the 1.4.0 changes.

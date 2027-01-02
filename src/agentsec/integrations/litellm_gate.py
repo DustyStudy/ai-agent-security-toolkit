@@ -190,6 +190,12 @@ def install() -> None:
     convert = LLMCachingHandler._convert_cached_result_to_model_response
     if not getattr(convert, _MARK, False):
         setattr(LLMCachingHandler, convert.__name__, _cache_hit(convert))
+    embedded = LLMCachingHandler._process_async_embedding_cached_response
+    if not getattr(embedded, _MARK, False):
+        setattr(LLMCachingHandler, embedded.__name__, _embedding_hit(embedded))
+    reads = LLMCachingHandler.reads_cache
+    if not getattr(reads, _MARK, False):
+        setattr(LLMCachingHandler, reads.__name__, _hook_cache_controls(reads))
     wrapped = [
         Logging.pre_call,
         *(getattr(ollama, name) for name in _OLLAMA),
@@ -197,6 +203,8 @@ def install() -> None:
         config.transform_request,
         *(getattr(module, name) for module, name, _ in _MOCKS),
         LLMCachingHandler._convert_cached_result_to_model_response,
+        LLMCachingHandler._process_async_embedding_cached_response,
+        LLMCachingHandler.reads_cache,
         *(counter.handle_count_tokens_request for counter in _COUNTERS),
         BedrockCountTokensHandler.transform_bedrock_response_to_anthropic,
     ]
@@ -286,6 +294,33 @@ def _cache_hit(convert: Callable[..., Any]) -> Callable[..., Any]:
 
     setattr(converted, _MARK, True)
     return converted
+
+
+def _embedding_hit(merge: Callable[..., Any]) -> Callable[..., Any]:
+    """LiteLLM's cache lookup for a list of embedding inputs, which also marks the call for the
+    tripwire when every input was cached: on a partial hit LiteLLM sends the rest."""
+
+    def merged(self: Any, *args: Any, **kwargs: Any) -> Any:
+        answer, every_input = merge(self, *args, **kwargs)
+        if every_input is True:
+            _mark(kwargs.get("logging_obj"), CACHE_HIT)
+        return answer, every_input
+
+    setattr(merged, _MARK, True)
+    return merged
+
+
+def _hook_cache_controls(reads: Callable[..., Any]) -> Callable[..., Any]:
+    """LiteLLM stores a streamed answer by the call's params from before its deployment hooks
+    ran: the ``cache`` controls those hooks set (no-store) are carried over to them."""
+
+    def checked(self: Any, model: Any, kwargs: Any) -> Any:
+        if "cache" in kwargs:
+            self.request_kwargs = {**self.request_kwargs, "cache": kwargs["cache"]}
+        return reads(self, model=model, kwargs=kwargs)
+
+    setattr(checked, _MARK, True)
+    return checked
 
 
 def _count_checked(count: Callable[..., Any]) -> Callable[..., Any]:
@@ -619,7 +654,10 @@ def unchecked(data: Mapping[str, Any], response: Any) -> str | None:
         return None
     if mark == NO_UPSTREAM:
         return "no_upstream"
+    # LiteLLM also sets cache_hit on an embeddings answer it cached only in part and sent the
+    # rest of: there only agentsec's own mark counts.
+    partial = isinstance(response, litellm.EmbeddingResponse)
     hidden = get_hidden_params_dict(response) if response is not None else {}
-    if mark == CACHE_HIT or hidden.get("cache_hit") is True:
+    if mark == CACHE_HIT or (hidden.get("cache_hit") is True and not partial):
         return "cache_hit"
     return "unchecked"

@@ -278,6 +278,27 @@ def test_deployment_maps_are_kept_in_enforce_mode_only(guard, monkeypatch) -> No
         assert out == {**data, "extra_headers": sent}
 
 
+@pytest.mark.parametrize("mode", ["enforce", "monitor"])
+def test_a_call_over_a_vector_store_skips_the_response_cache(guard, mode) -> None:
+    g = guard(agentsec_mode=mode)
+
+    def cache(**params: Any) -> Any:
+        data = {"model": "m", "cache": {"ttl": 60}, **params}
+        return asyncio.run(g.async_pre_call_deployment_hook(data, CallTypes.acompletion))["cache"]
+
+    off = {"no-cache": True, "no-store": True}
+    search = {"type": "file_search", "vector_store_ids": ["vs_1"]}
+    for params in (
+        {"vector_store_ids": ["vs_1"]},
+        {"vector_store_ids": ["vs_1"], "cache": {"no-cache": False, "no-store": False}},
+        {"tools": [{"type": "function"}, search]},
+        {"tools": [{"type": "function", "vector_store_ids": "vs_1"}]},
+    ):
+        assert cache(**params) == off, params
+    for params in ({}, {"vector_store_ids": []}, {"tools": None}, {"tools": [{"type": "x"}, 1]}):
+        assert cache(**params) == {"ttl": 60}, params
+
+
 def test_retrieved_context_is_checked_alone_and_taints(guard) -> None:
     g = guard(agentsec_dlp=str(Path(POLICY).with_name("dlp.yaml")))  # upstream: redact
     data = _chat("hello")
@@ -999,6 +1020,41 @@ def test_stream_over_the_size_cap(guard) -> None:
 
 def test_unrecognised_stream_item_is_refused(guard) -> None:
     _streamed("stream_blocked", 400, guard(), [_chunk("a"), object()])
+
+
+def _nested_chunk() -> ModelResponseStream:
+    deep: dict[str, Any] = {}
+    for _ in range(300):  # deeper than pydantic serializes: the item has no size
+        deep = {"a": deep}
+    return ModelResponseStream(choices=[{"index": 0, "delta": {"content": "x", "foo": deep}}])
+
+
+@pytest.mark.parametrize("unreadable", [_nested_chunk, object])
+def test_an_unreadable_item_ends_the_buffering(guard, unreadable) -> None:
+    read: list[int] = []
+
+    async def source() -> AsyncIterator[Any]:
+        for n in range(50):
+            read.append(n)
+            yield unreadable()
+
+    def run(mode: str) -> list[int]:
+        """How many items were read by the time each one was sent."""
+        read.clear()
+        g = guard(agentsec_mode=mode, guardrail_name=mode)
+        data = _chat("hi", stream=True)
+        _pre(g, data)
+
+        async def drain() -> list[int]:
+            hook = g.async_post_call_streaming_iterator_hook(KEY, source(), data)
+            return [len(read) async for _ in hook]
+
+        return asyncio.run(drain())
+
+    with pytest.raises(HTTPException) as info:
+        run("enforce")
+    assert "[agentsec:stream_blocked]" in info.value.detail["error"] and read == [0]
+    assert run("monitor") == list(range(1, 51))  # audited, then streamed on unbuffered
 
 
 def test_a_response_that_is_not_a_stream_is_refused(guard) -> None:

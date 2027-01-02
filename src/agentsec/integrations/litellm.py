@@ -55,7 +55,7 @@ from agentsec.integrations.litellm_policy import (
 from agentsec.integrations.litellm_policy import (
     mark as _mark,
 )
-from agentsec.integrations.litellm_rag import fence_retrieved, retrieval_taint
+from agentsec.integrations.litellm_rag import fence_retrieved, retrieval_taint, uses_vector_store
 from agentsec.middleware import redact as redact_rules
 from agentsec.types import decided
 
@@ -253,9 +253,7 @@ def _split_finding(
 
 
 def _size(view: Any) -> int:
-    if isinstance(view, bytes):
-        return len(view)
-    return len(json.dumps(view, default=str)) if view is not None else 0
+    return len(view) if isinstance(view, bytes) else len(json.dumps(view, default=str))
 
 
 class AgentsecGuardrail(CustomGuardrail):
@@ -350,8 +348,12 @@ class AgentsecGuardrail(CustomGuardrail):
 
     async def async_pre_call_deployment_hook(self, kwargs: Any, call_type: Any) -> Any:
         """Once LiteLLM has picked a deployment, and again for a retry or fallback: a client's
-        header or ``extra_body`` map adds to the operator's instead of replacing it."""
+        header or ``extra_body`` map adds to the operator's instead of replacing it. A call that
+        uses a vector store skips LiteLLM's response cache (looked up after this hook): a cache
+        hit retrieves nothing, so neither the chunks' access check nor the taint would run."""
         kwargs = await super().async_pre_call_deployment_hook(kwargs, call_type) or kwargs
+        if uses_vector_store(kwargs):
+            kwargs = {**kwargs, "cache": {"no-cache": True, "no-store": True}}
         return {**kwargs, **operator_maps(kwargs)} if self._checker.enforce else kwargs
 
     async def async_pre_call_hook_on_messages(
@@ -461,7 +463,12 @@ class AgentsecGuardrail(CustomGuardrail):
         async for item in source:
             items.append(item)
             views.append(None if whole else _view(item))
-            size += _size(views[-1])
+            if views[-1] is not None:
+                size += _size(views[-1])
+            elif self._checker.enforce:
+                break  # the check refuses the stream for this item: no more is held in memory
+            else:
+                size = cap + 1  # unknown size: counted as over the cap
             if size > cap:
                 break
         if size > cap:  # monitor mode: audited, then streamed on unchecked

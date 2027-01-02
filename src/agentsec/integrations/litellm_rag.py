@@ -39,6 +39,15 @@ class _Plan:
     taint: tuple[str, ...] = ()  # ``rag:<source>`` of each kept chunk that is not trusted
 
 
+def uses_vector_store(kwargs: Mapping[str, Any]) -> bool:
+    """Whether a call names a vector store where LiteLLM's vector-store hook reads one."""
+    tools = kwargs.get("tools")
+    return bool(kwargs.get("vector_store_ids")) or any(
+        isinstance(t, Mapping) and t.get("vector_store_ids")
+        for t in (tools if isinstance(tools, list | tuple) else ())
+    )
+
+
 def _texts(result: Any) -> list[str]:
     """A result's text parts, as LiteLLM's ``_context_message`` reads them."""
     content = result.get("content") if isinstance(result, Mapping) else None

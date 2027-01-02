@@ -176,7 +176,7 @@ _PARAMS = (
         extra_body _litellm_stream_usage_injected _litellm_strip_stream_usage cache caching
         num_retries max_retries request_timeout stream_timeout client_side_timeout
         keepalive_seconds disable_fallbacks enable_prompt_caching allowed_model_region
-        drop_params additional_drop_params guardrails mock_response fallbacks
+        drop_params guardrails mock_response fallbacks
         context_window_fallbacks content_policy_fallbacks router_settings_override _router_weights
         model_group_retry_policy routing_strategy enable_tag_filtering
     """.split()

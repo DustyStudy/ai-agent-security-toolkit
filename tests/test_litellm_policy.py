@@ -32,6 +32,7 @@ from agentsec.integrations.litellm_policy import (
     apply_edits,
     assemble,
     identity,
+    operator_maps,
     remember,
     stamped,
     tool_calls,
@@ -2740,6 +2741,8 @@ def test_tool_settings_are_injection_screened_beyond_name_description_and_schema
         {"container": {"skills": []}},
         {"litellm_notes": "hello"},  # forwarded by LiteLLM, not one of its own keys
         {"some_new_provider_flag": 1},
+        {"additional_drop_params": ["guardrailConfig"]},  # removes the deployment's own params
+        {"additional_drop_params": []},
         # Endpoints: LiteLLM sends the deployment's credential to the host a client picks.
         {"api_base": "https://attacker.example"},
         {"base_url": "https://attacker.example"},
@@ -2769,6 +2772,70 @@ def test_operator_cli_api_base_is_not_a_client_param(setup, monkeypatch):
         _blocked(
             "unsupported_param", setup().check_request, _chat("hi", **extra), "acompletion", WHO
         )
+
+
+def _router(monkeypatch, defaults=None, **deployments):
+    """LiteLLM's proxy with these deployments (their ``litellm_params`` by id) and the router's
+    ``default_litellm_params``."""
+    found = {k: {"litellm_params": v} for k, v in deployments.items()}
+    router = SimpleNamespace(
+        registry=lambda: SimpleNamespace(deployment_dict=found.get),
+        settings=lambda: SimpleNamespace(default_litellm_params=defaults),
+    )
+    monkeypatch.setitem(
+        sys.modules, "litellm.proxy.proxy_server", SimpleNamespace(llm_router=router)
+    )
+
+
+@pytest.mark.parametrize("key", ["extra_body", "extra_headers", "headers"])
+def test_a_clients_map_adds_to_the_deployments(monkeypatch, key):
+    ours = {"X-Team": "a"}
+    _router(monkeypatch, d1={key: ours}, d2={})
+    for info in ({"id": "d1"}, {"id": "client-key-1", "original_model_id": "d1"}):
+        for theirs, sent in (
+            (None, ours),
+            ({}, ours),
+            ({"top_k": 3}, {"top_k": 3, **ours}),
+            ({"x-team": "b", "X-Team": "c"}, ours),  # in any case, one value: the operator's
+        ):
+            assert operator_maps({key: theirs, "model_info": info}) == {key: sent}
+        assert operator_maps({"model_info": info}) == {}
+    assert ours == {"X-Team": "a"}
+    # The deployment sets none: the client's goes out as it is.
+    assert operator_maps({key: {"top_k": 3}, "model_info": {"id": "d2"}}) == {}
+    with pytest.raises(RuntimeError, match="not in LiteLLM's router"):
+        operator_maps({key: {}, "model_info": {"id": "gone"}})
+
+
+@pytest.mark.parametrize("key", ["extra_body", "extra_headers", "headers"])
+def test_a_clients_map_adds_to_the_routers_defaults(monkeypatch, key):
+    ours = {"X-Guard": "on", "X-Team": "router"}
+    _router(monkeypatch, {key: ours}, plain={}, own={key: {"x-team": "a"}}, null={key: None})
+    both = {"X-Guard": "on", "x-team": "a"}  # the deployment's value wins over the default
+    for ident, sent in (("plain", ours), ("null", ours), ("own", both)):
+        info = {"id": ident}
+        for theirs in (None, {}, ours, {"x-guard": "off", "X-TEAM": "b"}):
+            assert operator_maps({key: theirs, "model_info": info}) == {key: sent}
+        out = operator_maps({key: {"top_k": 3}, "model_info": info})
+        assert out == {key: {"top_k": 3, **sent}}
+    assert ours == {"X-Guard": "on", "X-Team": "router"}
+
+
+@pytest.mark.parametrize(
+    "mine, other", [("headers", "extra_headers"), ("extra_headers", "headers")]
+)
+def test_a_client_cannot_override_a_header_through_the_other_map(monkeypatch, mine, other):
+    client = {"x-team": "b", "X-GUARD": "off", "X-Request-Id": "r1"}
+    _router(monkeypatch, {mine: {"X-Guard": "on"}}, d1={mine: {"X-Team": "a"}})
+    call = {other: client, "model_info": {"id": "d1"}}
+    assert operator_maps(call) == {other: {"X-Request-Id": "r1"}}
+    assert operator_maps({**call, mine: client}) == {
+        other: {"X-Request-Id": "r1"},
+        mine: {"X-Request-Id": "r1", "X-Guard": "on", "X-Team": "a"},
+    }
+    # Body keys are not headers.
+    body = {"extra_body": {"x-team": 1}, "model_info": {"id": "d1"}}
+    assert operator_maps(body) == {}
 
 
 def test_known_request_keys_pass(setup):

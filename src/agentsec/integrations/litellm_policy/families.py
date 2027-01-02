@@ -131,6 +131,42 @@ def _served_models(data: Mapping[str, Any]) -> list[Any]:
     return models or [{"model": model, "api_base": data.get("api_base")}]
 
 
+_MAPS = ("extra_body", "extra_headers", "headers")
+
+
+def _without(entries: Mapping[str, Any] | None, names: set[str]) -> dict[str, Any]:
+    return {k: v for k, v in (entries or {}).items() if k.lower() not in names}
+
+
+def operator_maps(kwargs: Mapping[str, Any]) -> dict[str, Any]:
+    """What one deployment's call must send for the maps its operator configured: LiteLLM lets a
+    request's ``extra_body``, ``extra_headers`` or ``headers``, even an empty one, replace the whole
+    map of the deployment and of the router's ``default_litellm_params``. Here the request's entries
+    are added to the operator's (the deployment's over the router's), which win where both set a
+    name; a header's name counts in both header maps. Raises if the router does not know the deployment (fail closed)."""
+    info = kwargs.get("model_info")
+    # A caller's own provider key gets a deployment id of its own, which the router cannot look up.
+    ident = (info.get("original_model_id") or info.get("id")) if isinstance(info, Mapping) else None
+    router = getattr(sys.modules.get("litellm.proxy.proxy_server"), "llm_router", None)
+    if router is None or ident is None or not any(k in kwargs for k in _MAPS):
+        return {}  # not a deployment of the proxy, or no map to check
+    deployment = router.registry().deployment_dict(ident)
+    if deployment is None:
+        raise RuntimeError("agentsec: the deployment is not in LiteLLM's router")
+    defaults = router.settings().default_litellm_params or {}
+    ours: dict[str, dict[str, Any]] = {}
+    for key in _MAPS:
+        own = deployment["litellm_params"].get(key) or {}
+        ours[key] = {**_without(defaults.get(key), {n.lower() for n in own}), **own}
+    headers = {n.lower() for key in ("extra_headers", "headers") for n in ours[key]}
+    out: dict[str, Any] = {}
+    for key in _MAPS:
+        names = {n.lower() for n in ours[key]} if key == "extra_body" else headers
+        if key in kwargs and names:
+            out[key] = {**_without(kwargs[key], names), **ours[key]}
+    return out
+
+
 _WORD = re.compile(r"[\w.-]{1,128}")
 # The ASCII in a word of a script that puts no space around a name, or a suffix on it (Chinese,
 # Japanese, Korean). Not next to a Latin letter ("r\u00e9sum\u00e9").

@@ -319,6 +319,23 @@ def test_crewai_hooks_block_and_record():
     assert g.before(bad) is False
 
 
+@pytest.mark.parametrize("profile", ["balanced", "monitor"])
+def test_crewai_unlisted_tool_is_blocked_except_under_monitor(profile):
+    sink = MemorySink()
+    guard = ToolGuard(
+        Policy.from_dict({"profile": profile, "tools": {"add": {"args": {}}}}),
+        audit=AuditLogger(sink),
+    )
+    ctx = _crew_ctx("new_tool", path="a/../b")
+    before = crewai.CrewAIGuard(guard, Session()).before(ctx)
+    verdicts = [r["data"]["verdict"] for r in sink.records if r["event"] == "tool_decision"]
+    assert ctx.tool_input == {"path": "a/../b"}
+    if profile == "monitor":
+        assert before is None and verdicts == ["allow"]
+    else:
+        assert before is False and verdicts == ["deny"]
+
+
 def test_crewai_install_registers_both_hooks(monkeypatch):
     got: list[Any] = []
     mod = types.ModuleType("crewai.hooks")

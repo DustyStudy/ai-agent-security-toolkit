@@ -60,8 +60,8 @@ def _drive(spec_file: str, out_file: str) -> None:
     threading.Thread(target=server.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{server.server_port}"
 
-    def model(name: str, target: str, api_base: str) -> dict[str, Any]:
-        params = {"model": target, "api_base": api_base, "api_key": "sk-upstream"}
+    def model(name: str, target: str, api_base: str, **extra: Any) -> dict[str, Any]:
+        params = {"model": target, "api_base": api_base, "api_key": "sk-upstream", **extra}
         return {"model_name": name, "litellm_params": params}
 
     def sagemaker(name: str, target: str, **extra: Any) -> dict[str, Any]:
@@ -88,6 +88,7 @@ def _drive(spec_file: str, out_file: str) -> None:
     config = {
         "model_list": [
             model("qwen-coder", f"hosted_vllm/{QWEN}", f"{base}/v1"),
+            model("routed", "openai/devstral-small-2507", f"{base}/v1", extra_body=OPERATOR_BODY),
             model("llamacpp", "openai/devstral-small-2507", f"{base}/v1"),  # llama-server
             # F3: self-hosted servers named for a closed model (vLLM --served-model-name gpt-4o).
             model("vllm-gpt-4o", "hosted_vllm/gpt-4o", f"{base}/v1"),
@@ -539,6 +540,24 @@ L5_PARAMS = {
     "l5_ollama_repeat_penalty": _flat("ollama-chat", "answer", repeat_penalty=1.1),
     "l5_client_metadata": _responses(_go("clean"), client_metadata={"session": "s1"}),
 }
+# The same against a deployment with an extra_body of its own.
+OPERATOR_BODY = {"provider": {"data_collection": "deny"}}
+CLIENT_BODIES = {
+    f"client_body_{name}_{route}": {
+        "path": path,
+        "body": {"model": "routed", "extra_body": extra, **body},
+    }
+    for route, path, body in (
+        ("chat", "/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]}),
+        (
+            "messages",
+            "/v1/messages",
+            {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 64},
+        ),
+        ("responses", "/v1/responses", {"input": "hi"}),
+    )
+    for name, extra in (("empty", {}), ("null", None), ("knob", {"min_p": 0.1}))
+}
 # A client's own chat template changes the prompt the gate judges: still refused.
 L5_REFUSED = {"l5_chat_template": _flat("qwen-coder", "answer", chat_template="{{ messages }}")}
 # LiteLLM's /vllm/{path} pass-through with a model-list model: no guardrail hook runs, and the
@@ -908,6 +927,7 @@ REQUESTS = {
     **L4_STREAMS,
     **L5_PARAMS,
     **L5_REFUSED,
+    **CLIENT_BODIES,
     **L6_PASSTHROUGH,
     **L7_RAW_CALLS,
     **L8_FORGED,
@@ -1158,6 +1178,13 @@ def test_local_sampling_param_reaches_upstream(run: Run, name: str) -> None:
     for key, value in request.get("extra_body", request).items():
         if key not in ("model", "messages"):
             assert sent.get(key) == value, (key, body)
+
+
+@pytest.mark.parametrize("name", CLIENT_BODIES)
+def test_client_extra_body_does_not_replace_the_deployments(run: Run, name: str) -> None:
+    body = run[name]["upstream"][0]["body"]
+    client = run.requests[name]["body"]["extra_body"] or {}
+    assert body.items() >= {**OPERATOR_BODY, **client}.items()
 
 
 def test_codex_client_metadata_passes(run: Run) -> None:

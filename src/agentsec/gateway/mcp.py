@@ -246,6 +246,10 @@ class UpstreamTooLarge(Exception):
     pass
 
 
+async def _unvalidated(name: str, result: Any) -> None:
+    """Stands in for ``ClientSession.validate_tool_result`` (see ``McpGateway._connect``)."""
+
+
 # Called with True to send once: without what mcp.Client does by itself (see _send).
 Attempt = Callable[[bool], Awaitable[Any]]
 Send = Callable[[str, Attempt], Awaitable[Any]]  # with the upstream's name for the tool
@@ -770,6 +774,10 @@ class McpGateway:
         except BaseException:
             conn.close()  # cancelled just as it opened: nobody else knows of it
             raise
+        # The SDK checks each result against the upstream's own outputSchema, on the event loop and
+        # with no time limit. The client has the schema and can check; _screen reads the result.
+        session: Any = getattr(raw, "session", raw)
+        session.validate_tool_result = _unvalidated
         state.prune(rev)
         pins = caller.policies.mcp_pins.get(name)
         # No reviewed pins: trust on first use, shared by every user until the process ends,

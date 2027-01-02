@@ -75,7 +75,7 @@ jobs:
 
 The action can also [fuzz your agent in the same job](docs/EVAL.md#github-action); hosted models bill every call. Inputs and outputs are in [action.yml](action.yml).
 
-**New in 1.5.0:** the gateway can [ask a person in Slack or Teams](docs/GATEWAY.md#approvals) before an MCP call runs, and [reach an MCP server with a token for each caller](docs/GATEWAY.md#a-credential-per-caller) instead of a shared one. An [emergency-stop runbook](docs/EMERGENCY_STOP.md) shows how to cut off a tool, a server or a group. 1.4.0 had no container image, so container users coming from 1.3.0 should read both [upgrade notes](CHANGELOG.md#150---2027-01-01) first.
+**New in 1.6.0:** a security release. LiteLLM calls keep their checks through the response cache and router fallbacks, and a client can no longer switch off a deployment's guardrail; one slow upstream or approver no longer holds up other users; and the Claude Code hook finds credentials in more kinds of commit. Some behaviour changes, so read the [upgrade notes](CHANGELOG.md#160---2027-01-02) before you upgrade.
 
 <a name="what-you-can-do"></a>
 

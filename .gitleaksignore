@@ -131,3 +131,5 @@ f5d5a21d346cdf3ee4234e5100a15bbfffaf79c5:tests/test_secfix_dec27_r4_C.py:curl-au
 f5d5a21d346cdf3ee4234e5100a15bbfffaf79c5:tests/test_secfix_dec27_r4_C.py:curl-auth-user:220
 1f3c2b8ba6af4ada8d0b3a1a3cdf3adcd2be2fe1:src/agentsec/middleware/redact/fragments.py:curl-auth-user:631
 ecfcd91e5e2b9142855a484863cadadaede094e2:tests/test_secfix_dec27_r4_C.py:curl-auth-user:32
+# Made-up signing key id in a commit-check test, since split like the other fixtures. Reviewed: not a secret.
+241de0eb8a46d9d4cb503c06f194da693b68cf50:tests/test_hook_commit_flagged_files.py:generic-api-key:25

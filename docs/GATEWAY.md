@@ -773,7 +773,7 @@ gh attestation verify oci://ghcr.io/dustystudy/ai-agent-security-toolkit:$VERSIO
   --source-ref refs/tags/v$VERSION
 ```
 
-The second command checks that the image was built by this repository's image workflow, running on that release tag. `--repo` alone would accept an attestation from any workflow or branch in the repository. It prints the digest it verified: run the image by that digest. The workflow does not replace a version tag once it is published. 0.8.0 has no published image. To build one yourself instead:
+The second command checks that the image was built by this repository's image workflow, running on that release tag. `--repo` alone would accept an attestation from any workflow or branch in the repository. It prints the digest it verified: run the image by that digest. The workflow does not replace a version tag once it is published. 0.8.0 and 1.4.0 have no published image. To build one yourself instead:
 
 ```bash
 docker build -t agentsec-gateway .

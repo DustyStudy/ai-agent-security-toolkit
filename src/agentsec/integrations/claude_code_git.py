@@ -1630,19 +1630,21 @@ _COMMIT_VALUED = {"--message", "--file", "--reuse-message", "--reedit-message", 
 _BEYOND = ("--all", "--include", "--only", "--patch", "--interactive", "--pathspec-from-file")
 
 
-def _commit_args(args: Sequence[str]) -> tuple[bool, list[str]]:
-    """(whether the commit takes tracked changes beyond the index, its -m messages)."""
-    beyond, i = False, 0
+def _commit_args(args: Sequence[str]) -> tuple[bool, bool, list[str]]:
+    """(whether the commit takes tracked changes beyond the index, whether it names paths, its
+    -m messages)."""
+    beyond, paths, i = False, False, 0
     messages: list[str] = []
     while i < len(args):
         word = args[i]
         if word == "--":
-            return True, messages
+            return True, True, messages
         option, eq, value = word.partition("=")
         # git takes any unique prefix of a long option (--pat is --patch, --mess --message).
         long = len(option) > 2 and option.startswith("--")
         if long and any(full.startswith(option) for full in _BEYOND):
             beyond = True
+            paths |= "--pathspec-from-file".startswith(option)
         valued = long and any(full.startswith(option) for full in _COMMIT_VALUED)
         if long and "--message".startswith(option):
             messages.append(value if eq else (args[i + 1] if i + 1 < len(args) else ""))
@@ -1650,6 +1652,8 @@ def _commit_args(args: Sequence[str]) -> tuple[bool, list[str]]:
             i += 1
         elif re.match(r"^-[^-]", word):
             for j, letter in enumerate(word[1:], 1):
+                if letter in "Su":  # the rest of the word is its optional value (a key id)
+                    break
                 beyond |= letter in "aiop"
                 if letter in "mFcCt":  # takes the rest of the word or the next one
                     rest = word[j + 1 :]
@@ -1660,9 +1664,21 @@ def _commit_args(args: Sequence[str]) -> tuple[bool, list[str]]:
                         messages.append(rest)
                     break
         elif not word.startswith("-"):
-            beyond = True  # a path: its worktree content is committed
+            beyond = paths = True  # a path: its worktree content is committed
         i += 1
-    return beyond, messages
+    return beyond, paths, messages
+
+
+# The tags of git ls-files -v for files git diff takes for unmodified, by what can commit their
+# worktree content: a path takes one marked assume-unchanged (h); once a command of the line has
+# dropped the mark, any commit takes that and skip-worktree (S, or s with both marks).
+_BY_PATH, _UNMARKED = "h", "hsS"
+# The commands that drop a mark whatever the file holds. Not git add --chmod, nor .git/index.lock.
+_UNMARKS = re.compile(
+    r"(?<!\w)(?:update-index|read-tree|sparse-checkout)(?![\w-])"
+    r"|(?<!\w)(?:rm|add|stage)\b(?:(?!(?<!\w)(?:rm|add|stage)\b)[^\n;&|])*--(?:ca|c\b|ren)"
+    r"|\.git[\\/]*index(?![\w.-])"
+)
 
 
 _UNFOLLOWED = (
@@ -1680,12 +1696,17 @@ _HIDDEN = (
 
 
 def _check_folder(
-    here: str, beyond: bool, after: bool, messages: list[tuple[str, str]], skip_lfs: bool
+    here: str,
+    beyond: bool,
+    after: bool,
+    marked: str,
+    messages: list[tuple[str, str]],
+    skip_lfs: bool,
 ) -> list[str]:
     """Reasons a commit in ``here`` would record a live credential: the staged diff, the
-    tracked changes when ``beyond`` or ``after``, untracked files when ``after``, and the
-    ``messages``, each with its place in the command. A step that fails is a reason too,
-    after what the others found.
+    tracked changes when ``beyond`` or ``after``, untracked files when ``after``, files with
+    one of the tags ``marked`` (_BY_PATH, _UNMARKED or none), and the ``messages``, each with
+    its place in the command. A step that fails is a reason too, after what the others found.
 
     ``skip_lfs``: leave a Git LFS file out of the worktree diff, as the commit records a
     pointer to it and not its content."""
@@ -1711,11 +1732,24 @@ def _check_folder(
         for name, lines in _untracked(here):
             added[name] = lines
 
+    def unseen() -> None:
+        top = _top(here)
+        # Every file of the repository is listed, so the list may be longer than a diff.
+        listed = _git(top, "ls-files", "-v", "-z", names=True, limit=_MAX_PART_BYTES).split("\0")
+        names = "\0".join(e[2:] for e in listed if e and e[0] in marked)
+        for name, lines in _whole_files(top, names, deleted=True):
+            if spans := _live_spans("\n".join(lines)):
+                old = set(_git(top, "show", f":0:{name}").splitlines())
+                for kind, first, last in spans:
+                    if not old.issuperset(lines[first - 1 : last]):
+                        hits.setdefault(name, set()).add(kind)
+
     try:
         config, lfs = _filters_off(here)
         steps = [partial(diff, True)]
         steps += [partial(diff, False)] if beyond or after else []
         steps += [partial(untracked)] if after else []
+        steps += [partial(unseen)] if marked else []
     except (GitError, OSError) as exc:
         steps, failed = [], [f"{_FAILED} ({exc})"]
     for step in steps:
@@ -1877,8 +1911,9 @@ def _commit_secrets(command: str, cwd: str | None, tool: str) -> list[str]:
     # Its message is not known either.
     if unpaired and (kinds := sorted({kind for kind, _ in live_secrets(f"{both}\n{bare}")})):
         reasons.append(f"git commit would record a credential of its line ({', '.join(kinds)})")
-    primary: list[tuple[str, bool, bool, list[tuple[str, str]]]] = []
-    seen_commits: set[tuple[str, bool, bool, tuple[str, ...]]] = set()
+    primary: list[tuple[str, bool, bool, str, list[tuple[str, str]]]] = []
+    seen_commits: set[tuple[str, bool, bool, str, tuple[str, ...]]] = set()
+    unmarked = _UNMARKED if _UNMARKS.search(f"{_bare(said)}\n{_bare(_one_word(said))}") else ""
     for call in commits:
         if call.here is None:
             reasons.append(_UNFOLLOWED)
@@ -1890,7 +1925,8 @@ def _commit_secrets(command: str, cwd: str | None, tool: str) -> list[str]:
         if moved:
             reasons.append(f"git commit with {', '.join(moved)} is not checked for secrets")
             continue
-        beyond, messages = _commit_args(call.args[1:])
+        beyond, by_path, messages = _commit_args(call.args[1:])
+        marked = unmarked or (_BY_PATH if by_path else "")
         places = [f"commit message -m #{i + 1}" for i in range(len(messages))]
         # Recorded in the commit, as its message is.
         for name, _, value in (a.partition("=") for a in call.env if a.startswith("GIT_")):
@@ -1898,11 +1934,11 @@ def _commit_secrets(command: str, cwd: str | None, tool: str) -> list[str]:
             messages.append(value)
         # The message as written and with the escapes of $'..' decoded.
         plain = tuple(_ESCAPE.sub(_decoded, m) for m in messages)
-        if (entry := (call.here, beyond, call.after, plain)) not in seen_commits:
+        if (entry := (call.here, beyond, call.after, marked, plain)) not in seen_commits:
             seen_commits.add(entry)
             both_ways = [m if m == p else f"{m}\n{p}" for m, p in zip(messages, plain, strict=True)]
             placed = list(zip(places, both_ways, strict=True))
-            primary.append((call.here, beyond, call.after, placed))
+            primary.append((call.here, beyond, call.after, marked, placed))
     if reasons:
         return list(dict.fromkeys(reasons))
     bases = [cwd, *(p[0] for p in primary)]
@@ -1940,7 +1976,7 @@ def _commit_secrets(command: str, cwd: str | None, tool: str) -> list[str]:
             if top in seen:
                 continue  # also a submodule that is not checked out
             seen.add(top)
-            more_reasons = _check_folder(folder, True, True, [], skip_lfs)
+            more_reasons = _check_folder(folder, True, True, unmarked, [], skip_lfs)
             if each:
                 queue += _submodules(top)  # read in turn, so theirs too
         except (GitError, OSError) as exc:
@@ -1954,15 +1990,18 @@ def _commit_secrets(command: str, cwd: str | None, tool: str) -> list[str]:
 
 
 def _check_visible(
-    primary: list[tuple[str, bool, bool, list[tuple[str, str]]]], folders: list[str], skip_lfs: bool
+    primary: list[tuple[str, bool, bool, str, list[tuple[str, str]]]],
+    folders: list[str],
+    skip_lfs: bool,
 ) -> list[str]:
     """Reasons for the commits the parser placed, in their own folder and in ``folders``."""
     reasons: list[str] = []
-    for here, beyond, after, messages in primary:
-        reasons += _check_folder(here, beyond, after, messages, skip_lfs)
+    for here, beyond, after, marked, messages in primary:
+        reasons += _check_folder(here, beyond, after, marked, messages, skip_lfs)
     # The other folders: one not in a repository is skipped, as is a repository already read.
     beyond = any(p[1] for p in primary)
     after = any(p[2] for p in primary)
+    marked = max((p[3] for p in primary), key=len)  # _UNMARKED holds _BY_PATH
     near = {os.path.normcase(os.path.normpath(p[0])) for p in primary}
     tops: set[str] | None = None
     try:
@@ -1973,7 +2012,7 @@ def _check_visible(
                 tops = {_toplevel(p[0]) for p in primary}
             if top not in tops:
                 tops.add(top)
-                reasons += _check_folder(folder, beyond, after, [], skip_lfs)
+                reasons += _check_folder(folder, beyond, after, marked, [], skip_lfs)
     except (GitError, OSError) as exc:
         reasons.append(f"{_FAILED} ({exc})")
     return reasons
